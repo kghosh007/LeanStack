@@ -18,23 +18,25 @@ if [ -z "${_LEANSTACK_LSCTL_DELEGATED:-}" ] && [ -f "/opt/leanstack/core/bin/lsc
 fi
 
 # Configuration & Templates Paths
-if [ -n "${LEANSTACK_DB:-}" ]; then
-    DB_FILE="$LEANSTACK_DB"
-    DB_DIR="$(dirname "$DB_FILE")"
-elif [ -d "/var/lib/lsctl" ]; then
-    DB_DIR="/var/lib/lsctl"
-    DB_FILE="${DB_DIR}/sites.db"
-elif [ -d "/var/lib/cpctl" ]; then
-    DB_DIR="/var/lib/cpctl"
-    DB_FILE="${DB_DIR}/sites.db"
-else
-    DB_DIR="/var/lib/lsctl"
-    DB_FILE="${DB_DIR}/sites.db"
-fi
-if [ -n "${LEANSTACK_ROOT:-}" ]; then
-    DB_DIR="${LEANSTACK_ROOT}/var/lib/lsctl"
-    DB_FILE="${DB_DIR}/sites.db"
-fi
+resolve_db_file() {
+    if [ -n "${LEANSTACK_DB:-}" ]; then
+        DB_FILE="$LEANSTACK_DB"
+        DB_DIR="$(dirname "$DB_FILE")"
+    elif [ -d "/var/lib/lsctl" ]; then
+        DB_DIR="/var/lib/lsctl"
+        DB_FILE="${DB_DIR}/sites.db"
+    elif [ -d "/var/lib/cpctl" ]; then
+        DB_DIR="/var/lib/cpctl"
+        DB_FILE="${DB_DIR}/sites.db"
+    else
+        DB_DIR="/var/lib/lsctl"
+        DB_FILE="${DB_DIR}/sites.db"
+    fi
+    if [ -n "${LEANSTACK_ROOT:-}" ]; then
+        DB_DIR="${LEANSTACK_ROOT}/var/lib/lsctl"
+        DB_FILE="${DB_DIR}/sites.db"
+    fi
+}
 
 if [ -n "${LEANSTACK_PROFILES:-}" ]; then
     PROFILES_FILE="$LEANSTACK_PROFILES"
@@ -67,6 +69,21 @@ else
     LIB_DIR="${SCRIPT_DIR}/../lib"
 fi
 
+if [[ "${1:-}" == wp:create || "${1:-}" == site:create ]]; then
+        if [ ! -f "${LIB_DIR}/db.py" ] || [ ! -r "${LIB_DIR}/db.py" ] || ! type -P python3 &>/dev/null; then
+            echo "ERROR: Site creation requires python3 and readable ${LIB_DIR}/db.py." >&2
+            exit 1
+        fi
+fi
+source "${LIB_DIR}/maintenance.sh"
+# Ordinary executables close the lock FD; known control dispatch uses command/exec.
+# Presence/path probes use type -P so aliases never pretend a tool is installed.
+shopt -s expand_aliases
+for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
+    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+done
+unset maintenance_command
+
 php_pool_root() {
     if [ -n "${LEANSTACK_ROOT:-}" ]; then
         echo "${LEANSTACK_ROOT}/etc/php"
@@ -77,7 +94,7 @@ php_pool_root() {
 
 host_budget_children() {
     local repo="${SCRIPT_DIR}/../.."
-    python3 - "$repo" "${LEANSTACK_SIMULATE_RAM:-}" "${LEANSTACK_SIMULATE_CORES:-}" << 'PY'
+    leanstack_maintenance_external python3 - "$repo" "${LEANSTACK_SIMULATE_RAM:-}" "${LEANSTACK_SIMULATE_CORES:-}" << 'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 from installer.probe import HardwareProbe, TuningCalculator
@@ -196,7 +213,7 @@ write_pool_file() {
         fill_spare_servers "$maxc"
         spare="pm.start_servers = ${SITE_START}"$'\n'"pm.min_spare_servers = ${SITE_MIN_SPARE}"$'\n'"pm.max_spare_servers = ${SITE_MAX_SPARE}"
     fi
-    python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("{{PM_DYNAMIC_SETTINGS}}", sys.argv[2]))' "$staged" "$spare"
+    leanstack_maintenance_external python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("{{PM_DYNAMIC_SETTINGS}}", sys.argv[2]))' "$staged" "$spare"
     mv "$staged" "$dest"
 }
 
@@ -211,7 +228,7 @@ grant_valkey_socket() {
     local script="${SCRIPT_DIR}/ls-valkey-sockets"
     [ -x "$script" ] || script="/opt/leanstack/core/bin/ls-valkey-sockets"
     if [ -x "$script" ]; then
-        "$script" || true
+        leanstack_maintenance_external "$script" || true
     fi
 }
 
@@ -273,7 +290,7 @@ LeanStack Autonomous Control Plane
     local dispatched=0
 
     # Non-SMTP Attempt 1: Direct OS sendmail / msmtp MTA pipe
-    if command -v sendmail &>/dev/null; then
+    if type -P sendmail &>/dev/null; then
         sendmail -t -i <<EOF 2>/dev/null || true
 To: ${admin_email}
 From: LeanStack <noreply@${domain}>
@@ -314,24 +331,24 @@ WP_MASTER_TEMPLATE="/opt/templates/wordpress"
 # SQLite wrapper: uses core/lib/db.py or sqlite3 CLI / python3 fallback (LS-20)
 db_exec() {
     if [ -f "${LIB_DIR}/db.py" ]; then
-        python3 "${LIB_DIR}/db.py" exec "$DB_FILE" "$@" || return $?
+        leanstack_maintenance_external python3 "${LIB_DIR}/db.py" exec "$DB_FILE" "$@" || return $?
     elif [ "$#" -gt 1 ]; then
         echo "ERROR: Parameterized database writes require ${LIB_DIR}/db.py." >&2
         return 1
-    elif command -v sqlite3 &>/dev/null; then
+    elif type -P sqlite3 &>/dev/null; then
         sqlite3 "$DB_FILE" "$1" || return $?
     else
-        python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); [cur.execute(s) for s in sys.argv[1].strip().split(';') if s.strip()]; conn.commit(); conn.close()" "$1" || return $?
+        leanstack_maintenance_external python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); [cur.execute(s) for s in sys.argv[1].strip().split(';') if s.strip()]; conn.commit(); conn.close()" "$1" || return $?
     fi
 }
 
 db_query() {
     if [ -f "${LIB_DIR}/db.py" ]; then
-        python3 "${LIB_DIR}/db.py" query "$DB_FILE" "$@"
-    elif command -v sqlite3 &>/dev/null; then
+        leanstack_maintenance_external python3 "${LIB_DIR}/db.py" query "$DB_FILE" "$@"
+    elif type -P sqlite3 &>/dev/null; then
         sqlite3 -separator '|' "$DB_FILE" "$1"
     else
-        python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); cur.execute(sys.argv[1]); [print('|'.join(str(x) if x is not None else '' for x in r)) for r in cur.fetchall()]; conn.close()" "$1"
+        leanstack_maintenance_external python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); cur.execute(sys.argv[1]); [print('|'.join(str(x) if x is not None else '' for x in r)) for r in cur.fetchall()]; conn.close()" "$1"
     fi
 }
 
@@ -368,7 +385,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 "
-    python3 -c "
+    leanstack_maintenance_external python3 -c "
 import sqlite3
 try:
     conn = sqlite3.connect('$DB_FILE')
@@ -485,7 +502,6 @@ EOF
     exit 0
 }
 
-[ -z "$COMMAND" ] || [ "$COMMAND" == "help" ] || [ "$COMMAND" == "--help" ] && show_help
 
 # Privilege Guard for state-modifying operations
 require_root() {
@@ -495,6 +511,43 @@ require_root() {
         exit 1
     fi
 }
+
+# Decide ownership before any state-dependent mutation read.
+MAINTENANCE_REQUIRED=0
+case "$COMMAND" in
+    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|db:restore|db-restore)
+        MAINTENANCE_REQUIRED=1 ;;
+    qm|site:qm)
+        if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
+    update|upgrade|migrate|sync-tenants|site:sync-plugins|stack-upgrade|stack:upgrade|sys:tune|sys-tune|tune)
+        MAINTENANCE_REQUIRED=1
+        for arg in "$@"; do
+            if [[ "$arg" == --dry-run || "$arg" == --help || "$arg" == -h ]]; then MAINTENANCE_REQUIRED=0; fi
+        done ;;
+    db:tune|db:optimize|db-tune|db:tuner|mysqltuner)
+        if [[ "$COMMAND" == db:optimize ]]; then MAINTENANCE_REQUIRED=1; fi
+        for arg in "$@"; do
+            if [[ "$arg" == --apply || "$arg" == --auto-tune || "$arg" == --optimize || "$arg" == --optimize-tables ]]; then MAINTENANCE_REQUIRED=1; fi
+        done
+        for arg in "$@"; do
+            if [[ "$arg" == --dry-run || "$arg" == --mysqltuner || "$arg" == --wp-autoload || "$arg" == --help || "$arg" == -h ]]; then MAINTENANCE_REQUIRED=0; fi
+        done ;;
+esac
+if [[ "$MAINTENANCE_REQUIRED" == 1 || -v LEANSTACK_MAINTENANCE_FD ]]; then
+    if leanstack_maintenance_acquire 0; then
+        trap leanstack_maintenance_release EXIT
+    else
+        result=$?
+        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
+        exit "$result"
+    fi
+    # A read-only descendant consumes its inbound copy, leaving its parent intact.
+    [[ "$MAINTENANCE_REQUIRED" == 1 ]] || leanstack_maintenance_release
+fi
+
+[ -z "$COMMAND" ] || [ "$COMMAND" == "help" ] || [ "$COMMAND" == "--help" ] && show_help
+
+resolve_db_file
 
 case "$COMMAND" in
     sys:tune|sys-tune|tune)
@@ -538,8 +591,8 @@ case "$COMMAND" in
         fi
         if [ -f "$DB_TUNE_BIN" ]; then
             exec python3 "$DB_TUNE_BIN" "$@"
-        elif command -v mysqltuner &>/dev/null; then
-            exec mysqltuner "$@"
+        elif type -P mysqltuner &>/dev/null; then
+            leanstack_maintenance_external mysqltuner "$@"
         else
             echo "ERROR: Database tuner tool (${DB_TUNE_BIN}) not found." >&2
             exit 1
@@ -562,7 +615,7 @@ case "$COMMAND" in
         [ -z "$AUTOUPDATE_SVC" ] && AUTOUPDATE_SVC="inactive"
 
         LOCK_HELD="false"
-        for lf in "/run/ls-maintenance.lock" "/tmp/ls-maintenance.lock"; do
+        for lf in "${LEANSTACK_ROOT:-}/run/ls-maintenance.lock"; do
             if [ -e "$lf" ]; then
                 if ! flock -s -n "$lf" true 2>/dev/null; then
                     LOCK_HELD="true"
@@ -572,7 +625,7 @@ case "$COMMAND" in
         done
 
         if [ "$JSON_OUT" -eq 1 ]; then
-            python3 - "$WATCHER_TIMER" "$WATCHER_SVC" "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" << 'PY'
+            leanstack_maintenance_external python3 - "$WATCHER_TIMER" "$WATCHER_SVC" "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" << 'PY'
 import sys, json, datetime
 wt, ws, ut, us, lh = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 print(json.dumps({
@@ -630,15 +683,15 @@ PY
         require_root
         shift
         if [ -f "/opt/leanstack/core/bin/ls-upgrade" ]; then
-            python3 /opt/leanstack/core/bin/ls-upgrade "$@"
+            command python3 /opt/leanstack/core/bin/ls-upgrade "$@"
         elif [ -f "${SCRIPT_DIR}/ls-upgrade" ]; then
-            python3 "${SCRIPT_DIR}/ls-upgrade" "$@"
+            command python3 "${SCRIPT_DIR}/ls-upgrade" "$@"
         elif [ -x "/usr/local/bin/ls-upgrade" ]; then
-            python3 /usr/local/bin/ls-upgrade "$@"
+            command python3 /usr/local/bin/ls-upgrade "$@"
         elif [ -x "/usr/local/bin/cp-upgrade" ]; then
             /usr/local/bin/cp-upgrade "$@"
         else
-            bash "${SCRIPT_DIR}/cp-upgrade" "$@"
+            command bash "${SCRIPT_DIR}/cp-upgrade" "$@"
         fi
         exit 0
         ;;
@@ -647,15 +700,15 @@ PY
         require_root
         shift
         if [ -f "/opt/leanstack/core/bin/ls-upgrade" ]; then
-            python3 /opt/leanstack/core/bin/ls-upgrade --migrate-only "$@"
+            command python3 /opt/leanstack/core/bin/ls-upgrade --migrate-only "$@"
         elif [ -f "${SCRIPT_DIR}/ls-upgrade" ]; then
-            python3 "${SCRIPT_DIR}/ls-upgrade" --migrate-only "$@"
+            command python3 "${SCRIPT_DIR}/ls-upgrade" --migrate-only "$@"
         elif [ -x "/usr/local/bin/ls-upgrade" ]; then
-            python3 /usr/local/bin/ls-upgrade --migrate-only "$@"
+            command python3 /usr/local/bin/ls-upgrade --migrate-only "$@"
         elif [ -x "/usr/local/bin/cp-upgrade" ]; then
             /usr/local/bin/cp-upgrade --migrate-only "$@"
         else
-            bash "${SCRIPT_DIR}/cp-upgrade" --migrate-only "$@"
+            command bash "${SCRIPT_DIR}/cp-upgrade" --migrate-only "$@"
         fi
         exit 0
         ;;
@@ -664,15 +717,15 @@ PY
         require_root
         shift
         if [ -f "/opt/leanstack/core/bin/ls-upgrade" ]; then
-            python3 /opt/leanstack/core/bin/ls-upgrade --sync-tenants-only "$@"
+            command python3 /opt/leanstack/core/bin/ls-upgrade --sync-tenants-only "$@"
         elif [ -f "${SCRIPT_DIR}/ls-upgrade" ]; then
-            python3 "${SCRIPT_DIR}/ls-upgrade" --sync-tenants-only "$@"
+            command python3 "${SCRIPT_DIR}/ls-upgrade" --sync-tenants-only "$@"
         elif [ -x "/usr/local/bin/ls-upgrade" ]; then
-            python3 /usr/local/bin/ls-upgrade --sync-tenants-only "$@"
+            command python3 /usr/local/bin/ls-upgrade --sync-tenants-only "$@"
         elif [ -x "/usr/local/bin/cp-upgrade" ]; then
             /usr/local/bin/cp-upgrade --sync-tenants-only "$@"
         else
-            bash "${SCRIPT_DIR}/cp-upgrade" --sync-tenants-only "$@"
+            command bash "${SCRIPT_DIR}/cp-upgrade" --sync-tenants-only "$@"
         fi
         exit 0
         ;;
@@ -681,15 +734,15 @@ PY
         require_root
         shift
         if [ -f "/opt/leanstack/core/bin/ls-upgrade" ]; then
-            python3 /opt/leanstack/core/bin/ls-upgrade --stack-upgrade "$@"
+            command python3 /opt/leanstack/core/bin/ls-upgrade --stack-upgrade "$@"
         elif [ -f "${SCRIPT_DIR}/ls-upgrade" ]; then
-            python3 "${SCRIPT_DIR}/ls-upgrade" --stack-upgrade "$@"
+            command python3 "${SCRIPT_DIR}/ls-upgrade" --stack-upgrade "$@"
         elif [ -x "/usr/local/bin/ls-upgrade" ]; then
-            python3 /usr/local/bin/ls-upgrade --stack-upgrade "$@"
+            command python3 /usr/local/bin/ls-upgrade --stack-upgrade "$@"
         elif [ -x "/usr/local/bin/cp-upgrade" ]; then
             /usr/local/bin/cp-upgrade --stack-upgrade "$@"
         else
-            bash "${SCRIPT_DIR}/cp-upgrade" --stack-upgrade "$@"
+            command bash "${SCRIPT_DIR}/cp-upgrade" --stack-upgrade "$@"
         fi
         exit 0
         ;;
@@ -700,11 +753,11 @@ PY
         if [ -f "/opt/leanstack/scripts/restore_tenant_dbs.py" ]; then
             python3 /opt/leanstack/scripts/restore_tenant_dbs.py "$@"
         elif [ -f "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" ]; then
-            python3 "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" "$@"
+            leanstack_maintenance_external python3 "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" "$@"
         elif [ -f "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py" ]; then
-            python3 "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py" "$@"
+            leanstack_maintenance_external python3 "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py" "$@"
         else
-            python3 "/opt/leanstack/scripts/restore_tenant_dbs.py" "$@"
+            leanstack_maintenance_external python3 "/opt/leanstack/scripts/restore_tenant_dbs.py" "$@"
         fi
         exit 0
         ;;
@@ -719,7 +772,7 @@ PY
             exit 1
         fi
         validate_domain "$DOMAIN" || exit 1
-        SITE_ROW=$(python3 -c "
+        SITE_ROW=$(leanstack_maintenance_external python3 -c "
 import sqlite3, sys
 try:
     conn = sqlite3.connect('$DB_FILE')
@@ -793,7 +846,7 @@ except Exception:
     cf:sync)
         require_root
         if [ -x "/usr/local/bin/cp-cf-sync" ]; then
-            /usr/local/bin/cp-cf-sync
+            leanstack_maintenance_external /usr/local/bin/cp-cf-sync
         else
             bash "${SCRIPT_DIR}/cp-cf-sync"
         fi
@@ -822,7 +875,7 @@ except Exception:
 
         CRON_TIMER="inactive"
         for t in cp-cron.timer ls-cron.timer; do
-            if command -v systemctl &>/dev/null; then
+            if type -P systemctl &>/dev/null; then
                 st=$(systemctl is-active "$t" 2>/dev/null | tr -d '\r\n' || true)
                 if [ "$st" == "active" ]; then
                     CRON_TIMER="active"
@@ -835,7 +888,7 @@ except Exception:
 
         CRON_SVC="inactive"
         for s in cp-cron.service ls-cron.service; do
-            if command -v systemctl &>/dev/null; then
+            if type -P systemctl &>/dev/null; then
                 st=$(systemctl is-active "$s" 2>/dev/null | tr -d '\r\n' || true)
                 if [ "$st" == "active" ]; then
                     CRON_SVC="active"
@@ -857,7 +910,7 @@ except Exception:
         done
 
         if [ "$JSON_OUT" -eq 1 ]; then
-            python3 - "$CRON_TIMER" "$CRON_SVC" "$LOCK_HELD" << 'PY'
+            leanstack_maintenance_external python3 - "$CRON_TIMER" "$CRON_SVC" "$LOCK_HELD" << 'PY'
 import sys, json, datetime
 ct, cs, lh = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3].strip()
 print(json.dumps({
@@ -876,7 +929,7 @@ PY
         FOUND_TIMER=""
         for t in cp-cron.timer ls-cron.timer; do
             if [ -f "/etc/systemd/system/$t" ] || [ -f "/lib/systemd/system/$t" ] || [ -f "/usr/lib/systemd/system/$t" ] || \
-               (command -v systemctl &>/dev/null && (systemctl cat "$t" &>/dev/null || systemctl list-unit-files "$t" &>/dev/null)); then
+               (type -P systemctl &>/dev/null && (systemctl cat "$t" &>/dev/null || systemctl list-unit-files "$t" &>/dev/null)); then
                 FOUND_TIMER="$t"
                 break
             fi
@@ -892,7 +945,7 @@ PY
         FOUND_SVC=""
         for s in cp-cron.service ls-cron.service; do
             if [ -f "/etc/systemd/system/$s" ] || [ -f "/lib/systemd/system/$s" ] || [ -f "/usr/lib/systemd/system/$s" ] || \
-               (command -v systemctl &>/dev/null && (systemctl cat "$s" &>/dev/null || systemctl list-unit-files "$s" &>/dev/null)); then
+               (type -P systemctl &>/dev/null && (systemctl cat "$s" &>/dev/null || systemctl list-unit-files "$s" &>/dev/null)); then
                 FOUND_SVC="$s"
                 break
             fi
@@ -912,12 +965,6 @@ PY
         fi
 
         if [ -n "$LOG_DISPLAY_PATH" ]; then
-            if [ -w "$LOG_DISPLAY_PATH" ] && grep -q "not allowed to use.*--chdir" "$LOG_DISPLAY_PATH" 2>/dev/null; then
-                TMP_LOG=$(mktemp)
-                grep -v "not allowed to use.*--chdir" "$LOG_DISPLAY_PATH" > "$TMP_LOG" 2>/dev/null || true
-                tail -n 1000 "$TMP_LOG" > "$LOG_DISPLAY_PATH" 2>/dev/null || true
-                rm -f "$TMP_LOG" 2>/dev/null || true
-            fi
             FILTERED_LOGS=$(grep -v "not allowed to use.*--chdir" "$LOG_DISPLAY_PATH" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 10 || true)
             echo "Recent Cron Logs (${LOG_DISPLAY_PATH}):"
             if [ -n "$FILTERED_LOGS" ]; then
@@ -939,9 +986,9 @@ PY
         done
 
         if [ -f "${LIB_DIR}/profiles.py" ]; then
-            python3 "${LIB_DIR}/profiles.py" list "$PROFILES_FILE" "$JSON_MODE"
+            leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" list "$PROFILES_FILE" "$JSON_MODE"
         else
-            python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import list_profiles; sys.exit(list_profiles(sys.argv[2], sys.argv[3] == '1'))" "$LIB_DIR" "$PROFILES_FILE" "$JSON_MODE"
+            leanstack_maintenance_external python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import list_profiles; sys.exit(list_profiles(sys.argv[2], sys.argv[3] == '1'))" "$LIB_DIR" "$PROFILES_FILE" "$JSON_MODE"
         fi
         exit 0
         ;;
@@ -955,9 +1002,9 @@ PY
         done
 
         if [ -f "${LIB_DIR}/profiles.py" ]; then
-            python3 "${LIB_DIR}/profiles.py" show "$PROFILES_FILE" "$P_NAME" "$JSON_MODE"
+            leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" show "$PROFILES_FILE" "$P_NAME" "$JSON_MODE"
         else
-            python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import show_profile; sys.exit(show_profile(sys.argv[2], sys.argv[3], sys.argv[4] == '1'))" "$LIB_DIR" "$PROFILES_FILE" "$P_NAME" "$JSON_MODE"
+            leanstack_maintenance_external python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import show_profile; sys.exit(show_profile(sys.argv[2], sys.argv[3], sys.argv[4] == '1'))" "$LIB_DIR" "$PROFILES_FILE" "$P_NAME" "$JSON_MODE"
         fi
         exit 0
         ;;
@@ -966,9 +1013,9 @@ PY
         require_root
         shift
         if [ -f "${LIB_DIR}/profiles.py" ]; then
-            python3 "${LIB_DIR}/profiles.py" create "$PROFILES_FILE" "$@"
+            leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" create "$PROFILES_FILE" "$@"
         else
-            python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import create_profile; sys.exit(create_profile(sys.argv[2], sys.argv[3:]))" "$LIB_DIR" "$PROFILES_FILE" "$@"
+            leanstack_maintenance_external python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import create_profile; sys.exit(create_profile(sys.argv[2], sys.argv[3:]))" "$LIB_DIR" "$PROFILES_FILE" "$@"
         fi
         exit $?
         ;;
@@ -978,22 +1025,25 @@ PY
         P_NAME="${2:-}"
         [ -z "$P_NAME" ] && { echo "Usage: sudo lsctl profile:delete <name>"; exit 1; }
         if [ -f "${LIB_DIR}/profiles.py" ]; then
-            python3 "${LIB_DIR}/profiles.py" delete "$PROFILES_FILE" "$P_NAME"
+            leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" delete "$PROFILES_FILE" "$P_NAME"
         else
-            python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import delete_profile; sys.exit(delete_profile(sys.argv[2], sys.argv[3]))" "$LIB_DIR" "$PROFILES_FILE" "$P_NAME"
+            leanstack_maintenance_external python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from profiles import delete_profile; sys.exit(delete_profile(sys.argv[2], sys.argv[3]))" "$LIB_DIR" "$PROFILES_FILE" "$P_NAME"
         fi
         exit $?
         ;;
 
     site:list)
-        init_db
+        if [ ! -f "$DB_FILE" ]; then
+            if [[ " $* " == *" --json "* ]]; then echo '[]'; else echo 'No registered sites.'; fi
+            exit 0
+        fi
         JSON_MODE=0
         for arg in "$@"; do
             [ "$arg" == "--json" ] && JSON_MODE=1
         done
 
         if [ "$JSON_MODE" -eq 1 ]; then
-            python3 -c "
+            leanstack_maintenance_external python3 -c "
 import sqlite3, json
 conn = sqlite3.connect('$DB_FILE')
 conn.row_factory = sqlite3.Row
@@ -1003,10 +1053,10 @@ rows = [dict(r) for r in cur.fetchall()]
 print(json.dumps(rows, indent=2))
 "
         else
-            if command -v sqlite3 &>/dev/null; then
+            if type -P sqlite3 &>/dev/null; then
                 sqlite3 -header -column "$DB_FILE" "SELECT id, domain, user AS tenant_user, php_version, pool_mode, memory_limit, profile_used, created_at FROM sites;"
             else
-                python3 -c "
+                leanstack_maintenance_external python3 -c "
 import sqlite3
 conn = sqlite3.connect('$DB_FILE')
 cur = conn.cursor()
@@ -1026,7 +1076,7 @@ for r in rows:
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        init_db
+        [ -f "$DB_FILE" ] || { echo 'ERROR: No registered sites database.' >&2; exit 1; }
         TARGET_DOMAIN="${2:-}"
         [ -z "$TARGET_DOMAIN" ] && { echo "Usage: lsctl site:info <domain> [--json] [--show-credentials]"; exit 1; }
         validate_domain "$TARGET_DOMAIN" || exit 1
@@ -1039,9 +1089,9 @@ for r in rows:
         done
 
         if [ -f "${LIB_DIR}/db.py" ]; then
-            python3 "${LIB_DIR}/db.py" site-info "$DB_FILE" "$TARGET_DOMAIN" "$JSON_MODE" "$SHOW_SECRETS"
+            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" site-info "$DB_FILE" "$TARGET_DOMAIN" "$JSON_MODE" "$SHOW_SECRETS"
         else
-            python3 -c "
+            leanstack_maintenance_external python3 -c "
 import sqlite3, json, sys
 conn = sqlite3.connect('$DB_FILE')
 conn.row_factory = sqlite3.Row
@@ -1119,15 +1169,15 @@ else:
         fi
         write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
         FPM_BIN="php-fpm${NEW_PHP}"
-        if ! command -v "$FPM_BIN" &>/dev/null; then
+        if ! type -P "$FPM_BIN" &>/dev/null; then
             if [ -x "/usr/sbin/php-fpm${NEW_PHP}" ]; then
                 FPM_BIN="/usr/sbin/php-fpm${NEW_PHP}"
-            elif command -v php-fpm &>/dev/null; then
+            elif type -P php-fpm &>/dev/null; then
                 FPM_BIN="php-fpm"
             fi
         fi
-        if command -v "$FPM_BIN" &>/dev/null || [ -x "$FPM_BIN" ]; then
-            "$FPM_BIN" -t &>/dev/null || { echo "ERROR: PHP syntax check failed."; rm -f "$NEW_POOL"; exit 1; }
+        if type -P "$FPM_BIN" &>/dev/null || [ -x "$FPM_BIN" ]; then
+            leanstack_maintenance_external "$FPM_BIN" -t &>/dev/null || { echo "ERROR: PHP syntax check failed."; rm -f "$NEW_POOL"; exit 1; }
         fi
         systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
 
@@ -1274,14 +1324,14 @@ else:
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             FPM_BIN="php-fpm${PHP_VER}"
-            if ! command -v "$FPM_BIN" &>/dev/null; then
+            if ! type -P "$FPM_BIN" &>/dev/null; then
                 if [ -x "/usr/sbin/php-fpm${PHP_VER}" ]; then
                     FPM_BIN="/usr/sbin/php-fpm${PHP_VER}"
-                elif command -v php-fpm &>/dev/null; then
+                elif type -P php-fpm &>/dev/null; then
                     FPM_BIN="php-fpm"
                 fi
             fi
-            if ! "$FPM_BIN" -t &>/dev/null; then
+            if ! leanstack_maintenance_external "$FPM_BIN" -t &>/dev/null; then
                 if [ -n "$BACKUP" ]; then
                     mv "$BACKUP" "$POOL_FILE"
                 else
@@ -1345,7 +1395,7 @@ else:
         chmod 700 "/var/backups/lsctl" "$BACKUP_DIR" 2>/dev/null || true
         DUMP_FILE="${BACKUP_DIR}/${DOMAIN}_$(date +%s).sql.gz"
         DUMP_FAILED=0
-        if command -v mariadb-dump &>/dev/null; then
+        if type -P mariadb-dump &>/dev/null; then
             if ! mariadb-dump --single-transaction --quick "$DB_NAME" 2>/dev/null | gzip > "$DUMP_FILE"; then
                 DUMP_FAILED=1
             elif [ ! -s "$DUMP_FILE" ] || [ "$(stat -c %s "$DUMP_FILE" 2>/dev/null || echo 0)" -le 20 ]; then
@@ -1406,7 +1456,7 @@ EOF
         fi
         if [ -f /etc/valkey/users.acl ]; then
             sed -i "/^user ${USER_NAME} /d" /etc/valkey/users.acl 2>/dev/null || true
-            if command -v setfacl >/dev/null && [ -d /run/valkey ]; then
+            if type -P setfacl >/dev/null && [ -d /run/valkey ]; then
                 setfacl -x "u:${USER_NAME}" /run/valkey 2>/dev/null || true
                 setfacl -x "u:${USER_NAME}" /run/valkey/valkey.sock 2>/dev/null || true
             fi
@@ -1436,10 +1486,6 @@ EOF
     wp:create|site:create)
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
-        fi
-        if [ ! -f "${LIB_DIR}/db.py" ] || [ ! -r "${LIB_DIR}/db.py" ] || ! command -v python3 &>/dev/null; then
-            echo "ERROR: Site creation requires python3 and readable ${LIB_DIR}/db.py." >&2
-            exit 1
         fi
         init_db
 
@@ -1496,12 +1542,12 @@ EOF
         # Parse YAML Profile safely using Python Helper (LS-20)
         PROFILE_DATA=""
         if [ -f "${LIB_DIR}/profiles.py" ]; then
-            if ! PROFILE_DATA=$(python3 "${LIB_DIR}/profiles.py" get "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
+            if ! PROFILE_DATA=$(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" get "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
                 echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
                 exit 1
             fi
         else
-            if ! PROFILE_DATA=$(python3 -c "
+            if ! PROFILE_DATA=$(leanstack_maintenance_external python3 -c "
 import sys, json
 try:
     import yaml
@@ -1518,21 +1564,21 @@ except Exception:
             fi
         fi
 
-        P_ADMIN_USER=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_user', ''))" "$PROFILE_DATA")
-        P_ADMIN_EMAIL=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_email', ''))" "$PROFILE_DATA")
-        P_ADMIN_PASS=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_pass', ''))" "$PROFILE_DATA")
-        P_PHP=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('php', '8.5'))" "$PROFILE_DATA")
-        P_POOL_MODE=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('pool_mode', 'ondemand'))" "$PROFILE_DATA")
-        P_MEM=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('memory_limit', '256M'))" "$PROFILE_DATA")
-        P_TIMEZONE=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('timezone', 'UTC'))" "$PROFILE_DATA")
-        P_CACHE=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('cache', 'on'))" "$PROFILE_DATA")
-        P_CF=$(python3 -c "import json, sys; print('1' if json.loads(sys.argv[1]).get('cf', False) else '0')" "$PROFILE_DATA")
-        P_THEME=$(python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('theme', ''))" "$PROFILE_DATA")
-        P_PLUGINS=$(python3 -c "import json, sys; pl = json.loads(sys.argv[1]).get('plugins', []); print(' '.join(pl) if isinstance(pl, list) else '')" "$PROFILE_DATA")
+        P_ADMIN_USER=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_user', ''))" "$PROFILE_DATA")
+        P_ADMIN_EMAIL=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_email', ''))" "$PROFILE_DATA")
+        P_ADMIN_PASS=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_pass', ''))" "$PROFILE_DATA")
+        P_PHP=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('php', '8.5'))" "$PROFILE_DATA")
+        P_POOL_MODE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('pool_mode', 'ondemand'))" "$PROFILE_DATA")
+        P_MEM=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('memory_limit', '256M'))" "$PROFILE_DATA")
+        P_TIMEZONE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('timezone', 'UTC'))" "$PROFILE_DATA")
+        P_CACHE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('cache', 'on'))" "$PROFILE_DATA")
+        P_CF=$(leanstack_maintenance_external python3 -c "import json, sys; print('1' if json.loads(sys.argv[1]).get('cf', False) else '0')" "$PROFILE_DATA")
+        P_THEME=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('theme', ''))" "$PROFILE_DATA")
+        P_PLUGINS=$(leanstack_maintenance_external python3 -c "import json, sys; pl = json.loads(sys.argv[1]).get('plugins', []); print(' '.join(pl) if isinstance(pl, list) else '')" "$PROFILE_DATA")
 
         ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
         if [ -z "$ADMIN_USER" ]; then
-            RAND_ADMIN_SUFFIX=$(python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
+            RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
             ADMIN_USER="admin_${RAND_ADMIN_SUFFIX}"
         fi
 
@@ -1658,16 +1704,16 @@ EOF
 
         # Resolve PHP and WP-CLI binaries
         PHP_BIN="/usr/bin/php${PHP_VER}"
-        [ ! -x "$PHP_BIN" ] && PHP_BIN=$(command -v "php${PHP_VER}" 2>/dev/null || command -v php 2>/dev/null || echo "/usr/bin/php")
+        [ ! -x "$PHP_BIN" ] && PHP_BIN=$(type -P "php${PHP_VER}" 2>/dev/null || type -P php 2>/dev/null || echo "/usr/bin/php")
         WP_BIN="/usr/local/bin/wp"
-        [ ! -x "$WP_BIN" ] && WP_BIN=$(command -v wp 2>/dev/null || echo "/usr/local/bin/wp")
+        [ ! -x "$WP_BIN" ] && WP_BIN=$(type -P wp 2>/dev/null || echo "/usr/local/bin/wp")
 
         # Download or copy WordPress Core
         if [ -d "$WP_MASTER_TEMPLATE" ] && [ -f "${WP_MASTER_TEMPLATE}/wp-settings.php" ]; then
             cp -a "${WP_MASTER_TEMPLATE}/"* "${WEB_ROOT}/"
         else
             echo ">>> Downloading WordPress Core via WP-CLI..."
-            "$PHP_BIN" "$WP_BIN" core download --path="${WEB_ROOT}" --allow-root >/dev/null
+            leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="${WEB_ROOT}" --allow-root >/dev/null
         fi
 
         # MariaDB Database Creation
@@ -1685,11 +1731,11 @@ EOF
         # PHP-FPM pool from the host budget and this site's memory_limit.
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
 
-        if command -v "php-fpm${PHP_VER}" &>/dev/null; then
-            "php-fpm${PHP_VER}" -t
+        if type -P "php-fpm${PHP_VER}" &>/dev/null; then
+            leanstack_maintenance_external "php-fpm${PHP_VER}" -t
         elif [ -x "/usr/sbin/php-fpm${PHP_VER}" ]; then
-            "/usr/sbin/php-fpm${PHP_VER}" -t
-        elif command -v php-fpm &>/dev/null; then
+            leanstack_maintenance_external "/usr/sbin/php-fpm${PHP_VER}" -t
+        elif type -P php-fpm &>/dev/null; then
             php-fpm -t
         fi
         systemctl reload "php${PHP_VER}-fpm" 2>/dev/null || systemctl restart "php${PHP_VER}-fpm" 2>/dev/null || true
@@ -1726,9 +1772,9 @@ define( 'NONCE_SALT',       '$(openssl rand -hex 32)' );"
             chmod 640 "$ACL_FILE" 2>/dev/null || true
             grant_valkey_socket
             ACL_ADD_RES=""
-            if command -v valkey-cli &>/dev/null; then
+            if type -P valkey-cli &>/dev/null; then
                 ACL_ADD_RES=$(valkey-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
-            elif command -v redis-cli &>/dev/null; then
+            elif type -P redis-cli &>/dev/null; then
                 ACL_ADD_RES=$(redis-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
             fi
             if [[ "$ACL_ADD_RES" != *"OK"* ]]; then
@@ -1861,7 +1907,7 @@ EOF
         mkdir -p "$SITE_CACHE_DIR"
         chown "${USER_NAME}:www-data" "$SITE_CACHE_DIR"
         chmod 2770 "$SITE_CACHE_DIR"
-        if command -v setfacl &>/dev/null; then
+        if type -P setfacl &>/dev/null; then
             setfacl -R -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
             setfacl -R -d -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
         fi
@@ -1953,7 +1999,7 @@ EOF
         fi
         sed -i "s|{{PURGE_DIRECTIVE}}|${PURGE_DIRECTIVE}|g" "$VHOST_FILE"
 
-        if command -v angie &>/dev/null; then
+        if type -P angie &>/dev/null; then
             if ! angie -t &>/dev/null; then
                 sed -i "s|fastcgi_cache_purge CACHE_${ZONE_KEY} \"httpsGET\\\$host\\\$1\";|return 204;|g" "$VHOST_FILE"
             fi
@@ -2024,11 +2070,28 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 echo "  [PASS] Service $svc is running"
             else
                 if [ "${EUID:-$(id -u)}" -eq 0 ] && [[ "$svc" == *.timer ]]; then
-                    systemctl daemon-reload 2>/dev/null || true
-                    systemctl enable --now "$svc" 2>/dev/null || ([ -n "$alt" ] && systemctl enable --now "$alt" 2>/dev/null) || true
-                    if systemctl is-active --quiet "$svc" 2>/dev/null || ([ -n "$alt" ] && systemctl is-active --quiet "$alt" 2>/dev/null); then
-                        echo "  [PASS] Service $svc recovered and running (auto-healed)"
-                        return
+                    if (
+                        if leanstack_maintenance_acquire 0; then
+                            trap leanstack_maintenance_release EXIT
+                            # Recheck the state that determines this repair while owning the lock.
+                            if systemctl is-active --quiet "$svc" 2>/dev/null || ([ -n "$alt" ] && systemctl is-active --quiet "$alt" 2>/dev/null); then
+                                echo "  [PASS] Service $svc is running"
+                                exit 0
+                            fi
+                            systemctl daemon-reload 2>/dev/null || true
+                            systemctl enable --now "$svc" 2>/dev/null || ([ -n "$alt" ] && systemctl enable --now "$alt" 2>/dev/null) || true
+                            if systemctl is-active --quiet "$svc" 2>/dev/null || ([ -n "$alt" ] && systemctl is-active --quiet "$alt" 2>/dev/null); then
+                                echo "  [PASS] Service $svc recovered and running (auto-healed)"
+                                exit 0
+                            fi
+                            exit 1
+                        else
+                            result=$?
+                            printf '  [WARN] Timer recovery skipped: %s\n' "$LEANSTACK_MAINTENANCE_RESULT"
+                            exit "$result"
+                        fi
+                    ); then
+                        return 0
                     fi
                 fi
                 echo "  [FAIL] Service $svc is not running!"
@@ -2054,7 +2117,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         check_socket /run/mysqld/mysqld.sock
 
         echo ">>> Syntax Gatekeeper Checks:"
-        if command -v angie &>/dev/null; then
+        if type -P angie &>/dev/null; then
             angie -t 2>/dev/null && echo "  [PASS] Angie syntax valid" || echo "  [FAIL] Angie syntax errors found!"
         fi
 

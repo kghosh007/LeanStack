@@ -65,7 +65,7 @@ class TestRegistrationState(unittest.TestCase):
 
     def bash(self, script, env=None):
         return subprocess.run(
-            ["/bin/bash", "-c", "set -euo pipefail\n" + script],
+            ["/bin/bash", "-c", "set -euo pipefail\nsource \"" + str(LIB / "maintenance.sh") + "\"\n" + script],
             env=self.env if env is None else env, cwd=self.work,
             capture_output=True, text=True, timeout=15,
         )

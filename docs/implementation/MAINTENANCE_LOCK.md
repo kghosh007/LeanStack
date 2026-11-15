@@ -1,7 +1,9 @@
 # Maintenance lock ownership
 
-P1.3 supplies primitives only. Existing control executables do not use them yet.
-P1.4 integrates them; P8.2 validates real systemd processes and termination.
+P1.3 supplies the primitives. P1.4 integrates the six control entry points;
+[P1.4 evidence](evidence/P1.4.md) records local verification and remaining limits.
+P2.2 must deploy the helpers with the commands. P8.2 validates real systemd
+processes and termination.
 This is cooperative host serialization, not a tenant isolation boundary or a
 distributed lock.
 
@@ -156,7 +158,48 @@ Run the process regressions with:
 python3 -W error::ResourceWarning -m unittest discover -s tests -p test_reliability_locking.py -v
 ```
 
-## P1.4 integration checklist
+## Integrated entry points
+
+The lsctl mutation dispatcher, autoupdate, watcher, direct upgrader CLI and direct
+tuner apply/optimize CLI acquire nonblocking ownership. Contention returns 75;
+watcher/autoupdate report explicit busy JSON before doing work. lsctl validates
+an inbound descriptor even for a read-only descendant, then releases that
+descendant's copy. Its parent's descriptor remains intact.
+
+The gatekeeper acquires around a tenant candidate or system configuration reload,
+including the direct `--process` path. The event wait owns no descriptor. Tenant
+candidates remain pending and retry every two seconds while maintenance is busy.
+Direct `--process` reports busy immediately. The event loop refuses an inherited
+transaction descriptor; launch the service through the external wrapper.
+
+Supported list/info/status and engine dry-run paths do not acquire a new global
+lock. Site list/info no longer initialize or migrate SQLite on reads. Cron status
+filters log output without rewriting the log. Doctor's optional timer repair
+uses a separate nonblocking transaction and reports a skipped repair when busy.
+Per-site cron execution still takes no global maintenance lock.
+
+Bash callers use a reviewed list of literal command aliases for the external
+wrapper. Executable/path probes must use `type -P`, because `command -v` would
+mistake an alias for an installed tool. Python remains unaliased: Bash parses
+command substitutions in the maintenance helper when they execute. Ordinary
+Python and variable-path tool invocations call the external wrapper explicitly.
+Only reviewed nested control dispatch uses `command`/`exec` to retain the FD.
+Add an explicit external wrapper or list entry when introducing another tool;
+do not use `&` on these wrapper calls.
+
+The upgrader's installed-payload delegation and post-pull restart use explicit
+`pass_fds` to a known child, then preserve its exit status. Signal termination
+uses the CLI convention `128 + signal` (143 for TERM). Ordinary Python
+subprocesses retain their default descriptor handling. Imported upgrader methods
+used by autoupdate execute under autoupdate's existing ownership; direct CLI
+dispatch acquires its own scope. Arbitrary imports are not independently locked.
+
+The acquisition wait does not cap command duration. Existing interactive prompts
+can retain ownership; provide complete arguments for unattended operations.
+Cooperating callers must never replace the inode, bypass acquisition with a
+boolean, or declare recovery complete solely because the descriptor closed.
+
+## Integration and live verification checklist
 
 1. Replace autoupdate/watcher top-level ownership and fallback paths. Keep the
    watcher bounded and report a busy skip explicitly. Do not leave both old and

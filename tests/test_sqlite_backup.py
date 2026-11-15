@@ -302,7 +302,8 @@ class TestSQLiteBackup(unittest.TestCase):
         packages.assert_not_called()
 
     def test_migrate_only_requires_backup_and_reports_failure(self):
-        with mock.patch.object(UPGRADE, "LeanStackUpgrader") as constructor, \
+        with mock.patch.dict(os.environ, {"LEANSTACK_ROOT": str(self.work)}), \
+             mock.patch.object(UPGRADE, "LeanStackUpgrader") as constructor, \
              mock.patch.object(sys, "argv", ["ls-upgrade", "--delegated", "--migrate-only", "--json"]):
             upgrader = constructor.return_value
             upgrader.backup_database.side_effect = OSError("backup unavailable")
@@ -345,7 +346,7 @@ post_upgrade_verification() { :; }
 """
         invoke = "create_snapshot" if mode == "snapshot" else "main || exit $?"
         result = subprocess.run(
-            ["/bin/bash", "-c", "set -euo pipefail\n" + stubs + self.autoupdate_functions() + "\n" + invoke],
+            ["/bin/bash", "-c", "set -euo pipefail\nsource \"" + str(ROOT / "core/lib/maintenance.sh") + "\"\n" + stubs + self.autoupdate_functions() + "\n" + invoke],
             env=env, capture_output=True, text=True, timeout=10,
         )
         return result, Path(env["BACKUP_DIR"])

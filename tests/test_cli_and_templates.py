@@ -513,8 +513,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertTrue(os.path.exists(watcher_path) and os.access(watcher_path, os.X_OK))
         with open(watcher_path, "r") as f:
             w = f.read()
-        self.assertIn("flock -n 200", w)
-        self.assertIn("/run/ls-maintenance.lock", w)
         self.assertIn("angie -t", w)
         self.assertIn("quarantine", w)
         self.assertIn("mariadb-admin", w)
@@ -528,7 +526,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertTrue(os.path.exists(updater_path) and os.access(updater_path, os.X_OK))
         with open(updater_path, "r") as f:
             u = f.read()
-        self.assertIn("/run/ls-maintenance.lock", u)
         self.assertIn("preflight_syntax_check", u)
         self.assertIn("/var/backups/lsctl/pre_upgrade_", u)
         self.assertIn("--force-confdef", u)
@@ -589,32 +586,25 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("update:auto", res_help.stdout)
 
     def test_watcher_flock_concurrency(self):
-        """Verify ls-watcher gracefully skips when lock is held and watcher:status reports lock state."""
-        import subprocess, json, fcntl, time
-        lock_file = "/tmp/ls-maintenance.lock"
+        """Watcher reports busy while read-only status remains available."""
+        import fcntl
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         watcher_path = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
-
-        # Open and hold exclusive lock
-        with open(lock_file, "w") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                # 1. Verify watcher skips execution while locked
-                res = subprocess.run([watcher_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                self.assertEqual(res.returncode, 0)
-                self.assertIn("Another LeanStack maintenance or watcher process is currently running", res.stdout)
-
-                # 2. Verify lsctl watcher:status reflects active lock
-                res_status = subprocess.run([lsctl_path, "watcher:status", "--json"], stdout=subprocess.PIPE, text=True, check=True)
-                data = json.loads(res_status.stdout)
-                self.assertTrue(data["maintenance_locked"])
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-        # 3. Verify lsctl watcher:status reflects unlocked state once lock is released
-        res_unlocked = subprocess.run([lsctl_path, "watcher:status", "--json"], stdout=subprocess.PIPE, text=True, check=True)
-        data_unlocked = json.loads(res_unlocked.stdout)
-        self.assertFalse(data_unlocked["maintenance_locked"])
+        with tempfile.TemporaryDirectory(prefix="ls-watcher-lock-") as root:
+            os.mkdir(os.path.join(root, "run"))
+            env = dict(os.environ, LEANSTACK_ROOT=root)
+            lock_file = os.path.join(root, "run/ls-maintenance.lock")
+            with open(lock_file, "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = subprocess.run([watcher_path], env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertEqual(json.loads(result.stderr)["status"], "busy")
+                status = subprocess.run([lsctl_path, "watcher:status", "--json"], env=env,
+                                        capture_output=True, text=True, check=True, timeout=5)
+                self.assertTrue(json.loads(status.stdout)["maintenance_locked"])
+            status = subprocess.run([lsctl_path, "watcher:status", "--json"], env=env,
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertFalse(json.loads(status.stdout)["maintenance_locked"])
 
     def test_lsctl_doctor_watcher_integration(self):
         """Verify lsctl doctor checks watcher and autoupdate timers and handles missing/empty DB."""
@@ -1872,7 +1862,6 @@ exit 0
         autoupdate_path = os.path.join(BASE_DIR, "core", "bin", "ls-autoupdate")
         with open(autoupdate_path, "r") as f:
             autoupdate_code = f.read()
-        self.assertIn('chmod 600 "$LOCK_FILE"', autoupdate_code)
         self.assertNotIn('chmod 666 "$LOCK_FILE"', autoupdate_code)
         self.assertNotIn('/tmp/ls-maintenance.lock', autoupdate_code)
 

@@ -46,7 +46,7 @@ Read only the chosen step plus [EXECUTION.md](EXECUTION.md). Preserve existing l
 
 ## P1.3 — Define one maintenance lock with verified inheritance
 
-**Status:** CODE VERIFIED; caller integration pending P1.4, live validation pending P8.2. See [evidence](evidence/P1.3.md) and [ownership contract](MAINTENANCE_LOCK.md).
+**Status:** CODE VERIFIED; caller integration completed in P1.4, live validation pending P8.2. See [evidence](evidence/P1.3.md) and [ownership contract](MAINTENANCE_LOCK.md).
 
 **Effort:** High. **Depends on:** P1.2. **Addresses:** R14 foundation.
 
@@ -70,11 +70,13 @@ Read only the chosen step plus [EXECUTION.md](EXECUTION.md). Preserve existing l
 
 ## P1.4 — Apply locking to every shared mutation path
 
+**Status:** CODE VERIFIED; live systemd/race validation pending P8.2, helper deployment pending P2.2. R14 remains open. See [evidence](evidence/P1.4.md).
+
 **Effort:** High. **Depends on:** P1.3. **Addresses:** R14 integration.
 
 **Read:** `lsctl` create/delete/PHP-switch/pool/update/migrate/stack-upgrade paths; upgrader command dispatch; gatekeeper apply path; watcher repairs; autoupdate; `ls-db-tune` apply paths. Recheck callers of any helper changed.
 
-**Allowed changes:** these control executables, locking tests, relevant existing CLI/upgrade tests. Deploying helper files is completed in P2.2.
+**Allowed changes:** these control executables, locking tests, relevant existing CLI/upgrade/linter/registration/snapshot fixtures, ownership documentation and evidence. Affected extracted-function fixtures source the shared adapter. Deploying helper files is completed in P2.2.
 
 **Implement:**
 1. Acquire before reading state that determines a write: admission calculation, DB registration, ACL replacement, config rendering, backup/migration and service reload.

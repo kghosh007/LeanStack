@@ -23,6 +23,7 @@ import time
 import argparse
 import json
 import importlib.util
+from contextlib import nullcontext
 from typing import Dict, Any, List, Tuple, Optional
 
 
@@ -40,6 +41,7 @@ class LeanStackUpgrader:
 
     def __init__(self, repo_dir: str = None, db_file: str = None, dry_run: bool = False, force: bool = False, quiet: bool = False, no_git_pull: bool = False):
         self.dry_run = dry_run
+        self.maintenance_lock = None
         self.force = force
         self.quiet = quiet
         self.no_git_pull = no_git_pull
@@ -3280,9 +3282,16 @@ from           noreply@{domain}
                     self.sync_templates_and_profiles()
                     self.log("Re-executing upgrade with updated code...", Colors.CYAN, prefix="  🔄")
                     try:
-                        os.execv(sys.executable, [sys.executable, new_script, "--post-pull"] + [a for a in sys.argv[1:] if a != "--post-pull"])
-                    except Exception:
-                        pass
+                        options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
+                        result = subprocess.run(
+                            [sys.executable, new_script, "--post-pull"] + [a for a in sys.argv[1:] if a != "--post-pull"],
+                            **options,
+                        )
+                        # Python reports signals as negative; CLI exits use 128 + signal.
+                        raise SystemExit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
+                    except OSError as error:
+                        print(f"ERROR: Could not restart updated upgrader: {error}", file=sys.stderr)
+                        return False
 
         # 3. Database backup
         try:
@@ -3329,15 +3338,6 @@ from           noreply@{domain}
 
 
 def main():
-    if "--delegated" not in sys.argv and os.path.exists("/opt/leanstack/core/bin/ls-upgrade"):
-        opt_real = os.path.realpath("/opt/leanstack/core/bin/ls-upgrade")
-        cur_real = os.path.realpath(__file__)
-        if opt_real != cur_real and os.path.isfile(opt_real):
-            try:
-                os.execv(sys.executable, [sys.executable, opt_real, "--delegated"] + sys.argv[1:])
-            except Exception:
-                pass
-
     parser = argparse.ArgumentParser(description="LeanStack Autonomous Upgrade & Migration Engine")
     parser.add_argument("--dry-run", action="store_true", help="Simulate upgrade steps without altering system files")
     parser.add_argument("--force", action="store_true", help="Re-apply all migrations and sync routines")
@@ -3357,15 +3357,49 @@ def main():
 
     args = parser.parse_args()
 
-    upgrader = LeanStackUpgrader(
-        repo_dir=args.repo_dir,
-        db_file=args.db_file,
-        dry_run=args.dry_run,
-        force=args.force,
-        quiet=(args.quiet or args.json),
-        no_git_pull=args.no_git_pull
-    )
+    lock = None
+    if not args.dry_run:
+        for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
+                          "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
+            if os.path.isfile(os.path.join(directory, "maintenance.py")):
+                sys.path.insert(0, directory)
+                break
+        from maintenance import MaintenanceLock, MaintenanceBusy
+        try:
+            lock = MaintenanceLock(wait_seconds=0)
+        except MaintenanceBusy as error:
+            if args.json:
+                print(json.dumps({"status": "busy", "path": str(error.path)}))
+            else:
+                print(str(error), file=sys.stderr)
+            return 75
+        except (OSError, ValueError) as error:
+            if args.json:
+                print(json.dumps({"status": "error", "error": str(error)}))
+            else:
+                print(f"ERROR: Maintenance lock: {error}", file=sys.stderr)
+            return 1
+    with lock if lock is not None else nullcontext():
+        upgrader = LeanStackUpgrader(
+            repo_dir=args.repo_dir,
+            db_file=args.db_file,
+            dry_run=args.dry_run,
+            force=args.force,
+            quiet=(args.quiet or args.json),
+            no_git_pull=args.no_git_pull
+        )
+        upgrader.maintenance_lock = lock
+        # Delegation is a known control child; ordinary subprocesses keep defaults.
+        if "--delegated" not in sys.argv and os.path.exists("/opt/leanstack/core/bin/ls-upgrade"):
+            opt_real = os.path.realpath("/opt/leanstack/core/bin/ls-upgrade")
+            if opt_real != os.path.realpath(__file__) and os.path.isfile(opt_real):
+                options = lock.child_options() if lock else {}
+                result = subprocess.run([sys.executable, opt_real, "--delegated"] + sys.argv[1:], **options)
+                return result.returncode if result.returncode >= 0 else 128 - result.returncode
+        return dispatch_upgrade(args, upgrader)
 
+
+def dispatch_upgrade(args, upgrader):
     if args.reconcile_tuning:
         ok_m = upgrader.reconcile_mariadb_tuning()
         ok_v = upgrader.reconcile_valkey_tuning()
@@ -3430,4 +3464,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

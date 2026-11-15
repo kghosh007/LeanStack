@@ -1,10 +1,13 @@
 """Real-process maintenance lock checks; no host lock or service is touched."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import selectors
 import shlex
+import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,7 +21,7 @@ SHELL = LIB / "maintenance.sh"
 PRELUDE = f"import os, sys; sys.path.insert(0, {str(LIB)!r})\nfrom maintenance import MaintenanceLock\n"
 
 
-class MaintenanceLockTests(unittest.TestCase):
+class LockProcessFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ls-lock-")
         self.addCleanup(self.temp.cleanup)
@@ -66,6 +69,9 @@ class MaintenanceLockTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(HELPER), "acquire", str(wait)],
                               env=options.pop("env", self.env), capture_output=True,
                               text=True, timeout=8, **options)
+
+
+class MaintenanceLockTests(LockProcessFixture):
 
     def test_exclusive_busy_and_stable_inode(self):
         owner = self.holder('with MaintenanceLock() as lock:\n print("ready", flush=True)\n input()')
@@ -355,6 +361,354 @@ with MaintenanceLock() as lock:
         owner.stdin.write("done\n")
         owner.stdin.flush()
         self.assert_ok(self.contender(2))
+
+
+class ControlMutationTests(LockProcessFixture):
+    """Run real entry points with privileged paths remapped and effects stubbed."""
+    def setUp(self):
+        super().setUp()
+        self.payload = self.root / "payload"
+        self.bin = self.payload / "core/bin"
+        self.bin.mkdir(parents=True)
+        self.host = self.root / "host"
+        self.host.mkdir()
+        (self.host / "run").mkdir()
+        for name in ("lib", "config", "templates"):
+            (self.payload / "core" / name).symlink_to(LIB.parent / name)
+        (self.payload / "installer").symlink_to(LIB.parents[1] / "installer")
+        for name in ("lsctl", "ls-upgrade", "ls-db-tune", "ls-autoupdate", "ls-watcher", "ls-gatekeeper"):
+            source = (LIB.parent / "bin" / name).read_text()
+            source = source.replace("/opt/leanstack", str(self.payload))
+            source = source.replace("/usr/local/bin/", str(self.bin) + "/")
+            for directory in ("/etc/", "/var/", "/home/", "/run/"):
+                source = source.replace(directory, str(self.host) + directory)
+            source = source.replace("${LEANSTACK_ROOT}" + str(self.host), "${LEANSTACK_ROOT}")
+            if name == "lsctl":
+                source = source.replace('require_root() {', 'require_root() { return 0;')
+            target = self.bin / name
+            target.write_text(source)
+            target.chmod(0o700)
+        self.stubs = self.root / "stubs"
+        self.stubs.mkdir()
+        self.env.update(LEANSTACK_ROOT=str(self.host), LEANSTACK_DB=str(self.host / "var/lib/lsctl/sites.db"),
+                        PATH=str(self.stubs) + os.pathsep + self.env["PATH"],
+                        _LEANSTACK_LSCTL_DELEGATED="1", LEANSTACK_SIMULATE_RAM="512", LEANSTACK_SIMULATE_CORES="1")
+        self.stub("systemctl", "exit 0")
+        self.stub("angie", "exit 0")
+        self.stub("chown", "exit 0")
+        self.stub("mariadb", "cat >/dev/null")
+        self.stub("mariadb-dump", "exit 1")
+        self.stub("pkill", "exit 0")
+        self.stub("userdel", "exit 0")
+        self.stub("crontab", "exit 0")
+
+    def stub(self, name, body):
+        path = self.stubs / name
+        path.write_text("#!/bin/bash\n" + body + "\n")
+        path.chmod(0o700)
+
+    def control(self, name, *args):
+        return subprocess.run([str(self.bin / name), *args], env=self.env,
+                              capture_output=True, text=True, timeout=10)
+
+    def hold_maintenance(self):
+        owner = self.holder('with MaintenanceLock():\n print("ready", flush=True)\n input()')
+        self.ready(owner)
+        return owner
+
+    def edit(self, name, old, new):
+        path = self.bin / name
+        source = path.read_text()
+        self.assertIn(old, source)
+        path.write_text(source.replace(old, new, 1))
+
+    def inject_python(self, name, code):
+        self.edit(name, 'if __name__ == "__main__":', code + '\nif __name__ == "__main__":')
+
+    def start_control(self, name, *args):
+        process = subprocess.Popen([str(self.bin / name), *args], env=self.env,
+                                   text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(self.stop, process)
+        return process
+
+    def wait_file(self, path):
+        deadline = time.monotonic() + 5
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), f"missing readiness marker: {path}")
+
+    def create(self, domain):
+        return self.control("lsctl", "wp:create", f"--domain={domain}",
+                            "--admin-email=fixture@example.test", "--memory-limit=256M")
+
+    def fake_upgrade_work(self, code):
+        self.inject_python("ls-upgrade", 'def fixture_upgrade(self):\n' +
+                           ''.join('    ' + line + '\n' for line in code.splitlines()) +
+                           'LeanStackUpgrader.run_upgrade = fixture_upgrade\n')
+
+    def test_cli_mutation_busy_before_database_initialization(self):
+        self.hold_maintenance()
+        result = self.control("lsctl", "wp:create", "--domain=busy.example.test")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertFalse(Path(self.env["LEANSTACK_DB"]).exists())
+
+    def test_list_missing_database_remains_read_only_while_busy(self):
+        self.hold_maintenance()
+        result = self.control("lsctl", "site:list", "--json")
+        self.assert_ok(result)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertFalse(Path(self.env["LEANSTACK_DB"]).exists())
+
+    def test_direct_upgrade_busy_and_read_only_dry_run(self):
+        self.hold_maintenance()
+        result = self.control("ls-upgrade", "--migrate-only", "--json")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "busy")
+        self.assert_ok(self.control("ls-upgrade", "--migrate-only", "--dry-run", "--json"))
+
+    def test_doctor_repairs_only_under_lock_and_reports_recovery_once(self):
+        self.edit("lsctl", 'if [ "${EUID:-$(id -u)}" -eq 0 ]', 'if [ 0 -eq 0 ]')
+        reloaded = self.root / "daemon-reloaded"
+        active = self.root / "timer-active"
+        self.stub("systemctl", f'''case "$1" in
+is-active)
+    [[ "${{@: -1}}" == *.timer && -f {shlex.quote(str(active))} ]]; exit $? ;;
+daemon-reload)
+    {shlex.quote(sys.executable)} {shlex.quote(str(HELPER))} acquire 0 > {shlex.quote(str(reloaded))}; exit 0 ;;
+enable) touch {shlex.quote(str(active))}; exit 0 ;;
+*) exit 1 ;;
+esac''')
+        owner = self.hold_maintenance()
+        result = self.control("lsctl", "doctor")
+        self.assert_ok(result)
+        self.assertFalse(reloaded.exists())
+        self.assertIn("Timer recovery skipped", result.stdout)
+        owner.communicate("done\n", timeout=5)
+        result = self.control("lsctl", "doctor")
+        self.assert_ok(result)
+        self.assertEqual(json.loads(reloaded.read_text())["status"], "busy")
+        self.assertIn("recovered and running", result.stdout)
+        self.assertNotIn("[FAIL] Service cp-cron.timer", result.stdout)
+        self.assert_ok(self.contender())
+
+    def test_gatekeeper_candidate_is_not_promoted_during_update(self):
+        self.hold_maintenance()
+        candidate = self.host / "home/client/nginx/custom-rules.conf"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("# fixture candidate\n")
+        result = self.control("ls-gatekeeper", "--process", str(candidate))
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertFalse((candidate.parent / ".status.json").exists())
+
+    def test_background_owners_report_busy_without_work(self):
+        self.hold_maintenance()
+        for name in ("ls-watcher", "ls-autoupdate"):
+            with self.subTest(name=name):
+                result = self.control(name)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+                self.assertIn("busy", result.stdout + result.stderr)
+
+    def test_two_creates_cannot_admit_same_capacity(self):
+        self.edit("lsctl", 'host_budget_children() {', 'host_budget_children() { echo 2; return;')
+        self.edit("lsctl", 'write_pool_file() {', '_fixture_write_pool_file() {')
+        wrapper = '''write_pool_file() {
+    echo ready
+    read -r release
+    _fixture_write_pool_file "$@"
+}
+'''
+        self.edit("lsctl", '# Decide ownership before any state-dependent mutation read.',
+                  wrapper + '# Decide ownership before any state-dependent mutation read.')
+        first = self.start_control("lsctl", "wp:create", "--domain=first.example.test",
+                                   "--admin-email=fixture@example.test", "--memory-limit=256M")
+        self.ready(first)
+        self.assertEqual(self.create("second.example.test").returncode, 75)
+        output, errors = first.communicate("release\n", timeout=8)
+        self.assertEqual(first.returncode, 0, errors + output)
+        retry = self.create("second.example.test")
+        self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("budget", (retry.stdout + retry.stderr).lower())
+        with closing(sqlite3.connect(self.env["LEANSTACK_DB"])) as connection:
+            self.assertEqual(connection.execute("SELECT domain FROM sites").fetchall(), [("first.example.test",)])
+
+    def test_nested_autoupdate_cli_upgrader_and_child_failure_status(self):
+        self.edit("ls-autoupdate", 'main "$@"', '''preflight_syntax_check() { :; }
+create_snapshot() { :; }
+update_system_packages() { :; }
+update_crowdsec() { :; }
+update_wp_cli() { :; }
+post_upgrade_verification() { :; }
+main "$@"''')
+        self.fake_upgrade_work('''assert self.maintenance_lock.inherited
+return True''')
+        self.assert_ok(self.control("ls-autoupdate"))
+        # The wrapper propagates the child's actual nonzero result.
+        self.edit("ls-upgrade", 'return True\nLeanStackUpgrader.run_upgrade',
+                  'raise SystemExit(23)\nLeanStackUpgrader.run_upgrade')
+        result = self.control("lsctl", "update", "--no-git-pull")
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assert_ok(self.contender())
+
+    def test_delete_excludes_acl_rewrite(self):
+        self.assert_ok(self.create("delete.example.test"))
+        entered = self.root / "delete-entered"
+        finish = self.root / "delete-finish"
+        self.stub("mariadb-dump", f'''touch {shlex.quote(str(entered))}
+while [ ! -f {shlex.quote(str(finish))} ]; do sleep 0.02; done
+exit 1''')
+        deleted = self.start_control("lsctl", "site:delete", "delete.example.test", "--force")
+        self.wait_file(entered)
+        rewritten = self.root / "acl-rewritten"
+        self.inject_python("ls-upgrade", f'''def fixture_sync(self):
+    from pathlib import Path
+    Path({str(rewritten)!r}).write_text("fixture ACL")
+    return 0
+LeanStackUpgrader.sync_tenants = fixture_sync
+''')
+        result = self.control("lsctl", "sync-tenants", "--json")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertFalse(rewritten.exists())
+        finish.touch()
+        output, errors = deleted.communicate(timeout=8)
+        self.assertEqual(deleted.returncode, 0, output + errors)
+        self.assert_ok(self.control("lsctl", "sync-tenants", "--json"))
+        self.assertTrue(rewritten.exists())
+
+    def test_tuner_busy_before_collection_and_optimize_dry_run(self):
+        optimized = self.root / "optimized"
+        self.inject_python("ls-db-tune", f'''HostProbe.get_hardware = staticmethod(lambda: {{}})
+MariaDBLiveCollector.collect = lambda self: (True, {{}}, {{}}, [{{"table": "fixture"}}])
+DatabaseTuningAnalyzer.analyze = lambda self: {{}}
+def fixture_optimize(*args):
+    from pathlib import Path
+    Path({str(optimized)!r}).touch()
+run_table_optimization = fixture_optimize
+''')
+        self.hold_maintenance()
+        result = self.control("ls-db-tune", "--apply", "--simulate-ram=512", "--json")
+        self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "busy")
+        self.assert_ok(self.control("ls-db-tune", "--optimize", "--dry-run", "--json"))
+        self.assertFalse(optimized.exists())
+
+    def test_upgrade_reexecution_and_delegation_forward_actual_fd(self):
+        self.inject_python("ls-upgrade", '''original_run = LeanStackUpgrader.run_upgrade
+def fixture_run(self):
+    if "--post-pull" in sys.argv:
+        assert self.maintenance_lock.inherited
+        raise SystemExit(23)
+    return original_run(self)
+LeanStackUpgrader.run_upgrade = fixture_run
+LeanStackUpgrader.preflight_check = lambda self: True
+LeanStackUpgrader.git_pull_latest = lambda self: True
+LeanStackUpgrader.sync_binaries = lambda self: None
+LeanStackUpgrader.sync_templates_and_profiles = lambda self: None
+''')
+        result = self.control("lsctl", "update", "--quiet", "--repo-dir=" + str(self.payload))
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assert_ok(self.contender())
+        stale = self.root / "stale/ls-upgrade"
+        stale.parent.mkdir()
+        shutil.copy2(self.bin / "ls-upgrade", stale)
+        result = subprocess.run([str(stale), "--quiet", "--repo-dir=" + str(self.payload)],
+                                env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assert_ok(self.contender())
+        self.edit("ls-upgrade", 'raise SystemExit(23)', 'os.kill(os.getpid(), 15)')
+        result = self.control("lsctl", "update", "--quiet", "--repo-dir=" + str(self.payload))
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        result = subprocess.run([str(stale), "--quiet", "--repo-dir=" + str(self.payload)],
+                                env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assert_ok(self.contender())
+
+    def test_gatekeeper_idle_wait_and_busy_candidate_retry(self):
+        self.assert_ok(self.create("client.example.test"))
+        with closing(sqlite3.connect(self.env["LEANSTACK_DB"])) as connection:
+            user = connection.execute("SELECT user FROM sites").fetchone()[0]
+        candidate = self.host / "home" / user / "nginx/custom-rules.conf"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("# fixture candidate\n")
+        listening = self.root / "listening"
+        self.stub("inotifywait", f'''touch {shlex.quote(str(listening))}
+printf '%s CLOSE_WRITE custom-rules.conf\\n' {shlex.quote(str(candidate.parent) + '/')}
+sleep 20''')
+        owner = self.hold_maintenance()
+        event_loop = self.start_control("ls-gatekeeper")
+        self.wait_file(listening)
+        time.sleep(0.15)
+        self.assertFalse((candidate.parent / ".status.json").exists())
+        owner.communicate("done\n", timeout=5)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                status = json.loads((candidate.parent / ".status.json").read_text())
+                break
+            except (FileNotFoundError, json.JSONDecodeError):
+                self.assertLess(time.monotonic(), deadline, "candidate was not acknowledged")
+                time.sleep(0.02)
+        self.assertEqual(status["status"], "active")
+        self.assert_ok(self.contender(2))
+        self.assertIsNone(event_loop.poll())  # Event wait retains no ownership.
+
+    def test_service_daemon_does_not_retain_cli_or_watcher_lock(self):
+        daemon = "import time; time.sleep(20)"
+        code = f'''import subprocess
+child = subprocess.Popen([sys.executable, "-c", {daemon!r}])
+print("ready", flush=True)
+'''
+        # A service stub may fork a daemon and return while that daemon stays alive.
+        self.stub("systemctl", f'exec {shlex.quote(sys.executable)} -c {shlex.quote("import sys; " + code)}')
+        self.edit("ls-watcher", 'main "$@"', 'main() { systemctl restart fixture; }\nmain "$@"')
+        process = self.start_control("ls-watcher")
+        self.ready(process)
+        process.wait(timeout=5)
+        self.assertEqual(process.returncode, 0)
+        self.assert_ok(self.contender())
+
+    def test_term_and_exception_release_each_owning_entry(self):
+        marker = self.root / "owner-entered"
+        stall = f'''touch {shlex.quote(str(marker))}
+echo ready
+read -r release'''
+        self.edit("lsctl", '        init_db\n\n        PROFILE=',
+                  '        echo ready\n        read -r release\n        init_db\n\n        PROFILE=')
+        self.edit("ls-watcher", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
+        self.edit("ls-autoupdate", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
+        self.edit("ls-gatekeeper", '_process_tenant_config() {', '_process_tenant_config() {\n' + stall + '\n')
+        self.fake_upgrade_work('print("ready", flush=True)\ninput()\nreturn True')
+        self.inject_python("ls-db-tune", 'def fixture_analysis(args):\n    print("ready", flush=True)\n    input()\nrun_analysis = fixture_analysis\n')
+        candidate = self.host / "home/client/nginx/custom-rules.conf"
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text("# fixture")
+        commands = [("lsctl", "wp:create", "--domain=term.example.test"),
+                    ("ls-watcher",), ("ls-autoupdate",),
+                    ("ls-gatekeeper", "--process", str(candidate)),
+                    ("ls-upgrade", "--no-git-pull"),
+                    ("ls-db-tune", "--apply", "--simulate-ram=512")]
+        for command in commands:
+            with self.subTest(command=command[0]):
+                process = self.start_control(*command)
+                self.ready(process)
+                self.assertEqual(self.contender().returncode, 75)
+                os.killpg(process.pid, signal.SIGTERM)
+                process.communicate(timeout=5)
+                self.assertNotEqual(process.returncode, 0)
+                self.assert_ok(self.contender(2))
+        for name in ("lsctl", "ls-watcher", "ls-autoupdate", "ls-gatekeeper"):
+            path = self.bin / name
+            path.write_text(path.read_text().replace('read -r release', 'false # injected failure'))
+        self.edit("ls-upgrade", 'print("ready", flush=True)\n    input()\n    return True',
+                  'raise RuntimeError("injected failure")')
+        self.edit("ls-db-tune", 'print("ready", flush=True)\n    input()',
+                  'raise RuntimeError("injected failure")')
+        for command in commands:
+            with self.subTest(failure=command[0]):
+                result = self.control(*command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotEqual(result.returncode, 75)
+                self.assert_ok(self.contender())
 
 
 if __name__ == "__main__":

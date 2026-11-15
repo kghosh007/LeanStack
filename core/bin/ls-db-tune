@@ -5,7 +5,7 @@ Analyzes live database telemetry, InnoDB buffer pool hit rates, lock wait times,
 sort merge passes, table caches, and query execution patterns.
 Provides intelligent performance scoring (0-100), actionable tuning recommendations,
 and autonomous hardware-synchronized auto-tuning (--apply).
-Zero external pip dependencies; runs on standard Python 3.8+.
+Zero external pip dependencies; runs on standard Python 3.10+.
 """
 
 import os
@@ -16,6 +16,7 @@ import glob
 import shutil
 import argparse
 import subprocess
+from contextlib import nullcontext
 from typing import Dict, Any, List, Optional, Tuple
 
 # ANSI Colors & Formatting
@@ -1513,6 +1514,33 @@ def main():
             print(f"Please re-run with: {Colors.BOLD}sudo lsctl db:optimize{Colors.RESET} or {Colors.BOLD}sudo lsctl db:tune --apply{Colors.RESET}", file=sys.stderr)
             sys.exit(1)
 
+    lock = None
+    if (args.apply or args.optimize) and not args.dry_run:
+        for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
+                          "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
+            if os.path.isfile(os.path.join(directory, "maintenance.py")):
+                sys.path.insert(0, directory)
+                break
+        from maintenance import MaintenanceLock, MaintenanceBusy
+        try:
+            lock = MaintenanceLock(wait_seconds=0)
+        except MaintenanceBusy as error:
+            if args.json:
+                print(json.dumps({"status": "busy", "path": str(error.path)}))
+            else:
+                print(str(error), file=sys.stderr)
+            return 75
+        except (OSError, ValueError) as error:
+            if args.json:
+                print(json.dumps({"status": "error", "error": str(error)}))
+            else:
+                print(f"ERROR: Maintenance lock: {error}", file=sys.stderr)
+            return 1
+    with lock if lock is not None else nullcontext():
+        return run_analysis(args)
+
+
+def run_analysis(args):
     hw = HostProbe.get_hardware()
     if args.simulate_ram:
         hw["ram_mb"] = args.simulate_ram
@@ -1523,7 +1551,7 @@ def main():
     is_live, status, variables, frag_tables = collector.collect()
 
     # When --optimize is requested, defragment tenant tables
-    if args.optimize and is_live:
+    if args.optimize and is_live and not args.dry_run:
         run_table_optimization(collector, frag_tables)
         # Defragmented tables are now compacted; clear list for analyzer
         frag_tables = []
@@ -1580,4 +1608,4 @@ def main():
     sys.exit(0)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

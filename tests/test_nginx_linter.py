@@ -226,6 +226,7 @@ class TestNginxLinter(unittest.TestCase):
         os.makedirs(custom, exist_ok=True)
         env = os.environ.copy()
         env["LEANSTACK_DB"] = db_path
+        env["LEANSTACK_ROOT"] = self.test_dir
         env["LEANSTACK_TENANT_CUSTOM"] = custom
         return env, custom
 

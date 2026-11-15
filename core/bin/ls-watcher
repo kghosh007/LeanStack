@@ -4,19 +4,32 @@
 # Ultra-lightweight health monitor and self-healing engine (<3MB RAM, 0MB idle)
 # ==============================================================================
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# 1. Concurrency Protection via Flocking Lock
-LOCK_FILE="/run/ls-maintenance.lock"
-if ! touch "$LOCK_FILE" 2>/dev/null; then
-    LOCK_FILE="/tmp/ls-maintenance.lock"
-    touch "$LOCK_FILE" 2>/dev/null || true
+# Resolve the shared helper alongside the payload, with installed-library fallbacks.
+MAINTENANCE_LIB="${SCRIPT_DIR}/../lib"
+[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/opt/leanstack/core/lib"
+[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/etc/lsctl/lib"
+if [ ! -f "$MAINTENANCE_LIB/maintenance.sh" ]; then
+    echo 'ERROR: maintenance.sh/maintenance.py must be installed before mutation.' >&2
+    exit 1
 fi
-chmod 666 "$LOCK_FILE" 2>/dev/null || true
-exec 200>"$LOCK_FILE"
-if ! flock -n 200; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Another LeanStack maintenance or watcher process is currently running. Skipping."
-    exit 0
+source "$MAINTENANCE_LIB/maintenance.sh"
+if leanstack_maintenance_acquire 0; then
+    trap leanstack_maintenance_release EXIT
+else
+    result=$?
+    printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
+    exit "$result"
 fi
+
+# Ordinary executables close the lock FD; known control dispatch uses command/exec.
+# Presence/path probes use type -P so aliases never pretend a tool is installed.
+shopt -s expand_aliases
+for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
+    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+done
+unset maintenance_command
 
 # 2. Logging Setup
 LOG_DIR="/var/log/lsctl"
@@ -48,10 +61,10 @@ db_query() {
     if [ ! -f "$DB_FILE" ]; then
         return 0
     fi
-    if command -v sqlite3 &>/dev/null; then
+    if type -P sqlite3 &>/dev/null; then
         sqlite3 -separator '|' "$DB_FILE" "$sql" 2>/dev/null || true
-    elif command -v python3 &>/dev/null; then
-        python3 -c "
+    elif type -P python3 &>/dev/null; then
+        leanstack_maintenance_external python3 -c "
 import sqlite3, sys
 conn = sqlite3.connect('$DB_FILE')
 cur = conn.cursor()
@@ -66,7 +79,7 @@ finally:
 
 # 4. Angie Health & Syntax Check with Quarantine Self-Healing
 check_angie() {
-    if ! command -v angie &>/dev/null; then
+    if ! type -P angie &>/dev/null; then
         return 0
     fi
 
@@ -130,7 +143,7 @@ check_angie() {
 
     # 4b. HTTP / HTTPS Loopback Probes
     if systemctl is-active --quiet angie 2>/dev/null || pidof angie &>/dev/null; then
-        if command -v curl &>/dev/null; then
+        if type -P curl &>/dev/null; then
             local http_code
             http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 5 -H "Host: 127.0.0.1" http://127.0.0.1/ 2>/dev/null || echo "000")
             if [ "$http_code" == "000" ]; then
@@ -149,22 +162,22 @@ check_mariadb() {
     local socket="/run/mysqld/mysqld.sock"
     local pid_file="/run/mysqld/mysqld.pid"
 
-    if ! command -v mariadb-admin &>/dev/null && ! command -v mysqladmin &>/dev/null; then
+    if ! type -P mariadb-admin &>/dev/null && ! type -P mysqladmin &>/dev/null; then
         return 0
     fi
-    if ! command -v mariadbd &>/dev/null && ! command -v mysqld &>/dev/null && [ ! -d "/etc/mysql" ]; then
+    if ! type -P mariadbd &>/dev/null && ! type -P mysqld &>/dev/null && [ ! -d "/etc/mysql" ]; then
         return 0
     fi
 
     local ping_cmd="mariadb-admin"
-    command -v mariadb-admin &>/dev/null || ping_cmd="mysqladmin"
+    type -P mariadb-admin &>/dev/null || ping_cmd="mysqladmin"
 
     local ping_ok=0
     if [ -S "$socket" ]; then
-        if "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null; then
+        if leanstack_maintenance_external "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null; then
             ping_ok=1
         fi
-    elif "$ping_cmd" ping --silent 2>/dev/null; then
+    elif leanstack_maintenance_external "$ping_cmd" ping --silent 2>/dev/null; then
         ping_ok=1
     fi
 
@@ -177,7 +190,7 @@ check_mariadb() {
         log "[RECOVER] Restarting MariaDB service..."
         systemctl restart mariadb 2>/dev/null || systemctl restart mysql 2>/dev/null || true
         sleep 1
-        if "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null || "$ping_cmd" ping --silent 2>/dev/null; then
+        if leanstack_maintenance_external "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null || leanstack_maintenance_external "$ping_cmd" ping --silent 2>/dev/null; then
             log "[RECOVER] MariaDB health successfully restored."
         fi
     fi
@@ -188,22 +201,22 @@ check_valkey() {
     local socket="/run/valkey/valkey.sock"
     local pid_file="/run/valkey/valkey.pid"
 
-    if ! command -v valkey-cli &>/dev/null && ! command -v redis-cli &>/dev/null; then
+    if ! type -P valkey-cli &>/dev/null && ! type -P redis-cli &>/dev/null; then
         return 0
     fi
-    if ! command -v valkey-server &>/dev/null && ! command -v redis-server &>/dev/null && [ ! -d "/etc/valkey" ]; then
+    if ! type -P valkey-server &>/dev/null && ! type -P redis-server &>/dev/null && [ ! -d "/etc/valkey" ]; then
         return 0
     fi
 
     local cli_cmd="valkey-cli"
-    command -v valkey-cli &>/dev/null || cli_cmd="redis-cli"
+    type -P valkey-cli &>/dev/null || cli_cmd="redis-cli"
 
     local ping_res=""
     if [ -S "$socket" ]; then
-        ping_res=$("$cli_cmd" -s "$socket" ping 2>&1 || true)
+        ping_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
     elif [ -S "/run/redis/redis-server.sock" ]; then
         socket="/run/redis/redis-server.sock"
-        ping_res=$("$cli_cmd" -s "$socket" ping 2>&1 || true)
+        ping_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
     fi
 
     # Valkey responds with PONG when default user is on, or NOAUTH when default user is off (ACL-secured).
@@ -218,10 +231,10 @@ check_valkey() {
         groupadd -f valkey 2>/dev/null || true
         groupadd -f tenants 2>/dev/null || true
         systemctl restart valkey 2>/dev/null || systemctl restart valkey-server 2>/dev/null || systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true
-        /opt/leanstack/core/bin/ls-valkey-sockets 2>/dev/null || /usr/local/bin/ls-valkey-sockets 2>/dev/null || true
+        leanstack_maintenance_external /opt/leanstack/core/bin/ls-valkey-sockets 2>/dev/null || leanstack_maintenance_external /usr/local/bin/ls-valkey-sockets 2>/dev/null || true
         sleep 1
         local check_res
-        check_res=$("$cli_cmd" -s "$socket" ping 2>&1 || true)
+        check_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
         if [ "$check_res" == "PONG" ] || [[ "$check_res" =~ NOAUTH ]]; then
             log "[RECOVER] Valkey health successfully restored."
         fi
@@ -446,7 +459,7 @@ heal_cache_permissions() {
             find "$site_cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
             find "$site_cache" -type f -exec chmod 660 {} + 2>/dev/null || true
 
-            if command -v setfacl &>/dev/null; then
+            if type -P setfacl &>/dev/null; then
                 setfacl -R -m "u:${tenant_user}:rwx,g:www-data:rwx,m::rwx" "$site_cache" 2>/dev/null || true
                 setfacl -R -d -m "u:${tenant_user}:rwx,g:www-data:rwx,m::rwx" "$site_cache" 2>/dev/null || true
             fi
@@ -475,7 +488,7 @@ cleanup_disk_and_inodes() {
 
 # 10. Background Cron Queue Resilience
 check_cron_queue() {
-    if command -v systemctl &>/dev/null; then
+    if type -P systemctl &>/dev/null; then
         if [ -f "/etc/systemd/system/cp-cron.timer" ] || [ -f "/etc/systemd/system/ls-cron.timer" ] || systemctl list-unit-files cp-cron.timer &>/dev/null || systemctl list-unit-files ls-cron.timer &>/dev/null; then
             if ! systemctl is-active --quiet cp-cron.timer 2>/dev/null && ! systemctl is-active --quiet ls-cron.timer 2>/dev/null; then
                 log "[WARN] Background cron timer is inactive. Starting cp-cron.timer..."
@@ -492,8 +505,8 @@ check_php_hardening_revert() {
     for active_file in /home/*/nginx/.php-hardening-active.json; do
         [ -f "$active_file" ] || continue
         local revert_at=0
-        if command -v python3 &>/dev/null; then
-            revert_at=$(python3 -c "import json; print(json.load(open('$active_file')).get('revert_at', 0))" 2>/dev/null || echo "0")
+        if type -P python3 &>/dev/null; then
+            revert_at=$(leanstack_maintenance_external python3 -c "import json; print(json.load(open('$active_file')).get('revert_at', 0))" 2>/dev/null || echo "0")
         fi
         if [ "$revert_at" -gt 0 ] && [ "$now_ts" -ge "$revert_at" ]; then
             local user_dir
@@ -510,7 +523,7 @@ check_php_hardening_revert() {
                 fi
             done
             for v in 8.1 8.2 8.3 8.4 8.5; do
-                if command -v "php-fpm${v}" &>/dev/null && "php-fpm${v}" -t 2>/dev/null; then
+                if type -P "php-fpm${v}" &>/dev/null && leanstack_maintenance_external "php-fpm${v}" -t 2>/dev/null; then
                     systemctl reload "php${v}-fpm" 2>/dev/null || true
                 fi
             done

@@ -264,7 +264,8 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
             "--migrate-only",
             "--json"
         ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        env = dict(os.environ, LEANSTACK_ROOT=self.test_dir)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, env=env)
         data = json.loads(res.stdout)
         self.assertEqual(data.get("status"), "ok")
         self.assertGreaterEqual(data.get("migrations_applied", 0), 2)

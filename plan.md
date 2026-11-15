@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3 and P1.1–P1.3 code verified; configurable recovery defaults confirmed; integration and live validation pending**.
+Status: **P0.1–P0.3 and P1.1–P1.4 code verified; configurable recovery defaults confirmed; deployment and live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -23,7 +23,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
-| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.3 CODE VERIFIED; P1.4 TODO |
+| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
@@ -164,3 +164,15 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Recovery notes: close owned FDs; never explicitly unlock or replace the inode. Inbound environment descriptors are consumed; same-process explicit descriptors are borrowed. Bash background commands use the external wrapper's `--background` option to avoid an extra descriptor owner.
 - Findings: #0035 primitive foundation verified. R14 stays open for P1.4 caller integration and P8.2 live races/termination. P2.2 must deploy both helpers. No production host/data/services changed; unrelated dirty paths preserved.
 - Next step: P1.4, shared mutation entry-point integration. R01–R18 remain open pending required closure evidence.
+
+### P1.4 — Integrate maintenance ownership into mutation entry points
+
+- Status: **CODE VERIFIED; DEPLOYMENT AND LIVE VALIDATION PENDING**.
+- Starting HEAD: `30ccd05`.
+- Files changed: six control executables, 14 caller process regressions, affected existing fixtures/assertions, ownership contract, phase status, evidence and ledger. P1.3 primitives remain unchanged.
+- Verification: 267 Python tests/no skips; 10/10 shell pillars; 36 focused locking tests with ResourceWarning as error. Bash syntax, Python 3.10 grammar, documentation snippets, links and diff checks pass.
+- Evidence: [P1.4 verification](docs/implementation/evidence/P1.4.md).
+- Recovery notes: mutation reads occur under shared ownership; busy returns 75. Gatekeeper waits without ownership and retries pending tenant candidates. Known control descendants inherit the actual FD; ordinary tools close it. Python delegation/reexecution preserves FD and exit results.
+- Additional corrections: optimize dry-run no longer executes table optimization; status reads no longer initialize SQLite or rewrite logs. Executable probes bypass Bash aliases; Python stays unaliased to preserve helper command substitutions. Two new fixture connections close explicitly.
+- Findings: #0036 source integration verified; #0037–#0042 corrected and tested during this step. Child signals propagate conventional CLI status (143 for TERM). R14 remains open for P8.2; P2.2 must deploy both helpers. No production host/services/data changed; unrelated dirty paths preserved.
+- Next step: P2.1, required installer command failure propagation. R01–R18 remain open pending required closure evidence.

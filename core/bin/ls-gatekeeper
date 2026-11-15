@@ -6,20 +6,29 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the shared helper alongside the payload, with installed-library fallbacks.
+MAINTENANCE_LIB="${SCRIPT_DIR}/../lib"
+[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/opt/leanstack/core/lib"
+[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/etc/lsctl/lib"
+if [ ! -f "$MAINTENANCE_LIB/maintenance.sh" ]; then
+    echo 'ERROR: maintenance.sh/maintenance.py must be installed before mutation.' >&2
+    exit 1
+fi
+source "$MAINTENANCE_LIB/maintenance.sh"
+# Ordinary executables close the lock FD; known control dispatch uses command/exec.
+# Presence/path probes use type -P so aliases never pretend a tool is installed.
+shopt -s expand_aliases
+for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
+    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+done
+unset maintenance_command
+
 LINTER_BIN="${SCRIPT_DIR}/ls-nginx-linter"
 [ ! -x "$LINTER_BIN" ] && LINTER_BIN="${SCRIPT_DIR}/cp-nginx-linter"
 [ ! -x "$LINTER_BIN" ] && LINTER_BIN="/usr/local/bin/ls-nginx-linter"
 [ ! -x "$LINTER_BIN" ] && LINTER_BIN="/usr/local/bin/cp-nginx-linter"
 
-if [ -n "${LEANSTACK_DB:-}" ]; then
-    DB_FILE="$LEANSTACK_DB"
-elif [ -f "/var/lib/lsctl/sites.db" ]; then
-    DB_FILE="/var/lib/lsctl/sites.db"
-elif [ -f "/var/lib/cpctl/sites.db" ]; then
-    DB_FILE="/var/lib/cpctl/sites.db"
-else
-    DB_FILE="/var/lib/lsctl/sites.db"
-fi
+
 LOG_FILE="/var/log/cpctl/gatekeeper.log"
 TENANT_CUSTOM="${LEANSTACK_TENANT_CUSTOM:-/etc/angie/tenant-custom}"
 mkdir -p /var/log/cpctl 2>/dev/null || true
@@ -31,12 +40,21 @@ log() {
 }
 
 get_domain_for_user() {
+    if [ -n "${LEANSTACK_DB:-}" ]; then
+        DB_FILE="$LEANSTACK_DB"
+    elif [ -f "/var/lib/lsctl/sites.db" ]; then
+        DB_FILE="/var/lib/lsctl/sites.db"
+    elif [ -f "/var/lib/cpctl/sites.db" ]; then
+        DB_FILE="/var/lib/cpctl/sites.db"
+    else
+        DB_FILE="/var/lib/lsctl/sites.db"
+    fi
     local u="$1"
     if [[ ! "$u" =~ ^[A-Za-z0-9_-]+$ ]] || [ ! -f "$DB_FILE" ]; then
         echo ""
         return 0
     fi
-    python3 - "$DB_FILE" "$u" << 'PY'
+    leanstack_maintenance_external python3 - "$DB_FILE" "$u" << 'PY'
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 try:
@@ -60,9 +78,9 @@ process_php_hardening() {
 
     local mode="strict"
     local revert_at=0
-    if command -v python3 &>/dev/null; then
-        mode=$(python3 -c "import json; d=json.load(open('$filepath')); print(d.get('mode', 'strict'))" 2>/dev/null || echo "strict")
-        revert_at=$(python3 -c "import json; d=json.load(open('$filepath')); print(d.get('revert_at', 0))" 2>/dev/null || echo "0")
+    if type -P python3 &>/dev/null; then
+        mode=$(leanstack_maintenance_external python3 -c "import json; d=json.load(open('$filepath')); print(d.get('mode', 'strict'))" 2>/dev/null || echo "strict")
+        revert_at=$(leanstack_maintenance_external python3 -c "import json; d=json.load(open('$filepath')); print(d.get('revert_at', 0))" 2>/dev/null || echo "0")
     fi
 
     local df_val="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
@@ -94,8 +112,8 @@ process_php_hardening() {
         local php_err=""
         local test_ok=1
         for v in 8.1 8.2 8.3 8.4 8.5; do
-            if command -v "php-fpm${v}" &>/dev/null; then
-                if ! "php-fpm${v}" -t 2>/dev/null; then
+            if type -P "php-fpm${v}" &>/dev/null; then
+                if ! leanstack_maintenance_external "php-fpm${v}" -t 2>/dev/null; then
                     test_ok=0
                     php_err="PHP-FPM ${v} syntax check failed"
                     break
@@ -105,7 +123,7 @@ process_php_hardening() {
 
         if [ "$test_ok" -eq 1 ]; then
             for v in 8.1 8.2 8.3 8.4 8.5; do
-                if command -v "php-fpm${v}" &>/dev/null; then
+                if type -P "php-fpm${v}" &>/dev/null; then
                     systemctl reload "php${v}-fpm" 2>/dev/null || true
                 fi
             done
@@ -155,7 +173,7 @@ EOF
     fi
 }
 
-process_tenant_config() {
+_process_tenant_config() {
     local filepath="$1"
     local filename
     filename=$(basename "$filepath")
@@ -227,7 +245,7 @@ EOF
     if [ -x "$LINTER_BIN" ]; then
         local lint_out
         local lint_code=0
-        lint_out=$("$LINTER_BIN" "$filepath" --user="$tenant_user" 2>&1) || lint_code=$?
+        lint_out=$(leanstack_maintenance_external "$LINTER_BIN" "$filepath" --user="$tenant_user" 2>&1) || lint_code=$?
         if [ $lint_code -ne 0 ]; then
             local err_msg
             err_msg=$(echo "$lint_out" | grep -o '"error": "[^"]*"' | cut -d'"' -f4 || echo "Security validation failed")
@@ -249,7 +267,7 @@ EOF
     fi
 
     # 2. Sandbox Verification with Angie
-    if command -v angie &>/dev/null && [ -n "$domain" ]; then
+    if type -P angie &>/dev/null && [ -n "$domain" ]; then
         local bak_file="${prod_file}.bak"
         [ -f "$prod_file" ] && cp "$prod_file" "$bak_file"
 
@@ -316,7 +334,7 @@ EOF
 }
 
 validate_and_reload_angie() {
-    if command -v angie &>/dev/null; then
+    if type -P angie &>/dev/null; then
         if angie -t 2>/dev/null; then
             log "Angie syntax test PASSED. Reloading Angie..."
             systemctl reload angie 2>/dev/null || true
@@ -328,8 +346,8 @@ validate_and_reload_angie() {
 
 validate_and_reload_php() {
     for ver in 8.1 8.2 8.3 8.4 8.5; do
-        if command -v "php-fpm${ver}" &>/dev/null; then
-            if "php-fpm${ver}" -t 2>/dev/null; then
+        if type -P "php-fpm${ver}" &>/dev/null; then
+            if leanstack_maintenance_external "php-fpm${ver}" -t 2>/dev/null; then
                 systemctl reload "php${ver}-fpm" 2>/dev/null || true
             else
                 log "CRITICAL ALERT: PHP ${ver} pool syntax error detected! Reload aborted."
@@ -338,23 +356,40 @@ validate_and_reload_php() {
     done
 }
 
+# Each candidate/reload owns a fresh process scope; the event listener owns none.
+process_tenant_config() (
+    if leanstack_maintenance_acquire 0; then
+        trap leanstack_maintenance_release EXIT
+    else
+        result=$?
+        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
+        exit "$result"
+    fi
+    _process_tenant_config "$@"
+)
+
+process_system_config() (
+    if leanstack_maintenance_acquire 0; then
+        trap leanstack_maintenance_release EXIT
+    else
+        result=$?
+        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
+        exit "$result"
+    fi
+    validate_and_reload_angie
+    validate_and_reload_php
+)
+
 # CLI Test Mode: Direct processing of a single file
 if [ "${1:-}" == "--process" ] && [ -n "${2:-}" ]; then
     process_tenant_config "$2"
     exit $?
 fi
 
-# Concurrency Protection via Flocking Mutex Lock
-LOCK_FILE="/run/ls-gatekeeper.lock"
-if ! touch "$LOCK_FILE" 2>/dev/null; then
-    LOCK_FILE="/tmp/ls-gatekeeper.lock"
-    touch "$LOCK_FILE" 2>/dev/null || true
-fi
-chmod 666 "$LOCK_FILE" 2>/dev/null || true
-exec 202>"$LOCK_FILE"
-if ! flock -n 202; then
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Another LeanStack gatekeeper process is currently running. Skipping."
-    exit 0
+# A long-lived event loop must never retain an ancestor's transaction FD.
+if [[ -v LEANSTACK_MAINTENANCE_FD ]]; then
+    echo 'ERROR: Start the gatekeeper event loop without an inherited maintenance FD.' >&2
+    exit 1
 fi
 
 log "Starting LeanStack Syntax Gatekeeper..."
@@ -368,7 +403,7 @@ while true; do
         [ -d "$user_nginx" ] && WATCH_DIRS="$WATCH_DIRS $user_nginx"
     done
 
-    if [ -n "$WATCH_DIRS" ] && command -v inotifywait &>/dev/null; then
+    if [ -n "$WATCH_DIRS" ] && type -P inotifywait &>/dev/null; then
         if [ "$WATCH_DIRS" != "$PREV_WATCH_DIRS" ]; then
             log "Using inotifywait event listener on: $WATCH_DIRS"
             PREV_WATCH_DIRS="$WATCH_DIRS"
@@ -379,15 +414,20 @@ while true; do
             log "Configuration file event: $events on ${directory}${filename}"
             if [[ "$directory" =~ /home/.*/nginx/ ]]; then
                 sleep 0.1  # Fast debouncing for snappy response
-                process_tenant_config "${directory}${filename}"
+                # Keep this candidate pending while maintenance is busy.
+                while true; do
+                    if process_tenant_config "${directory}${filename}"; then break; else result=$?; fi
+                    [ "$result" -eq 75 ] || break
+                    log "Maintenance busy; retrying ${directory}${filename}"
+                    sleep 2
+                done
             else
-                validate_and_reload_angie
-                validate_and_reload_php
+                process_system_config || true
             fi
         done || true
     else
         log "Running periodic syntax and tenant audit loop..."
-        validate_and_reload_angie
+        process_system_config || true
         sleep 30
     fi
     sleep 2

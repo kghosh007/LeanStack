@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3 and P1.1–P1.2 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3 and P1.1–P1.3 code verified; configurable recovery defaults confirmed; integration and live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -23,7 +23,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
-| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.2 CODE VERIFIED; P1.3–P1.4 TODO |
+| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.3 CODE VERIFIED; P1.4 TODO |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
@@ -153,3 +153,14 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Design clarification: snapshots publish with a same-filesystem no-clobber link, not an overwrite/rename. Prior targets survive; post-publication directory-sync failure is reported and may leave an unconfirmed new artifact.
 - Recovery notes: source journal policy/WAL sidecars untouched; real host power-loss/restore checks remain P8.2. R16/#0025 and broader R01/R18 controls remain open. Unrelated dirty paths preserved.
 - Next step: P1.3, inherited maintenance lock primitives.
+
+### P1.3 — Shared maintenance lock primitives
+
+- Status: **CODE VERIFIED; INTEGRATION AND LIVE VALIDATION PENDING**.
+- Starting HEAD: `cd9b762`.
+- Files changed: Python/Bash lock helpers, 22 process tests, ownership contract, step status, evidence and ledger. Existing control executables remain unchanged.
+- Verification: 253 Python tests/no skips; 10/10 shell pillars; 22 focused tests with ResourceWarning as error. Bash/Python syntax, Python 3.10 grammar, documented snippets, links and diff checks pass.
+- Evidence: [P1.3 verification](docs/implementation/evidence/P1.3.md). [Ownership contract](docs/implementation/MAINTENANCE_LOCK.md).
+- Recovery notes: close owned FDs; never explicitly unlock or replace the inode. Inbound environment descriptors are consumed; same-process explicit descriptors are borrowed. Bash background commands use the external wrapper's `--background` option to avoid an extra descriptor owner.
+- Findings: #0035 primitive foundation verified. R14 stays open for P1.4 caller integration and P8.2 live races/termination. P2.2 must deploy both helpers. No production host/data/services changed; unrelated dirty paths preserved.
+- Next step: P1.4, shared mutation entry-point integration. R01–R18 remain open pending required closure evidence.

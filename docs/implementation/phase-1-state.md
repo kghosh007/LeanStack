@@ -46,6 +46,8 @@ Read only the chosen step plus [EXECUTION.md](EXECUTION.md). Preserve existing l
 
 ## P1.3 — Define one maintenance lock with verified inheritance
 
+**Status:** CODE VERIFIED; caller integration pending P1.4, live validation pending P8.2. See [evidence](evidence/P1.3.md) and [ownership contract](MAINTENANCE_LOCK.md).
+
 **Effort:** High. **Depends on:** P1.2. **Addresses:** R14 foundation.
 
 **Read:** autoupdate/watcher top-level `flock`; gatekeeper lock and event loop; `lsctl` update wrappers and mutations; upgrader subprocess calls. Identify every nested control invocation before editing.

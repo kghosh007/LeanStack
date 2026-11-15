@@ -1,0 +1,46 @@
+{
+  "meaning": "Findings reproduced; not a security or readiness pass",
+  "results": [
+    {
+      "check": "R02_missing_upgrade_method",
+      "finding_reproduced": true,
+      "evidence": "stack_upgrade calls sync_active_tenants; the class has sync_tenants instead"
+    },
+    {
+      "check": "R04_password_registration_failure",
+      "finding_reproduced": true,
+      "evidence": "An apostrophe breaks the SQL assembled by site creation"
+    },
+    {
+      "check": "R16_default_journal_is_not_WAL",
+      "finding_reproduced": true,
+      "evidence": {
+        "journal_mode": "delete"
+      }
+    },
+    {
+      "check": "R16_snapshot_loses_committed_WAL_data",
+      "finding_reproduced": true,
+      "evidence": "backup_database copies the main file while committed records remain in the WAL"
+    },
+    {
+      "check": "R05_worker_budget_allows_excess_memory",
+      "finding_reproduced": true,
+      "evidence": {
+        "host_MiB": 8192,
+        "budget_workers_at_128_MiB": 31,
+        "children_per_512M_site": 7,
+        "accepted_sites": 4,
+        "PHP_memory_limit_sum_MiB": 14336
+      }
+    },
+    {
+      "check": "R11_failed_probe_misses_restart_branch",
+      "finding_reproduced": true,
+      "evidence": {
+        "observed_code": "000000",
+        "restart_branch_checks": "000"
+      }
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+# LeanStack reliability implementation plan
+
+Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
+Status: **implementation started; P0.1 code verified, live validation pending**.
+Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
+
+This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
+
+## Start here
+
+1. Read [the execution contract](docs/implementation/EXECUTION.md) once in each new implementation session.
+2. Select the first unfinished step below whose dependencies are complete. Read only that step and its named source/tests.
+3. Implement one step. Run its verification and the common checks. Record evidence, then commit the scoped changes.
+4. Record the commit hash in the next session's handoff. Do not open a PR or push.
+5. Stop after that step unless explicitly asked to continue. Never combine multiple steps into one implementation commit.
+
+A step can produce a verified source change while a named live check remains assigned to Phase 8. Mark that state `CODE VERIFIED; LIVE PENDING`, never `RELEASE VERIFIED`. A missing required local check blocks its commit. Missing production decisions block their dependent work, not unrelated implementation.
+
+## Phase sequence and progress
+
+All entries start `TODO`. Replace status only with evidence. Dependencies are detailed in each phase document.
+
+| Phase | Steps | Purpose | Status |
+|---|---|---|---|
+| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1 CODE VERIFIED; P0.2–P0.3 TODO |
+| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | TODO |
+| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
+| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
+| [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
+| [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
+| [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1–P7.3 | Scheduled backups, retention, actionable operations | TODO |
+| [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
+
+**Total: 9 phases, 30 steps, 30 intended step commits.** Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+
+Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
+
+## Finding-to-step coverage
+
+| Finding | Implementation | Required live closure |
+|---|---|---|
+| R01 Incomplete/fail-open update recovery | P1.2, P3.1–P3.3 | P8.2 |
+| R02 Missing upgrade method | P3.2 | P8.1 |
+| R03 Durability, PITR and backup policy | P4.4, P7.1 | P8.2 |
+| R04 Registration breaks on apostrophes | P1.1 | P8.1 |
+| R05 Incorrect PHP admission | P4.1–P4.2 | P8.3 |
+| R06 Unbudgeted per-site cache capacity | P4.1–P4.2 | P8.3 |
+| R07 Cron tail starvation | P5.3 | P8.3 |
+| R08 Cron ownership and hidden failures | P5.1–P5.2 | P8.2 |
+| R09 Ineffective TTL | P6.2 | P8.1 |
+| R10 Edits unapplied / false active status | P2.2, P6.1 | P8.1 |
+| R11 Incorrect HTTP health check | P2.3 | P8.1 |
+| R12 Installer ignores required failures | P2.1–P2.2 | P8.1 |
+| R13 Unreliable selected restore | P3.4 | P8.2 |
+| R14 Inconsistent mutation locking | P1.3–P1.4 | P8.2 |
+| R15 ACL reload restarts shared cache | P4.3 | P8.1 |
+| R16 Live SQLite copying / journal mismatch | P1.2, P3.3 | P8.2 |
+| R17 SSI nonce action loss | P6.3 | P8.1 |
+| R18 Unbounded custom logs/backups | P7.2 | P8.3 |
+
+## Decisions and deployment gates
+
+[DECISIONS.md](docs/implementation/DECISIONS.md) contains inputs that cannot be inferred from source: supported runtime versions, host capacity, RPO/RTO, backup destination, retention, binlog policy, and release SLOs. It starts with explicit unknowns. Do not invent operator answers.
+
+The implementation may be committed locally with clearly identified live checks pending. Production changes need the selected host, maintenance window, current backup, recovery operator, and successful Phase 8 evidence. Major database upgrades additionally need a proven compatible recovery procedure. A Git revert cannot undo a database format upgrade.
+
+## Context-efficient executor prompt
+
+Copy this prompt and replace the step ID:
+
+> Implement LeanStack step Pn.n from plan.md. Follow docs/implementation/EXECUTION.md and only the named step in its phase document. Use medium reasoning unless that step says High. First confirm prerequisites, Git state, and the current source symbols. Use CodeGraph for indexed flows, context-mode for large output, and existing project memory for known issues. Preserve unrelated changes. Implement only the step's allowed scope; stop and document new dependencies if source differs materially. Run the specified checks and common verification. Record real results and pending live checks. Commit only this step's explicit paths using its proposed message. No PR, push, production deployment, or unrelated cleanup. End with commit hash, checks, pending gates, and the next step.
+
+Do not load all phase documents or the entire audit into every session. Read the relevant audit section only if the step's evidence is insufficient. Function names are authoritative; baseline line numbers may move.
+
+## Handoff record
+
+Append one compact entry here after each step, before its commit:
+
+```text
+Step:
+Status: CODE VERIFIED; LIVE PENDING | RELEASE VERIFIED | BLOCKED
+Starting HEAD:
+Files changed:
+Verification commands and actual results:
+Live evidence / deferred Phase 8 case:
+Unexpected findings and issue IDs:
+Recovery notes:
+Next step:
+```
+
+The commit containing the entry is the step commit. Obtain its hash after committing; return it to the user and include it in the next step's entry if needed. Do not amend just to write a commit's own hash into itself.
+
+### P0.1 — Baseline and fixture isolation
+
+- Status: **CODE VERIFIED; LIVE PENDING**.
+- Starting HEAD: `65e10aaa3febe6355681b7d603a1010217863d12`.
+- Files changed: cache fixture tests, shell suite result wording, reviewed audit artifacts, planning pack and this ledger.
+- Verification: baseline 202 Python tests; final 203 Python tests and 10/10 shell pillars pass, no skips. Targeted cache tests pass twice, including forced assertion cleanup. Python/Bash syntax and diff checks pass.
+- Evidence: [P0.1 verification](docs/implementation/evidence/P0.1.md).
+- Unexpected findings: issue #0029, cache server cleanup on assertion failure, fixed and verified. Direct exec sandbox prohibits Unix sockets; context-mode verifies the same fixture source with real disposable Redis.
+- Recovery notes: test-only changes; no production mutation. Existing `.gitignore`, `.codegraph/` and unrelated `.projectmem/` changes remain unstaged.
+- Next step: P0.2. Operational findings R01–R18 remain open.

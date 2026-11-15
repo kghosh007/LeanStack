@@ -123,13 +123,13 @@ run_pillar 10 "Edge Case Guardrails & Verifications" "
 "
 
 echo -e "${BOLD}${CYAN}==============================================================================${RESET}"
-echo -e "${BOLD}FINAL READINESS SCORE: ${GREEN}${TOTAL_SCORE} / 100 (${TOTAL_SCORE}% READINESS)${RESET}"
+echo -e "${BOLD}CONFIGURED CHECK SCORE: ${GREEN}${TOTAL_SCORE} / 100 (${TOTAL_SCORE}% PASSED)${RESET}"
 echo -e "${BOLD}${CYAN}==============================================================================${RESET}"
 
 if [ "$TOTAL_SCORE" -eq 100 ]; then
-    echo -e "${GREEN}${BOLD}✔ 100% IMPLEMENTATION READINESS CONFIRMED. ALL PILLARS VERIFIED.${RESET}"
+    echo -e "${GREEN}${BOLD}✔ ALL CONFIGURED PILLAR CHECKS PASSED. Live reliability and recovery require separate validation.${RESET}"
     exit 0
 else
-    echo -e "\033[31m${BOLD}✖ READINESS SCORE DID NOT REACH 100%. REVIEW FAILED PILLARS.${RESET}"
+    echo -e "\033[31m${BOLD}✖ SOME CONFIGURED CHECKS FAILED. REVIEW FAILED PILLARS.${RESET}"
     exit 1
 fi

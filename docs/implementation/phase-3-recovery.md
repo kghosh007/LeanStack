@@ -1,0 +1,91 @@
+# Phase 3 — Make updates and restores recoverable
+
+These are source changes first. A live major database upgrade remains blocked until P8.2 proves recovery on the selected runtime.
+
+## P3.1 — Produce verified backup sets with a manifest
+
+**Effort:** High. **Depends on:** P1.2, P2.2. **Addresses:** R01; prerequisites for R13.
+
+**Read:** `ls-autoupdate.create_snapshot`; `ls-upgrade.stack_upgrade` backup section; SQLite helper; site-delete backup writer; current backup paths in the operations manual.
+
+**Allowed changes:** `core/lib/backup.py` if no reusable helper exists, DB helper as needed, autoupdate/upgrader backup callers, `tests/test_reliability_backup.py`, deployment file lists only if explicit.
+
+**Implement:**
+1. Define a small versioned JSON manifest: backup ID, UTC start/end, source revision, package/DB versions, artifact path/type/size/hash, tenant DB mapping, configuration inventory and verification state. Do not put passwords in the manifest.
+2. Write into a private incomplete directory; publish a complete marker/manifest only after all required artifacts succeed. Use P1.2 for control SQLite.
+3. For recoverable tenant SQL, produce one complete dump artifact per selected registered tenant using supported transactional dump options. Include routines/events/triggers where required. Detect nontransactional tables and require a documented consistent snapshot/quiescence strategy instead of claiming consistency.
+4. Check both dump and compression return statuses; verify decompression, nonempty expected contents, checksums and declared DB inventory. Structural checks do not prove restorability.
+5. Preserve a separately labelled full-server backup if needed for version recovery; never feed its system tables into the tenant restore automatically.
+6. Estimate required disk/inodes from actual data and policy margin. Failure or unavailable dump tool is fatal when a MariaDB backup is required. Do not prune the previous verified set to make space for an unverified new one.
+
+**Verify:** V; inject missing tool, dump failure, compressor failure, truncated archive, disk full, bad checksum and empty tenant inventory. Assert no complete marker or package call on failure and prior backup survives. Round-trip a tiny per-tenant dump on the lab DB in P8.2.
+
+**If failure:** inspect pipeline return codes and manifest stage. Do not rename a partial dump to complete or silently choose a different database set.
+
+**Finish:** evidence then C: `feat: create verified upgrade backup manifests`.
+
+## P3.2 — Repair upgrade orchestration and propagate failures
+
+**Effort:** High. **Depends on:** P3.1. **Addresses:** R02 and R01.
+
+**Read:** `ls-upgrade.stack_upgrade`, `sync_tenants` including the DB grants block around baseline lines 2357–2371, `reconcile_mariadb_tuning`, reload/dispatch return handling; autoupdate update functions; existing non-dry-run test fixtures.
+
+**Allowed changes:** upgrader, autoupdate, upgrade tests, `tests/test_reliability_upgrade.py`.
+
+**Implement:**
+1. Replace the nonexistent `sync_active_tenants()` path deliberately. Extract the existing database permission reconciliation from `sync_tenants` into one narrow method, then reuse it there and after the MariaDB upgrade. Do not call the entire broad tenant/config/MU-plugin sync merely to fix a name.
+2. Preserve credential semantics with tested SQL identifier/literal handling compatible with supported MariaDB SQL modes; do not log credential SQL. Reconciliation errors must propagate.
+3. Require successful preflight and P3.1 backup before repository/package mutation. Check repository setup, apt metadata/install, restart, catalog upgrade and final SQL connectivity results.
+4. Return nonzero with the failed stage. A successful fallback start must still pass actual readiness. “Warning” must not hide an unsuccessful required stage.
+5. Make automatic package updates preserve exit status through logging pipelines. Keep optional CrowdSec/WP-CLI updates separately reported.
+6. Preserve dry-run, JSON and quiet interfaces; dry-run cannot imply a real backup or successful upgrade.
+
+**Verify:** V and mocked non-dry-run orchestration that reaches the former missing-method call. Assert call ordering and no unrelated tenant file rewrite. Inject failure at each required stage; assert downstream mutation stops and final exit is nonzero. Include no-op current-version and legacy-wrapper cases.
+
+**If failure:** inspect whether a return value is a count versus success boolean. Do not treat zero synced tenants as failure or a positive error count as success. A package transaction that already changed state requires recovery classification, not automatic rerun.
+
+**Finish:** evidence then C: `fix: make stack upgrade stages fail explicitly`.
+
+## P3.3 — Bound configuration rollback and state restoration honestly
+
+**Effort:** High. **Depends on:** P3.2. **Addresses:** R01 and R16.
+
+**Read:** `ls-autoupdate.rollback_system`, post-upgrade checks; upgrader managed file writes/reload paths; backup manifest; migration runner; shared lock helper.
+
+**Allowed changes:** backup helper, upgrader/autoupdate recovery paths, DB restore helper if needed, upgrade/backup tests, recovery documentation.
+
+**Implement:**
+1. Stage managed configuration candidates and validate before publication. Capture prior bytes, metadata and existence for each managed path changed in the operation; record newly created managed files.
+2. Keep a small operation record with phase and changed paths. On config failure, restore exactly those paths and remove only newly created managed paths from this transaction. Preserve unrelated operator files.
+3. Restore SQLite only with all control-plane writers excluded by the maintenance lock and a verified backup. Close readers/writers, handle WAL/SHM consistently, atomically replace as supported, reopen and verify schema/integrity. Never copy over a live writer or delete sidecars while it runs.
+4. Validate restored configuration and check every affected service. Reload/restart only when required; do not restart Valkey for a config-only ACL reload.
+5. Classify recovery by what changed, including deployed code/helpers and Git revision. Keep a compatible code/schema pair: restore only a recorded, verified prior code artifact when supported, otherwise report recovery required. Never reset a dirty runtime checkout or restore an old DB under incompatible new code. After package/DB data-format changes, report partial recovery and require the tested snapshot/restore or roll-forward route.
+6. Remove claims of whole-system atomic rollback. Preserve backup and operation records if recovery fails.
+
+**Verify:** V; inject failure before publication, after the first file, during migration and during reload. Assert original files restored, new managed files removed, unrelated files retained, SQLite rows valid and correct services checked. Inject failed recovery and assert explicit recovery-required status. P8.2 tests interruption/power loss boundaries.
+
+**If failure:** compare manifest existence/metadata and operation phase. Do not recursively replace broad config directories or downgrade live DB packages. Preserve both candidate and previous artifacts for diagnosis.
+
+**Finish:** evidence then C: `fix: make update recovery explicit and bounded`.
+
+## P3.4 — Restore only explicitly selected tenant artifacts
+
+**Effort:** High. **Depends on:** P3.3. **Addresses:** R13.
+
+**Read:** `scripts/restore_tenant_dbs.py`; P3.1 manifest format; SQLite tenant identity mapping; operations manual restore instructions.
+
+**Allowed changes:** restore script, backup helper, `tests/test_reliability_restore.py`, restore documentation. Reuse the narrow grant reconciliation behavior where practical without importing an upgrader with side effects.
+
+**Implement:**
+1. Require explicit manifest/backup and explicit tenant selection plus a dry-run inventory. Remove implicit newest-file selection and “all non-system DBs” behavior.
+2. Validate version compatibility, artifact checksums, selected tenant mapping and target host/DB names before writing. No system catalog import. No naive line-based SQL filtering.
+3. For legacy full dumps, refuse direct selective restore and document isolated scratch-server import followed by supported per-database re-export. Never parse arbitrary SQL to invent tenant boundaries.
+4. Stream selected complete artifacts with stdout/stderr drained concurrently or redirected to bounded diagnostic files. Preserve decompression/client failures, handle broken pipe, terminate/wait children, and bound timeouts.
+5. Require an explicit apply flag after displaying target and backup identity. Before destructive restore, take a verified current-state backup and quiesce the selected tenant's writes.
+6. Track per-tenant result and stop on failure by default. Verify table inventory plus fixture data, permissions and application health; mere connectivity is insufficient. Return nonzero for any failed restore and clearly label partial completion.
+
+**Verify:** V; two tenant fixtures plus unrelated DB; restore only A and prove B/unrelated unchanged. Test corrupt gzip, stderr larger than pipe buffer, failed grants, import error, timeout, invalid selection and partial success. Live clean-host and selected-site restore are mandatory in P8.2.
+
+**If failure:** retain before/after artifacts and selected tenant maintenance state. Do not proceed to other tenants or print generic completion. Restore the selected tenant from its prior verified backup only through the documented recovery route.
+
+**Finish:** evidence then C: `fix: require verified explicit tenant restores`.

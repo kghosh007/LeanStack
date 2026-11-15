@@ -9,86 +9,103 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer")))
+
+
+@contextmanager
+def acl_server(server, acl_text):
+    with tempfile.TemporaryDirectory(prefix="ls_acl_") as work:
+        acl_path = os.path.join(work, "users.acl")
+        sock_path = os.path.join(work, "cache.sock")
+        with open(acl_path, "w") as acl:
+            acl.write(acl_text)
+        with open(os.path.join(work, "server.log"), "w+") as log:
+            proc = subprocess.Popen(
+                [server, "--port", "0", "--unixsocket", sock_path,
+                 "--unixsocketperm", "700", "--aclfile", acl_path,
+                 "--dir", work, "--save", "", "--appendonly", "no",
+                 "--daemonize", "no"],
+                cwd=work, stdout=log, stderr=subprocess.STDOUT,
+            )
+            try:
+                deadline = time.monotonic() + 3
+                while not os.path.exists(sock_path):
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        log.seek(0)
+                        raise AssertionError(f"cache server failed to start: {log.read()}")
+                    time.sleep(0.05)
+                yield proc, sock_path, work
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
 
 class TestValkeyAclSyntax(unittest.TestCase):
     def test_valkey_acl_rule_validity(self):
         redis_server = shutil.which("redis-server") or shutil.which("valkey-server")
         if not redis_server:
             self.skipTest("redis-server or valkey-server not installed")
-        
+        redis_cli = shutil.which("redis-cli") or shutil.which("valkey-cli")
+        if not redis_cli:
+            self.skipTest("redis-cli or valkey-cli not installed")
+
         from provision import TENANT_ACL_COMMANDS
-        with tempfile.NamedTemporaryFile("w", delete=False) as f:
-            f.write(
-                "user default off\n"
-                f"user test on >pass123 ~siteprefix_* {TENANT_ACL_COMMANDS}\n"
-                "user other on >pass456 ~otherprefix_* "
-                f"{TENANT_ACL_COMMANDS}\n"
-            )
-            acl_path = f.name
-            
-        try:
-            sock_path = os.path.join(tempfile.gettempdir(), f"test_valkey_{os.getpid()}.sock")
-            if os.path.exists(sock_path):
-                os.unlink(sock_path)
-            proc = subprocess.Popen(
-                [redis_server, "--port", "0", "--unixsocket", sock_path, "--unixsocketperm", "777", "--aclfile", acl_path, "--daemonize", "no"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-            for _ in range(20):
-                if os.path.exists(sock_path):
-                    break
-                time.sleep(0.1)
-            if not os.path.exists(sock_path):
-                proc.terminate()
-                err = ""
-                if proc.stderr:
-                    err = proc.stderr.read()
-                self.fail(f"valkey did not accept the tenant ACL: {err}")
+        with acl_server(
+            redis_server,
+            "user default off\n"
+            f"user test on >pass123 ~siteprefix_* {TENANT_ACL_COMMANDS}\n"
+            "user other on >pass456 ~otherprefix_* "
+            f"{TENANT_ACL_COMMANDS}\n"
+        ) as (_, sock_path, _):
+            # 1. Verify ping works
+            res_ping = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "ping"], capture_output=True, text=True)
+            self.assertIn("PONG", res_ping.stdout)
 
-            redis_cli = shutil.which("redis-cli") or shutil.which("valkey-cli")
-            if redis_cli:
-                # 1. Verify ping works
-                res_ping = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "ping"], capture_output=True, text=True)
-                self.assertIn("PONG", res_ping.stdout)
+            # 2. Verify info command succeeds without NOPERM error (required for WordPress Redis Object Cache)
+            res_info = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "info"], capture_output=True, text=True)
+            self.assertNotIn("NOPERM", res_info.stdout + res_info.stderr)
+            self.assertTrue("redis_version" in res_info.stdout or "valkey_version" in res_info.stdout or "Server" in res_info.stdout)
 
-                # 2. Verify info command succeeds without NOPERM error (required for WordPress Redis Object Cache)
-                res_info = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "info"], capture_output=True, text=True)
-                self.assertNotIn("NOPERM", res_info.stdout + res_info.stderr)
-                self.assertTrue("redis_version" in res_info.stdout or "valkey_version" in res_info.stdout or "Server" in res_info.stdout)
+            # 3. Verify dangerous/admin commands remain strictly forbidden
+            res_config = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "config", "get", "dir"], capture_output=True, text=True)
+            self.assertIn("NOPERM", res_config.stdout + res_config.stderr)
 
-                # 3. Verify dangerous/admin commands remain strictly forbidden
-                res_config = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "config", "get", "dir"], capture_output=True, text=True)
-                self.assertIn("NOPERM", res_config.stdout + res_config.stderr)
+            res_shutdown = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "shutdown"], capture_output=True, text=True)
+            self.assertIn("NOPERM", res_shutdown.stdout + res_shutdown.stderr)
 
-                res_shutdown = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "shutdown"], capture_output=True, text=True)
-                self.assertIn("NOPERM", res_shutdown.stdout + res_shutdown.stderr)
+            own = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "set", "siteprefix_page", "1"], capture_output=True, text=True)
+            self.assertIn("OK", own.stdout)
+            foreign = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "get", "otherprefix_page"], capture_output=True, text=True)
+            self.assertIn("NOPERM", foreign.stdout + foreign.stderr)
+            selected0 = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "select", "0"], capture_output=True, text=True)
+            self.assertNotIn("NOPERM", selected0.stdout + selected0.stderr)
+            self.assertIn("OK", selected0.stdout)
+            selected = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "select", "1"], capture_output=True, text=True)
+            self.assertNotIn("NOPERM", selected.stdout + selected.stderr)
+            self.assertIn("OK", selected.stdout)
+            flushed = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "flushdb"], capture_output=True, text=True)
+            self.assertIn("NOPERM", flushed.stdout + flushed.stderr)
+            flushed_all = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "flushall"], capture_output=True, text=True)
+            self.assertIn("NOPERM", flushed_all.stdout + flushed_all.stderr)
 
-                own = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "set", "siteprefix_page", "1"], capture_output=True, text=True)
-                self.assertIn("OK", own.stdout)
-                foreign = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "get", "otherprefix_page"], capture_output=True, text=True)
-                self.assertIn("NOPERM", foreign.stdout + foreign.stderr)
-                selected0 = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "select", "0"], capture_output=True, text=True)
-                self.assertNotIn("NOPERM", selected0.stdout + selected0.stderr)
-                self.assertIn("OK", selected0.stdout)
-                selected = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "select", "1"], capture_output=True, text=True)
-                self.assertNotIn("NOPERM", selected.stdout + selected.stderr)
-                self.assertIn("OK", selected.stdout)
-                flushed = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "flushdb"], capture_output=True, text=True)
-                self.assertIn("NOPERM", flushed.stdout + flushed.stderr)
-                flushed_all = subprocess.run([redis_cli, "-s", sock_path, "--user", "test", "-a", "pass123", "flushall"], capture_output=True, text=True)
-                self.assertIn("NOPERM", flushed_all.stdout + flushed_all.stderr)
-            
-            proc.terminate()
-            proc.wait(timeout=2)
-        finally:
-            if os.path.exists(acl_path):
-                os.unlink(acl_path)
-            if os.path.exists(sock_path):
-                os.unlink(sock_path)
+    def test_acl_server_cleans_up_after_assertion_failure(self):
+        server = shutil.which("redis-server") or shutil.which("valkey-server")
+        if not server:
+            self.skipTest("redis-server or valkey-server not installed")
+        with self.assertRaisesRegex(AssertionError, "injected test failure"):
+            with acl_server(server, "user default off\n") as (proc, sock_path, work):
+                self.assertIsNone(proc.poll())
+                raise AssertionError("injected test failure")
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(os.path.exists(sock_path))
+        self.assertFalse(os.path.exists(work))
 
     def test_socket_is_reachable_by_the_tenants_group(self):
         """A site user is not in group valkey. The socket group is tenants, mode 0660."""
@@ -99,6 +116,7 @@ class TestValkeyAclSyntax(unittest.TestCase):
             os.mkdir(run_dir, 0o700)
             sock_path = os.path.join(run_dir, "valkey.sock")
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
             listener.bind(sock_path)
             listener.listen(1)
             os.chmod(sock_path, 0o600)

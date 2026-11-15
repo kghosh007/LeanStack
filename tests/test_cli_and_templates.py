@@ -1701,13 +1701,12 @@ exit 0
         with open(upgrade_path, "r") as f:
             upgrade_code = f.read()
         self.assertIn("0o700", upgrade_code)
-        self.assertIn("0o600", upgrade_code)
+        # Actual SQLite snapshot modes in both callers are checked in test_sqlite_backup.py.
 
         autoupdate_path = os.path.join(BASE_DIR, "core", "bin", "ls-autoupdate")
         with open(autoupdate_path, "r") as f:
             autoupdate_code = f.read()
         self.assertIn('chmod 700 "/var/backups/lsctl" "$BACKUP_DIR"', autoupdate_code)
-        self.assertIn('chmod 600 "$BACKUP_DIR/sites.db"', autoupdate_code)
 
         # LS-08: Safe directory wildcard check
         install_path = os.path.join(BASE_DIR, "install.sh")

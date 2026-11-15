@@ -29,11 +29,11 @@ Read only the chosen step plus [EXECUTION.md](EXECUTION.md). Preserve existing l
 
 **Read:** `db.py`; upgrader's pre-upgrade database backup around baseline line 118; `ls-autoupdate.create_snapshot`; `test_pre_upgrade_database_backup`, schema migration tests and R16 characterization.
 
-**Allowed changes:** `core/lib/db.py`, `core/bin/ls-upgrade`, `core/bin/ls-autoupdate`, state and upgrade tests, SQLite claims in `README.md` and `docs/OPERATIONS_MANUAL.md`.
+**Allowed changes:** `core/lib/db.py`, `core/bin/ls-upgrade`, `core/bin/ls-autoupdate`, state/upgrade tests and affected snapshot assertions in `tests/test_cli_and_templates.py` (including focused behavioral checks in `tests/test_sqlite_backup.py`), SQLite claims in `README.md` and `docs/OPERATIONS_MANUAL.md`, this step's verified implementation details.
 
 **Implement:**
 1. Add one backup operation to the existing DB helper, callable from Python and its CLI. Use SQLite's online `Connection.backup` API into a temporary file on the destination filesystem.
-2. Verify `PRAGMA integrity_check` returns `ok`; close handles, set restrictive backup permissions, flush/fsync as required for the declared crash guarantee, then atomically rename and sync the parent directory. On failure, leave the prior valid destination untouched.
+2. Verify `PRAGMA integrity_check` returns `ok`; close handles, use restrictive permissions, fsync the standalone snapshot and atomically publish it with a same-filesystem no-clobber hard link, then sync the destination directory. Snapshot targets are immutable: refuse an existing target rather than replacing a prior recovery point. This replaces the earlier overwrite/rename instruction and avoids a check-then-replace race. Unsupported publication or directory-sync failures must stop the caller; a sync failure after publication may leave a valid but unconfirmed new artifact. Do not claim power-loss validation from fsync calls alone.
 3. Use a bounded busy/progress deadline for a live source; report busy/full/permission errors. Do not hang forever under a writer.
 4. Replace both live-file copy callers. Preserve canonical/legacy source selection. Make a required backup failure stop its caller before migration.
 5. Keep the current journal default during this step. Query the effective journal mode in tests and correct the existing WAL claims in README/manual. Backup tests must support both DELETE and WAL. Do not delete source WAL/SHM files. A future WAL rollout needs its own measured concurrency step; it is not necessary to fix unsafe backup copying.

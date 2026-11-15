@@ -116,11 +116,11 @@ class LeanStackUpgrader:
         return True
 
     def backup_database(self) -> str:
-        """Creates an atomic snapshot backup of the sites database prior to migrations."""
+        """Creates a verified, immutable SQLite snapshot prior to migrations."""
         if not os.path.exists(self.db_file):
             return ""
 
-        ts = time.strftime("%Y%m%d_%H%M%S")
+        ts = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns()}"
         backup_path = os.path.join(self.backup_dir, f"sites_pre_upgrade_{ts}.db")
 
         if not self.dry_run:
@@ -129,11 +129,18 @@ class LeanStackUpgrader:
                 os.chmod(self.backup_dir, 0o700)
             except Exception:
                 pass
-            shutil.copy2(self.db_file, backup_path)
-            try:
-                os.chmod(backup_path, 0o600)
-            except Exception:
-                pass
+            helper_paths = [
+                os.path.join(self.core_dir, "lib", "db.py"),
+                os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "db.py"),
+                "/etc/lsctl/lib/db.py",
+            ]
+            helper = next((path for path in helper_paths if os.path.isfile(path)), None)
+            if helper is None:
+                raise FileNotFoundError("SQLite backup helper db.py is not installed")
+            spec = importlib.util.spec_from_file_location("leanstack_snapshot_db", helper)
+            db_helper = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(db_helper)
+            db_helper.backup(self.db_file, backup_path)
             self.log(f"Database snapshot backed up to: {backup_path}", Colors.GREEN, prefix="  ✔")
         else:
             self.log(f"[Dry-Run] Would back up {self.db_file} to {backup_path}", Colors.YELLOW, prefix="  [DRY-RUN]")
@@ -3278,7 +3285,11 @@ from           noreply@{domain}
                         pass
 
         # 3. Database backup
-        self.backup_database()
+        try:
+            self.backup_database()
+        except Exception as error:
+            print(f"ERROR: Required SQLite backup failed: {error}", file=sys.stderr)
+            return False
 
         # 4. Migrations
         applied = self.run_migrations()
@@ -3396,6 +3407,13 @@ def main():
         sys.exit(0 if success else 1)
 
     if args.migrate_only:
+        try:
+            upgrader.backup_database()
+        except Exception as error:
+            print(f"ERROR: Required SQLite backup failed: {error}", file=sys.stderr)
+            if args.json:
+                print(json.dumps({"status": "failed", "error": "Required SQLite backup failed"}))
+            sys.exit(1)
         applied = upgrader.run_migrations()
         if args.json:
             print(json.dumps({"status": "ok", "migrations_applied": applied}))

@@ -25,7 +25,7 @@ LeanStack delivers:
 * **Perfectionist Web & Transport Tier:** Angie (Nginx mainline fork) with native HTTP/3 (QUIC), Post-Quantum Cryptography (PQC hybrid `X25519MLKEM768`), pure 256-bit AEAD ciphers for SSL Labs A+ (100%), shared multi-worker TLS session ticket caching, native C-based ACME Let's Encrypt issuance, SIMD Brotli compression, and 8G WAF + CrowdSec IPS.
 * **Multi-Tenant POSIX Isolation:** Dedicated PHP-FPM pools running under isolated Linux users with strict `open_basedir`, zero PHP execution in `/uploads/`, and jailed SFTP.
 * **Centralized Anti-Thundering Scheduled Task Queue:** Replaces standard WordPress HTTP-based `wp-cron.php` with a centralized SQLite-backed systemd timer queue running via WP-CLI with strict concurrency bounds.
-* **Future-Proof Decoupled Architecture:** CLI-first (`lsctl` / `cpctl`), designed with structured JSON output, WAL-mode SQLite database, and Unix domain socket RPC pathways ready for lightweight administration.
+* **Future-Proof Decoupled Architecture:** CLI-first (`lsctl` / `cpctl`), designed with structured JSON output, a SQLite database using DELETE journaling by default, and Unix domain socket RPC pathways ready for lightweight administration. Consistent snapshot backups also support databases already configured for WAL.
 
 ---
 
@@ -67,7 +67,7 @@ LeanStack delivers:
                  │
  ┌────────────────────────────────────────────────────────────────────────┐
  │                      lsctl DECOUPLED CONTROL PLANE                     │
- │  • SQLite Database (WAL Mode)       • Anti-Thundering Systemd Cron Q   │
+ │  • SQLite DB (DELETE default)       • Anti-Thundering Systemd Cron Q   │
  │  • Agency Profiles Engine           • Automated Syntax Gatekeeper      │
  │  • Zero-Orphan Deep Teardown        • Cloudflare IP Synchronizer       │
  │  • Dynamic Hardware Auto-Tuner      • REST / Unix Socket RPC Bridge    │

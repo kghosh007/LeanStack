@@ -10,6 +10,11 @@ import sys
 import os
 import sqlite3
 import json
+import math
+import tempfile
+import time
+from contextlib import closing
+from pathlib import Path
 from typing import List, Any, Optional
 
 
@@ -17,6 +22,61 @@ def get_connection(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str:
+    """Publish an immutable, standalone SQLite snapshot; never replace a backup.
+
+    The deadline bounds SQLite work/retries, not an uninterruptible filesystem
+    operation. A directory-sync error after publication leaves an unconfirmed
+    new artifact and raises; no existing destination is ever overwritten.
+    """
+    timeout_seconds = float(timeout_seconds)
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("Backup timeout must be finite and greater than zero")
+    deadline = time.monotonic() + timeout_seconds
+    source_path = Path(db_path).resolve(strict=True)
+    target = Path(destination).absolute()
+    if os.path.lexists(target):
+        raise FileExistsError(f"Backup destination already exists: {target}")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def check_deadline(*_):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("SQLite backup timed out")
+
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True, timeout=0)) as source, \
+             closing(sqlite3.connect(temporary, timeout=0)) as snapshot:
+            source.backup(snapshot, pages=128, progress=check_deadline, sleep=0.05)
+            snapshot.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            # WAL headers are copied too; finalize only the independent snapshot.
+            if snapshot.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise sqlite3.DatabaseError("Could not finalize standalone SQLite snapshot")
+            if snapshot.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise sqlite3.DatabaseError("Snapshot integrity_check failed")
+            check_deadline()
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        check_deadline()
+        # Same-filesystem link publishes complete bytes without an overwrite race.
+        os.link(temporary, target)
+        os.unlink(temporary)
+        directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        return str(target)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        # These names belong only to this closed temporary destination.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(temporary + suffix).unlink(missing_ok=True)
 
 
 def execute(db_path: str, sql: str, params: List[Any] = None) -> int:
@@ -123,13 +183,25 @@ def cron_sites(db_path: str, domain_filter: Optional[str] = None) -> int:
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: db.py <exec|query|query-json|site-info|cron-sites> <db_path> [args...]", file=sys.stderr)
+        print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites> <db_path> [args...]", file=sys.stderr)
         sys.exit(1)
 
     cmd = sys.argv[1]
     db_path = sys.argv[2]
 
-    if cmd == "exec":
+    if cmd == "backup":
+        if len(sys.argv) not in (4, 5):
+            print("Usage: db.py backup <source> <new_destination> [timeout_seconds]", file=sys.stderr)
+            sys.exit(2)
+        try:
+            result = backup(db_path, sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else 30.0)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"ERROR: SQLite backup failed: {error}", file=sys.stderr)
+            sys.exit(1)
+        print(result)
+        sys.exit(0)
+
+    elif cmd == "exec":
         sql = sys.argv[3] if len(sys.argv) > 3 else ""
         params = sys.argv[4:] if len(sys.argv) > 4 else None
         execute(db_path, sql, params)

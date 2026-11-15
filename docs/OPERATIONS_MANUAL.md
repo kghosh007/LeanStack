@@ -59,7 +59,7 @@ LeanStack replaces bloated hosting panels with a decoupled, event-driven, minima
                 │
 ┌────────────────────────────────────────────────────────────────────────┐
 │                      cpctl DECOUPLED CONTROL PLANE                     │
-│  • SQLite Database (WAL Mode)       • Anti-Thundering Systemd Cron Q   │
+│  • SQLite DB (DELETE default)       • Anti-Thundering Systemd Cron Q   │
 │  • Agency Profiles Engine           • Automated Syntax Gatekeeper      │
 │  • Zero-Orphan Deep Teardown        • Autonomous cp-upgrade Engine     │
 │  • Hardware-Aware Auto-Tuner        • REST / Unix Socket RPC Bridge    │
@@ -407,7 +407,7 @@ sudo cpctl update --force
 
 ### 7.2 Upgrade Pipeline Actions
 1. **Pre-Flight Health Audit:** Runs `angie -t` and tests database connectivity.
-2. **Snapshot Backup:** Creates `/var/backups/cpctl/sites_pre_upgrade_<timestamp>.db`.
+2. **Snapshot Backup:** Creates a verified SQLite snapshot at `/var/backups/lsctl/sites_pre_upgrade_<timestamp>_<unique>.db` before migrations. A required SQLite backup failure aborts the update; this does not establish full package/database rollback.
 3. **Git Synchronization:** Performs `git fetch` and `git pull --ff-only` from origin.
 4. **Forward Schema Migrations:** Inspects `core/migrations/` and executes unapplied migrations within transactions, updating the `schema_migrations` tracking table.
 5. **Binary Deployment:** Installs updated executables into `/usr/local/bin/`.
@@ -423,14 +423,21 @@ sudo cpctl update --force
 ## 8. Backups, Disaster Recovery & Restores
 
 ### 8.1 SQLite Control Plane Database
-The SQLite database stores all registered sites and credentials:
-```bash
-# Database location
-/var/lib/cpctl/sites.db
+The SQLite database stores all registered sites and credentials. New connections use DELETE journaling by default; an existing database may retain an operator-selected WAL mode. Snapshot creation supports both modes without changing the source journal policy.
 
-# Manual backup
-sqlite3 /var/lib/cpctl/sites.db ".backup '/var/backups/cpctl/manual_backup_$(date +%F).db'"
+Use the installed DB helper to create a new immutable snapshot:
+
+```bash
+DB_FILE=/var/lib/lsctl/sites.db
+[ -f "$DB_FILE" ] || DB_FILE=/var/lib/cpctl/sites.db
+python3 /etc/lsctl/lib/db.py backup "$DB_FILE" "/var/backups/lsctl/manual_backup_$(date -u +%Y%m%dT%H%M%S%N).db" 30
 ```
+
+The final argument is a configurable timeout in seconds (default 30) for SQLite work/retries. Missing or corrupt sources, busy-source timeout, integrity failure, existing destination, write/publication failure and directory-sync failure return nonzero. The helper never creates a missing source database or overwrites a prior snapshot.
+
+Snapshots use the SQLite online backup API, include committed WAL data and are finalized as standalone DELETE-mode files with mode 0600. The helper fsyncs the closed snapshot and publishes it through a same-filesystem no-clobber hard link, then syncs the destination directory. Choose a private local backup directory on a filesystem supporting those operations. This changes only the snapshot, not the source DB's journal mode or live WAL/SHM files.
+
+The deadline does not interrupt a blocked kernel/filesystem operation. If directory sync fails after publication, the command reports failure and may leave a valid but unconfirmed new artifact; preserve it for diagnosis and retry with a new filename. Successful fsync requests are not a substitute for the scheduled host power-loss/restore drills. Existing backup-directory creation/retention and broader configuration/package recovery remain separate controls.
 
 ### 8.2 Per-Site Database & Filesystem Backups
 ```bash

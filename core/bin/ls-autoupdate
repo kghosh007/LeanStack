@@ -57,15 +57,28 @@ preflight_syntax_check() {
     log "[PREFLIGHT] Pre-flight checks passed."
 }
 
-# 4. Atomic Pre-Upgrade State Snapshot
+# 4. Verified SQLite Snapshots and Configuration Copies
 create_snapshot() {
-    log "[SNAPSHOT] Creating pre-upgrade atomic configuration and database snapshot..."
+    log "[SNAPSHOT] Creating verified SQLite snapshots and configuration copies..."
     mkdir -p "$BACKUP_DIR"
     chmod 700 "/var/backups/lsctl" "$BACKUP_DIR" 2>/dev/null || true
-    [ -f "/var/lib/lsctl/sites.db" ] && cp -f "/var/lib/lsctl/sites.db" "$BACKUP_DIR/sites.db" 2>/dev/null || true
-    [ -f "/var/lib/cpctl/sites.db" ] && cp -f "/var/lib/cpctl/sites.db" "$BACKUP_DIR/sites_cpctl.db" 2>/dev/null || true
-    [ -f "$BACKUP_DIR/sites.db" ] && chmod 600 "$BACKUP_DIR/sites.db" 2>/dev/null || true
-    [ -f "$BACKUP_DIR/sites_cpctl.db" ] && chmod 600 "$BACKUP_DIR/sites_cpctl.db" 2>/dev/null || true
+    local db_helper="" candidate control source target
+    for candidate in "${SCRIPT_DIR}/../lib/db.py" "/opt/leanstack/core/lib/db.py" "/etc/lsctl/lib/db.py"; do
+        if [ -f "$candidate" ]; then
+            db_helper="$candidate"
+            break
+        fi
+    done
+    for control in lsctl cpctl; do
+        source="/var/lib/${control}/sites.db"
+        [ -f "$source" ] || continue
+        target="$BACKUP_DIR/sites.db"
+        [ "$control" == "cpctl" ] && target="$BACKUP_DIR/sites_cpctl.db"
+        if [ -z "$db_helper" ] || ! python3 "$db_helper" backup "$source" "$target"; then
+            log "[FATAL] Required SQLite backup failed for ${source}; aborting update."
+            return 1
+        fi
+    done
     [ -d "/etc/angie" ] && cp -a "/etc/angie" "$BACKUP_DIR/angie" 2>/dev/null || true
     [ -d "/etc/valkey" ] && cp -a "/etc/valkey" "$BACKUP_DIR/valkey" 2>/dev/null || true
     [ -d "/etc/mysql" ] && cp -a "/etc/mysql" "$BACKUP_DIR/mysql" 2>/dev/null || true
@@ -242,7 +255,7 @@ main() {
     log "🚀 Starting LeanStack Autonomous Software & Security Update"
     log "=========================================================="
     preflight_syntax_check
-    create_snapshot
+    create_snapshot || return $?
     update_system_packages
     update_crowdsec
     update_wp_cli

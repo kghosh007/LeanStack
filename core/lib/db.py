@@ -23,7 +23,7 @@ def execute(db_path: str, sql: str, params: List[Any] = None) -> int:
     conn = get_connection(db_path)
     cur = conn.cursor()
     try:
-        if params:
+        if params is not None:
             cur.execute(sql, params)
         else:
             for stmt in sql.strip().split(";"):

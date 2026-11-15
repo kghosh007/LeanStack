@@ -15,7 +15,7 @@ Read only the chosen step plus [EXECUTION.md](EXECUTION.md). Preserve existing l
 2. Check helper availability before creating a user, DB, files or services. Existing fallback paths discard parameters: either teach a necessary fallback the identical parameter contract or fail clearly before mutation. Prefer the latter for this required installed helper.
 3. Keep static schema SQL working. Use `params is not None` where necessary to distinguish parameterized calls from legacy multi-statement static SQL; do not split dynamic SQL on semicolons.
 4. Confirm supported password bytes are preserved through shell argv, SQLite, WordPress invocation and display/redaction. Do not redefine valid password policy to avoid quoting.
-5. Make registration failure observable without expanding cleanup to pre-existing resources.
+5. Make registration failure observable without expanding cleanup to pre-existing resources. The P1.1 regression exposed that a failing command inside db_exec can exit under set -e before the caller's ERR trap runs (#0034). Explicitly return database-command failures from the wrapper; verify the existing outer rollback trap runs without enabling errtrace globally.
 
 **Verify:** V plus parameter round trips for apostrophe, semicolon, double quote, backslash, Unicode, leading/trailing supported whitespace and a value beginning with `-`. Fixture must assert one correct row and unchanged other rows. Inject missing helper and INSERT failure; prove preflight precedes side effects and cleanup only owns newly created resources. Real site-create/retry goes to P8.1.
 

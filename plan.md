@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3 and P1.1 code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -23,7 +23,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
-| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | TODO |
+| [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1 CODE VERIFIED; P1.2–P1.4 TODO |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
@@ -131,3 +131,14 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Findings: issue #0033 shared guard implemented and verified, including detector-error refusal. Candidate VMs are not provisioned; real Angie/PHP/FPM/MariaDB/Valkey checks remain pending.
 - Recovery notes: guard tests use temporary identity files/stub virtualization; no local host marker, machine ID, service or package was changed. Pre-existing dirty paths remain outside this commit.
 - Next step: P1.1. Operational findings R01–R18 remain open.
+
+### P1.1 — Parameterized site registration
+
+- Status: **CODE VERIFIED; LIVE PENDING**.
+- Starting HEAD: `1c84d2b`.
+- Files changed: lsctl final registration/preflight/DB failure propagation, DB empty-binding semantics, five behavioral tests, step instructions, evidence and ledger.
+- Verification: seven password-value cases; exact row fields/prior-row preservation; helper loss; static schema/empty binding; prompt bytes/redaction; injected INSERT failure with scoped rollback. Full suite 214 tests, no skips; shell pillars 10/10; Bash/Python syntax and diff checks pass.
+- Evidence: [P1.1 verification](docs/implementation/evidence/P1.1.md).
+- Additional finding: #0034 outer ERR trap was not reached after a helper command failed inside db_exec. Explicit failure returns fix propagation; historical R04 teardown claim is qualified in evidence and project memory.
+- Recovery notes: tests use temporary SQLite/files and stubs for privileged effects. R04/#0008 live WordPress create/retry closure remains P8.1. No production services/data changed; unrelated dirty paths preserved.
+- Next step: P1.2. R01–R18 remain open pending their required live closure.

@@ -1,0 +1,234 @@
+"""Behavioral checks for the production registration SQL and rollback boundary."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "core/bin/lsctl"
+LIB = ROOT / "core/lib"
+SPEC = importlib.util.spec_from_file_location("reliability_db", LIB / "db.py")
+DB = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(DB)
+
+
+class TestRegistrationState(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="ls-registration-")
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name)
+        self.source = CLI.read_text()
+        self.env = os.environ.copy()
+        self.env.update({
+            "LIB_DIR": str(LIB), "DB_DIR": str(self.work / "control"),
+            "DB_FILE": str(self.work / "control/sites.db"),
+            "DOMAIN": "new.example.test", "USER_NAME": "new_site",
+            "PHP_VER": "8.5", "POOL_MODE": "ondemand", "MEMORY_LIMIT": "256M",
+            "TABLE_PREFIX": "wp_fixture_", "IS_CF": "1", "PROFILE": "default",
+            "WEB_ROOT": str(self.work / "host/home/new_site/htdocs"),
+            "DB_NAME": "new_site_db", "DB_USER": "new_site_u",
+            "DB_PASS": "db-fixture", "ADMIN_USER": "fixture_admin",
+            "ADMIN_PASS": "admin-fixture", "ADMIN_EMAIL": "admin@example.test",
+            "CACHE_KEY_SALT": "fixture_cache_", "SITE_TITLE": "Fixture site",
+            "PHP_BIN": "/unused/php", "WP_BIN": "/unused/wp",
+        })
+        self.wrapper = self.function("db_exec")
+        result = self.bash(self.wrapper + self.function("init_db") + "\ninit_db\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            conn.execute(
+                "INSERT INTO sites (domain,user,php_version,pool_type,site_path,"
+                "db_name,db_user,db_pass,admin_user,admin_pass,admin_email) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("other.example.test", "other_site", "8.5", "dedicated",
+                 "/synthetic/other", "other_db", "other_u", "other-db",
+                 "other_admin", "other-password", "other@example.test"),
+            )
+        self.other = self.rows()
+
+    def function(self, name, indent=""):
+        pattern = rf"(?ms)^{indent}{name}\(\) \{{\n.*?^{indent}\}}$"
+        match = re.search(pattern, self.source)
+        self.assertIsNotNone(match, name)
+        return match.group() + "\n"
+
+    def registration(self):
+        return self.source.split("# Register in SQLite\n", 1)[1].split("trap - ERR", 1)[0]
+
+    def bash(self, script, env=None):
+        return subprocess.run(
+            ["/bin/bash", "-c", "set -euo pipefail\n" + script],
+            env=self.env if env is None else env, cwd=self.work,
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def rows(self):
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            return conn.execute("SELECT * FROM sites ORDER BY id").fetchall()
+
+    def test_registration_preserves_values_prompt_input_and_redaction(self):
+        passwords = ["normal'password", "semi;colon", 'double"quote',
+                     r"back\slash", "päss_密码", " \tpassword \t", "-starts-with-dash"]
+        wp_install = self.source.split("# WP-CLI Core Installation\n", 1)[1].split("# Set Timezone", 1)[0]
+        sudo_stub = """
+sudo() {
+    python3 -c 'import json,sys; print(json.dumps({"argv":sys.argv[1:],"stdin":sys.stdin.read()}))' "$@"
+}
+"""
+        for number, password in enumerate(passwords):
+            with self.subTest(case=number):
+                self.env.update(DOMAIN=f"case{number}.example.test", DB_PASS=password, ADMIN_PASS=password)
+                before = self.rows()
+                result = self.bash(self.wrapper + self.registration())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                after = self.rows()
+                self.assertEqual(after[:-1], before)
+                self.assertEqual(len(after), len(before) + 1)
+                with sqlite3.connect(self.env["DB_FILE"]) as conn:
+                    conn.row_factory = sqlite3.Row
+                    row = dict(conn.execute("SELECT * FROM sites WHERE domain=?", (self.env["DOMAIN"],)).fetchone())
+                self.assertEqual(row["admin_pass"], password)
+                self.assertEqual(row["db_pass"], password)
+                self.assertEqual(row["is_cf"], 1)
+                for column, variable in [
+                    ("domain", "DOMAIN"), ("user", "USER_NAME"), ("php_version", "PHP_VER"),
+                    ("pool_mode", "POOL_MODE"), ("memory_limit", "MEMORY_LIMIT"),
+                    ("table_prefix", "TABLE_PREFIX"), ("profile_used", "PROFILE"),
+                    ("site_path", "WEB_ROOT"), ("db_name", "DB_NAME"), ("db_user", "DB_USER"),
+                    ("admin_user", "ADMIN_USER"), ("admin_email", "ADMIN_EMAIL"),
+                    ("cache_prefix", "CACHE_KEY_SALT"),
+                ]:
+                    self.assertEqual(row[column], self.env[variable])
+                self.assertEqual((row["pool_type"], row["wp_version"]), ("dedicated", "latest"))
+                for reveal in ["0", "1"]:
+                    info = subprocess.run(
+                        ["python3", str(LIB / "db.py"), "site-info", self.env["DB_FILE"],
+                         self.env["DOMAIN"], "1", reveal],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(info.returncode, 0, info.stderr)
+                    data = json.loads(info.stdout)
+                    expected = password if reveal == "1" else "[REDACTED]"
+                    self.assertEqual(data["admin_pass"], expected)
+                    self.assertEqual(data["db_pass"], expected)
+                prompt = self.bash(sudo_stub + wp_install)
+                self.assertEqual(prompt.returncode, 0, prompt.stderr)
+                received = json.loads(prompt.stdout)
+                self.assertEqual(received["stdin"], password + "\n")
+                self.assertIn("--prompt=admin_password", received["argv"])
+                self.assertNotIn(password, received["argv"])
+
+    def test_create_preflight_rejects_missing_helper_before_files(self):
+        core = self.work / "copy/core"
+        (core / "bin").mkdir(parents=True)
+        (core / "lib").mkdir()
+        (core / "config").mkdir()
+        copy = core / "bin/lsctl"
+        shutil.copy2(CLI, copy)
+        shutil.copy2(ROOT / "core/config/profiles.yaml", core / "config/profiles.yaml")
+        target = self.work / "uncreated-host"
+        env = os.environ.copy()
+        env.update(LEANSTACK_ROOT=str(target), _LEANSTACK_LSCTL_DELEGATED="1")
+        result = subprocess.run(
+            ["/bin/bash", str(copy), "wp:create", "--domain=new.example.test"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("db.py", result.stdout + result.stderr)
+        self.assertFalse(target.exists())
+
+    def test_parameterized_write_never_uses_parameterless_fallback(self):
+        missing = self.work / "missing-lib"
+        missing.mkdir()
+        stub_dir = self.work / "bin"
+        stub_dir.mkdir()
+        called = self.work / "fallback-called"
+        sqlite = stub_dir / "sqlite3"
+        sqlite.write_text('#!/bin/bash\nprintf called > "$FALLBACK_CALLED"\n')
+        sqlite.chmod(0o700)
+        env = self.env.copy()
+        env.update(LIB_DIR=str(missing), FALLBACK_CALLED=str(called),
+                   PATH=str(stub_dir) + os.pathsep + env["PATH"])
+        before = self.rows()
+        result = self.bash(self.wrapper + '\ndb_exec "INSERT INTO sites(domain) VALUES (?)" "new.example.test"\n', env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("db.py", result.stderr)
+        self.assertFalse(called.exists())
+        self.assertEqual(self.rows(), before)
+
+    def test_static_schema_and_explicit_empty_bindings(self):
+        path = str(self.work / "parameters.db")
+        DB.execute(path, "CREATE TABLE first(value TEXT); CREATE TABLE second(value TEXT);")
+        DB.execute(path, "INSERT INTO first VALUES ('literal;semicolons')", [])
+        with sqlite3.connect(path) as conn:
+            self.assertEqual(conn.execute("SELECT value FROM first").fetchall(), [("literal;semicolons",)])
+            self.assertEqual(conn.execute("SELECT count(*) FROM second").fetchone()[0], 0)
+
+    def test_failed_registration_cleans_new_resources_and_preserves_other_site(self):
+        host = self.work / "host"
+        for domain, user in [("new.example.test", "new_site"), ("other.example.test", "other_site")]:
+            for relative in [
+                f"etc/angie/http.d/{domain}.conf", f"etc/angie/cache-zones/{domain}.conf",
+                f"etc/php/8.5/fpm/pool.d/{user}.conf", f"var/cache/angie/sites/{domain}/sentinel",
+                f"etc/angie/tenant-custom/{domain}/sentinel", f"home/{user}/sentinel",
+            ]:
+                path = host / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(domain)
+        acl = host / "etc/valkey/users.acl"
+        acl.parent.mkdir(parents=True)
+        acl.write_text("user default off\nuser new_site on\nuser other_site on\n")
+        hosts = host / "etc/hosts"
+        hosts.write_text("127.0.0.1 new.example.test\n127.0.0.1 other.example.test\n")
+        protected = {p: p.read_bytes() for p in host.rglob("*") if p.is_file() and "other" in str(p)}
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            conn.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON sites "
+                         "WHEN NEW.domain='new.example.test' BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
+        cleanup = self.function("cleanup_on_error", "        ")
+        for prefix in ["/etc/", "/var/", "/home/", "/run/"]:
+            cleanup = cleanup.replace(prefix, str(host) + prefix)
+        self.env["FIXTURE_HOST"] = str(host)
+        stubs = """
+mariadb() { cat > "$FIXTURE_HOST/database-cleanup.sql"; }
+valkey-cli() { printf 'OK\n'; }
+systemctl() { :; }
+angie() { return 0; }
+grant_valkey_socket() { :; }
+userdel() {
+    printf '%s\n' "$@" > "$FIXTURE_HOST/user-cleanup.args"
+    command rm -rf "$FIXTURE_HOST/home/${@: -1}"
+}
+"""
+        result = self.bash(
+            self.wrapper + self.function("is_system_user") + stubs + cleanup +
+            "\ntrap cleanup_on_error ERR\n" + self.registration() +
+            '\ntrap - ERR\nprintf "unexpected-success\\n"\n'
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected registration failure", result.stderr)
+        self.assertNotIn("unexpected-success", result.stdout)
+        self.assertEqual(self.rows(), self.other)
+        for path, content in protected.items():
+            self.assertEqual(path.read_bytes(), content)
+        self.assertFalse((host / "home/new_site").exists())
+        self.assertFalse((host / "etc/angie/http.d/new.example.test.conf").exists())
+        self.assertFalse((host / "var/cache/angie/sites/new.example.test").exists())
+        self.assertEqual(acl.read_text(), "user default off\nuser other_site on\n")
+        self.assertEqual(hosts.read_text(), "127.0.0.1 other.example.test\n")
+        sql = (host / "database-cleanup.sql").read_text()
+        self.assertIn("DROP DATABASE IF EXISTS `new_site_db`", sql)
+        self.assertIn("DROP USER IF EXISTS 'new_site_u'", sql)
+        self.assertNotIn("other", sql)
+        self.assertEqual((host / "user-cleanup.args").read_text(), "-r\nnew_site\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

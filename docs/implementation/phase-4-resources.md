@@ -77,7 +77,7 @@
 **Implement:**
 1. Set fresh-install durable mode to `innodb_flush_log_at_trx_commit=1`. Expose a clearly labelled intentional relaxed mode only through existing operator configuration, with its durability consequence.
 2. Define precedence once: explicit operator policy overrides generated defaults. Migrate old generated settings using provenance, not just the current value; do not silently classify every old `2` as an intentional choice.
-3. Stop reconcilers/tuners from unconditionally forcing `skip-log-bin`. If PITR is selected, configure supported binlog settings, `sync_binlog=1`, server identity, retention and space monitoring. If disabled, record the resulting backup-only RPO.
+3. Stop reconcilers/tuners from unconditionally forcing `skip-log-bin`. PITR is an optional operator policy, recommended for tighter commerce targets. If selected, configure supported binlog settings, `sync_binlog=1`, server identity, recovery-window-aware retention and space monitoring. If disabled, record the resulting backup-only RPO. Do not force one policy across variable open-source installations.
 4. Preserve compatible existing binlogs/replication settings. Do not rotate/purge logs required by a backup chain during config migration.
 5. Validate configuration before activation and verify effective runtime variables afterward. Document which changes require restart and their maintenance window.
 6. Avoid claiming flush=1 guarantees storage hardware durability without testing the host/storage assumptions.

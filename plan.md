@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.2 code verified; operating targets and live validation pending**.
+Status: **P0.1–P0.2 code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -22,17 +22,17 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
-| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.2 CODE VERIFIED; P0.3 TODO; operator inputs pending |
+| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.2 CODE VERIFIED; P0.3 TODO; installation-specific inputs pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | TODO |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
-| [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1–P7.3 | Scheduled backups, retention, actionable operations | TODO |
+| [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 30 steps, 30 intended step commits.** Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 36 steps, 36 intended step commits.** P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -42,7 +42,7 @@ Default execution is sequential. This minimizes context and overlapping edits; t
 |---|---|---|
 | R01 Incomplete/fail-open update recovery | P1.2, P3.1–P3.3 | P8.2 |
 | R02 Missing upgrade method | P3.2 | P8.1 |
-| R03 Durability, PITR and backup policy | P4.4, P7.1 | P8.2 |
+| R03 Durability, PITR and backup policy | P4.4, P7.1a–P7.1g | P8.2 |
 | R04 Registration breaks on apostrophes | P1.1 | P8.1 |
 | R05 Incorrect PHP admission | P4.1–P4.2 | P8.3 |
 | R06 Unbudgeted per-site cache capacity | P4.1–P4.2 | P8.3 |
@@ -61,7 +61,7 @@ Default execution is sequential. This minimizes context and overlapping edits; t
 
 ## Decisions and deployment gates
 
-[DECISIONS.md](docs/implementation/DECISIONS.md) contains inputs that cannot be inferred from source: supported runtime versions, host capacity, RPO/RTO, backup destination, retention, binlog policy, and release SLOs. It starts with explicit unknowns. Do not invent operator answers.
+[DECISIONS.md](docs/implementation/DECISIONS.md) records confirmed configurable product defaults and remaining installation/test inputs. [CONFIGURABLE_BACKUP_POLICY.md](docs/implementation/CONFIGURABLE_BACKUP_POLICY.md) supersedes the earlier single-provider and longer-retention proposals. Do not require fixed production site/host counts for open-source development or turn recommended targets into guarantees.
 
 The implementation may be committed locally with clearly identified live checks pending. Production changes need the selected host, maintenance window, current backup, recovery operator, and successful Phase 8 evidence. Major database upgrades additionally need a proven compatible recovery procedure. A Git revert cannot undo a database format upgrade.
 
@@ -112,3 +112,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Unexpected findings: issues #0030–#0032 record conflicting platform claims, experimental PHP lifecycle coverage and Cloudflare schedule documentation. All remain open for named follow-up steps.
 - Recovery notes: no runtime change. Recommendations are not accepted RPO/RTO/destination/retention values. U01–U10 retain explicit gates; independent source work can proceed.
 - Next step: P0.3 candidate fixture preparation; record operator target choices when supplied. R01–R18 remain open.
+
+### P0.2 follow-up — Confirmed configurable product defaults
+
+- Starting HEAD: `84e777a`. Status: **documentation verified; source/runtime implementation pending**.
+- Confirmed normal RPO 1h and recommended RTO 1h/site, 4h/host as configurable targets, optional commerce/PITR direction, daily 7d default/minimum 3d and hourly 72h retention, multiple API/OAuth storage providers and variable deployment assumptions.
+- Updated policy, decision register, source acceptance, Phase 4/7/8 instructions and counts. P7.1 now has seven bounded provider/policy steps; future MU-plugin controls are deferred and reuse core jobs.
+- Verification and preservation notes: [P0.2 policy evidence](docs/implementation/evidence/P0.2-policy.md). Documentation links, dependencies, coverage and commit boundaries checked; no application tests or live provider access.
+- Pre-existing decision-guide edit and unrelated dirty paths remain outside this commit. R01–R18 remain open. Next: P0.3.

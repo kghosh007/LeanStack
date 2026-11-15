@@ -74,7 +74,7 @@ Sources are under [systemd](../../systemd). Enabled/active state is unknown unti
 
 Sources: [autoupdate](../../core/bin/ls-autoupdate:34), [upgrader](../../core/bin/ls-upgrade:74), [delete](../../core/bin/lsctl:1341), [restore](../../scripts/restore_tenant_dbs.py), [manual](../OPERATIONS_MANUAL.md:423).
 
-Current generated DB defaults use flush-at-commit 2 and disabled binlogs. No PITR chain follows from that policy. No RPO/RTO, off-host destination or comprehensive retention value is accepted.
+Current generated DB defaults use flush-at-commit 2 and disabled binlogs. No PITR chain follows from that policy. The later [confirmed configurable backup policy](CONFIGURABLE_BACKUP_POLICY.md) defines intended RPO/RTO defaults, provider choices and daily/hourly retention; none of those capabilities is established by the current source inventory.
 
 ## Acceptance by operation
 
@@ -96,6 +96,6 @@ Before any transition, record source/target builds, compatibility, outage budget
 
 ## Gate walkthrough and follow-ups
 
-An 18-minute restore is a measurement. Without U04, it cannot be declared within RTO. Specify whether the measurement includes provisioning and routing. A 15-minute backup timer likewise does not prove a 15-minute off-host RPO when job duration, upload lag or failures extend recovery-point age.
+An 18-minute restore is a measurement. Compare it with the selected configurable RTO and state whether it includes provisioning and routing; accepting a default does not prove the system achieves it. A 15-minute backup timer likewise does not prove a 15-minute off-host RPO when job duration, upload lag or failures extend recovery-point age.
 
 Issue #0030 belongs to P8.1 support-claim reconciliation; #0031 to P2.2/P8.1 PHP inclusion; #0032 to P7.3 schedule documentation. No runtime fixes for those issues are made in P0.2. Operational findings R01–R18 remain open.

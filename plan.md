@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **implementation started; P0.1 code verified, live validation pending**.
+Status: **P0.1–P0.2 code verified; operating targets and live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -22,7 +22,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
-| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1 CODE VERIFIED; P0.2–P0.3 TODO |
+| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.2 CODE VERIFIED; P0.3 TODO; operator inputs pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | TODO |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
@@ -101,3 +101,14 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Unexpected findings: issue #0029, cache server cleanup on assertion failure, fixed and verified. Direct exec sandbox prohibits Unix sockets; context-mode verifies the same fixture source with real disposable Redis.
 - Recovery notes: test-only changes; no production mutation. Existing `.gitignore`, `.codegraph/` and unrelated `.projectmem/` changes remain unstaged.
 - Next step: P0.2. Operational findings R01–R18 remain open.
+
+### P0.2 — Operating decisions and release gates
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Documentation complete; operator values remain pending.
+- Starting HEAD: `1de65e5`; this also identifies the preceding P0.1 commit.
+- Files changed: DECISIONS.md, source/acceptance inventory, operator decision guide, P0.2 evidence and this ledger.
+- Verification: repository links, decision/gate coverage, source references and current CLI help checked; documentation/staged whitespace checks pass. No application tests rerun for this documentation-only step.
+- Evidence: [P0.2 verification](docs/implementation/evidence/P0.2.md). Operator explanation: [recovery decision guide](docs/implementation/OPERATING_DECISION_GUIDE.md).
+- Unexpected findings: issues #0030–#0032 record conflicting platform claims, experimental PHP lifecycle coverage and Cloudflare schedule documentation. All remain open for named follow-up steps.
+- Recovery notes: no runtime change. Recommendations are not accepted RPO/RTO/destination/retention values. U01–U10 retain explicit gates; independent source work can proceed.
+- Next step: P0.3 candidate fixture preparation; record operator target choices when supplied. R01–R18 remain open.

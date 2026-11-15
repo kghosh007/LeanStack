@@ -50,7 +50,7 @@ Read [EXECUTION.md](EXECUTION.md). No production changes. These three steps prev
 
 **Read:** existing unit-test path overrides; installer entry point; systemd units; lifecycle commands in current CLI help.
 
-**Allowed changes:** `tests/integration/README.md`, a minimal reusable `tests/integration/guard.sh`, `docs/implementation/evidence/P0.3.md`, `plan.md`. Do not build a general test orchestration framework.
+**Allowed changes:** `tests/integration/README.md`, a minimal reusable `tests/integration/guard.sh`, `tests/test_integration_guard.py` for persistent host-safe checks in normal test discovery, `docs/implementation/evidence/P0.3.md`, this step's instructions and `plan.md`. Do not build a general test orchestration framework.
 
 **Implement:**
 1. Document how to create clean disposable VMs for each declared OS/architecture combination and snapshot them before destructive tests. Use versioned source from the tested commit.
@@ -59,7 +59,7 @@ Read [EXECUTION.md](EXECUTION.md). No production changes. These three steps prev
 4. Document fixture manifests: versions, initial data counts/checksums, expected service units, aliases, paths and timer cadence.
 5. Record unavailable architectures/runtimes as pending. Documentation completion does not imply the VMs exist or tests ran.
 
-**Verify:** syntax-check the guard; exercise rejection for missing sentinel and wrong machine ID using temporary inputs without invoking host mutation. Confirm the documented install invocation against current help. Confirm the test matrix contains real PHP/FPM, Angie, MariaDB and Valkey, not substitutes.
+**Verify:** syntax-check the guard; exercise rejection for missing sentinel, wrong machine ID, the development-host identity, containers and non-VM hosts using temporary inputs without invoking host mutation. Include one valid synthetic-VM case; check that a guarded payload never runs after rejection. Run common V with guard tests in normal discovery. Confirm the documented install invocation against current help. Confirm the test matrix contains real PHP/FPM, Angie, MariaDB and Valkey, not substitutes.
 
 **If verification fails:** correct guard/path assumptions before any provisioning. Lack of a runtime blocks that live case; use mocks only for its separate unit checks.
 

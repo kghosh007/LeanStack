@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.2 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3 code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -22,7 +22,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 
 | Phase | Steps | Purpose | Status |
 |---|---|---|---|
-| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.2 CODE VERIFIED; P0.3 TODO; installation-specific inputs pending |
+| [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | TODO |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
@@ -120,3 +120,14 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Updated policy, decision register, source acceptance, Phase 4/7/8 instructions and counts. P7.1 now has seven bounded provider/policy steps; future MU-plugin controls are deferred and reuse core jobs.
 - Verification and preservation notes: [P0.2 policy evidence](docs/implementation/evidence/P0.2-policy.md). Documentation links, dependencies, coverage and commit boundaries checked; no application tests or live provider access.
 - Pre-existing decision-guide edit and unrelated dirty paths remain outside this commit. R01–R18 remain open. Next: P0.3.
+
+### P0.3 — Guarded disposable runtime fixtures
+
+- Status: **CODE VERIFIED; LIVE PENDING**.
+- Starting HEAD: `2eb31ccf29848642851deb283e8a77ed69acbfdc`.
+- Files changed: integration README/guard, six persistent guard tests, this step's allowlist/verification instructions, evidence and ledger.
+- Verification: 209 Python tests pass (six added, no skips); 10/10 shell pillars pass. Bash/Python syntax, six documented Bash snippets, CLI help, links and diff checks pass.
+- Evidence: [P0.3 verification](docs/implementation/evidence/P0.3.md). [Fixture contract](tests/integration/README.md).
+- Findings: issue #0033 shared guard implemented and verified, including detector-error refusal. Candidate VMs are not provisioned; real Angie/PHP/FPM/MariaDB/Valkey checks remain pending.
+- Recovery notes: guard tests use temporary identity files/stub virtualization; no local host marker, machine ID, service or package was changed. Pre-existing dirty paths remain outside this commit.
+- Next step: P1.1. Operational findings R01–R18 remain open.

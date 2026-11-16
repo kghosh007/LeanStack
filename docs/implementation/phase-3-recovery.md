@@ -153,7 +153,7 @@ Read template/profile, tenant configuration, ACL, repository and version writers
 
 #### P3.3c3b — Stage MariaDB tuning
 
-**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3a.
+**Status:** CODE VERIFIED; native option parsing, restart/effective settings and interruption proof remain Phase 8. See [evidence](evidence/P3.3c3b.md). **Effort:** High. **Depends on:** P3.3c3a.
 
 Read the entire MariaDB tuning method, its duplicate include/config paths, TLS permission side effect, tests and callers. Reuse the candidate namespace mechanism with the selected MariaDB binary's supported read-only configuration/help mode; never invent a MySQL-only validate option. Stage every changed MariaDB config path before publication. Check native parsing, restart, SQL readiness and recorded rollback. Scope offline custom paths explicitly and retain native-pending evidence. Remove unrelated TLS permission mutation from this method only after preserving the intended permission owner in the Angie path. Verify invalid candidate, partial publication, failed restart/readiness and exact recovery, then V and commit: `fix: stage and verify MariaDB tuning configuration`.
 

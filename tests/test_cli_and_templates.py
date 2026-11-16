@@ -1487,7 +1487,6 @@ exit 0
         up = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
         with open(up, "r") as f:
             up_content = f.read()
-        self.assertIn("/etc/mysql/conf.d", up_content)
         self.assertIn("mariadb.conf.d", up_content)
         self.assertIn("[mariadb]", up_content)
 

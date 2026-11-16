@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3a code verified; P3.3c3b next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3b code verified; P3.3c3c next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -25,7 +25,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3a CODE VERIFIED; P3.3c3b–P3.4 TODO; integration/live validation pending |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3b CODE VERIFIED; P3.3c3c–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
@@ -314,3 +314,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Verification: 418 Python tests/no skips (46.748s), 38 strict upgrade tests, 10/10 shell pillars; Python 3.10 grammar and whitespace pass. Nine bounded regressions cover corrected paths. [Evidence](docs/implementation/evidence/P3.3c3a.md).
 - #0072/#0073 source fixed. P3.3c3 splits into five commits to keep distinct package, MariaDB, PHP, cache and kernel effects reviewable. Other configuration writers remain unchanged until their named substep.
 - No host package/service/network operation ran. Unrelated dirty paths preserved. Next: P3.3c3b.
+
+### P3.3c3b — Staged MariaDB tuning
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `50eaa2c`.
+- MariaDB stages all changed managed config paths, checks native option parsing and restart/process/SQL readiness, and restores exact recorded paths on failure. Reuses native namespace and checked publication primitives with Angie.
+- Verification: 428 Python tests/no skips (44.758s), 49 strict recovery tests, 10/10 shell pillars; Python 3.10 grammar and whitespace pass. [Evidence](docs/implementation/evidence/P3.3c3b.md).
+- #0074–#0077 source fixed: custom-root isolation/TLS metadata ownership, independent alternate drift, durable new directory entries and live-target classification. An obsolete literal-path assertion was replaced by behavioral dual-file coverage. Fixture native-helper mock scope corrected.
+- Angie key mode/owner changes now belong to its exact-path transaction. No host package, native namespace or service operation ran. MariaDB help/options were checked against official documentation; actual runtime validation remains Phase 8.
+- Unrelated dirty paths preserved. Next: P3.3c3c, PHP candidate validation and publication.

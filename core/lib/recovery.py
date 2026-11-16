@@ -192,13 +192,34 @@ class UpgradeOperation:
 
 
 def validate_angie_candidates(directory, candidates, operation, timeout=30):
+    binary = shutil.which('angie')
+    if not binary:
+        raise RuntimeError('Angie candidate validation requires angie')
+    return validate_native_candidates(directory, candidates, operation,
+                                      [binary, '-t', '-c', str(Path(directory).resolve() / 'angie.conf')], timeout)
+
+
+def validate_mariadb_candidates(directory, candidates, operation):
+    binary = shutil.which('mariadbd') or shutil.which('mysqld')
+    if not binary:
+        raise RuntimeError('MariaDB candidate validation requires mariadbd')
+    root = Path(directory).resolve()
+    defaults = [] if root == Path('/etc/mysql').resolve() else ['--defaults-file=' + str(root / 'my.cnf')]
+    result = validate_native_candidates(directory, candidates, operation,
+        [binary, *defaults, '--verbose', '--help'])
+    if re.search(r'\[ERROR\]|unknown (?:variable|option)', result.stderr, re.I):
+        raise RuntimeError('MariaDB reported a configuration error')
+    return result
+
+
+def validate_native_candidates(directory, candidates, operation, command, timeout=30):
     """Test an unchanged include namespace in a private, read-only mount view."""
     directory = Path(directory).resolve()
     if Path(operation).resolve().is_relative_to(directory):
         raise ValueError('Candidate operation must be outside the active configuration tree')
-    tools = [shutil.which(name) for name in ('unshare', 'mount', 'angie')]
+    tools = [shutil.which(name) for name in ('unshare', 'mount')]
     if not all(tools):
-        raise RuntimeError('Angie candidate validation requires unshare, mount and angie')
+        raise RuntimeError('Native candidate validation requires unshare and mount')
     with tempfile.TemporaryDirectory(prefix='angie-view-', dir=operation) as temporary:
         view = Path(temporary) / 'configuration'
         shutil.copytree(directory, view, symlinks=True)
@@ -211,10 +232,10 @@ def validate_angie_candidates(directory, candidates, operation, timeout=30):
             destination.unlink(missing_ok=True)
             shutil.copy2(candidate, destination)
         # Absolute/relative includes and internal symlinks resolve exactly as on the host.
-        script = ('"$4" --bind -- "$1" "$2" && '
-                  '"$4" -o remount,bind,ro -- "$2" && exec "$3" -t -c "$2/angie.conf"')
+        script = ('"$3" --bind -- "$1" "$2" && '
+                  '"$3" -o remount,bind,ro -- "$2" && shift 3 && exec "$@"')
         command = [tools[0], '--mount', '--propagation', 'private', '/bin/sh', '-c', script,
-                   'leanstack-angie-check', str(view), str(directory), tools[2], tools[1]]
+                   'leanstack-config-check', str(view), str(directory), tools[1], *command]
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True) as process:
                 try:
@@ -479,6 +500,7 @@ class ConfigTransaction:
                         metadata = directory.stat()
                         self.record['new_directories'].append({'path': name, 'device': metadata.st_dev, 'inode': metadata.st_ino})
                         self._write_record()
+                        sync_directory(directory.parent)
                 replace_file(candidate, target, entry['owner'])
                 expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
                 if content_metadata(signature(target)) != content_metadata(expected):
@@ -488,6 +510,25 @@ class ConfigTransaction:
         except Exception:
             self.record['phase'] = 'publication_failed'
             self._write_record()
+            raise
+
+    def publish_checked(self, validate_restored, check_services):
+        try:
+            self.publish()
+            self.record['phase'] = 'activating'
+            self._write_record()
+            if check_services() is not True:
+                raise RuntimeError('Configuration activation failed')
+            self.record['phase'] = 'active'
+            self._write_record()
+        except Exception as error:
+            if any(entry['publish_attempted'] for entry in self.record['files']):
+                try:
+                    restored = self.rollback(lambda paths: validate_restored(), lambda paths: check_services())
+                except Exception:
+                    restored = False
+                if not restored:
+                    raise RecoveryRequired('Recorded configuration recovery failed') from error
             raise
 
     def rollback(self, validate_restored, check_services):

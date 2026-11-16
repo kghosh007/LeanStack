@@ -127,32 +127,44 @@ class LeanStackUpgrader:
                 return False
         return True
 
-    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None):
-        """Publish only validated recorded paths; retain artifacts after failure."""
+    def _configuration_transaction(self, name, scope, services):
         from pathlib import Path
         import uuid
         deployment_helper()
-        from recovery import ConfigTransaction, require_lock, sync_directory, validate_angie_candidates
+        from recovery import ConfigTransaction, require_lock, sync_directory
+        require_lock(self.maintenance_lock)
+        parent = (self.recovery_operation.directory if self.recovery_operation is not None
+                  else Path(self.backup_dir))
+        if not parent.exists():
+            parent.mkdir(mode=0o700)
+            sync_directory(parent.parent)
+        transaction = ConfigTransaction(parent / (name + '-' + uuid.uuid4().hex), self.maintenance_lock)
+        transaction.record['validation_scope'] = scope
+        transaction.record['services'] = services
+        if self.recovery_operation is not None:
+            self.recovery_operation.add_configuration(transaction.directory)
+        return transaction
+
+    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None, metadata=None):
+        """Publish only validated recorded paths; retain artifacts after failure."""
+        from pathlib import Path
+        deployment_helper()
+        from recovery import validate_angie_candidates
         if not changes:
             return True
         transaction = None
-        native = check_syntax if check_syntax is not None else Path(directory).resolve() == Path('/etc/angie')
+        active_root = Path('/etc/angie').resolve()
+        live = (Path(directory).resolve().is_relative_to(active_root)
+                or any(Path(path).resolve().is_relative_to(active_root) for path in changes))
+        if live:
+            directory = str(active_root)
+        native = check_syntax if check_syntax is not None else live
         try:
-            require_lock(self.maintenance_lock)
-            if not native and Path(directory).resolve() == Path('/etc/angie'):
+            if live and not native:
                 raise ValueError('Live Angie configuration requires native validation')
-            parent = (self.recovery_operation.directory if self.recovery_operation is not None
-                      else Path(self.backup_dir))
-            if not parent.exists():
-                parent.mkdir(mode=0o700)
-                sync_directory(parent.parent)
-            transaction = ConfigTransaction(parent / ('angie-' + uuid.uuid4().hex), self.maintenance_lock)
-            transaction.record['validation_scope'] = 'native-angie' if native else 'offline-structure-only'
-            transaction.record['services'] = ['angie']
-            if self.recovery_operation is not None:
-                self.recovery_operation.add_configuration(transaction.directory)
+            transaction = self._configuration_transaction('angie', 'native-angie' if native else 'offline-structure-only', ['angie'])
             for path, content in changes.items():
-                transaction.stage(path, content)
+                transaction.stage(path, content, **(metadata or {}).get(path, {}))
             results = []
             def validate(candidates):
                 if not native:
@@ -170,24 +182,16 @@ class LeanStackUpgrader:
                     self.TARGET_SSL_CURVES_PQC, self.TARGET_SSL_CURVES_FALLBACK))
                 transaction.validate(validate)
                 self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
-            transaction.publish()
-            if native and not self._verify_angie_service():
-                raise RuntimeError('Angie activation/process verification failed')
+            transaction.publish_checked(
+                lambda: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
+                lambda: not native or self._verify_angie_service())
             if not native:
                 self.log('Offline Angie files updated; native validation and service state unchecked.', Colors.YELLOW)
             return True
         except Exception as error:
-            attempted = transaction and any(item['publish_attempted'] for item in transaction.record['files'])
-            restored = not attempted
-            if attempted:
-                try:
-                    restored = transaction.rollback(
-                        lambda paths: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
-                        lambda paths: not native or self._verify_angie_service())
-                except Exception:
-                    restored = False
-            status = 'recorded configuration restored' if attempted and restored else (
-                'recovery required' if attempted else 'active files unchanged')
+            phase = transaction.record['phase'] if transaction else None
+            status = ('recorded configuration restored' if phase == 'configuration_restored' else
+                      'recovery required' if phase in ('publication_failed', 'restoring_configuration', 'recovery_required', 'activating', 'active') else 'active files unchanged')
             self.log(f'Angie configuration failed ({type(error).__name__}); {status}. Retain operation artifacts.', Colors.RED)
             return False
 
@@ -974,19 +978,84 @@ class LeanStackUpgrader:
         if original_contents.get(readiness_conf) != readiness_text:
             modified_files[readiness_conf] = readiness_text
 
+        metadata = {}
+        key = os.path.join(angie_dir, 'ssl/default.key')
+        if os.path.isfile(key):
+            try:
+                info = os.stat(key)
+                owner = (info.st_uid, info.st_gid)
+                if os.path.realpath(angie_dir) == os.path.realpath('/etc/angie') and os.geteuid() == 0:
+                    import grp
+                    for group in ('angie', 'www-data'):
+                        try:
+                            owner = (0, grp.getgrnam(group).gr_gid)
+                            break
+                        except KeyError:
+                            continue
+                if info.st_mode & 0o777 != 0o640 or owner != (info.st_uid, info.st_gid):
+                    with open(key, encoding='utf-8') as stream:
+                        modified_files[key] = stream.read()
+                    metadata[key] = {'mode': 0o640, 'owner': owner}
+            except (OSError, UnicodeError):
+                self.log('Angie key metadata cannot be reconciled safely; active files unchanged.', Colors.RED)
+                return False
+
         if self.dry_run:
             if modified_files:
                 self.log(f"[Dry-Run] Would reconcile Angie TLS & HTTP/2 across {len(modified_files)} file(s)", Colors.YELLOW, prefix="  [DRY-RUN]")
             return True
 
-        if not self._apply_angie_configuration(angie_dir, modified_files, check_syntax, owner_file):
+        if not self._apply_angie_configuration(angie_dir, modified_files, check_syntax, owner_file, metadata):
             return False
 
         if modified_files:
             self.log(f"Reconciled Angie TLS 1.2/1.3 ECDHE ciphers, curves & HTTP/2 across {len(modified_files)} file(s)", Colors.GREEN, prefix="  ✔")
         return True
 
-    def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d") -> bool:
+    def _mariadb_service_identity(self):
+        for service in ('mariadb', 'mysql'):
+            if subprocess.run(['systemctl', 'is-active', '--quiet', service],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0:
+                return service
+        return None
+
+    def _verify_mariadb_service(self, service):
+        client = shutil.which('mariadb') or shutil.which('mysql')
+        if not client:
+            return False
+        commands = (["systemctl", "--no-ask-password", "restart", service],
+                    ["systemctl", "is-active", "--quiet", service],
+                    [client, '--user=root', '--connect-timeout=5', '--batch', '--skip-column-names', '-e', 'SELECT 1;'])
+        for command in commands:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+            if result.returncode:
+                return False
+        return result.stdout.strip() == '1'
+
+    def _apply_mariadb_configuration(self, directory, changes, native):
+        deployment_helper()
+        from recovery import validate_mariadb_candidates
+        transaction = None
+        try:
+            service = self._mariadb_service_identity() if native else None
+            if native and not service:
+                raise RuntimeError('No active MariaDB service identity; active files unchanged')
+            transaction = self._configuration_transaction('mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [])
+            for path, content in changes.items():
+                transaction.stage(path, content)
+            transaction.validate(lambda candidates: not native or validate_mariadb_candidates(directory, candidates, transaction.directory).returncode == 0)
+            transaction.publish_checked(
+                lambda: not native or validate_mariadb_candidates(directory, {}, transaction.directory).returncode == 0,
+                lambda: not native or self._verify_mariadb_service(service))
+            if not native:
+                self.log('Offline MariaDB files updated; native validation and service state unchecked.', Colors.YELLOW)
+            return True
+        except Exception as error:
+            phase = transaction.record['phase'] if transaction else 'unchanged'
+            self.log(f'MariaDB configuration failed ({type(error).__name__}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
+            return False
+
+    def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d", check_syntax: bool = None) -> bool:
         """
         Reconciles MariaDB 99-leanstack-highqps.cnf with the latest High-QPS engine profile:
         - Dynamically sized in-memory filesort buffers (1M-4M) eliminating on-disk merge spills.
@@ -998,15 +1067,6 @@ class LeanStackUpgrader:
         if self.dry_run and not os.path.isdir(conf_dir):
             self.log(f"[Dry-Run] Would create and tune {conf_dir}; nothing written.", Colors.YELLOW)
             return True
-        if not os.path.isdir(conf_dir):
-            if os.path.isdir("/etc/mysql") or "/etc/mysql" in conf_dir:
-                try:
-                    os.makedirs(conf_dir, exist_ok=True)
-                except Exception:
-                    return False
-            else:
-                return False
-
         try:
             ram_mb = 2048
             if os.path.exists("/proc/meminfo"):
@@ -1220,67 +1280,32 @@ innodb_read_io_threads         = {io_threads}
 innodb_write_io_threads        = {io_threads}
 innodb_flush_neighbors         = {flush_neighbors}
 """
-            changed = self.force
-            if os.path.exists(conf_path):
-                try:
-                    with open(conf_path, "r", encoding="utf-8") as f:
-                        old_conf = f.read()
-                    if old_conf.strip() != conf_content.strip():
-                        changed = True
-                except Exception:
-                    changed = True
-            else:
-                changed = True
-
-            if changed and not self.dry_run:
-                os.makedirs(conf_dir, exist_ok=True)
-                with open(conf_path, "w", encoding="utf-8") as f:
-                    f.write(conf_content)
-                self.log(f"Reconciled MariaDB High-QPS configuration at {conf_path}", Colors.GREEN, prefix="  ✔")
-
-                # Ensure /etc/mysql/conf.d and /etc/mysql/my.cnf are aligned
-                if os.path.isdir("/etc/mysql"):
-                    alt_dir = "/etc/mysql/conf.d" if conf_dir == "/etc/mysql/mariadb.conf.d" else "/etc/mysql/mariadb.conf.d"
-                    if alt_dir != conf_dir:
-                        try:
-                            os.makedirs(alt_dir, exist_ok=True)
-                            with open(os.path.join(alt_dir, "99-leanstack-highqps.cnf"), "w", encoding="utf-8") as f_alt:
-                                f_alt.write(conf_content)
-                        except Exception:
-                            pass
-                    my_cnf = "/etc/mysql/my.cnf"
-                    if os.path.isfile(my_cnf):
-                        try:
-                            with open(my_cnf, "r", encoding="utf-8") as f_my:
-                                my_txt = f_my.read()
-                            if "mariadb.conf.d" not in my_txt:
-                                with open(my_cnf, "a", encoding="utf-8") as f_my:
-                                    f_my.write("\n!includedir /etc/mysql/mariadb.conf.d/\n")
-                        except Exception:
-                            pass
-
-                if shutil.which("systemctl") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                    for svc in ["mariadb", "mysql"]:
-                        if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                            subprocess.run(["systemctl", "--no-ask-password", "restart", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                            self.log(f"MariaDB service ({svc}) restarted with high-QPS profile.", Colors.GREEN, prefix="  ✔")
-                            break
-
-            # Reconcile Angie fallback SSL permissions to prevent permission denied errors in Angie error log
-            try:
-                ssl_key = "/etc/angie/ssl/default.key"
-                if os.path.exists(ssl_key):
-                    os.chmod(ssl_key, 0o640)
-                    import grp
-                    for g_name in ["angie", "www-data"]:
-                        try:
-                            g_ent = grp.getgrnam(g_name)
-                            os.chown(ssl_key, 0, g_ent.gr_gid)
-                            break
-                        except KeyError:
-                            continue
-            except Exception:
-                pass
+            if not self.dry_run:
+                from pathlib import Path
+                directory = Path(conf_dir).resolve()
+                root = directory.parent if directory.name in ('mariadb.conf.d', 'conf.d') else directory
+                active_root = Path('/etc/mysql').resolve()
+                live = directory.is_relative_to(active_root) or Path(conf_path).resolve().is_relative_to(active_root)
+                if live:
+                    root = active_root
+                native = check_syntax if check_syntax is not None else live
+                if live and not native:
+                    raise ValueError('Live MariaDB configuration requires native validation')
+                changes = {conf_path: conf_content}
+                if native:
+                    alternate = root / ('conf.d' if directory.name == 'mariadb.conf.d' else 'mariadb.conf.d')
+                    if alternate != directory:
+                        changes[str(alternate / '99-leanstack-highqps.cnf')] = conf_content
+                    main = root / 'my.cnf'
+                    current = main.read_text()
+                    if 'mariadb.conf.d' not in current:
+                        changes[str(main)] = current + '\n!includedir ' + str(root / 'mariadb.conf.d') + '/\n'
+                changes = {path: content for path, content in changes.items()
+                           if self.force or not Path(path).exists() or Path(path).read_text().strip() != content.strip()}
+                if changes:
+                    if not self._apply_mariadb_configuration(root, changes, native):
+                        return False
+                    self.log(f'Reconciled MariaDB configuration at {conf_path}', Colors.GREEN, prefix='  ✔')
 
             return True
         except Exception as e:
@@ -3155,16 +3180,6 @@ from           noreply@{domain}
                 self.upgrade_stage = "Angie configuration"
                 if not self.reconcile_angie_tls():
                     raise RuntimeError("Angie configuration validation failed")
-                ssl_key = root / "etc/angie/ssl/default.key"
-                if ssl_key.is_file():
-                    import grp
-                    ssl_key.chmod(0o640)
-                    for group in ("angie", "www-data"):
-                        try:
-                            os.chown(ssl_key, 0, grp.getgrnam(group).gr_gid)
-                            break
-                        except KeyError:
-                            continue
                 self.run_upgrade_command("Angie reload", ["systemctl", "--no-ask-password", "reload", "angie"])
                 self.run_upgrade_command("Angie process readiness", ["systemctl", "is-active", "--quiet", "angie"])
                 ready = self.run_upgrade_command("Angie static readiness", ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])

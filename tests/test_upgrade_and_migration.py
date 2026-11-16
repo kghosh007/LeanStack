@@ -870,8 +870,8 @@ server {
         self.assertTrue(dry_upgrader.stack_upgrade(component="valkey"))
         self.assertTrue(dry_upgrader.stack_upgrade(component="all"))
 
-    def test_reconcile_mariadb_tuning_ssl_key_chmod(self):
-        """Verify reconcile_mariadb_tuning applies 0640 permissions to fallback SSL key if present."""
+    def test_reconcile_mariadb_tuning_does_not_change_angie_key(self):
+        """Custom MariaDB tuning must not change unrelated Angie metadata."""
         temp_mariadb_dir = os.path.join(self.test_dir, "mariadb_conf_d3")
         os.makedirs(temp_mariadb_dir, exist_ok=True)
 
@@ -880,7 +880,7 @@ server {
         with mock.patch("os.path.exists", side_effect=lambda p: True if p == "/etc/angie/ssl/default.key" else real_exists(p)):
             with mock.patch("os.chmod") as mock_chmod:
                 self.upgrader.reconcile_mariadb_tuning(conf_dir=temp_mariadb_dir)
-                mock_chmod.assert_any_call("/etc/angie/ssl/default.key", 0o640)
+                self.assertFalse(any(call.args[0] == '/etc/angie/ssl/default.key' for call in mock_chmod.call_args_list))
 
     def test_lsctl_stack_upgrade_command_in_help(self):
         """Verify lsctl help contains the stack-upgrade command."""

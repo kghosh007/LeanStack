@@ -44,6 +44,22 @@ class ConfigTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, 'parent sync failed'):
                 ConfigTransaction(self.root / 'unsynced-operation', self.lock)
 
+    def test_new_managed_parent_must_sync_before_file_publication(self):
+        target = self.root / 'new-managed/config.conf'
+        self.transaction.stage(target, 'candidate\n')
+        self.transaction.validate(lambda paths: True)
+        sync = recovery.sync_directory
+        def failed(path):
+            if Path(path) == self.root:
+                raise OSError('managed parent sync failed')
+            sync(path)
+        with mock.patch.object(recovery, 'sync_directory', side_effect=failed):
+            with self.assertRaisesRegex(OSError, 'managed parent sync failed'):
+                self.transaction.publish()
+        self.assertFalse(target.exists())
+        self.assertTrue(self.transaction.rollback(lambda paths: True, lambda paths: True))
+        self.assertFalse(target.parent.exists())
+
     def test_validate_before_publish_then_restore_bytes_and_metadata(self):
         os.setxattr(self.config, 'user.fixture', b'original')
         self.transaction.stage(self.config, 'replacement\n')
@@ -503,6 +519,12 @@ class AngieConfigurationTests(unittest.TestCase):
         self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
         self.assertEqual(self.main.read_bytes(), self.original)
 
+    def test_offline_label_cannot_bypass_live_target_validation(self):
+        with mock.patch.object(self.upgrader, '_configuration_transaction') as transaction:
+            self.assertFalse(self.upgrader._apply_angie_configuration(
+                self.config, {'/etc/angie/fixture.conf': 'candidate'}, check_syntax=False))
+        transaction.assert_not_called()
+
     def test_native_activation_checks_reload_and_process_and_stops_on_failure(self):
         for statuses, expected in (([19], 1), ([0, 20], 2), ([0, 0], 2)):
             with mock.patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], status) for status in statuses]) as run:
@@ -517,6 +539,20 @@ class AngieConfigurationTests(unittest.TestCase):
         self.assertEqual(self.main.read_bytes(), raw)
         self.assertFalse((self.root / 'backups').exists())
 
+    def test_angie_key_metadata_belongs_to_recorded_angie_transaction(self):
+        key = self.config / 'ssl/default.key'
+        key.parent.mkdir()
+        key.write_text('fixture key\n')
+        key.chmod(0o600)
+        self.check_service.side_effect = [False, True]
+        self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(key.read_text(), 'fixture key\n')
+        self.check_service.side_effect = None
+        self.check_service.return_value = True
+        self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(key.stat().st_mode & 0o777, 0o640)
+
     def test_transaction_is_registered_before_any_live_replace(self):
         backup = create_backup(self.root / 'backup', {}, {'angie': self.config}, ROOT, require_mariadb=False)
         operation = recovery.UpgradeOperation.create(self.root / 'upgrade', self.lock, backup, ROOT, [self.main])
@@ -529,6 +565,131 @@ class AngieConfigurationTests(unittest.TestCase):
             return replace(source, target, owner)
         with mock.patch.object(recovery, 'replace_file', side_effect=checked):
             self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+
+
+class MariaDBConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        from test_reliability_upgrade import UPGRADE
+        self.module = UPGRADE
+        temporary = tempfile.TemporaryDirectory(prefix='ls-mariadb-config-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.config = self.root / 'mysql'
+        self.conf_dir = self.config / 'mariadb.conf.d'
+        self.conf_dir.mkdir(parents=True)
+        self.main = self.config / 'my.cnf'
+        self.main.write_text('# original\n')
+        self.managed = self.conf_dir / '99-leanstack-highqps.cnf'
+        self.managed.write_text('[mysqld]\nmax_connections=20\n')
+        self.managed.chmod(0o640)
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.upgrader.maintenance_lock = self.lock
+        self.native = mock.patch.object(recovery, 'validate_mariadb_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
+        self.validator = self.native.start()
+        self.addCleanup(self.native.stop)
+        for name, value in (('_mariadb_service_identity', 'mariadb'), ('_verify_mariadb_service', True)):
+            patcher = mock.patch.object(self.upgrader, name, return_value=value)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+
+    def apply(self):
+        return self.upgrader.reconcile_mariadb_tuning(str(self.conf_dir), check_syntax=True)
+
+    def test_invalid_candidates_leave_every_live_path_unchanged(self):
+        original = self.managed.read_bytes()
+        def reject(directory, candidates, operation):
+            self.assertEqual(self.managed.read_bytes(), original)
+            self.assertIn(str(self.main), candidates)
+            return subprocess.CompletedProcess([], 1, '', 'invalid option')
+        self.validator.side_effect = reject
+        self.assertFalse(self.apply())
+        self.assertEqual(self.managed.read_bytes(), original)
+        self.assertEqual(self.main.read_text(), '# original\n')
+        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
+        self._verify_mariadb_service.assert_not_called()
+
+    def test_failed_restart_restores_only_recorded_files(self):
+        self._verify_mariadb_service.side_effect = [False, True]
+        original = self.managed.read_bytes()
+        operator = self.config / 'operator.cnf'
+        operator.write_text('preserve\n')
+        self.assertFalse(self.apply())
+        self.assertEqual(self.managed.read_bytes(), original)
+        self.assertEqual(self.managed.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.main.read_text(), '# original\n')
+        self.assertEqual(operator.read_text(), 'preserve\n')
+        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
+        record = next((self.root / 'backups').rglob('operation.json'))
+        self.assertEqual(json.loads(record.read_text())['phase'], 'configuration_restored')
+
+    def test_both_configs_are_reconciled_even_when_only_alternate_drifts(self):
+        self.assertTrue(self.apply())
+        alternate = self.config / 'conf.d/99-leanstack-highqps.cnf'
+        self.assertEqual(self.managed.read_bytes(), alternate.read_bytes())
+        self.assertIn(str(self.conf_dir), self.main.read_text())
+        self.validator.reset_mock()
+        self.assertTrue(self.apply())
+        self.validator.assert_not_called()
+        alternate.write_text('stale alternate\n')
+        self.assertTrue(self.apply())
+        self.assertEqual(self.managed.read_bytes(), alternate.read_bytes())
+        self.validator.assert_called_once()
+
+    def test_no_active_service_or_dry_run_never_publishes(self):
+        original = self.managed.read_bytes()
+        self._mariadb_service_identity.return_value = None
+        self.assertFalse(self.apply())
+        self.assertEqual(self.managed.read_bytes(), original)
+        self.upgrader.dry_run = True
+        self.assertTrue(self.apply())
+        self.assertFalse((self.root / 'backups').exists())
+
+    def test_service_check_requires_restart_process_and_exact_sql_response(self):
+        for failing in (0, 1, 2, None):
+            values = [subprocess.CompletedProcess([], int(index == failing), '1\n', '') for index in range(3)]
+            with mock.patch.object(self.module.shutil, 'which', return_value='mariadb'), \
+                 mock.patch.object(self.module.subprocess, 'run', side_effect=values) as run:
+                result = self.module.LeanStackUpgrader._verify_mariadb_service(self.upgrader, 'mariadb')
+            self.assertEqual(result, failing is None)
+            self.assertEqual(run.call_count, 3 if failing is None else failing + 1)
+        values = [subprocess.CompletedProcess([], 0, 'unexpected', '')] * 3
+        with mock.patch.object(self.module.shutil, 'which', return_value='mariadb'), \
+             mock.patch.object(self.module.subprocess, 'run', side_effect=values):
+            self.assertFalse(self.module.LeanStackUpgrader._verify_mariadb_service(self.upgrader, 'mariadb'))
+
+    def test_native_help_uses_supported_options_and_rejects_error_diagnostics(self):
+        self.native.stop()
+        result = subprocess.CompletedProcess([], 0, 'help', '')
+        with mock.patch.object(recovery.shutil, 'which', return_value='mariadbd'), \
+             mock.patch.object(recovery, 'validate_native_candidates', return_value=result) as native:
+            self.assertEqual(recovery.validate_mariadb_candidates(self.config, {}, self.root).returncode, 0)
+            command = native.call_args.args[3]
+            self.assertEqual(command[1], '--defaults-file=' + str(self.main))
+            self.assertEqual(command[2:], ['--verbose', '--help'])
+            recovery.validate_mariadb_candidates('/etc/mysql', {}, self.root)
+            self.assertEqual(native.call_args.args[3], ['mariadbd', '--verbose', '--help'])
+            result.stderr = '[ERROR] unknown variable'
+            with self.assertRaises(RuntimeError):
+                recovery.validate_mariadb_candidates(self.config, {}, self.root)
+
+    def test_partial_publication_restores_files_and_failed_recovery_is_explicit(self):
+        original = self.managed.read_bytes()
+        replace = recovery.replace_file
+        def failed(source, target, owner):
+            if str(source).endswith('.candidate') and Path(target) == self.main:
+                raise OSError('publish full')
+            return replace(source, target, owner)
+        self._verify_mariadb_service.return_value = False
+        with mock.patch.object(recovery, 'replace_file', side_effect=failed):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.managed.read_bytes(), original)
+        self.assertEqual(self.main.read_text(), '# original\n')
+        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
+        record = next((self.root / 'backups').rglob('operation.json'))
+        self.assertEqual(json.loads(record.read_text())['phase'], 'recovery_required')
 
 
 class AngieCandidateViewTests(unittest.TestCase):
@@ -547,7 +708,7 @@ class AngieCandidateViewTests(unittest.TestCase):
     def test_native_process_receives_complete_view_with_unchanged_include_paths(self):
         fake = self.root / 'unshare'
         fake.write_text('#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n'
-                        'view=Path(sys.argv[-4]); active=Path(sys.argv[-3])\n'
+                        'offset=sys.argv.index("leanstack-config-check"); view=Path(sys.argv[offset+1]); active=Path(sys.argv[offset+2])\n'
                         'assert (view/"angie.conf").read_text()=="candidate\\n"\n'
                         'assert (view/"relative.conf").is_symlink()\n'
                         'assert (active/"angie.conf").read_text()=="original\\n"\n'

@@ -334,6 +334,7 @@ class TestSQLiteBackup(unittest.TestCase):
             SCRIPT_DIR=str(ROOT / "core/bin"),
             BACKUP_DIR=str(self.work / "host/var/backups/lsctl/snapshot"),
             CALLED=str(self.work / "later-stages"),
+            LEANSTACK_ROOT=str(self.work / "host"),
         )
         stubs = """
 log() { printf '%s\\n' "$*"; }

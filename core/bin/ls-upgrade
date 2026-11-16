@@ -2935,7 +2935,7 @@ from           noreply@{domain}
     def stack_upgrade(self, component: str = "mariadb", version: Optional[str] = None) -> bool:
         """
         Upgrades server stack components (mariadb, angie, valkey, or all) to latest stable or a specified version:
-        - Backs up databases/configs before touching packages (zero data loss guarantee).
+        - Requires a structurally verified backup set before touching MariaDB packages.
         - Configures official vendor apt repository for the requested or default version (e.g. MariaDB 12.3.3 LTS or 13.0).
         - Runs package upgrades with -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef".
         - Executes mariadb-upgrade -u root afterwards.
@@ -2976,37 +2976,25 @@ from           noreply@{domain}
 
             self.log(f"Preparing MariaDB upgrade to target version {req_ver} (Series: {series})...", Colors.CYAN, prefix="  🚀")
 
-            # 1a. Pre-upgrade Zero-Data-Loss Backup
+            # 1a. Required verified backup; logical SQL is not a major-version rollback guarantee.
             if not self.dry_run:
-                os.makedirs(backup_dir, exist_ok=True)
-                if os.path.isdir("/etc/mysql"):
-                    cfg_bak = os.path.join(backup_dir, f"mysql_cfg_{ts}")
-                    try:
-                        shutil.copytree("/etc/mysql", cfg_bak, symlinks=True, ignore_dangling_symlinks=True)
-                        self.log(f"Backed up MySQL/MariaDB configuration to {cfg_bak}", Colors.GREEN, prefix="  ✔")
-                    except Exception as e:
-                        self.log(f"Notice: MySQL config snapshot: {e}", Colors.DIM, prefix="  ℹ")
-
-                dump_bin = shutil.which("mariadb-dump") or shutil.which("mysqldump")
-                if dump_bin:
-                    dump_file = os.path.join(backup_dir, f"mariadb_all_databases_{ts}.sql")
-                    self.log("Creating full database snapshot before package upgrade...", Colors.CYAN, prefix="  📦")
-                    try:
-                        with open(dump_file, "w") as f_dump:
-                            res = subprocess.run(
-                                [dump_bin, "-u", "root", "--all-databases", "--single-transaction", "--quick"],
-                                stdout=f_dump, stderr=subprocess.PIPE, text=True, check=False
-                            )
-                        if res.returncode == 0 and os.path.getsize(dump_file) > 0:
-                            subprocess.run(["gzip", "-f", dump_file], check=False)
-                            self.log(f"Full database dump secured at {dump_file}.gz", Colors.GREEN, prefix="  ✔")
-                        else:
-                            if os.path.exists(dump_file):
-                                os.remove(dump_file)
-                    except Exception as e:
-                        self.log(f"Notice: Database dump exception: {e}", Colors.YELLOW, prefix="  ⚠️")
+                try:
+                    # Use the same helper selected for checked payload deployment.
+                    deployment_helper()
+                    import backup
+                    roots = {name: os.path.join("/etc", name) for name in ("mysql", "angie", "php", "valkey")
+                             if os.path.isdir(os.path.join("/etc", name))}
+                    path = backup.create_backup(
+                        os.path.join(self.backup_dir, "stack_upgrades", f"mariadb_{ts}"),
+                        {"sites.db": self.db_file}, roots, self.base_dir,
+                        require_mariadb=True, full_server=True,
+                        consistency=os.environ.get("LEANSTACK_BACKUP_CONSISTENCY", "transactional"))
+                    self.log(f"Structurally verified backup saved at {path}; restore drill still required.", Colors.GREEN, prefix="  ✔")
+                except Exception as error:
+                    self.log(f"Required MariaDB backup failed ({type(error).__name__}); package changes aborted.", Colors.RED, prefix="❌")
+                    return False
             else:
-                self.log(f"Dry-run: Would back up /etc/mysql and create full database dump in {backup_dir}", Colors.DIM, prefix="  ℹ")
+                self.log("Dry-run: Would require a verified backup set before MariaDB package changes; no backup created.", Colors.DIM, prefix="  ℹ")
 
             # 1b. Configure Vendor APT Repository via official mariadb_repo_setup
             if not self.dry_run:

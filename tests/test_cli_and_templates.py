@@ -1696,7 +1696,7 @@ exit 0
         autoupdate_path = os.path.join(BASE_DIR, "core", "bin", "ls-autoupdate")
         with open(autoupdate_path, "r") as f:
             autoupdate_code = f.read()
-        self.assertIn('chmod 700 "/var/backups/lsctl" "$BACKUP_DIR"', autoupdate_code)
+        # Effective backup directory/artifact modes are checked in test_reliability_backup.py.
 
         # LS-08: Safe directory wildcard check
         install_path = os.path.join(BASE_DIR, "install.sh")

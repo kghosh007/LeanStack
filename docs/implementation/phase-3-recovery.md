@@ -4,11 +4,13 @@ These are source changes first. A live major database upgrade remains blocked un
 
 ## P3.1 — Produce verified backup sets with a manifest
 
+**Status:** CODE VERIFIED; native SQL round-trip, global-lock behavior and power-loss validation remain P8.2 gates. R01/R13 remain open. See [evidence](evidence/P3.1.md).
+
 **Effort:** High. **Depends on:** P1.2, P2.2. **Addresses:** R01; prerequisites for R13.
 
 **Read:** `ls-autoupdate.create_snapshot`; `ls-upgrade.stack_upgrade` backup section; SQLite helper; site-delete backup writer; current backup paths in the operations manual.
 
-**Allowed changes:** `core/lib/backup.py` if no reusable helper exists, DB helper as needed, autoupdate/upgrader backup callers, `tests/test_reliability_backup.py`, deployment file lists only if explicit.
+**Allowed changes:** `core/lib/backup.py` if no reusable helper exists, DB helper as needed, autoupdate/upgrader backup callers, `tests/test_reliability_backup.py`, affected snapshot/permission assertions in existing tests, and the explicit helper list in `core/lib/deployment.py`.
 
 **Implement:**
 1. Define a small versioned JSON manifest: backup ID, UTC start/end, source revision, package/DB versions, artifact path/type/size/hash, tenant DB mapping, configuration inventory and verification state. Do not put passwords in the manifest.
@@ -17,6 +19,8 @@ These are source changes first. A live major database upgrade remains blocked un
 4. Check both dump and compression return statuses; verify decompression, nonempty expected contents, checksums and declared DB inventory. Structural checks do not prove restorability.
 5. Preserve a separately labelled full-server backup if needed for version recovery; never feed its system tables into the tenant restore automatically.
 6. Estimate required disk/inodes from actual data and policy margin. Failure or unavailable dump tool is fatal when a MariaDB backup is required. Do not prune the previous verified set to make space for an unverified new one.
+
+**Source contract:** manifest schema 1 publishes only after immutable SQLite snapshots, configuration files/symlinks, gzip CRC/EOF, dump framing/database identity and artifact hashes verify. `verification=structurally_verified` never means restore-tested. SQL uses one complete artifact per registered DB; empty or ambiguous tenant inventory fails when SQL is required. Canonical/legacy aliases retain both control snapshots but share tenant inventory by source device/inode. A separately typed `full_server_sql` logical artifact uses a global read lock; it is not a physical or major-version recovery guarantee. The default `transactional` mode requires InnoDB tables and no concurrent DDL. Operators can explicitly choose `LEANSTACK_BACKUP_CONSISTENCY=global-lock`; this blocks server writes during each dump. Native write-impact/privilege checks remain P8.2. The local capacity estimate uses actual configuration/snapshot sizes plus four times database data/index bytes and 16 MiB overhead; ENOSPC still aborts because dump expansion and concurrent growth cannot be predicted exactly. Each dump has a 600s deadline; inventory queries have a 60s deadline. Incomplete directories survive failure and are never pruned before a replacement verifies. Retention remains P7.2. Installed version metadata can be unknown when its source/package metadata is unavailable and never constitutes verified runtime provenance.
 
 **Verify:** V; inject missing tool, dump failure, compressor failure, truncated archive, disk full, bad checksum and empty tenant inventory. Assert no complete marker or package call on failure and prior backup survives. Round-trip a tiny per-tenant dump on the lab DB in P8.2.
 

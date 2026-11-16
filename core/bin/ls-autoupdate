@@ -66,39 +66,26 @@ preflight_syntax_check() {
         exit 1
     fi
 
-    # Clean legacy snapshots older than 7 days
-    find /var/backups/lsctl -maxdepth 1 -type d -name "pre_upgrade_*" -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-
     log "[PREFLIGHT] Pre-flight checks passed."
 }
 
-# 4. Verified SQLite Snapshots and Configuration Copies
+# 4. Verified Upgrade Backup Set
 create_snapshot() {
-    log "[SNAPSHOT] Creating verified SQLite snapshots and configuration copies..."
-    mkdir -p "$BACKUP_DIR"
-    chmod 700 "/var/backups/lsctl" "$BACKUP_DIR" 2>/dev/null || true
-    local db_helper="" candidate control source target
-    for candidate in "${SCRIPT_DIR}/../lib/db.py" "/opt/leanstack/core/lib/db.py" "/etc/lsctl/lib/db.py"; do
+    log "[SNAPSHOT] Creating a verified upgrade backup set..."
+    local backup_helper="" candidate source_dir="${SCRIPT_DIR}/../.."
+    if [ -d "/opt/leanstack/.git" ]; then source_dir="/opt/leanstack"; fi
+    for candidate in "${SCRIPT_DIR}/../lib/backup.py" "/opt/leanstack/core/lib/backup.py" "/etc/lsctl/lib/backup.py"; do
         if [ -f "$candidate" ]; then
-            db_helper="$candidate"
+            backup_helper="$candidate"
             break
         fi
     done
-    for control in lsctl cpctl; do
-        source="/var/lib/${control}/sites.db"
-        [ -f "$source" ] || continue
-        target="$BACKUP_DIR/sites.db"
-        [ "$control" == "cpctl" ] && target="$BACKUP_DIR/sites_cpctl.db"
-        if [ -z "$db_helper" ] || ! leanstack_maintenance_external python3 "$db_helper" backup "$source" "$target"; then
-            log "[FATAL] Required SQLite backup failed for ${source}; aborting update."
-            return 1
-        fi
-    done
-    [ -d "/etc/angie" ] && cp -a "/etc/angie" "$BACKUP_DIR/angie" 2>/dev/null || true
-    [ -d "/etc/valkey" ] && cp -a "/etc/valkey" "$BACKUP_DIR/valkey" 2>/dev/null || true
-    [ -d "/etc/mysql" ] && cp -a "/etc/mysql" "$BACKUP_DIR/mysql" 2>/dev/null || true
-    [ -d "/etc/php" ] && cp -a "/etc/php" "$BACKUP_DIR/php" 2>/dev/null || true
-    chmod -R go-rwx "$BACKUP_DIR" 2>/dev/null || true
+    if [ -z "$backup_helper" ] || ! leanstack_maintenance_external python3 "$backup_helper" "$BACKUP_DIR" \
+            --root "${LEANSTACK_ROOT:-}" --source "$source_dir" \
+            --consistency "${LEANSTACK_BACKUP_CONSISTENCY:-transactional}"; then
+        log "[FATAL] Required backup failed; aborting update. Preserve incomplete artifacts for diagnosis."
+        return 1
+    fi
     log "[SNAPSHOT] Snapshot saved at ${BACKUP_DIR}."
 }
 

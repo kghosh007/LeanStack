@@ -7,7 +7,7 @@ import stat
 import tempfile
 
 
-HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py")
+HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
                     "ls-watcher.timer", "ls-autoupdate.timer")
 

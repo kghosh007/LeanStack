@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4 and P2.1–P2.3 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.3 and P3.1 code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -25,7 +25,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.3 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1 CODE VERIFIED; P3.2–P3.4 TODO; live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
@@ -207,3 +207,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Verification: 304 Python tests/no skips, six strict health tests/no ResourceWarnings, 10/10 shell pillars, Bash syntax, Python 3.10 grammar, links and whitespace checks pass.
 - Evidence: [P2.3 verification](docs/implementation/evidence/P2.3.md). Issue #0015 source verified; R11 remains open for P8.1 native endpoint/FPM/recovery checks. No production mutation; unrelated dirty paths preserved.
 - Next: P3.1, complete verified upgrade backup artifacts. User authorizes sequential implementation until input or a roadblock is needed.
+
+### P3.1 — Verified backup sets with manifests
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `e067ebb`.
+- Shared private backup sets include immutable SQLite snapshots, configuration inventory, per-tenant SQL and separately labelled full-server logical SQL. Hashes, gzip integrity, dump framing/database identity and inventory mapping verify before publication. Failed backups stop both callers; prior sets survive. Pre-backup pruning is removed.
+- Verification: 317 Python tests/no skips, 13 strict backup cases/no ResourceWarnings, 10/10 shell pillars, Bash syntax, Python 3.10 grammar, links and whitespace checks pass. Evidence: [P3.1 verification](docs/implementation/evidence/P3.1.md).
+- #0050 source verified; #0051 fixes real canonical/legacy source aliases without dropping either SQLite artifact. Existing fixture permission checks now use actual backup modes. Broader #0006/#0010 and R01/R13 remain open for subsequent source steps/native recovery evidence.
+- Recovery: retain incomplete artifacts and previous verified sets; never infer restore compatibility from structural checks. Native SQL round-trip, lock impact and power-loss tests remain P8.2. No host/package/data mutation; unrelated dirty paths preserved.
+- Next: P3.2, explicit upgrade stage failure handling and narrow database permission reconciliation.

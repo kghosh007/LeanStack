@@ -1,0 +1,245 @@
+"""Verified backup sets against temporary data and executable SQL stubs."""
+import gzip
+from contextlib import closing
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core/lib"))
+import backup
+
+
+class BackupSetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="ls-backup-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.control = self.root / "sites.db"
+        with closing(sqlite3.connect(self.control)) as connection, connection:
+            connection.execute("CREATE TABLE sites(domain TEXT, db_name TEXT, db_pass TEXT)")
+            connection.executemany("INSERT INTO sites VALUES (?, ?, ?)",
+                                   [("a.example", "tenant_a", "secret"), ("b.example", "tenant_b", "secret")])
+        self.config = self.root / "config"
+        self.config.mkdir()
+        (self.config / "server.conf").write_text("fixture configuration")
+        (self.config / "alias.conf").symlink_to("server.conf")
+        self.stub("mariadb", '''import json, os, sys
+query = sys.argv[-1]
+if 'VERSION()' in query: print('11.4.0-fixture')
+elif 'SUM(' in query: print('1024')
+else: print(json.dumps({'name': 'wp_posts', 'engine': os.environ.get('TEST_ENGINE', 'InnoDB'), 'type': 'BASE TABLE'}))
+''')
+        self.stub("mariadb-dump", '''import os, sys
+with open(os.environ['CALLS'], 'a') as stream: stream.write(' '.join(sys.argv[1:]) + '\\n')
+print('-- MariaDB dump fixture')
+for name in ('tenant_a', 'tenant_b'): print('USE `' + name + '`;')
+print('CREATE TABLE `wp_posts` (`id` int);')
+if not os.environ.get('TEST_TRUNCATE'): print('-- Dump completed on fixture')
+sys.exit(int(os.environ.get('TEST_DUMP_EXIT', '0')))
+''')
+        self.env = mock.patch.dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", CALLS=str(self.root / "calls"))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def stub(self, name, code):
+        path = self.bin / name
+        path.write_text(f"#!{sys.executable}\n" + code)
+        path.chmod(0o755)
+
+    def create(self, name="set", **options):
+        return backup.create_backup(self.root / name, {"sites.db": self.control},
+                                    {"angie": self.config}, ROOT, require_mariadb=True,
+                                    full_server=True, **options)
+
+    def assert_incomplete(self, name="set"):
+        self.assertFalse((self.root / name).exists())
+        for folder in self.root.glob(f".{name}.incomplete-*"):
+            self.assertFalse((folder / "manifest.json").exists())
+
+    def test_complete_manifest_round_trip_and_private_artifacts(self):
+        folder = Path(self.create())
+        manifest = backup.verify_backup(folder)
+        self.assertEqual(manifest['schema_version'], 1)
+        self.assertEqual(manifest['verification'], 'structurally_verified')
+        self.assertEqual({row['database'] for row in manifest['tenants']}, {'tenant_a', 'tenant_b'})
+        self.assertNotIn('secret', json.dumps(manifest))
+        self.assertEqual(manifest['database_version'], '11.4.0-fixture')
+        for artifact in manifest['artifacts']:
+            path = folder / artifact['path']
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            if artifact['type'] in ('tenant_sql', 'full_server_sql'):
+                with gzip.open(path) as stream:
+                    self.assertIn(b'-- Dump completed on ', stream.read())
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(os.readlink(folder / 'angie/alias.conf'), 'server.conf')
+        calls = (self.root / 'calls').read_text()
+        for option in ('--routines', '--events', '--triggers', '--single-transaction', '--lock-all-tables'):
+            self.assertIn(option, calls)
+        self.assertEqual(len(calls.splitlines()), 3)
+
+    def test_missing_dump_tool_is_fatal(self):
+        (self.bin / 'mariadb-dump').unlink()
+        with mock.patch.object(backup.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'tool'):
+                self.create()
+        self.assert_incomplete()
+
+    def test_dump_failure_or_truncated_sql_never_completes(self):
+        for setting in ('TEST_DUMP_EXIT', 'TEST_TRUNCATE'):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, {setting: '1'}):
+                with self.assertRaises(RuntimeError):
+                    self.create(setting)
+                self.assert_incomplete(setting)
+
+    def test_compressor_and_disk_errors_preserve_verified_prior_set(self):
+        prior = self.create('prior')
+        original = (Path(prior) / 'manifest.json').read_bytes()
+        for name, target in (('compress', 'gzip.open'), ('disk', 'os.fsync')):
+            with self.subTest(name=name), mock.patch('backup.' + target, side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    self.create(name)
+                self.assert_incomplete(name)
+        self.assertEqual((Path(prior) / 'manifest.json').read_bytes(), original)
+        backup.verify_backup(prior)
+
+    def test_checksums_truncated_gzip_and_database_mapping_are_verified(self):
+        for name in ('checksum', 'gzip', 'mapping', 'inventory', 'symlink'):
+            folder = Path(self.create(name))
+            manifest = json.loads((folder / 'manifest.json').read_text())
+            artifact = next(row for row in manifest['artifacts'] if row['type'] == 'tenant_sql')
+            path = folder / artifact['path']
+            if name == 'mapping':
+                manifest['tenants'][0]['artifact'] = 'missing.sql.gz'
+            elif name == 'inventory':
+                manifest['tenants'].pop()
+            elif name == 'symlink':
+                (folder / 'angie/alias.conf').unlink()
+                (folder / 'angie/alias.conf').symlink_to('wrong.conf')
+            else:
+                path.write_bytes(path.read_bytes()[:-8])
+                if name == 'gzip':
+                    artifact.update(backup.artifact_record(folder, path, 'tenant_sql'))
+            (folder / 'manifest.json').write_text(json.dumps(manifest))
+            with self.assertRaises((RuntimeError, EOFError, OSError)):
+                backup.verify_backup(folder)
+
+    def test_truncated_archive_during_creation_cannot_publish_manifest(self):
+        original = backup.dump_sql
+        def corrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            path = args[1]
+            path.write_bytes(path.read_bytes()[:-8])
+        with mock.patch.object(backup, 'dump_sql', side_effect=corrupt):
+            with self.assertRaises((EOFError, OSError)):
+                self.create('truncated')
+        self.assert_incomplete('truncated')
+
+    def test_publication_sync_failure_revokes_complete_manifest(self):
+        original = backup.sync_directory
+        def fail_parent(path):
+            if Path(path) == self.root:
+                raise OSError('directory sync failed')
+            original(path)
+        with mock.patch.object(backup, 'sync_directory', side_effect=fail_parent):
+            with self.assertRaisesRegex(OSError, 'directory sync'):
+                self.create()
+        self.assertFalse((self.root / 'set/manifest.json').exists())
+
+    def test_empty_or_duplicate_database_inventory_fails(self):
+        for duplicate in (False, True):
+            with closing(sqlite3.connect(self.control)) as connection, connection:
+                connection.execute('DELETE FROM sites')
+                if duplicate:
+                    connection.executemany('INSERT INTO sites VALUES (?, ?, ?)',
+                                           [('a', 'shared', ''), ('b', 'shared', '')])
+            with self.assertRaises(RuntimeError):
+                self.create('duplicate' if duplicate else 'empty')
+            self.assert_incomplete('duplicate' if duplicate else 'empty')
+
+    def test_nontransactional_tables_require_explicit_global_lock(self):
+        with mock.patch.dict(os.environ, TEST_ENGINE='MyISAM'):
+            with self.assertRaisesRegex(RuntimeError, 'global-lock'):
+                self.create('mixed')
+            self.assert_incomplete('mixed')
+            folder = self.create('locked', consistency='global-lock')
+            self.assertEqual(backup.verify_backup(folder)['consistency'], 'global-lock')
+
+    def test_space_and_inode_estimate_prevents_dump_and_no_overwrite(self):
+        class Full:
+            f_bavail = 0
+            f_frsize = 4096
+            f_favail = 0
+        with mock.patch.object(backup.os, 'statvfs', return_value=Full()):
+            with self.assertRaisesRegex(OSError, 'capacity'):
+                self.create()
+        self.assertFalse((self.root / 'calls').exists())
+        self.assert_incomplete()
+        self.create('prior')
+        with self.assertRaises(FileExistsError):
+            self.create('prior')
+        backup.verify_backup(self.root / 'prior')
+
+    def test_legacy_alias_keeps_both_snapshots_but_one_tenant_inventory(self):
+        legacy = self.root / 'legacy.db'
+        legacy.symlink_to(self.control)
+        folder = backup.create_backup(self.root / 'aliases',
+                                      {'sites.db': self.control, 'sites_cpctl.db': legacy}, {}, ROOT,
+                                      require_mariadb=True)
+        manifest = backup.verify_backup(folder)
+        self.assertEqual(len(manifest['tenants']), 2)
+        self.assertEqual(len([row for row in manifest['artifacts'] if row['type'] == 'control_sqlite']), 2)
+
+    def test_stack_backup_failure_precedes_repository_and_package_calls(self):
+        spec = importlib.util.spec_from_loader('backup_upgrader', SourceFileLoader('backup_upgrader', str(ROOT / 'core/bin/ls-upgrade')))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        upgrader = module.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.control), quiet=True)
+        upgrader.backup_dir = str(self.root / 'backups')
+        with mock.patch.object(backup, 'create_backup', side_effect=OSError('disk full')) as create, \
+             mock.patch.object(module.subprocess, 'run') as run:
+            self.assertFalse(upgrader.stack_upgrade('mariadb'))
+        create.assert_called_once()
+        run.assert_not_called()
+
+    def test_autoupdate_sql_failure_prevents_every_later_stage(self):
+        host = self.root / 'host'
+        (host / 'etc/mysql').mkdir(parents=True)
+        (host / 'var/lib/lsctl').mkdir(parents=True)
+        shutil.copyfile(self.control, host / 'var/lib/lsctl/sites.db')
+        source = (ROOT / 'core/bin/ls-autoupdate').read_text()
+        functions = []
+        for name in ('create_snapshot', 'main'):
+            functions.append(re.search(rf'(?ms)^{name}\(\) \{{\n.*?^\}}$', source).group())
+        stubs = '''log() { echo "$*"; }
+leanstack_maintenance_external() { "$@"; }
+preflight_syntax_check() { :; }
+update_system_packages() { touch "$FIXTURE/later"; }
+update_crowdsec() { touch "$FIXTURE/later"; }
+update_wp_cli() { touch "$FIXTURE/later"; }
+update_leanstack_core() { touch "$FIXTURE/later"; }
+post_upgrade_verification() { touch "$FIXTURE/later"; }
+'''
+        env = dict(os.environ, LEANSTACK_ROOT=str(host), SCRIPT_DIR=str(ROOT / 'core/bin'),
+                   BACKUP_DIR=str(self.root / 'automatic'), TEST_DUMP_EXIT='1', FIXTURE=str(self.root))
+        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + stubs + '\n'.join(functions) + '\nmain'],
+                                env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'later').exists())
+        self.assert_incomplete('automatic')
+
+
+if __name__ == '__main__':
+    unittest.main()

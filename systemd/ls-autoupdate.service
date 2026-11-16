@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
 ExecStart=/usr/local/bin/ls-autoupdate
 TimeoutSec=1800
 IOSchedulingClass=best-effort

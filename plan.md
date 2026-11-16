@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.5 and P3.1–P3.3b code verified; P2.6 next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3b code verified; P3.3c next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -24,7 +24,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
-| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.5 CODE VERIFIED; P2.6 TODO; live validation pending |
+| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3b CODE VERIFIED; P3.3c–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
@@ -278,3 +278,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Verification: 385 Python tests/no skips (42.796s); 14 strict bootstrap tests (3.561s); 10/10 shell pillars; Python 3.10 grammar, artifact and whitespace checks pass.
 - Evidence: [P2.5a](docs/implementation/evidence/P2.5a.md). Issue #0067 fixed. Unrelated dirty paths preserved.
 - Next: P2.6, then P3.3c/P3.3d.
+
+### P2.6 — Timer contention policy
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `df442e3`.
+- Both timer oneshots accept exit 75 as skipped work; other nonzero exits and schedules remain unchanged.
+- Verification: 385 Python tests/no skips (45.809s), 10/10 shell pillars, systemd 259 temporary-unit parsing and whitespace checks pass. Combined check timed out after Python passed; separate shell run passed.
+- Evidence: [P2.6](docs/implementation/evidence/P2.6.md). #0063 source fixed; installed-path result/status validation remains P8.1/P8.2. R14 stays open.
+- Recovery: no live daemon reload or service operation. Unrelated dirty paths preserved.
+- Next: P3.3c, managed configuration integration.

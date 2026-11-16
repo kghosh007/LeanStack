@@ -123,7 +123,7 @@
 
 ## P2.6 — Treat timer contention as an explicit skip
 
-**Status:** TODO. **Effort:** Medium. **Depends on:** P2.4. **Addresses:** R14/#0063.
+**Status:** CODE VERIFIED; installed-path skip/status validation remains P8.1/P8.2. See [evidence](evidence/P2.6.md). **Effort:** Medium. **Depends on:** P2.4. **Addresses:** R14/#0063.
 
 **Read:** `systemd/ls-watcher.service`, `systemd/ls-autoupdate.service`, their timer entry points and the busy exit contract.
 

@@ -4,9 +4,12 @@
 import argparse
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 try:
     from installer.probe import HardwareProbe, TuningCalculator
@@ -471,12 +474,33 @@ def dry_run_lines(php_versions, files):
     return lines
 
 
+def _write_text(path, content, mode=None):
+    """Publish a complete file without truncating an existing file on write failure."""
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    previous = os.stat(path) if os.path.exists(path) else None
+    if mode is None:
+        mode = stat.S_IMODE(previous.st_mode) if previous else 0o644
+    fd, temporary = tempfile.mkstemp(prefix=".leanstack-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        if previous:
+            os.chown(temporary, previous.st_uid, previous.st_gid)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def write_files(root, files):
     for rel, content in sorted(files.items()):
         dest = os.path.join(root, rel)
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        if rel.endswith("users.acl") and os.path.exists(dest):
+            continue  # Reapplying tuning must not erase registered tenant ACLs.
+        private = rel.endswith(("users.acl", "valkey.conf"))
+        _write_text(dest, content, mode=0o640 if private else None)
         if rel.endswith("users.acl") or rel.endswith("valkey.conf"):
             os.chmod(dest, 0o640)
             try:
@@ -484,12 +508,59 @@ def write_files(root, files):
                 v_u = pwd.getpwnam("valkey")
                 v_g = grp.getgrnam("valkey")
                 os.chown(dest, v_u.pw_uid, v_g.gr_gid)
-            except Exception:
-                pass
+            except (KeyError, OSError):
+                if os.path.abspath(root) == "/":
+                    raise
 
 
-def _run(cmd):
-    subprocess.run(cmd, check=False)
+def sanitized_detail(value):
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(value))
+    text = "".join(char for char in text if char.isprintable() or char in "\n\t")
+    text = re.sub(r"(https?://)[^/\s@]+@", r"\1[redacted]@", text)
+    text = re.sub(r"(?i)\b(authorization\s*:\s*)(?:bearer|basic)\s+\S+", r"\1[redacted]", text)
+    text = re.sub(r'''(?i)\b(password|passwd|token|secret|authorization)\s*[:=]\s*("[^"]*"|'[^']*'|[^&\s]+)''', r"\1=[redacted]", text)
+    return " ".join(text.split())[:700]
+
+
+class ProvisionError(RuntimeError):
+    def __init__(self, phase, action, detail):
+        self.phase = phase
+        self.completed = []
+        super().__init__(f"[{phase}] {action}: {sanitized_detail(detail)}")
+
+
+def _run(cmd, *, phase="service activation", required=True, env=None):
+    try:
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, check=False)
+    except OSError as error:
+        result = subprocess.CompletedProcess(cmd, 127, "", str(error))
+    if result.returncode != 0:
+        operation = cmd[1] if len(cmd) > 1 and cmd[1] in {
+            "update", "install", "daemon-reload", "enable", "restart", "is-active", "rand", "req", "-t"
+        } else ""
+        action = " ".join(part for part in (os.path.basename(cmd[0]), operation) if part)
+        error = ProvisionError(phase, f"{action} failed (exit {result.returncode})",
+                               result.stderr or "No stderr was returned")
+        if required:
+            raise error
+        print(f"WARNING: {error}", file=sys.stderr)
+    return result
+
+
+def _download(url, destination, *, phase, mode=0o644):
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".leanstack-download-", dir=os.path.dirname(destination))
+    os.close(fd)
+    try:
+        _run(["curl", "-fsSL", "--connect-timeout", "10", "--retry", "3", url, "-o", temporary], phase=phase)
+        if os.path.getsize(temporary) == 0:
+            raise ProvisionError(phase, "download", "Required download is empty")
+        os.chmod(temporary, mode)
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _repo_root():
@@ -506,9 +577,9 @@ def heal_grubenv():
         return
     os.makedirs("/boot/grub", exist_ok=True)
     if shutil.which("grub-editenv") and not os.path.exists("/boot/grub/grubenv"):
-        _run(["grub-editenv", "/boot/grub/grubenv", "create"])
-        _run(["grub-editenv", "/boot/grub/grubenv", "unset", "recordfail"])
-    _run(["systemctl", "reset-failed", "grub2-common.service"])
+        _run(["grub-editenv", "/boot/grub/grubenv", "create"], phase="optional GRUB repair", required=False)
+        _run(["grub-editenv", "/boot/grub/grubenv", "unset", "recordfail"], phase="optional GRUB repair", required=False)
+    _run(["systemctl", "reset-failed", "grub2-common.service"], phase="optional GRUB repair", required=False)
 
 
 def _module_present(names):
@@ -537,13 +608,7 @@ def adjust_angie_modules(root):
         text = handle.read()
     fallback = "ssl_ecdh_curve x25519:prime256v1:secp384r1;"
     primary = "ssl_ecdh_curve X25519MLKEM768:x25519:prime256v1:secp384r1;"
-    probe = subprocess.run(
-        ["openssl", "list", "-kem-algorithms"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
+    probe = _run(["openssl", "list", "-kem-algorithms"], phase="optional PQC probe", required=False)
     if "ML-KEM-768" not in probe.stdout and "X25519MLKEM768" not in probe.stdout:
         text = text.replace(primary, fallback)
         with open(angie_conf, "w", encoding="utf-8") as handle:
@@ -576,26 +641,17 @@ def configure_sury_php_repo(target_root="/"):
         os.makedirs(keyrings_dir, exist_ok=True)
         os.makedirs(sources_dir, exist_ok=True)
         if not os.path.exists(keyring_file) or os.path.getsize(keyring_file) == 0:
-            res = subprocess.run(
-                ["curl", "-fsSL", "--connect-timeout", "10", "--retry", "3", "https://packages.sury.org/php/apt.gpg", "-o", keyring_file],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-            )
-            if res.returncode == 0 and os.path.exists(keyring_file):
-                os.chmod(keyring_file, 0o644)
+            _download('https://packages.sury.org/php/apt.gpg', keyring_file, phase="repository setup")
 
         # Remove obsolete Launchpad PPA lists
         import glob
         for legacy in glob.glob(os.path.join(sources_dir, "*ondrej-ubuntu-php*.list")) + glob.glob(os.path.join(sources_dir, "*ondrej-ubuntu-php*.sources")):
-            try:
-                os.remove(legacy)
-            except Exception:
-                pass
+            os.remove(legacy)
 
-        with open(sources_file, "w") as f:
-            f.write(f"deb [signed-by={keyring_file}] https://packages.sury.org/php/ {codename} main\n")
+        _write_text(sources_file, f"deb [signed-by={keyring_file}] https://packages.sury.org/php/ {codename} main\n")
         return True
-    except Exception:
-        return False
+    except OSError as error:
+        raise ProvisionError("repository setup", "repository file update failed", str(error)) from error
 
 
 def configure_angie_repo(target_root="/"):
@@ -622,25 +678,17 @@ def configure_angie_repo(target_root="/"):
         os.makedirs(keyrings_dir, exist_ok=True)
         os.makedirs(sources_dir, exist_ok=True)
         if not os.path.exists(keyring_file) or os.path.getsize(keyring_file) == 0:
-            res = subprocess.run(
-                ["curl", "-fsSL", "--connect-timeout", "10", "--retry", "3", "https://angie.software/keys/angie-signing.gpg", "-o", keyring_file],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-            )
-            if res.returncode == 0 and os.path.exists(keyring_file):
-                os.chmod(keyring_file, 0o644)
+            _download('https://angie.software/keys/angie-signing.gpg', keyring_file, phase="repository setup")
 
         repo_url = f"https://download.en.angie.software/angie/{os_info['ID']}/{os_info['VERSION_ID']} {os_info['VERSION_CODENAME']} main\n"
-        with open(sources_file, "w") as f:
-            f.write(f"deb {repo_url}")
+        _write_text(sources_file, f"deb {repo_url}")
         return True
-    except Exception:
-        return False
+    except OSError as error:
+        raise ProvisionError("repository setup", "repository file update failed", str(error)) from error
 
 
 def install_packages(php_versions):
     """Install host packages. Runs only when applying onto / as root."""
-    configure_sury_php_repo("/")
-    configure_angie_repo("/")
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     dpkg_opts = ["-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
@@ -649,18 +697,18 @@ def install_packages(php_versions):
         "msmtp", "msmtp-mta", "mysqltuner", "zram-tools", "cpufrequtils",
         "htop", "iotop", "iftop", "net-tools", "unattended-upgrades",
     ]
-    _run(["apt-get", "update", "-qq"])
-    subprocess.run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *base], env=env, check=False)
-    if not shutil.which("valkey-server") and not shutil.which("redis-server"):
-        subprocess.run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], env=env, check=False)
-    if not shutil.which("mariadb"):
-        subprocess.run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], env=env, check=False)
+    _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="repository prerequisites", env=env)
+    _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *base], phase="package prerequisites", env=env)
+    if not configure_sury_php_repo("/") or not configure_angie_repo("/"):
+        raise ProvisionError("repository setup", "required repository", "Repository configuration failed")
+    _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="stack package metadata", env=env)
+    if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
+        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages", env=env)
+    if not shutil.which("mariadbd") or not shutil.which("mariadb"):
+        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages", env=env)
     if not shutil.which("angie"):
-        subprocess.run(
-            ["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
-            env=env,
-            check=False,
-        )
+        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
+             phase="web packages", env=env)
     for ver in php_versions:
         pkgs = [
             f"php{ver}-fpm", f"php{ver}-cli", f"php{ver}-common",
@@ -669,68 +717,86 @@ def install_packages(php_versions):
             f"php{ver}-igbinary", f"php{ver}-apcu", f"php{ver}-imagick",
             f"php{ver}-gd", f"php{ver}-intl", f"php{ver}-bcmath", f"php{ver}-soap"
         ]
-        subprocess.run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *pkgs, "msmtp", "msmtp-mta"], env=env, check=False)
-        if shutil.which("phpenmod"):
-            subprocess.run(["phpenmod", "-v", str(ver), "igbinary", "redis", "apcu"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *pkgs, "msmtp", "msmtp-mta"], phase="PHP packages", env=env)
+        _run(["phpenmod", "-v", str(ver), "igbinary", "redis", "apcu"], phase="PHP extensions")
     if not shutil.which("wp"):
         dest = "/usr/local/bin/wp"
-        subprocess.run(
-            ["curl", "-fsSL", "--connect-timeout", "10", "--retry", "3",
-             "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
-             "-o", dest],
-            check=False,
-        )
-        if os.path.exists(dest):
-            os.chmod(dest, 0o755)
+        _download("https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
+                  dest, phase="WP-CLI installation", mode=0o755)
 
 
-def host_services(php_versions):
-    _run(["sysctl", "--system"])
-    _run(["systemctl", "daemon-reload"])
-    _run(["systemctl", "enable", "--now", "disable-thp.service"])
-    heal_grubenv()
-    _run(["groupadd", "-f", "valkey"])
-    _run(["groupadd", "-f", "tenants"])
-    _run(["chown", "-R", "valkey:valkey", "/etc/valkey"])
-    _run(["chmod", "750", "/etc/valkey"])
-    _run(["systemctl", "enable", "valkey.service"])
-    _run(["systemctl", "restart", "valkey.service"])
-    sockets_bin = os.path.join(_repo_root(), "core", "bin", "ls-valkey-sockets")
-    if os.path.isfile(sockets_bin):
-        _run([sockets_bin])
-    elif shutil.which("ls-valkey-sockets"):
-        _run(["ls-valkey-sockets"])
-    _run(["systemctl", "restart", "mariadb"])
-    # Ensure TLS session ticket key exists for Angie
-    os.makedirs("/etc/angie", exist_ok=True)
-    ticket_key = "/etc/angie/tls_session_ticket.key"
-    if not os.path.exists(ticket_key) or os.path.getsize(ticket_key) == 0:
-        subprocess.run(["openssl", "rand", "-out", ticket_key, "48"], check=False)
-        if os.path.exists(ticket_key):
-            os.chmod(ticket_key, 0o600)
-    # Ensure fallback SSL key and cert exist
-    ssl_dir = "/etc/angie/ssl"
-    os.makedirs(ssl_dir, exist_ok=True)
-    if not os.path.exists(f"{ssl_dir}/default.key"):
-        subprocess.run(["openssl", "req", "-x509", "-nodes", "-days", "3650", "-newkey", "rsa:2048",
-                        "-keyout", f"{ssl_dir}/default.key", "-out", f"{ssl_dir}/default.crt",
-                        "-subj", "/CN=localhost"], check=False)
-        if os.path.exists(f"{ssl_dir}/default.key"):
-            os.chmod(f"{ssl_dir}/default.key", 0o600)
+def prepare_host():
+    _run(["groupadd", "-f", "valkey"], phase="host prerequisites")
+    _run(["groupadd", "-f", "tenants"], phase="host prerequisites")
+    _run(["id", "-u", "valkey"], phase="host prerequisites")
+    for directory in ("/etc/valkey", "/var/lib/valkey", "/etc/angie/http.d",
+                      "/etc/angie/cache-zones", "/etc/angie/tenant-custom", "/var/log/angie"):
+        os.makedirs(directory, exist_ok=True)
+    prepare_tls_assets("/etc/angie")
     snippets = os.path.join(_repo_root(), "core", "snippets")
     if os.path.isdir(snippets):
         os.makedirs("/etc/angie/snippets", exist_ok=True)
         for name in os.listdir(snippets):
             if name.endswith(".conf"):
                 shutil.copy2(os.path.join(snippets, name), os.path.join("/etc/angie/snippets", name))
-    adjust_angie_modules("/")
-    if shutil.which("angie"):
-        _run(["angie", "-t"])
-        _run(["systemctl", "enable", "angie"])
-        _run(["systemctl", "restart", "angie"])
+
+
+def prepare_tls_assets(angie_dir):
+    os.makedirs(angie_dir, exist_ok=True)
+    ssl_dir = os.path.join(angie_dir, "ssl")
+    os.makedirs(ssl_dir, exist_ok=True)
+    ticket = os.path.join(angie_dir, "tls_session_ticket.key")
+    key = os.path.join(ssl_dir, "default.key")
+    cert = os.path.join(ssl_dir, "default.crt")
+    with tempfile.TemporaryDirectory(prefix=".leanstack-tls-", dir=angie_dir) as temporary:
+        outputs = []
+        if not os.path.isfile(ticket) or os.path.getsize(ticket) == 0:
+            candidate = os.path.join(temporary, "ticket.key")
+            _run(["openssl", "rand", "-out", candidate, "48"], phase="TLS assets")
+            outputs.append((candidate, ticket, 0o600))
+        if not os.path.isfile(key) or not os.path.isfile(cert) or os.path.getsize(cert) == 0 or os.path.getsize(key) == 0:
+            candidate = os.path.join(temporary, "default.crt")
+            key_candidate = os.path.join(temporary, "default.key")
+            existing_key = os.path.isfile(key) and os.path.getsize(key) > 0
+            key_args = (["-key", key] if existing_key else ["-newkey", "rsa:2048", "-keyout", key_candidate])
+            _run(["openssl", "req", "-x509", "-nodes", "-days", "3650", *key_args,
+                  "-out", candidate, "-subj", "/CN=localhost"], phase="TLS assets")
+            if not existing_key:
+                outputs.append((key_candidate, key, 0o600))
+            outputs.append((candidate, cert, 0o644))
+        for source, destination, mode in outputs:
+            if not os.path.isfile(source) or os.path.getsize(source) == 0:
+                raise ProvisionError("TLS assets", "required file", "TLS asset was not created")
+        for source, destination, mode in outputs:
+            os.chmod(source, mode)
+            os.replace(source, destination)
+
+
+def validate_host(php_versions):
+    _run(["angie", "-t"], phase="configuration validation")
+    _run(["mariadbd", "--verbose", "--help"], phase="configuration validation")
     for ver in php_versions:
-        _run(["systemctl", "enable", f"php{ver}-fpm"])
-        _run(["systemctl", "restart", f"php{ver}-fpm"])
+        _run([f"php-fpm{ver}", "-t"], phase="configuration validation")
+
+
+def host_services(php_versions):
+    _run(["chown", "-R", "valkey:valkey", "/etc/valkey"])
+    _run(["chown", "valkey:valkey", "/var/lib/valkey"])
+    _run(["chmod", "750", "/etc/valkey"])
+    _run(["sysctl", "--system"], phase="optional kernel tuning", required=False)
+    _run(["systemctl", "daemon-reload"])
+    _run(["systemctl", "enable", "--now", "disable-thp.service"], phase="optional THP tuning", required=False)
+    try:
+        heal_grubenv()
+    except OSError as error:
+        print(f"WARNING: [optional GRUB repair] {sanitized_detail(error)}", file=sys.stderr)
+    for service in ["valkey.service", "mariadb", "angie", *[f"php{ver}-fpm" for ver in php_versions]]:
+        _run(["systemctl", "enable", service], phase=f"service activation: {service}")
+        _run(["systemctl", "restart", service], phase=f"service activation: {service}")
+        _run(["systemctl", "is-active", "--quiet", service], phase=f"service activation: {service}")
+        if service == "valkey.service":
+            sockets_bin = os.path.join(_repo_root(), "core", "bin", "ls-valkey-sockets")
+            _run([sockets_bin if os.path.isfile(sockets_bin) else "ls-valkey-sockets"])
 
 
 def apply_document(profile, php_versions, root, dry_run):
@@ -739,14 +805,35 @@ def apply_document(profile, php_versions, root, dry_run):
     if dry_run:
         print("\n".join(lines))
         return lines
-    write_files(root, files)
-    if not dry_run:
-        configure_sury_php_repo(root)
-    if os.path.abspath(root) == "/" and os.geteuid() == 0:
-        install_packages(php_versions)
-        host_services(php_versions)
-    else:
-        adjust_angie_modules(root)
+    live = os.path.abspath(root) == "/"
+    if live and os.geteuid() != 0:
+        raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
+    completed = []
+    phase = "package setup"
+    try:
+        if live:
+            install_packages(php_versions)
+            completed.append(phase)
+            phase = "host prerequisites"
+            prepare_host()
+            completed.append(phase)
+        phase = "configuration publication"
+        write_files(root, files)
+        completed.append(phase)
+        if live:
+            phase = "configuration validation"
+            adjust_angie_modules(root)
+            validate_host(php_versions)
+            completed.append(phase)
+            phase = "service activation"
+            host_services(php_versions)
+            completed.append(phase)
+    except (ProvisionError, OSError) as error:
+        failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "file operation failed", str(error))
+        failure.completed = completed
+        if failure is error:
+            raise
+        raise failure from error
     print("\n".join(lines))
     return lines
 
@@ -767,7 +854,14 @@ def main(argv=None):
             print(f"invalid php version {ver}", file=sys.stderr)
             return 2
     profile = _load_profile(args)
-    apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1")
+    try:
+        apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1")
+    except ProvisionError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        print("Completed phases: " + (", ".join(error.completed) or "none"), file=sys.stderr)
+        print("No automatic retry or rollback. Inspect APT/dpkg state and the failed configuration/service; "
+              "restore known-good files if necessary before retrying. The failed phase may be partially applied.", file=sys.stderr)
+        return 1
     return 0
 
 

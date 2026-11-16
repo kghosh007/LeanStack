@@ -21,12 +21,16 @@ from telemetry import (
     interactive_confirm, ProgressSpinner, clear_screen, hide_cursor, show_cursor
 )
 from probe import HardwareProbe, TuningCalculator, format_summary_card
+from provision import _run, _write_text, sanitized_detail
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5"):
         self.dry_run = dry_run
         self.non_interactive = non_interactive
         self.selected_php = php_ver
+        self.completed_phases = []
+        self.failed_phase = None
+        self.warnings = []
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def audit_environment(self) -> Dict[str, Any]:
@@ -125,70 +129,37 @@ class LeanStackInstaller:
         lines.extend([
             "",
             f"{Style.BOLD}{Style.BRIGHT_CYAN}🧹 Automated Remediation Strategy:{Style.RESET}",
-            "  1. Gracefully stop & disable conflicting background services",
-            "  2. Purge pre-installed package artifacts to prevent dependency drift",
-            "  3. Remove stale repository lists & invalid cryptographic keyrings",
-            "  4. Reset and synchronize APT package indices for pristine provisioning"
+            "  1. Preserve existing services, packages, configuration and data",
+            "  2. Check package metadata and stop on required failures",
+            "  3. Report repository conflicts for manual review",
+            "  4. Never retry a partial package transaction automatically"
         ])
         print(render_card("PRE-FLIGHT SYSTEM & PACKAGE AUDIT", lines, width=76, color=Style.YELLOW))
 
-    def sanitize_environment(self, audit: Dict[str, Any]):
-        print(f"\n{Style.BOLD}{Style.BRIGHT_CYAN}>>> Executing Pre-Flight System Sanitization...{Style.RESET}")
-        spinner = ProgressSpinner("Sanitizing host environment...")
-
+    def _fail_phase(self, title, error, spinner):
+        self.failed_phase = title
+        spinner.fail(f"{title} - ERROR: {sanitized_detail(error)}")
+        print("Completed phases: " + ("; ".join(self.completed_phases) or "none"), file=sys.stderr)
         if self.dry_run:
-            spinner.step(extra="[Simulation] Stopping conflicting services...")
-            time.sleep(0.1)
-            spinner.step(extra="[Simulation] Purging stale repository sources...")
-            time.sleep(0.1)
-            spinner.step(extra="[Simulation] Purging pre-installed packages...")
-            time.sleep(0.1)
-            spinner.success("Host environment verified (dry-run simulation).")
+            print("Dry-run stopped. No deployment was performed; correct the failed phase before retrying.", file=sys.stderr)
+        else:
+            print("Installation stopped; no automatic retry or rollback. Inspect APT/dpkg and the failed "
+                  "configuration/service before retrying; restore known-good files if needed.", file=sys.stderr)
+        raise SystemExit(1)
+
+    def sanitize_environment(self, audit: Dict[str, Any]):
+        """Keep the legacy entry point, but never purge an existing host automatically."""
+        title = "Non-destructive package preflight"
+        spinner = ProgressSpinner(title)
+        if self.dry_run:
+            spinner.success("Package preflight simulation; existing host is unchanged.")
             return
-
-        # 1. Stop and disable conflicting services
-        services = ["apache2", "nginx", "angie", "mariadb", "mysql", "valkey", "valkey-server", "redis-server", "redis"]
-        for s in services:
-            spinner.step(extra=f"Stopping service {s}...")
-            subprocess.run(["systemctl", "stop", s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["systemctl", "disable", s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        # 2. Delete stale repo lists & keys FIRST
-        spinner.step(extra="Removing stale repository lists & keyrings...")
-        for f in audit["stale_repos"]:
-            try:
-                os.remove(f)
-            except Exception:
-                pass
-        for k in audit["stale_keys"]:
-            try:
-                os.remove(k)
-            except Exception:
-                pass
-        for f in glob.glob("/etc/apt/sources.list.d/*"):
-            try:
-                if os.path.isfile(f) and os.path.getsize(f) == 0:
-                    os.remove(f)
-            except Exception:
-                pass
-
-        # 3. Purge conflicting packages
-        all_pkgs = []
-        for pkgs in audit["installed_map"].values():
-            all_pkgs.extend(pkgs)
-        if all_pkgs:
-            spinner.step(extra=f"Purging {len(all_pkgs)} conflicting packages...")
-            env = os.environ.copy()
-            env["DEBIAN_FRONTEND"] = "noninteractive"
-            subprocess.run(["apt-get", "purge", "-y", "-qq"] + all_pkgs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-            subprocess.run(["apt-get", "autoremove", "-y", "-qq", "--purge"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-
-        # 4. Clean APT and refresh cache
-        spinner.step(extra="Updating clean package repository index...")
-        subprocess.run(["apt-get", "clean"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-        spinner.success("Host environment successfully sanitized and verified clean.")
+        try:
+            _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase=title)
+        except Exception as error:
+            self._fail_phase(title, error, spinner)
+        self.completed_phases.append(title)
+        spinner.success("Package metadata checked; existing packages, repositories and data preserved.")
 
     def run(self):
         clear_screen()
@@ -213,17 +184,7 @@ class LeanStackInstaller:
         print("")
 
         if audit["has_conflicts"] and not self.dry_run:
-            if self.non_interactive:
-                self.sanitize_environment(audit)
-            else:
-                purge = interactive_confirm(
-                    "Purge pre-installed conflicting packages & stale repo lists for a pristine install?",
-                    default=True
-                )
-                if purge:
-                    self.sanitize_environment(audit)
-                else:
-                    print(f"{Style.YELLOW}⚠️ Proceeding without purging pre-existing packages.{Style.RESET}")
+            self.sanitize_environment(audit)
 
         # Step 3: Core System Configuration (unless non-interactive)
         if not self.non_interactive:
@@ -271,15 +232,16 @@ class LeanStackInstaller:
                 func(tuning_data, spinner)
                 
                 elapsed = round(time.time() - start_time, 1)
+                self.completed_phases.append(title)
                 spinner.success(f"[{idx}/{total}] {title} {Style.DIM}({elapsed}s){Style.RESET}")
             except Exception as e:
-                spinner.fail(f"[{idx}/{total}] {title} - ERROR: {str(e)}")
-                if not self.dry_run:
-                    sys.exit(1)
+                self._fail_phase(title, e, spinner)
 
         self.render_completion_card()
 
     def _run_provision(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+        if not self.dry_run and os.path.abspath(os.environ.get("LEANSTACK_ROOT", "/")) != "/":
+            raise RuntimeError("Offline roots require installer.provision --root; the host TUI cannot certify an offline render as deployment.")
         cmd = [
             sys.executable, "-m", "installer.provision",
             "--php", self.selected_php,
@@ -296,7 +258,14 @@ class LeanStackInstaller:
             stderr=subprocess.PIPE,
         )
         if proc.returncode != 0:
+            for line in proc.stderr.splitlines():
+                if line.startswith("Completed phases:"):
+                    print("Provisioning " + sanitized_detail(line), file=sys.stderr)
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "provision failed")
+        if proc.stderr.strip():
+            warning = sanitized_detail(proc.stderr)
+            self.warnings.append(warning)
+            print(warning, file=sys.stderr)
         if self.dry_run and f"php{self.selected_php}" not in proc.stdout:
             raise RuntimeError(f"provision dry-run did not list php{self.selected_php}")
 
@@ -311,6 +280,8 @@ class LeanStackInstaller:
             "cp-db-tune"
         }
         bin_dir = os.path.join(self.base_dir, "core", "bin")
+        if not os.path.isdir(bin_dir):
+            raise FileNotFoundError("Required control-plane binary directory is missing")
         if os.path.exists(bin_dir):
             for b in os.listdir(bin_dir):
                 if b in legacy_names or b.startswith("cp-") or b == "cpctl":
@@ -319,11 +290,8 @@ class LeanStackInstaller:
                 if os.path.isfile(src):
                     dest = f"/usr/local/bin/{b}"
                     if os.path.islink(dest) or os.path.exists(dest):
-                        try:
-                            os.remove(dest)
-                        except Exception:
-                            pass
-                    subprocess.run(["install", "-m", "0755", src, dest], check=True)
+                        os.remove(dest)
+                    _run(["install", "-m", "0755", src, dest], phase="control-plane deployment")
 
             legacy_links = [
                 ("cpctl", "lsctl"),
@@ -338,12 +306,9 @@ class LeanStackInstaller:
             ]
             for leg_name, target_name in legacy_links:
                 leg_path = f"/usr/local/bin/{leg_name}"
-                try:
-                    if os.path.islink(leg_path) or os.path.exists(leg_path):
-                        os.remove(leg_path)
-                    os.symlink(target_name, leg_path)
-                except Exception:
-                    pass
+                if os.path.islink(leg_path) or os.path.exists(leg_path):
+                    os.remove(leg_path)
+                os.symlink(target_name, leg_path)
 
         # Populate /etc/lsctl/templates and baseline profiles
         os.makedirs("/etc/lsctl/templates", exist_ok=True)
@@ -353,20 +318,11 @@ class LeanStackInstaller:
         
         # Legacy compatibility links
         if not os.path.exists("/etc/cpctl"):
-            try:
-                os.symlink("/etc/lsctl", "/etc/cpctl")
-            except Exception:
-                pass
+            os.symlink("/etc/lsctl", "/etc/cpctl")
         if not os.path.exists("/var/lib/cpctl"):
-            try:
-                os.symlink("/var/lib/lsctl", "/var/lib/cpctl")
-            except Exception:
-                pass
+            os.symlink("/var/lib/lsctl", "/var/lib/cpctl")
         if not os.path.exists("/var/log/cpctl"):
-            try:
-                os.symlink("/var/log/lsctl", "/var/log/cpctl")
-            except Exception:
-                pass
+            os.symlink("/var/log/lsctl", "/var/log/cpctl")
 
         tpl_dir = os.path.join(self.base_dir, "core", "templates")
         if os.path.exists(tpl_dir):
@@ -393,6 +349,10 @@ class LeanStackInstaller:
             except Exception:
                 pass
 
+        # Initialize schema before reporting an installed schema version.
+        _run([sys.executable, os.path.join(bin_dir, "ls-upgrade"), "--migrate-only", "--no-git-pull",
+              "--repo-dir", self.base_dir], phase="control-plane schema")
+
         # Initialize version record
         version_data = {
             "version": v_num,
@@ -400,8 +360,7 @@ class LeanStackInstaller:
             "git_commit": "HEAD",
             "schema_version": 2
         }
-        with open("/etc/leanstack/version.json", "w") as f:
-            json.dump(version_data, f, indent=2)
+        _write_text("/etc/leanstack/version.json", json.dumps(version_data, indent=2))
 
     def _run_phase7(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if self.dry_run:
@@ -412,7 +371,7 @@ class LeanStackInstaller:
         for f in os.listdir(systemd_dir):
             if f.endswith(".service") or f.endswith(".timer"):
                 src = os.path.join(systemd_dir, f)
-                subprocess.run(["cp", "-P", src, f"/etc/systemd/system/{f}"], check=True)
+                _run(["cp", "-P", src, f"/etc/systemd/system/{f}"], phase="service unit deployment")
         overrides_dir = os.path.join(systemd_dir, "overrides")
         if os.path.isdir(overrides_dir):
             for dropin in os.listdir(overrides_dir):
@@ -422,11 +381,14 @@ class LeanStackInstaller:
                     os.makedirs(d_dropin, exist_ok=True)
                     for of in os.listdir(s_dropin):
                         shutil.copy2(os.path.join(s_dropin, of), os.path.join(d_dropin, of))
-        subprocess.run(["systemctl", "daemon-reload"], check=True)
-        subprocess.run(["systemctl", "enable", "--force", "--now", "cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service", "ls-watcher.timer", "ls-autoupdate.timer"], check=False)
+        _run(["systemctl", "daemon-reload"], phase="background service activation")
+        _run(["systemctl", "enable", "--force", "--now", "cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service", "ls-watcher.timer", "ls-autoupdate.timer"], phase="background service activation")
 
     def render_completion_card(self):
-        title = "LEANSTACK DEPLOYMENT COMPLETE"
+        title = "LEANSTACK DRY RUN COMPLETE" if self.dry_run else "LEANSTACK DEPLOYMENT COMPLETE"
+        if self.dry_run:
+            print("\n" + render_card(title, ["Simulation complete. No deployment was performed."], width=76, color=Style.BRIGHT_CYAN))
+            return
         content = [
             f"{Style.BOLD}{Style.BRIGHT_GREEN}✔ LeanStack has been successfully provisioned and tuned!{Style.RESET}",
             "",
@@ -442,6 +404,8 @@ class LeanStackInstaller:
             f"{Style.DIM}Manage profiles anytime: lsctl profile:list, profile:show, profile:create{Style.RESET}",
             f"{Style.DIM}Documentation & architecture guides: /opt/leanstack/README.md{Style.RESET}"
         ]
+        if self.warnings:
+            content.append("Completed with warnings; review the optional-operation warnings above.")
         print("\n" + render_card(title, content, width=76, color=Style.BRIGHT_GREEN))
 
 if __name__ == "__main__":

@@ -1,0 +1,322 @@
+"""Installer failure boundaries with temporary files and mocked host effects."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "installer"))
+from installer import provision
+import tui
+
+
+class InstallerFailureTests(unittest.TestCase):
+    def test_required_command_error_is_bounded_and_redacted(self):
+        detail = "https://user:password@example.test/a?token=secret\nAuthorization: Bearer private-value\n\x1b[31m denied " + "x" * 3000
+        with mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], 42, "", detail)):
+            with self.assertRaises(RuntimeError) as result:
+                provision._run(["apt-get", "update"], phase="package metadata")
+        message = str(result.exception)
+        self.assertIn("package metadata", message)
+        self.assertIn("42", message)
+        self.assertNotIn("password", message)
+        self.assertNotIn("secret", message)
+        self.assertNotIn("private-value", message)
+        self.assertNotIn("\x1b", message)
+        self.assertLess(len(message), 1200)
+
+    def test_missing_required_executable_is_failure_optional_is_warning(self):
+        with mock.patch.object(provision.subprocess, "run", side_effect=FileNotFoundError("missing tool")):
+            with self.assertRaises(RuntimeError):
+                provision._run(["apt-get", "update"], phase="packages")
+            output = io.StringIO()
+            with redirect_stderr(output):
+                result = provision._run(["sysctl", "--system"], phase="host tuning", required=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("WARNING", output.getvalue())
+
+    def test_apt_update_and_install_fail_before_repository_changes(self):
+        for operation in ("update", "install"):
+            calls = []
+            def command(argv, **kwargs):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 17 if argv[1] == operation else 0, "", "injected apt failure")
+            with self.subTest(operation=operation), \
+                 mock.patch.object(provision.subprocess, "run", side_effect=command), \
+                 mock.patch.object(provision, "configure_sury_php_repo") as sury, \
+                 mock.patch.object(provision, "configure_angie_repo") as angie:
+                with self.assertRaises(RuntimeError):
+                    provision.install_packages(["8.3"])
+                sury.assert_not_called()
+                angie.assert_not_called()
+                self.assertEqual(calls[-1][1], operation)
+
+    def test_package_failure_preserves_configuration_and_stops_activation(self):
+        with mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+             mock.patch.object(provision.os, "geteuid", return_value=0), \
+             mock.patch.object(provision, "install_packages", side_effect=RuntimeError("package failure")), \
+             mock.patch.object(provision, "write_files") as write, \
+             mock.patch.object(provision, "host_services") as activate:
+            with self.assertRaises(RuntimeError):
+                provision.apply_document({}, ["8.3"], "/", False)
+            write.assert_not_called()
+            activate.assert_not_called()
+
+    def test_partial_existing_stack_still_installs_required_components(self):
+        for missing, package in (("mariadbd", "mariadb-server"), ("valkey-cli", "valkey-tools")):
+            calls = []
+            def command(argv, **kwargs):
+                calls.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            with self.subTest(missing=missing), \
+                 mock.patch.object(provision.shutil, "which", side_effect=lambda name: None if name == missing else "/fixture/" + name), \
+                 mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
+                 mock.patch.object(provision, "configure_angie_repo", return_value=True), \
+                 mock.patch.object(provision.subprocess, "run", side_effect=command):
+                provision.install_packages(["8.3"])
+            self.assertTrue(any(package in argv and "install" in argv for argv in calls))
+
+    def test_offline_root_does_not_download_or_run_host_commands(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+             mock.patch.object(provision.subprocess, "run", side_effect=AssertionError("host command")):
+            with redirect_stdout(io.StringIO()):
+                provision.apply_document({}, ["8.3"], root, False)
+            self.assertEqual((Path(root) / "etc/example").read_text(), "candidate")
+
+    def test_dry_run_has_no_writes_or_commands(self):
+        with mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+             mock.patch.object(provision, "write_files") as write, \
+             mock.patch.object(provision.subprocess, "run") as command, redirect_stdout(io.StringIO()):
+            provision.apply_document({}, ["8.3"], "/", True)
+            write.assert_not_called()
+            command.assert_not_called()
+
+    def test_existing_acl_is_preserved_on_reapply(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "etc/valkey/users.acl"
+            path.parent.mkdir(parents=True)
+            path.write_text("user fixture on ~fixture:*\n")
+            provision.write_files(root, {"etc/valkey/users.acl": "user default off\n"})
+            self.assertEqual(path.read_text(), "user fixture on ~fixture:*\n")
+
+    def test_required_write_and_validation_failures_stop_activation(self):
+        for failed in ("write", "validate"):
+            events = []
+            def stage(name):
+                def invoke(*args):
+                    events.append(name)
+                    if name == failed:
+                        raise OSError("injected failure")
+                return invoke
+            with self.subTest(failed=failed), \
+                 mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+                 mock.patch.object(provision.os, "geteuid", return_value=0), \
+                 mock.patch.object(provision, "install_packages", side_effect=stage("packages")), \
+                 mock.patch.object(provision, "prepare_host", side_effect=stage("prepare")), \
+                 mock.patch.object(provision, "write_files", side_effect=stage("write")), \
+                 mock.patch.object(provision, "adjust_angie_modules"), \
+                 mock.patch.object(provision, "validate_host", side_effect=stage("validate")), \
+                 mock.patch.object(provision, "host_services", side_effect=stage("activate")), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(provision.ProvisionError) as result:
+                    provision.apply_document({}, ["8.3"], "/", False)
+                self.assertEqual(events, ["packages", "prepare", "write"] + (["validate"] if failed == "validate" else []))
+                self.assertIn("package setup", result.exception.completed)
+
+    def test_configuration_validators_stop_on_first_failure(self):
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, "", "invalid configuration")
+        with mock.patch.object(provision.subprocess, "run", side_effect=command):
+            with self.assertRaises(provision.ProvisionError):
+                provision.validate_host(["8.3"])
+        self.assertEqual(calls, [["angie", "-t"]])
+
+    def test_failed_service_start_stops_later_services_optional_failure_warns(self):
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            failed = argv[0] == "sysctl" or argv[:3] == ["systemctl", "restart", "valkey.service"]
+            return subprocess.CompletedProcess(argv, 1 if failed else 0, "", "injected service failure")
+        output = io.StringIO()
+        with mock.patch.object(provision.subprocess, "run", side_effect=command), \
+             mock.patch.object(provision, "heal_grubenv"), redirect_stderr(output):
+            with self.assertRaises(provision.ProvisionError) as result:
+                provision.host_services(["8.3"])
+        self.assertIn("optional kernel tuning", output.getvalue())
+        self.assertEqual(calls[-1], ["systemctl", "restart", "valkey.service"])
+        self.assertIn("service activation", str(result.exception))
+
+    def test_atomic_file_failure_preserves_original(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "etc/example"
+            path.parent.mkdir()
+            path.write_text("operator config")
+            path.chmod(0o640)
+            owner = (path.stat().st_uid, path.stat().st_gid)
+            with mock.patch.object(provision.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    provision.write_files(root, {"etc/example": "candidate"})
+            self.assertEqual(path.read_text(), "operator config")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            with mock.patch.object(provision.os, "chown", wraps=os.chown) as chown:
+                provision.write_files(root, {"etc/example": "candidate"})
+                self.assertEqual(chown.call_args.args[1:], owner)
+            self.assertEqual(path.read_text(), "candidate")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_failed_and_empty_downloads_preserve_destination(self):
+        with tempfile.TemporaryDirectory() as root:
+            destination = Path(root) / "key.gpg"
+            destination.write_bytes(b"existing key")
+            for result in (0, 1):
+                with self.subTest(exit=result), \
+                     mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], result, "", "download failed")):
+                    with self.assertRaises(provision.ProvisionError):
+                        provision._download("https://example.test/key", str(destination), phase="repository setup")
+                self.assertEqual(destination.read_bytes(), b"existing key")
+                self.assertEqual(list(Path(root).iterdir()), [destination])
+
+    def test_tls_failure_does_not_publish_or_replace_assets(self):
+        with tempfile.TemporaryDirectory() as root:
+            ssl = Path(root) / "ssl"
+            ssl.mkdir()
+            cert = ssl / "default.crt"
+            cert.write_text("operator certificate")
+            def command(argv, **kwargs):
+                Path(argv[argv.index("-out") + 1]).write_bytes(b"incomplete")
+                return subprocess.CompletedProcess(argv, 1 if "req" in argv else 0, "", "injected crypto failure")
+            with mock.patch.object(provision.subprocess, "run", side_effect=command):
+                with self.assertRaises(provision.ProvisionError):
+                    provision.prepare_tls_assets(root)
+            self.assertEqual(cert.read_text(), "operator certificate")
+            self.assertFalse((ssl / "default.key").exists())
+            self.assertFalse((Path(root) / "tls_session_ticket.key").exists())
+            self.assertEqual(list(Path(root).iterdir()), [ssl])
+
+    def test_success_orders_packages_validation_and_activation(self):
+        events = []
+        with mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+             mock.patch.object(provision.os, "geteuid", return_value=0), \
+             mock.patch.object(provision, "install_packages", side_effect=lambda *a: events.append("packages")), \
+             mock.patch.object(provision, "prepare_host", side_effect=lambda *a: events.append("prepare")), \
+             mock.patch.object(provision, "write_files", side_effect=lambda *a: events.append("write")), \
+             mock.patch.object(provision, "adjust_angie_modules"), \
+             mock.patch.object(provision, "validate_host", side_effect=lambda *a: events.append("validate")), \
+             mock.patch.object(provision, "host_services", side_effect=lambda *a: events.append("activate")), \
+             redirect_stdout(io.StringIO()):
+            provision.apply_document({}, ["8.3"], "/", False)
+        self.assertEqual(events, ["packages", "prepare", "write", "validate", "activate"])
+
+    def test_cli_failure_reports_completed_stages_without_success_listing(self):
+        failure = provision.ProvisionError("configuration validation", "angie failed", "injected")
+        failure.completed = ["package setup", "configuration publication"]
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(provision, "_load_profile", return_value={}), \
+             mock.patch.object(provision, "apply_document", side_effect=failure), \
+             redirect_stdout(output), redirect_stderr(errors):
+            self.assertEqual(provision.main([]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("configuration validation", errors.getvalue())
+        self.assertIn("package setup", errors.getvalue())
+        self.assertIn("No automatic retry", errors.getvalue())
+
+    def test_tui_stops_failed_phase_including_dry_run(self):
+        for dry_run in (False, True):
+            installer = tui.LeanStackInstaller(dry_run=dry_run)
+            with self.subTest(dry_run=dry_run), \
+                 mock.patch.object(installer, "_run_provision", side_effect=RuntimeError("injected failure")), \
+                 mock.patch.object(installer, "_run_phase6") as later, \
+                 mock.patch.object(installer, "render_completion_card") as complete, \
+                 mock.patch.object(tui.time, "sleep"), mock.patch.object(tui, "ProgressSpinner"), \
+                 redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as result:
+                    installer.execute_pipeline({})
+                self.assertEqual(result.exception.code, 1)
+                later.assert_not_called()
+                complete.assert_not_called()
+
+    def test_tui_records_completed_phase_and_keeps_optional_warnings(self):
+        installer = tui.LeanStackInstaller()
+        with mock.patch.object(installer, "_run_provision"), \
+             mock.patch.object(installer, "_run_phase6", side_effect=RuntimeError("deployment failed")), \
+             mock.patch.object(installer, "_run_phase7") as later, \
+             mock.patch.object(tui, "ProgressSpinner"), mock.patch.object(tui.time, "sleep"), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                installer.execute_pipeline({})
+        self.assertEqual(len(installer.completed_phases), 1)
+        self.assertIn("Phase 6", installer.failed_phase)
+        later.assert_not_called()
+        warnings = io.StringIO()
+        with mock.patch.object(tui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", "WARNING: optional tuning failed")), \
+             redirect_stderr(warnings):
+            installer._run_provision({}, mock.Mock())
+        self.assertIn("optional tuning failed", warnings.getvalue())
+        self.assertEqual(len(installer.warnings), 1)
+
+    def test_tui_rejects_offline_render_as_host_deployment(self):
+        installer = tui.LeanStackInstaller()
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"LEANSTACK_ROOT": root}), \
+             mock.patch.object(tui.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "Offline roots require"):
+                installer._run_provision({}, mock.Mock())
+            run.assert_not_called()
+
+    def test_tui_service_enable_failure_propagates(self):
+        installer = tui.LeanStackInstaller()
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1 if "enable" in argv else 0, "", "enable failed")
+        with mock.patch.object(tui.os, "listdir", return_value=[]), \
+             mock.patch.object(tui.os.path, "isdir", return_value=False), \
+             mock.patch.object(tui.subprocess, "run", side_effect=command):
+            with self.assertRaises(RuntimeError):
+                installer._run_phase7({}, mock.Mock())
+        self.assertEqual(calls[-1][:3], ["systemctl", "enable", "--force"])
+
+    def test_schema_failure_prevents_installed_version_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            for name in ("bin", "lib", "templates"):
+                (base / "core" / name).mkdir(parents=True)
+            (base / "core/bin/ls-upgrade").write_text("fixture payload")
+            installer = tui.LeanStackInstaller()
+            installer.base_dir = root
+            def command(argv, **kwargs):
+                if "--migrate-only" in argv:
+                    raise RuntimeError("schema setup failed")
+            with mock.patch.object(tui, "_run", side_effect=command), \
+                 mock.patch.object(tui, "_write_text") as version_write, \
+                 mock.patch.object(tui.os, "makedirs"), mock.patch.object(tui.os, "symlink"), \
+                 mock.patch.object(tui.os, "remove"), mock.patch.object(tui.shutil, "copy2"), \
+                 mock.patch("builtins.open", mock.mock_open()) as opened:
+                with self.assertRaisesRegex(RuntimeError, "schema setup failed"):
+                    installer._run_phase6({}, mock.Mock())
+                opened.assert_not_called()
+                version_write.assert_not_called()
+
+    def test_preflight_never_purges_existing_state(self):
+        installer = tui.LeanStackInstaller()
+        audit = {"installed_map": {"Database": ["mariadb-server"]}, "stale_repos": ["/unused/repo"], "stale_keys": []}
+        with mock.patch.object(tui.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
+             mock.patch.object(tui.os, "remove") as remove, mock.patch.object(tui, "ProgressSpinner"), \
+             redirect_stdout(io.StringIO()):
+            installer.sanitize_environment(audit)
+            remove.assert_not_called()
+            for call in run.call_args_list:
+                self.assertNotIn("purge", call.args[0])
+                self.assertNotIn("stop", call.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

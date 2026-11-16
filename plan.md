@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3 and P1.1–P1.4 code verified; configurable recovery defaults confirmed; deployment and live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4 and P2.1 code verified; configurable recovery defaults confirmed; deployment and live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -24,7 +24,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
-| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | TODO |
+| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1 CODE VERIFIED; P2.2–P2.3 TODO; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
@@ -176,3 +176,15 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Additional corrections: optimize dry-run no longer executes table optimization; status reads no longer initialize SQLite or rewrite logs. Executable probes bypass Bash aliases; Python stays unaliased to preserve helper command substitutions. Two new fixture connections close explicitly.
 - Findings: #0036 source integration verified; #0037–#0042 corrected and tested during this step. Child signals propagate conventional CLI status (143 for TERM). R14 remains open for P8.2; P2.2 must deploy both helpers. No production host/services/data changed; unrelated dirty paths preserved.
 - Next step: P2.1, required installer command failure propagation. R01–R18 remain open pending required closure evidence.
+
+### P2.1 — Stop provisioning on required failures
+
+- Status: **CODE VERIFIED; LIVE PENDING**.
+- Starting HEAD: `558df7a`.
+- Files changed: provisioning command boundary/order/file publication, TUI preflight/failure state/schema gate, 22 focused tests, offline repository fixture, phase status, evidence and ledger.
+- Verification: 289 Python tests/no skips; 10/10 shell pillars; 22 installer regressions with ResourceWarning as error. Python 3.10 grammar, documentation links/snippets and diff checks pass.
+- Evidence: [P2.1 verification](docs/implementation/evidence/P2.1.md).
+- Recovery notes: all APT, required downloads, selected PHP module activation, syntax validators, service starts and schema setup fail closed. Completed phases and partial-state/manual-retry guidance are reported. Existing packages/data are no longer automatically purged. Atomic per-file writes preserve modes/ownership, ACLs survive reapply, and TLS/download candidates remain private until complete.
+- Limits: package post-install scripts retain native behavior; published configuration is not a multi-file transaction. Offline roots render without host/network actions; the host TUI rejects offline rendering as deployment. R12/#0023 remains open for P8.1. P2.2 must still fix helper-directory filtering, dependencies and unit reconciliation.
+- Findings: #0043 source failure contract verified; #0044–#0048 corrected and tested. No production host, package, service or data changed; unrelated dirty paths preserved.
+- Next step: P2.2, consistent helper and service-unit deployment. Operational findings remain open pending required closure evidence.

@@ -2,11 +2,13 @@
 
 ## P2.1 — Stop installation on required failures
 
+**Status:** CODE VERIFIED; clean-host package/configuration/service validation and interrupted retry remain P8.1 gates. R12 remains open. See [evidence](evidence/P2.1.md).
+
 **Effort:** High. **Depends on:** P1.4. **Addresses:** R12.
 
 **Read:** `installer/provision.py`: `_run`, `install_packages`, `host_services`, `apply_document`; `installer/tui.py`: phase execution and exception handling; existing installer tests in `tests/test_invariants.py`.
 
-**Allowed changes:** those installer files, `tests/test_reliability_install.py`, affected invariant tests.
+**Allowed changes:** those installer files, `tests/test_reliability_install.py`, affected invariant tests and the existing repository-configuration fixture in `tests/test_upgrade_and_migration.py`, plus evidence and the ledger. The repository fixture must mock downloads rather than depend on network access.
 
 **Implement:**
 1. Inventory command callers. Classify required commands (package metadata/install, required service configuration/start, schema setup, essential file writes) separately from optional best-effort enhancements.
@@ -15,6 +17,9 @@
 4. Preserve package-owned initialization expectations and reinstall behavior. Do not overwrite an operator's existing config or data before required package work succeeds.
 5. Make the TUI stop the failed phase and show a failure state. Record which work completed, whether retry is safe and what manual recovery is needed.
 6. Keep dry-run side-effect free. Missing required executable is a failure, not a successful skipped command.
+7. Preserve existing packages/data in preflight instead of automatically purging an existing host. Offline provision roots render without downloads or host activation; the host TUI must not treat an offline render as deployment.
+
+**Implementation boundary:** configuration candidates publish per file after required package setup, then native validation runs against the installed include tree before explicit service activation. This is not a multi-file transaction or automatic rollback. Package post-install scripts retain their native initialization behavior. Required failures report completed phases and potential partial application; operator review precedes retry. P2.2 still fixes helper-directory filtering, required runtime dependencies and unit/alias reconciliation.
 
 **Verify:** V plus mocked failures at apt update, apt install, required file write, config validation and service start. Assert no later success phase executes. Test optional command failure remains a truthful warning. Assert package setup precedes config publication. P8.1 performs clean install and interrupted retry.
 

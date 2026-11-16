@@ -987,7 +987,13 @@ server {
             with open(ppa_file, "w") as f:
                 f.write("deb https://launchpad.net/ppa resolute main\n")
             
-            ok = configure_sury_php_repo(tmp_root)
+            # Repository setup is now required; keep this fixture offline.
+            from unittest import mock
+            def download(_url, target, **_options):
+                with open(target, "wb") as handle:
+                    handle.write(b"fixture repository key")
+            with mock.patch("provision._download", side_effect=download):
+                ok = configure_sury_php_repo(tmp_root)
             self.assertTrue(ok)
             self.assertFalse(os.path.exists(ppa_file))
             

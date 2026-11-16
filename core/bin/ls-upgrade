@@ -611,10 +611,141 @@ class LeanStackUpgrader:
                 raise RuntimeError('Control payload recovery required; retain operation artifacts') from None
             raise RuntimeError('Control payload publication failed; prior selected files and owned aliases restored') from None
 
+    def _sync_template_files(self, target_tpl="/etc/lsctl/templates", target_prof="/etc/lsctl/profiles.yaml"):
+        """Publish selected source bytes only when installed provenance is known."""
+        if self.dry_run:
+            self.log('[Dry-Run] Would verify template provenance and publish selected files; nothing written.', Colors.YELLOW)
+            return True
+        from pathlib import Path
+        import hashlib
+        import stat
+        deployment_helper()
+        from recovery import require_lock, signature
+        require_lock(self.maintenance_lock)
+        root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+        def rooted(value):
+            path = Path(value)
+            return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
+        target, profile = rooted(target_tpl), rooted(target_prof)
+        state = target.parent / 'template-state.json'
+        if os.path.lexists(state):
+            metadata = state.lstat()
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                    or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1 or metadata.st_size > 1024**2):
+                raise RuntimeError('Template provenance record must be a private owned bounded regular file')
+        state_before = signature(state)
+        previous = {}
+        if state_before is not None:
+            if state_before['uid'] != os.geteuid() or state_before['mode'] != 0o600:
+                raise RuntimeError('Template provenance metadata changed while reading')
+            try:
+                record = json.loads(state.read_text())
+                previous = record['templates']
+                if (type(record.get('schema_version')) is not int or record['schema_version'] != 1 or not isinstance(previous, dict)
+                        or any(not isinstance(name, str) or not name or '\0' in name or Path(name).name != name or name in ('.', '..')
+                               or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)
+                               for name,digest in previous.items())):
+                    raise ValueError('Invalid provenance')
+            except (ValueError, KeyError, TypeError):
+                raise RuntimeError('Template provenance record requires operator review') from None
+        source_dir = Path(self.templates_dir)
+        if not source_dir.is_dir():
+            raise RuntimeError('Required template source directory is missing')
+        files = sorted(path for path in source_dir.iterdir() if path.is_file() or path.is_symlink())
+        if not files:
+            raise RuntimeError('Required template source inventory is empty')
+        next_state = dict(previous)
+        sources, planned, before, modes = {}, {}, {}, {}
+        for source in files:
+            if source.is_symlink() or not source.is_file():
+                raise RuntimeError('Template source must be a regular file')
+            path = target / source.name
+            if path.is_symlink():
+                raise RuntimeError('Template destination symlink requires operator review')
+            original = signature(path)
+            content = source.read_bytes(); digest = hashlib.sha256(content).hexdigest()
+            if original is not None and original['sha256'] not in (digest, previous.get(source.name)):
+                raise RuntimeError('Template provenance is unknown or changed; preserve operator edits and review before updating')
+            sources[str(source)] = digest
+            next_state[source.name] = digest
+            path = path.resolve(); before[path] = original
+            modes[path] = original['mode'] if original is not None else stat.S_IMODE(source.stat().st_mode)
+            if original is None or original['sha256'] != digest:
+                planned[path] = content
+        profile_action = 'preserved-existing'
+        if not os.path.lexists(profile):
+            source = Path(self.profiles_src)
+            if source.is_symlink() or not source.is_file():
+                raise RuntimeError('Required baseline profile source is unavailable')
+            content = source.read_bytes()
+            sources[str(source)] = hashlib.sha256(content).hexdigest()
+            path = profile.resolve(); before[path] = None; planned[path] = content
+            modes[path] = stat.S_IMODE(source.stat().st_mode)
+            profile_action = 'installed-baseline'
+        content = (json.dumps({'schema_version':1, 'templates':next_state}, sort_keys=True, indent=2) + '\n').encode()
+        if len(content) > 1024**2:
+            raise RuntimeError('Generated template provenance exceeds the supported size bound')
+        path = state.resolve(); before[path] = state_before; modes[path] = 0o600
+        if state_before is None or state.read_bytes() != content:
+            planned[path] = content
+        unchanged = {path:value for path,value in before.items() if path not in planned}
+        def verify_inputs():
+            require_lock(self.maintenance_lock)
+            if any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest for path,digest in sources.items()):
+                raise RuntimeError('Template source changed during publication')
+            if any(signature(path) != value for path,value in unchanged.items()):
+                raise RuntimeError('Operator template/provenance changed during publication')
+        if not planned:
+            verify_inputs()
+            return True
+        transaction = None
+        try:
+            transaction = self._configuration_transaction('templates', 'source-byte-integrity-and-template-provenance', [], False)
+            transaction.record.update(role='template-files', runtime_scope='files-only', source_hashes=sources,
+                profiles_action=profile_action, rendered_validation='pending', profile_semantics='unchecked')
+            transaction._write_record()
+            for path,content in planned.items():
+                transaction.stage(path, content, mode=modes[path])
+                entry = transaction.record['files'][-1]
+                if entry['path'] != str(path) or entry['before'] != before[path]:
+                    raise RuntimeError('Template/provenance changed before staging')
+            def validate(candidates):
+                verify_inputs()
+                return all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items())
+            transaction.validate(validate)
+            transaction.publish()
+            verify_inputs()
+            if any(path.read_bytes() != content for path,content in planned.items()):
+                raise RuntimeError('Published template bytes do not match')
+            transaction.record['phase'] = 'template_files_active'
+            transaction._write_record()
+            return True
+        except Exception:
+            if transaction is None or not any(e['publish_attempted'] for e in transaction.record['files']):
+                raise RuntimeError('Template files failed before publication; retain operation artifacts') from None
+            try:
+                require_lock(self.maintenance_lock)
+                if any(signature(path) != value for path,value in unchanged.items()):
+                    raise RuntimeError('Operator template/provenance changed; recovery refused')
+                if not transaction.rollback(lambda paths: True, lambda paths: True):
+                    raise RuntimeError('Template file recovery failed')
+            except Exception:
+                try:
+                    transaction.record['phase'] = 'recovery_required'
+                    transaction._write_record()
+                except Exception:
+                    pass
+                raise RuntimeError('Template file recovery required; retain operation artifacts') from None
+            raise RuntimeError('Template publication failed; prior selected files restored') from None
+
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""
         self.log("Synchronizing templates & operational profiles...", Colors.CYAN)
         target_tpl = "/etc/lsctl/templates"
+        self._sync_template_files(target_tpl)
+        if os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/':
+            self.log('Offline template/profile files checked; remaining host effects are not applied.', Colors.YELLOW)
+            return True
         if not self.dry_run:
             os.makedirs(target_tpl, exist_ok=True)
             # Legacy directory link
@@ -639,23 +770,6 @@ class LeanStackUpgrader:
                     os.symlink("/var/log/lsctl", "/var/log/cpctl")
             except Exception:
                 pass
-
-        if os.path.exists(self.templates_dir):
-            for t in os.listdir(self.templates_dir):
-                src = os.path.join(self.templates_dir, t)
-                dest = os.path.join(target_tpl, t)
-                if os.path.isfile(src):
-                    if not self.dry_run:
-                        shutil.copy2(src, dest)
-                    else:
-                        self.log(f"[Dry-Run] Would update template: {dest}", Colors.YELLOW, prefix="  [DRY-RUN]")
-
-        # Ensure profiles.yaml exists without wiping custom profiles
-        target_prof = "/etc/lsctl/profiles.yaml"
-        if not os.path.exists(target_prof) and os.path.exists(self.profiles_src):
-            if not self.dry_run:
-                shutil.copy2(self.profiles_src, target_prof)
-                self.log(f"Installed baseline profiles to {target_prof}", Colors.GREEN, prefix="  ✔")
 
         # Install regular unit payloads and reconcile only known compatibility aliases.
         if not self.dry_run:

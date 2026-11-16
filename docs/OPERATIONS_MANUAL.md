@@ -407,6 +407,14 @@ Correct existing compatibility links are preserved. Unknown aliases, regular fil
 
 Partial failures restore recorded selected files and remove only new links whose recorded identity still matches. Operator edits, changed link identity, uncertain link creation or lost ownership require recovery review. Retain `payload-*` operation artifacts. Generic file rollback alone does not restore compatibility links; aggregate recovery must understand this payload role. This currently covers upgrader deployment; installer payload integration and full-host/interruption validation remain separate pending steps.
 
+### 4.11 Managed template provenance and operator profiles
+
+Upgrader template publication records managed digests in private `/etc/lsctl/template-state.json`. It updates a file only when its installed bytes match the last recorded generated digest. A legacy file already identical to the current source can be adopted without replacement. Unknown differences stop before publication so operator edits can be reviewed and merged deliberately. `--force` does not establish ownership. Extra template files and existing profiles.yaml are preserved.
+
+Keep the provenance file and selected templates in verified private configuration backups. After an interrupted or failed operation, retain the `templates-*` artifacts and compare recorded originals, current files and provenance before retrying. Public, linked, corrupt or oversized provenance requires review. Do not invent digests to bypass an unknown difference without first identifying the generated baseline and operator changes.
+
+File publication verifies byte integrity and selected-file recovery. It does not certify unrendered templates or strict YAML/profile semantics. Offline roots publish selected files and skip remaining host reconciliation; dry-run changes nothing. Other global host effects and full rendered/runtime recovery remain separate release gates.
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

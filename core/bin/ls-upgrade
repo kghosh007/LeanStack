@@ -3113,7 +3113,7 @@ from           noreply@{domain}
         deployment_helper()
         import backup
         root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
-        roots = {name: root / "etc" / name for name in ("mysql", "angie", "php", "valkey")
+        roots = {name: root / "etc" / name for name in ("mysql", "angie", "php", "valkey", "leanstack")
                  if (root / "etc" / name).is_dir()}
         controls = {"sites.db": self.db_file} if os.path.isfile(self.db_file) else {}
         legacy = root / "var/lib/cpctl/sites.db"

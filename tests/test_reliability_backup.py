@@ -64,6 +64,31 @@ sys.exit(int(os.environ.get('TEST_DUMP_EXIT', '0')))
                                     {"angie": self.config}, ROOT, require_mariadb=True,
                                     full_server=True, **options)
 
+    def test_automatic_and_upgrade_inventory_include_private_administration_credentials(self):
+        host = self.root / 'host'
+        identity = host / 'etc/leanstack/valkey-admin.json'
+        identity.parent.mkdir(parents=True)
+        identity.write_text('{"fixture":"private-administration-material"}\n')
+        identity.chmod(0o600)
+        destination = self.root / 'automatic-private'
+        result = subprocess.run([sys.executable, str(ROOT / 'core/lib/backup.py'), str(destination),
+                                 '--root', str(host), '--source', str(ROOT)],
+                                env=dict(os.environ, LEANSTACK_DB=''), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = backup.verify_backup(destination)
+        artifact = next(item for item in manifest['artifacts'] if item['path'].endswith('valkey-admin.json'))
+        copied = destination / artifact['path']
+        self.assertEqual(copied.read_bytes(), identity.read_bytes())
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn('private-administration-material', json.dumps(manifest))
+        from test_reliability_upgrade import UPGRADE
+        upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.control), quiet=True)
+        upgrader.backup_dir = str(self.root / 'backups')
+        with mock.patch.dict(os.environ, LEANSTACK_ROOT=str(host)), \
+             mock.patch.object(backup, 'create_backup', return_value='fixture') as create:
+            self.assertEqual(upgrader.create_upgrade_backup('identity'), 'fixture')
+        self.assertEqual(create.call_args.args[2]['leanstack'], identity.parent)
+
     def assert_incomplete(self, name="set"):
         self.assertFalse((self.root / name).exists())
         for folder in self.root.glob(f".{name}.incomplete-*"):

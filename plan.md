@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1 locally verified; native source transfer approval pending (prerequisite for P3.3c3d); integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1 code/native component verified; P4.3b2 next (prerequisite for P3.3c3d); integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -26,7 +26,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3c CODE VERIFIED; P3.3c3d–P3.4 TODO; integration/live validation pending |
-| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1 local checks pass; native source transfer approval pending; P4.3b2/P4.3c needed before P3.3c3d; remaining steps TODO |
+| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1 CODE VERIFIED; P4.3b2/P4.3c needed before P3.3c3d; remaining steps TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
@@ -363,3 +363,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - P4.3b splits into b1 (persistent identity/backup primitives) and b2 (package/startup and installer adoption) to bound context. Local b1 implementation preserves ACL bytes/credentials, refuses identity collision, records exact recovery and includes private credentials in backup inventories.
 - Verification: 452 tests/no skips (52.912s), 12 strict preparation tests (0.321s), 14 strict backup tests (4.450s), 10/10 shell pillars; Python 3.10 grammar and whitespace pass. Source/test upload was rejected by automatic approval review; no rejected transfer occurred.
 - [Exact seven-file upload manifest and native resume procedure](docs/implementation/evidence/P4.3b1-upload.md). #0083 needs explicit source-transfer approval. #0080/#0081 remain open for integration/native proof. Controller services and unrelated dirty files remain unchanged.
+
+### P4.3b1 — Persistent identity preparation and backup coverage
+
+- Status: **CODE VERIFIED; INTEGRATION/LIVE RECOVERY PENDING**. Starting HEAD: `96f8807`.
+- File-only preparation preserves credentials and prior ACL bytes, refuses unknown identity collisions, uses exact-path failure recovery, and explicitly requires later activation. Verified backup callers include the private administration directory.
+- Verification: 452 local Python tests/no skips (52.912s); 12 strict preparation tests and 14 strict backup tests; 10/10 shell pillars. Approved seven-file payload hashes match; guarded Ubuntu 24.04 x86_64/Valkey 7.2.13 native suite: 12 tests, OK, 1.296s, exit 0. [Evidence](docs/implementation/evidence/P4.3b1.md).
+- #0083 resolved by explicit scoped upload approval and successful execution. #0080/#0081 remain open for installer/mutation integration. Unrelated dirty paths preserved.
+- Next: P4.3b2, controlled package/startup and vendor service adoption.

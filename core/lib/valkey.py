@@ -79,3 +79,53 @@ def get_user(credentials, socket, username):
     if not isinstance(value, dict) or not isinstance(value.get('flags'), list):
         raise AdminUnavailable('Valkey returned an invalid user verification response')
     return value
+
+
+def prepare_admin(acl_path, credential_path, operation, lock):
+    """Prepare files only; the caller owns the stopped-service/startup boundary."""
+    from recovery import ConfigTransaction, require_lock
+    require_lock(lock)
+    acl_path, credential_path = Path(acl_path), Path(credential_path)
+    existing = os.path.lexists(credential_path)
+    credentials = load_admin(credential_path) if existing else new_admin()
+    try:
+        original = acl_path.read_bytes().decode('utf-8')
+    except (OSError, UnicodeError):
+        raise AdminUnavailable('An owned, readable Valkey ACL file is required before administration preparation') from None
+    rule = admin_acl_line(credentials)
+    matches = []
+    for line in original.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) >= 2 and fields[0] == 'user' and fields[1].strip('\'"') == credentials['username']:
+            matches.append(line)
+    if matches:
+        if existing and matches == [rule]:
+            return {'status': 'already_prepared', 'requires_activation': True}
+        raise AdminUnavailable('Existing administration identity does not match private credentials; controlled recovery is required')
+    content = original + ('\n' if original and not original.endswith('\n') else '') + rule + '\n'
+    transaction = ConfigTransaction(operation, lock)
+    transaction.record.update(role='valkey-administration-bootstrap', runtime_scope='bootstrap-pending', services=[])
+    try:
+        if not existing:
+            transaction.stage(credential_path, json.dumps(credentials, indent=2) + '\n', mode=0o600)
+        transaction.stage(acl_path, content)
+        def validate(candidates):
+            identity = candidates.get(str(credential_path.resolve()), str(credential_path))
+            acl = candidates[str(acl_path.resolve())]
+            return load_admin(identity) == credentials and admin_acl_line(load_admin(identity)) in Path(acl).read_text().splitlines()
+        transaction.validate(validate)
+        transaction.publish()
+        if load_admin(credential_path) != credentials or rule not in acl_path.read_text().splitlines():
+            raise RuntimeError('Published administration files could not be verified')
+        transaction.record['phase'] = 'bootstrap_prepared'
+        transaction._write_record()
+        return {'status': 'prepared', 'requires_activation': True, 'operation': str(transaction.directory)}
+    except Exception:
+        if any(entry['publish_attempted'] for entry in transaction.record['files']):
+            try:
+                restored = transaction.rollback(lambda paths: True, lambda paths: True)
+            except Exception:
+                restored = False
+            if not restored:
+                raise AdminUnavailable('Valkey bootstrap recovery required; retain operation artifacts') from None
+        raise AdminUnavailable('Valkey administration preparation failed; retain operation artifacts') from None

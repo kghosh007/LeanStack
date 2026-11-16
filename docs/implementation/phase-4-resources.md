@@ -114,7 +114,7 @@ Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated r
 
 #### P4.3b1 — Persistent identity preparation and backup coverage
 
-**Status:** LOCAL CODE VERIFIED; native test blocked on explicit source-transfer approval after automatic review rejection. See [exact upload scope and results](evidence/P4.3b1-upload.md). **Effort:** High. **Depends on:** P4.3a, P3.3a.
+**Status:** CODE VERIFIED; actual Valkey component tests pass. Installer handoff remains P4.3b2 and full recovery validation remains Phase 8. See [evidence](evidence/P4.3b1.md) and [approved upload scope](evidence/P4.3b1-upload.md). **Effort:** High. **Depends on:** P4.3a, P3.3a.
 
 Implement file-only administration preparation under actual maintenance ownership using exact-path configuration transactions. Retain prior ACL bytes and credentials, refuse unknown identity collisions, publish a private credential and hashed rule, and record bootstrap-pending status without claiming live activation. Include the credential directory in verified upgrade/automatic backups. Verify idempotence, interrupted/failed publication, exact recovery, collision/private-file errors, password-free records and actual authenticated startup on the selected Valkey version. Run V and commit: `feat: prepare persistent Valkey administration identity`.
 

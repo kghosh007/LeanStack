@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core/lib'))
 import valkey
 from test_redis_acl import acl_server
+from maintenance import MaintenanceLock
 
 
 class AdministrationTests(unittest.TestCase):
@@ -114,6 +115,97 @@ class AdministrationTests(unittest.TestCase):
                 valkey.command(self.credentials, socket, 'ACL', 'LOAD')
             self.assertIsNotNone(valkey.get_user(self.credentials, socket, 'other'))
             self.assertEqual(valkey.command(other, socket, 'GET', 'other:sentinel'), 'preserve')
+            self.assertIsNone(process.poll())
+
+
+class AdministrationPreparationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-admin-prepare-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.acl = self.root / 'etc/valkey/users.acl'
+        self.acl.parent.mkdir(parents=True)
+        self.original = 'user default off\r\nuser other on >fixture-other ~other:* -@all +get +set\r\n'
+        self.acl.write_bytes(self.original.encode())
+        self.acl.chmod(0o640)
+        self.credential = self.root / valkey.ADMIN_CREDENTIAL
+
+    def prepare(self, directory='operation'):
+        return valkey.prepare_admin(self.acl, self.credential, self.root / directory, self.lock)
+
+    def test_private_identity_and_prior_acl_are_retained_and_idempotent(self):
+        result = self.prepare()
+        self.assertEqual(result['status'], 'prepared')
+        self.assertTrue(result['requires_activation'])
+        credentials = valkey.load_admin(self.credential)
+        self.assertTrue(self.acl.read_bytes().startswith(self.original.encode()))
+        self.assertIn(valkey.admin_acl_line(credentials), self.acl.read_text())
+        self.assertNotIn(credentials['password'], self.acl.read_text())
+        self.assertEqual(self.credential.stat().st_mode & 0o777, 0o600)
+        record = json.loads((self.root / 'operation/operation.json').read_text())
+        self.assertEqual(record['phase'], 'bootstrap_prepared')
+        self.assertEqual(record['runtime_scope'], 'bootstrap-pending')
+        self.assertNotIn(credentials['password'], json.dumps(record))
+        before = self.credential.read_bytes()
+        self.assertEqual(self.prepare('second')['status'], 'already_prepared')
+        self.assertEqual(self.credential.read_bytes(), before)
+        self.assertFalse((self.root / 'second').exists())
+
+    def test_missing_private_credentials_never_reset_existing_admin(self):
+        self.acl.write_text(self.original + 'user leanstack-admin on #unknown -@all +ping\n')
+        before = self.acl.read_bytes()
+        with self.assertRaises(valkey.AdminUnavailable):
+            self.prepare()
+        self.assertEqual(self.acl.read_bytes(), before)
+        self.assertFalse(self.credential.exists())
+
+    def test_changed_or_invalid_credentials_are_not_overwritten(self):
+        self.prepare()
+        before = self.acl.read_bytes()
+        credentials = valkey.new_admin()
+        self.credential.write_text(json.dumps(credentials))
+        with self.assertRaises(valkey.AdminUnavailable):
+            self.prepare('changed')
+        self.assertEqual(self.acl.read_bytes(), before)
+        self.assertEqual(valkey.load_admin(self.credential), credentials)
+        self.credential.chmod(0o644)
+        with self.assertRaises(valkey.AdminUnavailable):
+            self.prepare('invalid')
+
+    def test_publication_failure_removes_only_new_credential_and_restores_acl(self):
+        import recovery
+        replace = recovery.replace_file
+        def failed(source, target, owner):
+            if Path(target) == self.acl and str(source).endswith('.candidate'):
+                raise OSError('injected ACL publication failure')
+            return replace(source, target, owner)
+        with mock.patch.object(recovery, 'replace_file', side_effect=failed):
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.prepare()
+        self.assertEqual(self.acl.read_bytes(), self.original.encode())
+        self.assertFalse(self.credential.exists())
+        record = json.loads((self.root / 'operation/operation.json').read_text())
+        self.assertEqual(record['phase'], 'configuration_restored')
+
+    def test_missing_lease_refuses_before_any_identity_publication(self):
+        self.lock.close()
+        with self.assertRaises((ValueError, OSError)):
+            self.prepare()
+        self.assertFalse(self.credential.exists())
+        self.assertEqual(self.acl.read_bytes(), self.original.encode())
+
+    def test_prepared_identity_authenticates_after_native_startup(self):
+        server = shutil.which('valkey-server') or shutil.which('redis-server')
+        if not server:
+            self.skipTest('Valkey/Redis server unavailable')
+        self.prepare()
+        credentials = valkey.load_admin(self.credential)
+        with acl_server(server, self.acl.read_text()) as (process, socket, work):
+            self.assertEqual(valkey.command(credentials, socket, 'PING'), 'PONG')
+            user = valkey.get_user(credentials, socket, credentials['username'])
+            self.assertIn('on', user['flags'])
             self.assertIsNone(process.poll())
 
 

@@ -316,7 +316,7 @@ def main():
                 if (root / source).is_file()}
     if os.environ.get('LEANSTACK_DB'):
         controls['sites.db'] = Path(os.environ['LEANSTACK_DB'])
-    configs = {name: root / 'etc' / name for name in ('angie', 'php', 'mysql', 'valkey')
+    configs = {name: root / 'etc' / name for name in ('angie', 'php', 'mysql', 'valkey', 'leanstack')
                if (root / 'etc' / name).exists()}
     try:
         print(create_backup(args.destination, controls, configs, args.source,

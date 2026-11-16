@@ -46,6 +46,8 @@
 
 ## P4.3 — Reload tenant ACLs without routine cache restarts
 
+**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b bootstraps installation and controlled existing-host initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all three because live CONFIG operations require the same administration channel.
+
 **Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 only; tenant ACL security redesign remains deferred.
 
 **Read:** lsctl `valkey_tenant_acl_line`, socket group setup and ACL LOAD calls; create/delete/error cleanup; upgrader ACL generation; provision Valkey configuration; existing Redis ACL tests.
@@ -87,3 +89,25 @@
 **If failure:** compare generated configuration, includes/order and effective variables. Do not fix a failing package version by deleting operator settings. Leave policy unactivated if the compatibility or recovery gate is unresolved.
 
 **Finish:** evidence then C: `fix: preserve explicit database durability policy`.
+
+### P4.3a — Authenticated administration primitives
+
+**Status:** CODE VERIFIED; bootstrap/caller integration and deployed Valkey proof remain pending. See [evidence](evidence/P4.3a.md). **Effort:** High. **Depends on:** P1.4, P2.2.
+
+**Read/allowlist:** existing Valkey CLI usage, `tests/test_redis_acl.py` disposable server fixture, `core/lib/deployment.py` helper inventory; new `core/lib/valkey.py` and `tests/test_reliability_acl_reload.py`, ledger and evidence.
+
+**Implement:** define versioned private administration credentials outside tenant files, generate strong new credentials, validate file ownership/mode/type, and construct the hashed administration ACL rule. Reuse installed Valkey/Redis CLI with explicit Unix socket, authenticated username, password through environment, JSON replies, nonzero server errors and bounded execution. Expose narrow command/user verification helpers for later callers. Do not enable CONFIG or data access before an actual caller needs it. No service restart or live initialization in this step.
+
+**Verify:** V; actual disposable default-off Redis/Valkey demonstrates authenticated ACL LOAD/GETUSER, other-tenant sentinel and PID survive create/delete, invalid ACL leaves live state intact, and missing credentials/client, timeout, failed command, invalid JSON and private-file validation fail without printing the password. Installed Valkey remains P8.1 evidence. Commit: `feat: add authenticated Valkey administration primitives`.
+
+### P4.3b — Bootstrap administration without silent cache loss
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3a.
+
+Integrate new-install credentials and hashed ACL identity before initial service start. Preserve existing tenant ACLs and credentials. Existing hosts without a usable administration channel must stop with a documented controlled initialization procedure; never silently restart a running shared cache to add management access. Persist configuration/recovery records and include the administration credential in private verified backups. Add guarded operator initialization only with explicit stopped-service/restart semantics. Verify first install, reinstall, missing/changed credentials, interrupted publication and no unattended restart, then V and commit: `fix: bootstrap persistent Valkey administration identity`.
+
+### P4.3c — Integrate transactional ACL reloads
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3b.
+
+Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated reload path with recorded prior file bytes, stable administration rule, expected-user verification and bounded failure recovery. Replace ignored errors and automatic restart fallbacks. Preserve tenant rules and socket-group behavior. Verify every real entry point, invalid ACL, missing identity, recovery failure, retained sentinel/PID, inherited ownership and credential redaction. Run V and commit: `fix: apply tenant ACL updates through authenticated reload`. Resume P3.3c3d afterward.

@@ -46,7 +46,7 @@
 
 ## P4.3 — Reload tenant ACLs without routine cache restarts
 
-**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
+**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c1 verifies transactional ACL reloads; P4.3c2 integrates site lifecycle callers; P4.3c3 integrates upgrader reconciliation. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
 
 **Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 only; tenant ACL security redesign remains deferred.
 
@@ -135,3 +135,21 @@ Keep cache-specific inventory, preflight, temporary package-start suppression an
 **Status:** CODE VERIFIED; guarded native installer/cache/socket checks pass. Full-host/release validation remains Phase 8. See [evidence](evidence/P4.3b2b.md) and [approved source scope](evidence/P4.3b2b-upload.md). **Effort:** High. **Depends on:** P4.3b2a.
 
 Wire these boundaries into live provisioning, remove competing generated Valkey units from new payloads, prepare identity before first start, and preserve active unchanged cache on reapply. Reject unsupported legacy unit adoption before mutation; document explicit stopped-service migration without automatically deleting operator units. Keep offline/dry-run free of host package/service actions. Verify real entry-point ordering and failure propagation with disposable fixtures, then native component/installer evidence where authorized. Run V and commit: `fix: bootstrap Valkey through a controlled service handoff`.
+
+#### P4.3c1 — Transactional ACL reload primitive
+
+**Status:** CODE VERIFIED; native Valkey component verified, caller integration/release validation pending. See [evidence](evidence/P4.3c1.md). **Effort:** High. **Depends on:** P4.3b2b, P3.3a.
+
+Implement checked file publication and authenticated ACL LOAD in the existing Valkey module. Preserve the exact administration rule, capture target live-user state, verify requested postconditions and administration readiness, and retain private recovery artifacts. Rejected load or failed verification must restore exact prior bytes and reload/verify prior live state; uncertain recovery is explicit. Never restart cache. Verify create/delete, idempotence, another tenant's PID/sentinel, invalid ACL, missing/changed identity, failed publication/load/verification, lost ownership and refused/failed recovery. Run V plus approved native component tests. Commit: `fix: publish and recover Valkey ACL reloads transactionally`.
+
+#### P4.3c2 — Site lifecycle ACL integration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3c1.
+
+Read create/delete/error cleanup and their fixture entry points. Replace in-place ACL editing and unauthenticated load/restart fallbacks with the shared transaction. Pass tenant passwords through stdin, retain actual inherited ownership and preserve tenant rules/socket-group behavior. Fail before destructive teardown when administration is unavailable; failed cleanup must retain actionable recovery information and nonzero status. Verify real remapped entry points, another tenant's ACL/PID/sentinel, create rollback and missing/failed management channel. Run V; native lifecycle evidence requires scoped approval for any new source paths. Commit: `fix: use authenticated ACL transactions in site lifecycle`.
+
+#### P4.3c3 — Upgrader ACL integration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2.
+
+Replace per-site/global direct ACL publication and restart fallbacks in the upgrader. Preserve administration identity and tenant command rules, verify affected users and propagate failures through existing upgrade stages. Keep unrelated live CONFIG tuning in P3.3c3d; do not claim success from ignored unauthenticated CONFIG calls. Verify reconciliation/default-off/invalid ACL/recovery behavior, idempotence, inherited ownership and retained other-tenant PID/sentinel. Run V and scoped native checks. Commit: `fix: reconcile tenant ACLs through authenticated reload`.

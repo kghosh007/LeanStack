@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import hashlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core/lib'))
@@ -371,6 +372,146 @@ class CacheStartupBoundaryTests(unittest.TestCase):
              mock.patch.object(valkey, 'verify_admin', side_effect=valkey.AdminUnavailable('authentication failed')):
             with self.assertRaisesRegex(valkey.AdminUnavailable, 'authentication failed'):
                 valkey.activate_cache(inactive, self.root / 'admin.json', self.root / 'socket', self.lock)
+
+
+class TransactionalAclTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-acl-transaction-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.credentials = valkey.new_admin()
+        self.private = self.root / 'admin.json'
+        self.private.write_text(json.dumps(self.credentials)); self.private.chmod(0o600)
+        self.original = ('user default off\n' + valkey.admin_acl_line(self.credentials) + '\n'
+                         'user other on >other-pass ~other:* -@all +ping +get +set\n')
+        self.server = shutil.which('valkey-server') or shutil.which('redis-server')
+        if not self.server:
+            self.skipTest('Valkey/Redis server unavailable')
+
+    def update(self, acl, socket, content, expected, name='operation'):
+        return valkey.reload_acl(acl, self.private, socket, content, expected, self.root / name, self.lock)
+
+    def test_create_delete_and_repeat_preserve_other_tenant_and_pid(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            acl.chmod(0o640)
+            other = {'schema_version':1, 'username':'other', 'password':'other-pass'}
+            self.assertEqual(valkey.command(other, socket, 'SET', 'other:sentinel', 'preserved'), 'OK')
+            content = self.original + 'user selected on >selected-pass ~selected:* -@all +ping +get\n'
+            expected = {'selected': {'enabled':True, 'passwords':[hashlib.sha256(b'selected-pass').hexdigest()], 'keys':'~selected:*'}}
+            with mock.patch.object(valkey, '_systemctl', side_effect=AssertionError('No service operation')):
+                self.assertEqual(self.update(acl, socket, content, expected)['status'], 'active')
+                self.assertEqual(self.update(acl, socket, content, expected, 'repeat')['status'], 'unchanged')
+                self.assertEqual(self.update(acl, socket, self.original, {'selected':None}, 'delete')['status'], 'active')
+            self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+            self.assertEqual(valkey.command(other, socket, 'GET', 'other:sentinel'), 'preserved')
+            self.assertEqual(acl.read_bytes(), self.original.encode())
+            self.assertEqual(acl.stat().st_mode & 0o777, 0o640)
+            self.assertIsNone(process.poll())
+            self.assertFalse((self.root / 'repeat').exists())
+            record = self.root / 'operation/operation.json'
+            self.assertNotIn(self.credentials['password'], record.read_text())
+            self.assertEqual(record.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_invalid_acl_or_failed_postcondition_restores_file_and_live_state(self):
+        for suffix, expected in [('this is invalid ACL\n', {'selected':None}),
+                                 ('user selected on >selected-pass ~selected:* +ping\n', {'selected':None})]:
+            with self.subTest(candidate=suffix.split()[0]), acl_server(self.server, self.original) as (process, socket, work):
+                acl = Path(work) / 'users.acl'
+                before = valkey.get_user(self.credentials, socket, 'other')
+                operation = 'failed-' + str(len(list(self.root.glob('failed-*'))))
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                    self.update(acl, socket, self.original + suffix, expected, operation)
+                self.assertEqual(acl.read_bytes(), self.original.encode())
+                self.assertEqual(valkey.get_user(self.credentials, socket, 'other'), before)
+                self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+                self.assertEqual(json.loads((self.root / operation / 'operation.json').read_text())['phase'], 'configuration_restored')
+                self.assertIsNone(process.poll())
+
+    def test_missing_credentials_or_changed_admin_rule_refuses_before_publication(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            for content in (self.original.replace(valkey.admin_acl_line(self.credentials), 'user leanstack-admin off'), self.original):
+                if content == self.original:
+                    self.private.unlink()
+                with self.assertRaises(valkey.AdminUnavailable):
+                    self.update(acl, socket, content, {'selected':None})
+                self.assertFalse((self.root / 'operation').exists())
+                self.assertEqual(acl.read_bytes(), self.original.encode())
+
+    def test_failed_runtime_recovery_is_explicit(self):
+        original_command = valkey.command
+        def command(credentials, socket, *args):
+            if args == ('ACL', 'LOAD'):
+                raise valkey.AdminUnavailable('injected load failure')
+            return original_command(credentials, socket, *args)
+        with acl_server(self.server, self.original) as (process, socket, work), \
+             mock.patch.object(valkey, 'command', side_effect=command):
+            acl = Path(work) / 'users.acl'
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.update(acl, socket, self.original + 'user selected on >pass +ping\n', {'selected':{'enabled':True}})
+            self.assertEqual(acl.read_bytes(), self.original.encode())
+            self.assertEqual(json.loads((self.root / 'operation/operation.json').read_text())['phase'], 'recovery_required')
+
+    def test_publication_failure_restores_exact_prior_file(self):
+        import recovery
+        replace = recovery.replace_file
+        calls = []
+        def fail_once(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise OSError('injected disk failure')
+            return replace(*args)
+        with acl_server(self.server, self.original) as (process, socket, work), \
+             mock.patch.object(recovery, 'replace_file', side_effect=fail_once):
+            acl = Path(work) / 'users.acl'; acl.chmod(0o640)
+            before = acl.stat()
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                self.update(acl, socket, self.original + 'user selected on >pass +ping\n', {'selected':{'enabled':True}})
+            self.assertEqual(acl.read_bytes(), self.original.encode())
+            self.assertEqual((acl.stat().st_mode, acl.stat().st_mtime_ns), (before.st_mode, before.st_mtime_ns))
+            self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+
+    def test_operator_changed_file_is_preserved_and_recovery_refused(self):
+        original_command = valkey.command
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            def command(credentials, socket, *args):
+                if args == ('ACL', 'LOAD'):
+                    acl.write_text('operator changed file\n')
+                    raise valkey.AdminUnavailable('injected load failure')
+                return original_command(credentials, socket, *args)
+            with mock.patch.object(valkey, 'command', side_effect=command):
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                    self.update(acl, socket, self.original + 'user selected on >pass +ping\n', {'selected':{'enabled':True}})
+            self.assertEqual(acl.read_text(), 'operator changed file\n')
+            self.assertEqual(json.loads((self.root / 'operation/operation.json').read_text())['phase'], 'recovery_required')
+
+    def test_lost_lease_prevents_unowned_recovery(self):
+        original_command = valkey.command
+        def command(credentials, socket, *args):
+            if args == ('ACL', 'LOAD'):
+                self.lock.close()
+                raise valkey.AdminUnavailable('lost ownership')
+            return original_command(credentials, socket, *args)
+        with acl_server(self.server, self.original) as (process, socket, work), \
+             mock.patch.object(valkey, 'command', side_effect=command):
+            acl = Path(work) / 'users.acl'
+            content = self.original + 'user selected on >pass +ping\n'
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.update(acl, socket, content, {'selected':{'enabled':True}})
+            self.assertEqual(acl.read_text(), content)
+            self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+            self.assertEqual(json.loads((self.root / 'operation/operation.json').read_text())['phase'], 'activating_acl')
+
+    def test_invalid_verification_request_refuses_before_any_operation(self):
+        for expected in ({}, {'default':None}, {'leanstack-admin':None}, {'bad user':None},
+                         {'selected':{}}, {'selected':{'enabled':'yes'}}, {'selected':{'unknown':True}}):
+            with self.subTest(expected=expected), self.assertRaises(valkey.AdminUnavailable):
+                self.update(self.root / 'unused', self.root / 'socket', self.original, expected)
+        self.assertFalse((self.root / 'operation').exists())
 
 
 if __name__ == '__main__':

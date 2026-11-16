@@ -281,3 +281,71 @@ def activate_cache(before, credential_path, socket, lock):
         raise AdminUnavailable('Cache process readiness failed')
     verify_admin(credential_path, socket)
     return after
+
+
+def reload_acl(acl_path, credential_path, socket, content, expected_users, operation, lock):
+    """Publish an ACL and verify affected users, or recover disk and live state."""
+    from recovery import ConfigTransaction, require_lock
+    require_lock(lock)
+    credentials = load_admin(credential_path)
+    if (not isinstance(content, str) or not isinstance(expected_users, dict) or not expected_users
+            or any(not isinstance(name, str) or name in ('default', credentials['username'])
+                   or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}', name)
+                   or (state is not None and (not isinstance(state, dict) or not state
+                       or set(state) - {'enabled', 'flags', 'passwords', 'keys', 'commands', 'channels', 'selectors'}
+                       or ('enabled' in state and type(state['enabled']) is not bool)))
+                   for name, state in expected_users.items())):
+        raise AdminUnavailable('Invalid ACL update verification request')
+    try:
+        original = Path(acl_path).read_bytes().decode('utf-8')
+    except (OSError, UnicodeError):
+        raise AdminUnavailable('An owned readable ACL file is required for live updates') from None
+    rule = admin_acl_line(credentials)
+    if _admin_matches(original, credentials['username']) != [rule] or _admin_matches(content, credentials['username']) != [rule]:
+        raise AdminUnavailable('ACL update must preserve the exact administration identity')
+    verify_admin(credential_path, socket)
+    before = {name: get_user(credentials, socket, name) for name in expected_users}
+
+    def matches(actual, expected):
+        return all(actual[name] is None if state is None else actual[name] is not None
+                   and all((('on' in actual[name]['flags']) == value if key == 'enabled'
+                            else actual[name].get(key) == value) for key, value in state.items())
+                   for name, state in expected.items())
+
+    def live_matches(expected):
+        return matches({name: get_user(credentials, socket, name) for name in expected}, expected)
+
+    if content == original and matches(before, expected_users):
+        return {'status': 'unchanged'}
+    transaction = ConfigTransaction(operation, lock)
+    transaction.record.update(role='valkey-acl-reload', runtime_scope='acl-only', live_users_before=before)
+    try:
+        transaction.stage(acl_path, content)
+        transaction.validate(lambda candidates: load_admin(credential_path) == credentials
+                             and _admin_matches(Path(candidates[str(Path(acl_path).resolve())]).read_text(),
+                                                credentials['username']) == [rule])
+        transaction.publish()
+        transaction.record['phase'] = 'activating_acl'
+        transaction._write_record()
+        if command(credentials, socket, 'ACL', 'LOAD') != 'OK':
+            raise AdminUnavailable('ACL load was not acknowledged')
+        verify_admin(credential_path, socket)
+        if not live_matches(expected_users):
+            raise AdminUnavailable('ACL user verification failed')
+        transaction.record['phase'] = 'acl_active'
+        transaction._write_record()
+        return {'status': 'active', 'operation': str(transaction.directory)}
+    except Exception:
+        if any(entry['publish_attempted'] for entry in transaction.record['files']):
+            try:
+                restored = transaction.rollback(
+                    lambda paths: Path(acl_path).read_bytes() == original.encode('utf-8')
+                                  and load_admin(credential_path) == credentials,
+                    lambda paths: command(credentials, socket, 'ACL', 'LOAD') == 'OK'
+                                  and verify_admin(credential_path, socket) and live_matches(before))
+            except Exception:
+                restored = False
+            if not restored:
+                raise AdminUnavailable('ACL recovery required; retain operation artifacts and stop further mutation') from None
+            raise AdminUnavailable('ACL update failed; prior file and live user state restored') from None
+        raise AdminUnavailable('ACL update failed before publication; retain operation artifacts') from None

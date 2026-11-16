@@ -58,7 +58,7 @@ These are source changes first. A live major database upgrade remains blocked un
 
 ## P3.3 — Bound configuration rollback and state restoration honestly
 
-**Execution split:** P3.3a implements verified file transaction primitives; P3.3b implements lock-checked SQLite restoration and compatibility classification; P3.3c1 records durable upgrade boundaries; P3.3c2 integrates Angie writers; P3.3c3 integrates service tuning writers; P3.3c4 integrates remaining managed tenant/template writers; P3.3d replaces autoupdate recovery and records operation phases. Each substep has its own verification/commit. P3.4 depends on all four. This separates filesystem publication, database compatibility and caller integration instead of creating one broad recovery rewrite.
+**Execution split:** P3.3a implements verified file transaction primitives; P3.3b implements lock-checked SQLite restoration and compatibility classification; P3.3c1 records durable upgrade boundaries; P3.3c2 integrates Angie writers; P3.3c3a closes hidden package boundaries; P3.3c3b–P3.3c3e integrate MariaDB, PHP, Valkey and kernel tuning writers; P3.3c4 integrates remaining managed tenant/template writers; P3.3d replaces autoupdate recovery and records operation phases. Each substep has its own verification/commit. P3.4 depends on all four. This separates filesystem publication, database compatibility and caller integration instead of creating one broad recovery rewrite.
 
 **P3.3a status:** CODE VERIFIED; caller integration/native validation remain P3.3c/P3.3d/P8.2. See [evidence](evidence/P3.3a.md). The new shared helper is deployed but does not yet replace live rollback paths. R01/R16 remain open.
 
@@ -129,7 +129,7 @@ These are source changes first. A live major database upgrade remains blocked un
 
 Fixed #0069: persist the new transaction directory entry before publication, with a failed-parent-sync regression. Use `ConfigTransaction` in `reconcile_angie_tls` and `reconcile_angie_tuning`. Read their callers and current candidate/fallback tests first. Build a complete private candidate Angie configuration view, preserve include semantics, run native candidate syntax validation before exact-path publication, and retain fallback curve behavior only after validation. Persist transaction identity in the upgrade operation. Validate and check the affected service after publication; failures restore only recorded paths and preserve unrelated files. Replace the existing ad hoc broad write/restore logic. Native validation uses an isolated read-only mount namespace with unchanged include paths; requires root mount-namespace capability, util-linux `unshare`/`mount`, and Angie. Missing tools, denied namespaces or external managed targets fail before publication. Offline custom directories may explicitly skip native checks but record `offline-structure-only`; live `/etc/angie` may not. Native diagnostics are bounded and timeout reaps the process group. Verify pre-publication, partial-publication, fallback and recovery failure cases, then V and commit: `fix: stage and track Angie upgrade configuration`.
 
-### P3.3c3 — Stage service tuning configuration
+### P3.3c3 — Stage service tuning configuration (execution umbrella)
 
 **Status:** TODO. **Effort:** High. **Depends on:** P3.3c2.
 
@@ -140,3 +140,37 @@ Read MariaDB, PHP, Valkey and kernel tuning writers and direct dispatch callers.
 **Status:** TODO. **Effort:** High. **Depends on:** P3.3c3.
 
 Read template/profile, tenant configuration, ACL, repository and version writers and specialized CLI dispatch. Inventory every write, copy and deletion before editing. Integrate managed configuration with exact recorded transactions and relevant native validation; separate package, payload, tenant content and kernel runtime effects in operation records. Never recursively restore broad trees. Keep later ACL activation policy in P4.3. Ensure migration-only, tenant-only and tuning commands establish the appropriate backup/operation boundary. Verify failure before/after publication, exact cleanup, operator-file preservation and honest partial status; run V and commit: `fix: complete managed upgrade configuration tracking`.
+
+#### P3.3c3a — Close tuning package boundaries
+
+**Status:** CODE VERIFIED; native package/service behavior remains Phase 8. See [evidence](evidence/P3.3c3a.md). **Effort:** Medium. **Depends on:** P3.3c2. **Addresses:** #0072/#0073.
+
+**Allowed changes:** upgrader PHP module discovery/installation and background dependency activation; `tests/test_reliability_upgrade.py`; ledger and evidence. Reuse checked command execution and sticky recovery flags.
+
+**Implement:** persist the package boundary before both hidden installers. Required PHP probes, install, module enable and post-install module verification must stop on failure. Require the module enabler. Match exact module names. Return success for empty, unchanged and dry-run PHP inventory; never swallow a per-version error. Keep file transactions in later substeps.
+
+**Verify:** V; failed probe/install/enable/verification, missing enabler, failed record write, false module-name matches, successful no-op/dry-run and background dependency failure. Every external command is stubbed. Commit: `fix: check and record tuning package stages`.
+
+#### P3.3c3b — Stage MariaDB tuning
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3a.
+
+Read the entire MariaDB tuning method, its duplicate include/config paths, TLS permission side effect, tests and callers. Reuse the candidate namespace mechanism with the selected MariaDB binary's supported read-only configuration/help mode; never invent a MySQL-only validate option. Stage every changed MariaDB config path before publication. Check native parsing, restart, SQL readiness and recorded rollback. Scope offline custom paths explicitly and retain native-pending evidence. Remove unrelated TLS permission mutation from this method only after preserving the intended permission owner in the Angie path. Verify invalid candidate, partial publication, failed restart/readiness and exact recovery, then V and commit: `fix: stage and verify MariaDB tuning configuration`.
+
+#### P3.3c3c — Stage PHP tuning
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3b.
+
+Read all PHP INI writers and package/module side effects. Stage each installed version's FPM/CLI candidates, preserve metadata and symlinks, validate with its actual native interpreter/FPM, and treat startup diagnostics appropriately rather than trusting exit zero alone. Check reload and previously active service state. Retain checked package boundary from c3a. Verify no-op, invalid INI, missing modules, partial publication, failed activation/recovery; run V and commit: `fix: stage and verify PHP tuning configuration`.
+
+#### P3.3c3d — Stage Valkey tuning
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3c.
+
+Read persistent and live maxmemory paths plus P4.3's admin/ACL requirements. Do not invent a native check-config option. Determine a safe supported candidate validation path that cannot read/write live persistence or connect to replication peers; gate unsupported validation explicitly. Record/check live CONFIG acknowledgement and current value before changing it, and restore only recorded file/runtime values on failure. Never restart shared cache merely to apply maxmemory. Verify failure and no unrelated cache data loss; run V and commit: `fix: stage and verify Valkey tuning configuration`.
+
+#### P3.3c3e — Stage kernel and limits tuning
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3d.
+
+Read sysctl/limits writers and runtime effects. Stage exact managed files, validate supported keys and generated syntax, record current runtime values, and apply only this operation's keys with checked results. Avoid global `sysctl --system` affecting operator files. On partial failure, restore exact recorded files/runtime values, check results and report recovery required when restoration fails. Limits for future sessions must remain explicitly pending. Verify unsupported keys/value failure, partial application, failed recovery and unrelated-key preservation; run V and commit: `fix: track kernel tuning publication and runtime recovery`.

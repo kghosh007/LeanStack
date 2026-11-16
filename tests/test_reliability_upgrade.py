@@ -392,6 +392,103 @@ class DryRunAndRepositoryTests(unittest.TestCase):
             self.assertFalse((Path(temporary) / 'etc/apt/sources.list.d/sury-php.list').exists())
 
 
+class TuningPackageBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.operation = mock.Mock()
+        self.upgrader.recovery_operation = self.operation
+        self.commands = []
+        self.failure = None
+        self.probe_output = 'Core\n'
+        self.confirmed_output = 'redis\napcu\nigbinary\n'
+        for patcher in (
+            mock.patch.object(UPGRADE.os, 'geteuid', return_value=0),
+            mock.patch.object(UPGRADE.os.path, 'isdir', side_effect=lambda path: str(path) == '/etc/php/8.5'),
+            mock.patch.object(UPGRADE.os.path, 'isfile', return_value=False),
+            mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: name),
+            mock.patch.object(UPGRADE.subprocess, 'run', side_effect=self.command),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def command(self, args, **options):
+        self.commands.append(args)
+        if args[0] == 'apt-get' and args[1] == 'install':
+            self.operation.mark.assert_any_call('PHP 8.5 extensions', package_changes_started=True)
+        result = 17 if self.failure and self.failure in args else 0
+        probe = self.confirmed_output if self.upgrader.upgrade_stage.endswith('module verification') else self.probe_output
+        return subprocess.CompletedProcess(args, result, probe if '-m' in args else '', '')
+
+    def test_success_rechecks_required_extensions_and_refuses_incomplete_result(self):
+        self.assertTrue(self.upgrader.reconcile_php_opcache())
+        self.assertEqual([command[0] for command in self.commands], ['php8.5', 'apt-get', 'phpenmod', 'php8.5'])
+        self.commands.clear()
+        self.confirmed_output = 'redis\n'
+        self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.upgrader.upgrade_stage, 'PHP 8.5 module verification')
+
+    def test_missing_module_enabler_is_required_failure(self):
+        with mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: None if name == 'phpenmod' else name):
+            self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.upgrader.upgrade_stage, 'PHP 8.5 module enable')
+
+    def test_similar_module_name_does_not_satisfy_required_extension(self):
+        self.probe_output = 'redis_helper\napcu\nigbinary\n'
+        self.assertTrue(self.upgrader.reconcile_php_opcache())
+        self.assertTrue(any(command[:2] == ['apt-get', 'install'] for command in self.commands))
+
+    def test_php_packages_are_marked_and_failures_stop_following_commands(self):
+        self.failure = 'install'
+        self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.commands[-1][:2], ['apt-get', 'install'])
+        self.assertTrue(self.upgrader.package_changes_started)
+        self.assertFalse(any(command[0] == 'phpenmod' for command in self.commands))
+
+    def test_failed_probe_does_not_blindly_install_packages(self):
+        self.failure = '-m'
+        self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(len(self.commands), 1)
+        self.operation.mark.assert_any_call('PHP 8.5 module discovery')
+
+    def test_failed_enable_stops_and_record_failure_prevents_install(self):
+        self.failure = 'phpenmod'
+        self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.commands[-1][0], 'phpenmod')
+        self.commands.clear()
+        self.operation.mark.side_effect = OSError('record full')
+        self.assertFalse(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.commands, [])
+
+    def test_php_empty_or_unchanged_inventory_is_successful_noop(self):
+        self.probe_output = 'redis\napcu\nigbinary\n'
+        self.assertTrue(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(len(self.commands), 1)
+        self.commands.clear()
+        with mock.patch.object(UPGRADE.os.path, 'isdir', return_value=False):
+            self.assertTrue(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.commands, [])
+
+    def test_dry_run_has_no_package_or_module_commands(self):
+        self.upgrader.dry_run = True
+        self.assertTrue(self.upgrader.reconcile_php_opcache())
+        self.assertEqual(self.commands, [])
+        self.operation.mark.assert_not_called()
+
+    def test_background_dependency_install_is_marked_before_invocation(self):
+        def command(args, **options):
+            self.commands.append(args)
+            if args[:2] == ['apt-get', 'install']:
+                self.operation.mark.assert_any_call('background dependencies', package_changes_started=True)
+                raise subprocess.CalledProcessError(23, args)
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(UPGRADE.shutil, 'which', return_value=None), \
+             mock.patch.object(UPGRADE.subprocess, 'run', side_effect=command):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.upgrader.activate_background_units()
+        self.assertTrue(self.upgrader.package_changes_started)
+        self.assertFalse(any(command[0] == 'systemctl' for command in self.commands))
+
+
 class AutomaticUpgradeTests(unittest.TestCase):
     def test_apt_pipeline_failure_survives_logging_and_stops_main(self):
         source = (ROOT / 'core/bin/ls-autoupdate').read_text()

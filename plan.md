@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a code/native component verified; P4.3b2b next (prerequisite for P3.3c3d); integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c next (prerequisite for P3.3c3d); integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -26,7 +26,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3c CODE VERIFIED; P3.3c3d–P3.4 TODO; integration/live validation pending |
-| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1/P4.3b2a CODE VERIFIED; P4.3b2b/P4.3c needed before P3.3c3d; remaining steps TODO |
+| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1/P4.3b2a/P4.3b2b CODE VERIFIED; P4.3c needed before P3.3c3d; remaining steps TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
@@ -379,3 +379,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Native testing found Ubuntu's server executable resolves to `valkey-check-rdb`; regression and fix recorded as #0084. First attempt refused before host mutation. #0080/#0081 remain open for integration. Approved transfer stayed within seven source/test paths; no private runtime material committed.
 - Recovery: retain operation artifacts if policy cleanup/lease fails. Lab now runs only test cache data with private administration credentials. No controller services changed; unrelated dirty paths preserved.
 - Next: P4.3b2b installer wiring, then P4.3c.
+
+### P4.3b2b — Installer wiring and controlled initialization
+- Status: **CODE VERIFIED; NATIVE CACHE COMPONENT VERIFIED; FULL HOST/RELEASE VALIDATION PENDING**. Starting HEAD: `48d06b1`.
+- Provisioning checks cache ownership/configuration before packages and again before publication. Stopped-cache package setup uses the recorded temporary startup policy; identity preparation precedes activation. Running unchanged cache uses authenticated activation without restart. New payloads contain a vendor drop-in instead of a competing unit, preserve watcher PID path and select the tenant socket group through native systemd settings.
+- Verification: 473 Python tests/no skips (42.761s), 30 strict installer cases (0.071s), 10/10 shell pillars, Python 3.10 grammar, documented procedure Bash syntax, CLI help and whitespace checks. [Evidence](docs/implementation/evidence/P4.3b2b.md).
+- Explicit approval covered the [three-file source payload](docs/implementation/evidence/P4.3b2b-upload.md). Guarded Ubuntu 24.04 x86_64/Python 3.12.3/Valkey 7.2.13 real-entry-point cache checks pass, exit 0: actual package-start suppression, authenticated first activation, tenant socket modes/group after unit-only restart, preserved identity/ACL/PID/sentinel on reapply. Other stack operations were explicitly stubbed; full-host validation remains pending.
+- #0081 installer startup/restart issue and #0085/#0086 socket/transfer gates resolved. #0080/R15 remain open for ordinary ACL integration and release matrix/recovery. No controller services or unrelated dirty files changed.
+- Recovery: retain private policy/configuration operation artifacts and original/candidate files on failure. Custom/unknown units require explicit operator migration; no automatic deletion/adoption.
+- Next: P4.3c, transactional ACL integration, then resume P3.3c3d.

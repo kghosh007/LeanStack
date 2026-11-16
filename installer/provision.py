@@ -10,11 +10,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
 from deployment import ANGIE_READINESS_CONF
 from maintenance import MaintenanceLock, MaintenanceBusy
+import valkey
+
+CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
+CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
 
 try:
     from installer.probe import HardwareProbe, TuningCalculator
@@ -430,27 +435,16 @@ def render_files(profile, php_versions):
         ),
         "etc/valkey/valkey.conf": _valkey_conf(profile),
         "etc/valkey/users.acl": "user default off\n",
-        "etc/systemd/system/valkey.service": (
+        CACHE_DROPIN: (
             "[Unit]\n"
-            "Description=Valkey High-Performance In-Memory Data Store\n"
-            "After=network.target disable-thp.service\n\n"
+            "After=disable-thp.service\n\n"
             "[Service]\n"
-            "Type=notify\n"
-            "User=valkey\n"
-            "Group=valkey\n"
-            "SupplementaryGroups=tenants\n"
-            "ExecStart=/usr/bin/valkey-server /etc/valkey/valkey.conf\n"
-            "ExecStop=/bin/kill -s TERM $MAINPID\n"
-            "Restart=always\n"
-            "RestartSec=3\n"
+            "Group=tenants\n"
+            "SupplementaryGroups=valkey\n"
+            "PIDFile=/run/valkey/valkey.pid\n"
             "LimitNOFILE=65535\n"
-            "RuntimeDirectory=valkey\n"
             "RuntimeDirectoryMode=0750\n"
-            "ExecStartPost=-/opt/leanstack/core/bin/ls-valkey-sockets\n"
-            "UMask=007\n\n"
-            "[Install]\n"
-            "WantedBy=multi-user.target\n"
-            "Alias=valkey-server.service\n"
+            "UMask=007\n"
         ),
         "etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf": _mariadb_cnf(profile),
         "etc/mysql/conf.d/99-leanstack-highqps.cnf": _mariadb_cnf(profile),
@@ -786,7 +780,7 @@ def validate_host(php_versions):
         _run([f"php-fpm{ver}", "-t"], phase="configuration validation")
 
 
-def host_services(php_versions):
+def host_services(php_versions, cache_before, cache_socket, maintenance_lock):
     _run(["chown", "-R", "valkey:valkey", "/etc/valkey"])
     _run(["chown", "valkey:valkey", "/var/lib/valkey"])
     _run(["chmod", "750", "/etc/valkey"])
@@ -797,13 +791,11 @@ def host_services(php_versions):
         heal_grubenv()
     except OSError as error:
         print(f"WARNING: [optional GRUB repair] {sanitized_detail(error)}", file=sys.stderr)
-    for service in ["valkey.service", "mariadb", "angie", *[f"php{ver}-fpm" for ver in php_versions]]:
+    valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)
+    for service in ["mariadb", "angie", *[f"php{ver}-fpm" for ver in php_versions]]:
         _run(["systemctl", "enable", service], phase=f"service activation: {service}")
         _run(["systemctl", "restart", service], phase=f"service activation: {service}")
         _run(["systemctl", "is-active", "--quiet", service], phase=f"service activation: {service}")
-        if service == "valkey.service":
-            sockets_bin = os.path.join(_repo_root(), "core", "bin", "ls-valkey-sockets")
-            _run([sockets_bin if os.path.isfile(sockets_bin) else "ls-valkey-sockets"])
 
 
 @contextmanager
@@ -834,11 +826,22 @@ def apply_document(profile, php_versions, root, dry_run):
     live = os.path.abspath(root) == "/"
     if live and not dry_run and os.geteuid() != 0:
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
-    with host_maintenance(dry_run=dry_run) if live else nullcontext():
-        return _apply_document(profile, php_versions, root, dry_run)
+    with host_maintenance(dry_run=dry_run) if live else nullcontext() as lock:
+        return _apply_document(profile, php_versions, root, dry_run, lock)
 
 
-def _apply_document(profile, php_versions, root, dry_run):
+def preflight_cache(files, socket, lock):
+    state = valkey.cache_preflight('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+                                   '/etc/valkey/valkey.conf', files['etc/valkey/valkey.conf'], socket, lock)
+    if state['active']:
+        if not shutil.which('valkey-server') or not shutil.which('valkey-cli'):
+            raise valkey.AdminUnavailable('Running cache package repair requires an explicit stopped-service procedure')
+        if Path('/' + CACHE_DROPIN).read_bytes() != files[CACHE_DROPIN].encode('utf-8'):
+            raise valkey.AdminUnavailable('Running cache unit changes require an explicit stopped-service procedure')
+    return state
+
+
+def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None):
     files = render_files(profile, php_versions)
     lines = dry_run_lines(php_versions, files)
     if dry_run:
@@ -851,8 +854,23 @@ def _apply_document(profile, php_versions, root, dry_run):
     phase = "package setup"
     try:
         if live:
-            install_packages(php_versions)
+            phase = 'cache preflight'
+            cache_socket = profile['valkey']['unixsocket']
+            cache_before = preflight_cache(files, cache_socket, maintenance_lock)
+            operation = None
+            if not cache_before['active']:
+                CACHE_OPERATIONS.mkdir(mode=0o700, parents=True, exist_ok=True)
+                operation = Path(tempfile.mkdtemp(prefix='valkey-install-', dir=CACHE_OPERATIONS))
+            phase = 'package setup'
+            with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
+                install_packages(php_versions)
             completed.append(phase)
+            phase = 'cache startup boundary'
+            current = preflight_cache(files, cache_socket, maintenance_lock)
+            if ((cache_before['service'] and cache_before['service'] != current['service'])
+                    or cache_before['active'] != current['active']
+                    or (cache_before['active'] and cache_before['pid'] != current['pid'])):
+                raise valkey.AdminUnavailable('Cache startup boundary changed during package setup; controlled recovery required')
             phase = "host prerequisites"
             prepare_host()
             completed.append(phase)
@@ -860,15 +878,20 @@ def _apply_document(profile, php_versions, root, dry_run):
         write_files(root, files)
         completed.append(phase)
         if live:
+            if not cache_before['active']:
+                phase = 'cache identity preparation'
+                valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+                                     operation / 'identity', maintenance_lock)
+                completed.append(phase)
             phase = "configuration validation"
             adjust_angie_modules(root)
             validate_host(php_versions)
             completed.append(phase)
             phase = "service activation"
-            host_services(php_versions)
+            host_services(php_versions, cache_before, cache_socket, maintenance_lock)
             completed.append(phase)
-    except (ProvisionError, OSError) as error:
-        failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "file operation failed", str(error))
+    except (ProvisionError, OSError, valkey.AdminUnavailable) as error:
+        failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "operation failed", str(error))
         failure.completed = completed
         if failure is error:
             raise

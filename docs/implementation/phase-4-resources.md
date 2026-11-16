@@ -102,7 +102,7 @@
 
 ### P4.3b — Bootstrap administration without silent cache loss
 
-**Status:** IN PROGRESS; guarded Ubuntu 24.04 package evidence obtained. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
+**Status:** CODE VERIFIED; guarded Ubuntu 24.04 native cache component evidence obtained; full-host/recovery validation pending. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
 
 Integrate new-install credentials and hashed ACL identity before initial service start. Preserve existing tenant ACLs and credentials. Existing hosts without a usable administration channel must stop with a documented controlled initialization procedure; never silently restart a running shared cache to add management access. Persist configuration/recovery records and include the administration credential in private verified backups. Add guarded operator initialization only with explicit stopped-service/restart semantics. Verify first install, reinstall, missing/changed credentials, interrupted publication and no unattended restart, then V and commit: `fix: bootstrap persistent Valkey administration identity`.
 
@@ -120,7 +120,7 @@ Implement file-only administration preparation under actual maintenance ownershi
 
 #### P4.3b2 — Controlled installer package/startup handoff
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3b1.
+**Status:** CODE VERIFIED; native cache component verified, full-host/release validation pending. **Effort:** High. **Depends on:** P4.3b1.
 
 Native Ubuntu packages auto-start cache and already supply `valkey.service` as an alias of `valkey-server.service`. Preserve one vendor identity; do not publish a competing generated service. Exclude existing running/unmanaged or unknown legacy service adoption before package/config mutation. Establish a reversible package-start boundary for a fresh install without erasing an operator policy. Prepare identity before managed activation; verify authentication afterward. Reapply a usable unchanged cache without restarting it. Existing unmanaged/legacy hosts need an explicit stopped-service initialization/migration procedure, never an unattended cache flush. Verify actual package startup, first initialization, repeat application, missing identity, failed activation and interruption on the marked VM, then V and commit: `fix: bootstrap Valkey through a controlled service handoff`.
 
@@ -132,6 +132,6 @@ Keep cache-specific inventory, preflight, temporary package-start suppression an
 
 ##### P4.3b2b — Installer wiring and controlled initialization
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3b2a.
+**Status:** CODE VERIFIED; guarded native installer/cache/socket checks pass. Full-host/release validation remains Phase 8. See [evidence](evidence/P4.3b2b.md) and [approved source scope](evidence/P4.3b2b-upload.md). **Effort:** High. **Depends on:** P4.3b2a.
 
 Wire these boundaries into live provisioning, remove competing generated Valkey units from new payloads, prepare identity before first start, and preserve active unchanged cache on reapply. Reject unsupported legacy unit adoption before mutation; document explicit stopped-service migration without automatically deleting operator units. Keep offline/dry-run free of host package/service actions. Verify real entry-point ordering and failure propagation with disposable fixtures, then native component/installer evidence where authorized. Run V and commit: `fix: bootstrap Valkey through a controlled service handoff`.

@@ -196,7 +196,10 @@ class TestTenantIsolation(unittest.TestCase):
         angie = files["etc/angie/angie.conf"]
         self.assertIn("fastcgi_ignore_headers Cache-Control Expires;", angie)
         self.assertNotIn("Set-Cookie", angie)
-        self.assertIn("RuntimeDirectoryMode=0750", files["etc/systemd/system/valkey.service"])
+        self.assertNotIn("etc/systemd/system/valkey.service", files)
+        self.assertIn("RuntimeDirectoryMode=0750", files["etc/systemd/system/valkey-server.service.d/10-leanstack.conf"])
+        self.assertIn("Group=tenants\n", files["etc/systemd/system/valkey-server.service.d/10-leanstack.conf"])
+        self.assertIn("SupplementaryGroups=valkey\n", files["etc/systemd/system/valkey-server.service.d/10-leanstack.conf"])
         self.assertIn("unixsocketperm 660", files["etc/valkey/valkey.conf"])
         self.assertIn("lua-time-limit 500", files["etc/valkey/valkey.conf"])
 

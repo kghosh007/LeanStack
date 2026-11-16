@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from contextlib import contextmanager, nullcontext
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "installer"))
@@ -35,6 +36,11 @@ def temporary_host_lock(test):
 class InstallerFailureTests(unittest.TestCase):
     def setUp(self):
         self.lock_root = temporary_host_lock(self)
+        self.profile = {'valkey': {'unixsocket': '/run/valkey/valkey.sock'}}
+        cache = mock.patch.object(provision, 'preflight_cache', return_value={
+            'service': 'valkey-server.service', 'active': True, 'pid': 123})
+        cache.start()
+        self.addCleanup(cache.stop)
 
     def test_required_command_error_is_bounded_and_redacted(self):
         detail = "https://user:password@example.test/a?token=secret\nAuthorization: Bearer private-value\n\x1b[31m denied " + "x" * 3000
@@ -83,7 +89,7 @@ class InstallerFailureTests(unittest.TestCase):
              mock.patch.object(provision, "write_files") as write, \
              mock.patch.object(provision, "host_services") as activate:
             with self.assertRaises(RuntimeError):
-                provision.apply_document({}, ["8.3"], "/", False)
+                provision.apply_document(self.profile, ["8.3"], "/", False)
             write.assert_not_called()
             activate.assert_not_called()
 
@@ -145,7 +151,7 @@ class InstallerFailureTests(unittest.TestCase):
                  mock.patch.object(provision, "host_services", side_effect=stage("activate")), \
                  redirect_stdout(io.StringIO()):
                 with self.assertRaises(provision.ProvisionError) as result:
-                    provision.apply_document({}, ["8.3"], "/", False)
+                    provision.apply_document(self.profile, ["8.3"], "/", False)
                 self.assertEqual(events, ["packages", "prepare", "write"] + (["validate"] if failed == "validate" else []))
                 self.assertIn("package setup", result.exception.completed)
 
@@ -163,15 +169,18 @@ class InstallerFailureTests(unittest.TestCase):
         calls = []
         def command(argv, **kwargs):
             calls.append(argv)
-            failed = argv[0] == "sysctl" or argv[:3] == ["systemctl", "restart", "valkey.service"]
+            failed = argv[0] == "sysctl" or argv[:3] == ["systemctl", "restart", "mariadb"]
             return subprocess.CompletedProcess(argv, 1 if failed else 0, "", "injected service failure")
         output = io.StringIO()
         with mock.patch.object(provision.subprocess, "run", side_effect=command), \
+             mock.patch.object(provision.valkey, 'activate_cache', return_value={}) as cache, \
              mock.patch.object(provision, "heal_grubenv"), redirect_stderr(output):
             with self.assertRaises(provision.ProvisionError) as result:
-                provision.host_services(["8.3"])
+                provision.host_services(["8.3"], {}, '/fixture/socket', None)
         self.assertIn("optional kernel tuning", output.getvalue())
-        self.assertEqual(calls[-1], ["systemctl", "restart", "valkey.service"])
+        self.assertEqual(calls[-1], ["systemctl", "restart", "mariadb"])
+        cache.assert_called_once()
+        self.assertFalse(any('valkey.service' in call or 'valkey-server.service' in call for call in calls))
         self.assertIn("service activation", str(result.exception))
 
     def test_atomic_file_failure_preserves_original(self):
@@ -232,7 +241,7 @@ class InstallerFailureTests(unittest.TestCase):
              mock.patch.object(provision, "validate_host", side_effect=lambda *a: events.append("validate")), \
              mock.patch.object(provision, "host_services", side_effect=lambda *a: events.append("activate")), \
              redirect_stdout(io.StringIO()):
-            provision.apply_document({}, ["8.3"], "/", False)
+            provision.apply_document(self.profile, ["8.3"], "/", False)
         self.assertEqual(events, ["packages", "prepare", "write", "validate", "activate"])
 
     def test_cli_failure_reports_completed_stages_without_success_listing(self):
@@ -339,6 +348,123 @@ class InstallerFailureTests(unittest.TestCase):
             for call in run.call_args_list:
                 self.assertNotIn("purge", call.args[0])
                 self.assertNotIn("stop", call.args[0])
+
+
+class InstallerCacheHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.root = temporary_host_lock(self)
+        self.profile = {'valkey': {'unixsocket': '/run/valkey/valkey.sock'}}
+        self.files = {'etc/valkey/valkey.conf': 'desired', 'etc/valkey/users.acl': 'user default off\n'}
+        self.stopped = {'service': 'valkey-server.service', 'active': False, 'pid': 0}
+
+    def apply_with_events(self, before, fail=None):
+        events = []
+        def stage(name, value=None):
+            def invoke(*args, **kwargs):
+                events.append(name)
+                if name == fail:
+                    raise provision.valkey.AdminUnavailable('injected ' + name)
+                return value
+            return invoke
+        @contextmanager
+        def policy(*args):
+            events.append('policy-enter')
+            try:
+                yield
+            finally:
+                events.append('policy-exit')
+        with mock.patch.object(provision, 'render_files', return_value=self.files), \
+             mock.patch.object(provision.os, 'geteuid', return_value=0), \
+             mock.patch.object(provision, 'preflight_cache', side_effect=stage('preflight', before)), \
+             mock.patch.object(provision, 'CACHE_OPERATIONS', self.root / 'operations'), \
+             mock.patch.object(provision.valkey, 'package_start_policy', side_effect=policy), \
+             mock.patch.object(provision, 'install_packages', side_effect=stage('packages')), \
+             mock.patch.object(provision, 'prepare_host', side_effect=stage('prepare')), \
+             mock.patch.object(provision, 'write_files', side_effect=stage('write')), \
+             mock.patch.object(provision.valkey, 'prepare_admin', side_effect=stage('identity')), \
+             mock.patch.object(provision, 'adjust_angie_modules'), \
+             mock.patch.object(provision, 'validate_host', side_effect=stage('validate')), \
+             mock.patch.object(provision, 'host_services', side_effect=stage('activate')), \
+             redirect_stdout(io.StringIO()):
+            if fail:
+                with self.assertRaises(provision.ProvisionError):
+                    provision.apply_document(self.profile, ['8.3'], '/', False)
+            else:
+                provision.apply_document(self.profile, ['8.3'], '/', False)
+        return events
+
+    def test_first_install_orders_policy_identity_and_activation(self):
+        self.assertEqual(self.apply_with_events(self.stopped), ['preflight', 'policy-enter', 'packages',
+                         'policy-exit', 'preflight', 'prepare', 'write', 'identity', 'validate', 'activate'])
+
+    def test_active_reapply_does_not_prepare_identity_or_package_policy(self):
+        active = dict(self.stopped, active=True, pid=123)
+        self.assertEqual(self.apply_with_events(active), ['preflight', 'packages', 'preflight',
+                         'prepare', 'write', 'validate', 'activate'])
+
+    def test_failed_preflight_or_identity_stops_following_work(self):
+        self.assertEqual(self.apply_with_events(self.stopped, 'preflight'), ['preflight'])
+        self.assertEqual(self.apply_with_events(self.stopped, 'identity')[-1], 'identity')
+        self.assertEqual(self.apply_with_events(self.stopped, 'validate')[-1], 'validate')
+
+    def test_package_failure_removes_policy_before_reporting_failure(self):
+        self.assertEqual(self.apply_with_events(self.stopped, 'packages'),
+                         ['preflight', 'policy-enter', 'packages', 'policy-exit'])
+
+    def test_early_activation_stops_before_configuration_publication(self):
+        active = dict(self.stopped, active=True, pid=123)
+        with mock.patch.object(provision, 'render_files', return_value=self.files), \
+             mock.patch.object(provision.os, 'geteuid', return_value=0), \
+             mock.patch.object(provision, 'preflight_cache', side_effect=[self.stopped, active]), \
+             mock.patch.object(provision, 'CACHE_OPERATIONS', self.root / 'operations'), \
+             mock.patch.object(provision.valkey, 'package_start_policy', return_value=nullcontext()), \
+             mock.patch.object(provision, 'install_packages'), \
+             mock.patch.object(provision, 'prepare_host') as prepare, \
+             mock.patch.object(provision, 'write_files') as write:
+            with self.assertRaisesRegex(provision.ProvisionError, 'startup boundary'):
+                provision.apply_document(self.profile, ['8.3'], '/', False)
+        prepare.assert_not_called()
+        write.assert_not_called()
+
+    def test_offline_and_dry_run_do_not_inspect_or_mutate_host_cache(self):
+        with mock.patch.object(provision, 'render_files', return_value=self.files), \
+             mock.patch.object(provision, 'preflight_cache', side_effect=AssertionError('host preflight')), \
+             mock.patch.object(provision, 'write_files') as write, \
+             mock.patch.object(provision, 'install_packages') as packages, \
+             redirect_stdout(io.StringIO()):
+            provision.apply_document({}, ['8.3'], str(self.root / 'offline'), False)
+            provision.apply_document({}, ['8.3'], '/', True)
+        self.assertEqual(write.call_count, 1)
+        packages.assert_not_called()
+
+    def test_active_preflight_requires_unchanged_dropin_and_complete_tools(self):
+        active = dict(self.stopped, active=True, pid=123)
+        dropin = self.root / '10-leanstack.conf'
+        dropin.write_text('unit settings')
+        relative = str(dropin).lstrip('/')
+        files = dict(self.files, **{relative: 'unit settings'})
+        with maintenance.MaintenanceLock() as lock, \
+             mock.patch.object(provision, 'CACHE_DROPIN', relative), \
+             mock.patch.object(provision.valkey, 'cache_preflight', return_value=active), \
+             mock.patch.object(provision.shutil, 'which', return_value='/fixture/tool'):
+            self.assertEqual(provision.preflight_cache(files, '/fixture/socket', lock), active)
+            dropin.write_text('changed settings')
+            with self.assertRaisesRegex(provision.valkey.AdminUnavailable, 'stopped-service'):
+                provision.preflight_cache(files, '/fixture/socket', lock)
+            dropin.write_text('unit settings')
+            with mock.patch.object(provision.shutil, 'which', return_value=None):
+                with self.assertRaisesRegex(provision.valkey.AdminUnavailable, 'package repair'):
+                    provision.preflight_cache(files, '/fixture/socket', lock)
+
+    def test_cache_activation_failure_prevents_other_service_restarts(self):
+        calls = []
+        with maintenance.MaintenanceLock() as lock, \
+             mock.patch.object(provision, '_run', side_effect=lambda args, **kwargs: calls.append(args)), \
+             mock.patch.object(provision, 'heal_grubenv'), \
+             mock.patch.object(provision.valkey, 'activate_cache', side_effect=provision.valkey.AdminUnavailable('not ready')):
+            with self.assertRaisesRegex(provision.valkey.AdminUnavailable, 'not ready'):
+                provision.host_services(['8.3'], self.stopped, '/fixture/socket', lock)
+        self.assertFalse(any('restart' in call for call in calls))
 
 
 if __name__ == "__main__":

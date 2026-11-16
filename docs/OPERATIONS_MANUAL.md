@@ -338,6 +338,43 @@ Dynamic elements on cached pages (e.g., nonces, customer names, cart counts) are
 
 ---
 
+### 4.6 Valkey administration initialization and reapplication
+
+Fresh provisioning uses the distribution's `valkey-server.service` and its vendor `valkey.service` alias. A LeanStack drop-in selects the `tenants` socket group, retains supplementary `valkey` access, and preserves `/run/valkey/valkey.pid` for the watcher. It does not replace the vendor unit or depend on a shell helper running inside the vendor service sandbox.
+
+The administration credential is `/etc/leanstack/valkey-admin.json`, owned by root with mode `0600`. The ACL contains its password hash. Keep both files in private verified host backups. Do not paste either file into logs or tickets. Reapplication accepts a running cache only when configuration, administration authentication and the managed drop-in remain unchanged. Missing credentials, unknown units and active configuration changes stop provisioning before package/configuration mutation.
+
+**Controlled initialization of an existing vendor service:** schedule a maintenance window and explicitly accept shared object-cache loss. This is a full provisioning run; it can change packages and restart database, web and PHP services. Keep a verified host backup and the exact tuning document/PHP selection. Quiesce external site writers and other automation. The shared maintenance lock excludes cooperating LeanStack mutations only.
+
+For an existing **vendor** service, run the following in the checked-out release directory. Replace the tuning-document path and PHP version with the existing operator choices. Do not run this procedure for an unknown/custom unit.
+
+```bash
+sudo /bin/bash <<'SH'
+set -euo pipefail
+cd /opt/leanstack
+source core/lib/maintenance.sh
+leanstack_maintenance_acquire 0
+trap leanstack_maintenance_release EXIT
+install -d -m 700 /var/backups/lsctl
+recovery=$(mktemp -d /var/backups/lsctl/valkey-manual-XXXXXX)
+cp -a /etc/valkey "$recovery/valkey"
+if [ -d /etc/leanstack ]; then
+    cp -a /etc/leanstack "$recovery/leanstack"
+fi
+leanstack_maintenance_external systemctl stop valkey-server.service
+python3 installer/provision.py --profile /root/leanstack-tuning.json --php 8.3
+leanstack_maintenance_external systemctl is-active --quiet valkey-server.service
+SH
+```
+
+Provisioning verifies the stopped-service boundary, suppresses package auto-start temporarily, preserves existing tenant ACL bytes, prepares the administration identity and verifies authentication after activation. It never resets existing credentials. An unknown administration identity or changed credential requires investigation; do not delete the ACL or credential to force acceptance. Confirm tenant socket group/mode, tenant authentication and normal site operation before reopening traffic. Full supported-platform and recovery certification remains Phase 8.
+
+**Legacy/custom units:** the installer refuses automatic adoption even when stopped. Under a planned window and the same maintenance lease, back up the exact unit, aliases, drop-ins, ACL and configuration. Identify the actual canonical service and stop it explicitly. The operator must review and move only confirmed obsolete generated units/aliases into the private recovery directory, then restore the distribution's unit/alias before initialization. Do not delete operator units, disable their policy or infer ownership from a filename. Custom-unit migration still requires a separately verified platform procedure; an unrecognized unit remains a blocking condition.
+
+**Failure/interruption:** stop further mutations. Inspect the failed phase, APT/dpkg state, current canonical service/PID and private records under `/var/backups/lsctl/operations/valkey-install-*`. A failed package operation must not continue to configuration publication or activation. Retain original/candidate artifacts. A leftover `/usr/sbin/policy-rc.d` or an operator-modified policy is never silently overwritten or deleted; compare the recorded candidate and file metadata under the maintenance lease before exact-path recovery. Do not retry by removing the lock, policy, credentials or ACL. Restoring source files alone does not restore package/service state.
+
+---
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

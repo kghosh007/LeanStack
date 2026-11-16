@@ -30,6 +30,10 @@ These are source changes first. A live major database upgrade remains blocked un
 
 ## P3.2 — Repair upgrade orchestration and propagate failures
 
+**Execution split:** P3.2a extracts and verifies the shared database permission path (items 1–2). P3.2b checks component/core/autoupdate orchestration (items 3–6), depending on P3.2a. Commit and verify each separately. P3.3 depends on both. The source spans credential serialization and four component flows; keeping them separate bounds review context.
+
+**P3.2a status:** CODE VERIFIED; native SQL-mode/password checks remain P8.1/P8.2. See [evidence](evidence/P3.2a.md). P3.2b remains TODO. Tenant file synchronization invokes the shared permission gate before changing files when root; nonroot file-only synchronization explicitly reports unchecked DB permissions. Stack orchestration must require root and propagate this method's errors in P3.2b.
+
 **Effort:** High. **Depends on:** P3.1. **Addresses:** R02 and R01.
 
 **Read:** `ls-upgrade.stack_upgrade`, `sync_tenants` including the DB grants block around baseline lines 2357–2371, `reconcile_mariadb_tuning`, reload/dispatch return handling; autoupdate update functions; existing non-dry-run test fixtures.
@@ -48,7 +52,7 @@ These are source changes first. A live major database upgrade remains blocked un
 
 **If failure:** inspect whether a return value is a count versus success boolean. Do not treat zero synced tenants as failure or a positive error count as success. A package transaction that already changed state requires recovery classification, not automatic rerun.
 
-**Finish:** evidence then C: `fix: make stack upgrade stages fail explicitly`.
+**Finish:** P3.2a evidence then C: `fix: share checked tenant database permission reconciliation`. P3.2b evidence then C: `fix: make stack upgrade stages fail explicitly`.
 
 ## P3.3 — Bound configuration rollback and state restoration honestly
 

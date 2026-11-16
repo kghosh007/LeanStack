@@ -25,14 +25,14 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.3 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1 CODE VERIFIED; P3.2–P3.4 TODO; live validation pending |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1/P3.2a CODE VERIFIED; P3.2b–P3.4 TODO; live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 36 steps, 36 intended step commits.** P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 37 steps, 37 intended step commits.** P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -216,3 +216,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0050 source verified; #0051 fixes real canonical/legacy source aliases without dropping either SQLite artifact. Existing fixture permission checks now use actual backup modes. Broader #0006/#0010 and R01/R13 remain open for subsequent source steps/native recovery evidence.
 - Recovery: retain incomplete artifacts and previous verified sets; never infer restore compatibility from structural checks. Native SQL round-trip, lock impact and power-loss tests remain P8.2. No host/package/data mutation; unrelated dirty paths preserved.
 - Next: P3.2, explicit upgrade stage failure handling and narrow database permission reconciliation.
+
+### P3.2a — Shared checked database permissions
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `5c4ed2a`.
+- Split P3.2 into P3.2a (credential/permission handling) and P3.2b (required upgrade orchestration), each verified and committed. P3.3 depends on both.
+- Tenant synchronization and the former missing stack-upgrade call reuse one narrow account method. Explicit SQL mode and quoting preserve password characters; stdin keeps credential SQL out of arguments/diagnostics. Failures propagate; empty passwords and zero-tenant count remain valid.
+- Verification: 322 Python tests/no skips, five strict permission cases/no ResourceWarnings, 10/10 shell pillars, Python 3.10 grammar, links and whitespace checks pass. Evidence: [P3.2a verification](docs/implementation/evidence/P3.2a.md).
+- #0052/R02 remain open for non-dry orchestration coverage in P3.2b and native SQL-mode checks in P8.1/P8.2. No host account/database mutation; unrelated dirty paths preserved.
+- Next: P3.2b, required component/core/autoupdate stage propagation. Continue under the user's sequential authorization.

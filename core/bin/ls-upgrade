@@ -23,7 +23,7 @@ import time
 import argparse
 import json
 import importlib.util
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from typing import Dict, Any, List, Tuple, Optional
 
 
@@ -1752,6 +1752,48 @@ www-data hard nofile 65535
 
         return p_content, p_changed
 
+    def reconcile_database_permissions(self, sites=None) -> int:
+        """Reconcile only registered database accounts; never rewrite tenant files."""
+        if self.dry_run:
+            self.log("[Dry-Run] Database permission reconciliation not executed.", Colors.YELLOW)
+            return 0
+        if sites is None:
+            from pathlib import Path
+            with closing(sqlite3.connect(Path(self.db_file).resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as connection:
+                connection.row_factory = sqlite3.Row
+                sites = connection.execute("SELECT db_name, db_user, db_pass FROM sites").fetchall()
+        sites = list(sites)
+        if not sites:
+            return 0
+        for site in sites:
+            if (not isinstance(site["db_name"], str) or not site["db_name"]
+                    or not isinstance(site["db_user"], str) or not site["db_user"]
+                    or not isinstance(site["db_pass"], str)
+                    or any("\x00" in site[key] for key in ("db_name", "db_user", "db_pass"))):
+                raise ValueError("Invalid database permission metadata")
+        client = shutil.which("mariadb") or shutil.which("mysql")
+        if not client:
+            raise RuntimeError("Required MariaDB permission client unavailable")
+        for site in sites:
+            database = "`" + site["db_name"].replace("`", "``") + "`"
+            user = "'" + site["db_user"].replace("'", "''") + "'@'localhost'"
+            password = "'" + site["db_pass"].replace("'", "''") + "'"
+            # Explicit session mode makes quote doubling independent of server defaults.
+            sql = (
+                "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n"
+                f"CREATE DATABASE IF NOT EXISTS {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;\n"
+                f"CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {password};\n"
+                f"ALTER USER {user} IDENTIFIED BY {password};\n"
+                f"GRANT ALL PRIVILEGES ON {database}.* TO {user};\n"
+                "FLUSH PRIVILEGES;\n"
+            )
+            result = subprocess.run([client, "--user=root", "--binary-mode", "--default-character-set=utf8mb4"],
+                                    input=sql, text=True, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=60)
+            if result.returncode:
+                raise RuntimeError(f"Database permission reconciliation failed (exit {result.returncode})")
+        return len(sites)
+
     def sync_tenants(self) -> int:
         """
         Synchronizes all existing active tenant sites:
@@ -1777,6 +1819,16 @@ www-data hard nofile 65535
         except sqlite3.OperationalError:
             conn.close()
             return 0
+
+        if all(key in cols for key in ("db_name", "db_user", "db_pass")):
+            if hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    self.reconcile_database_permissions(sites)
+                except Exception:
+                    conn.close()
+                    raise
+            elif sites and not self.dry_run:
+                self.log("Database permissions unchecked: root access is required.", Colors.YELLOW)
 
         synced_count = 0
         php_reloaded_needed = False
@@ -2319,26 +2371,6 @@ from           noreply@{domain}
                                     pass
                     except Exception as e:
                         self.log(f"Warning: Reconciling wp-config.php for {domain}: {e}", Colors.YELLOW, prefix="  ⚠️")
-
-                # 4b. Reconcile MariaDB Tenant Database & User Permissions
-                db_name = s["db_name"] if "db_name" in s.keys() and s["db_name"] else None
-                db_user = s["db_user"] if "db_user" in s.keys() and s["db_user"] else None
-                db_pass = s["db_pass"] if "db_pass" in s.keys() and s["db_pass"] else None
-
-                if db_name and db_user and db_pass and hasattr(os, "geteuid") and os.geteuid() == 0:
-                    mariadb_bin = shutil.which("mariadb") or shutil.which("mysql")
-                    if mariadb_bin:
-                        try:
-                            sql = (
-                                f"CREATE DATABASE IF NOT EXISTS `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci; "
-                                f"CREATE USER IF NOT EXISTS '{db_user}'@'localhost' IDENTIFIED BY '{db_pass}'; "
-                                f"ALTER USER '{db_user}'@'localhost' IDENTIFIED BY '{db_pass}'; "
-                                f"GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{db_user}'@'localhost'; "
-                                "FLUSH PRIVILEGES;"
-                            )
-                            subprocess.run([mariadb_bin, "-e", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                        except Exception as e:
-                            self.log(f"Notice: Reconciling database user for {domain}: {e}", Colors.DIM, prefix="  ℹ")
 
                 # 5. Reconcile Valkey ACL User & Permissions
                 acl_file = "/etc/valkey/users.acl"
@@ -3059,7 +3091,7 @@ from           noreply@{domain}
 
                     # 1f. Reconcile registered tenant database permissions
                     self.log("Reconciling registered tenant database permissions...", Colors.CYAN, prefix="  🔄")
-                    self.sync_active_tenants()
+                    self.reconcile_database_permissions()
 
                     # Verify connectivity
                     db_check = shutil.which("mariadb") or shutil.which("mysql")

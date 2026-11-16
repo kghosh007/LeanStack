@@ -179,7 +179,7 @@ if name=='git' and operation=='clone':
     if os.environ.get('TEST_GIT_FAILURE'): raise SystemExit(19)
     shutil.copytree(os.environ['CLONE_TEMPLATE'],target,dirs_exist_ok=True)
 if name=='curl' and os.environ.get('TEST_CURL_FAILURE'): raise SystemExit(18)
-if '-o' in sys.argv: Path(sys.argv[sys.argv.index('-o')+1]).write_text('fixture key')
+if name=='curl' and '-o' in sys.argv: Path(sys.argv[sys.argv.index('-o')+1]).write_text('fixture key')
 '''
     child = f'''import sys, os
 from pathlib import Path
@@ -210,11 +210,11 @@ class BootstrapMaintenanceTests(unittest.TestCase):
     def test_bootstrap_busy_precedes_mutation_and_handoff_keeps_real_owner(self):
         root, script, env = bootstrap_fixture(self)
         with maintenance.MaintenanceLock(test_root=root):
-            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env,
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
                                     text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 75, result.stderr)
             self.assertFalse((root / 'commands').exists())
-        result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env,
+        result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual((root / 'child').read_text(), 'inherited')
@@ -223,7 +223,7 @@ class BootstrapMaintenanceTests(unittest.TestCase):
         self.assertFalse(any(call['inherited'] for call in calls))
         with maintenance.MaintenanceLock(test_root=root) as owner:
             inherited_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(owner.fd))
-            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=inherited_env,
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=inherited_env, cwd=root,
                                     pass_fds=(owner.fd,), text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 23, result.stderr)
             with self.assertRaises(maintenance.MaintenanceBusy):
@@ -234,7 +234,7 @@ class BootstrapMaintenanceTests(unittest.TestCase):
         try:
             fcntl.flock(descriptor, fcntl.LOCK_SH)
             invalid_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(descriptor))
-            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=invalid_env,
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=invalid_env, cwd=root,
                                     pass_fds=(descriptor,), text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual((root / 'commands').read_bytes(), before)

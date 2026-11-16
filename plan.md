@@ -32,7 +32,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 43 steps, 43 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 44 steps, 44 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -270,3 +270,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0061/#0066 source verified. #0064/#0065 record shared fixture indentation/metadata-adapter corrections; final results are verified and the intermediate premature memory claim is corrected. One old source-string test now exercises missing-command payload rejection; offline Python repository tests remain intact.
 - R12 and native package/repository/TTY/reinstall checks remain P8.1. No host package/network/service mutation; unrelated dirty paths preserved.
 - Next: P2.6, classify maintenance-busy oneshot exit 75 as skipped timer work; then resume P3.3c/P3.3d.
+
+### P2.5a — Bootstrap fixture isolation
+
+- Status: **CODE VERIFIED**. Starting HEAD: `6670356`.
+- Restricted curl output handling to curl; bootstrap subprocesses run inside disposable roots. Removed only the generated `Acquire::Retries=3` fixture artifact. Production behavior unchanged.
+- Verification: 385 Python tests/no skips (42.796s); 14 strict bootstrap tests (3.561s); 10/10 shell pillars; Python 3.10 grammar, artifact and whitespace checks pass.
+- Evidence: [P2.5a](docs/implementation/evidence/P2.5a.md). Issue #0067 fixed. Unrelated dirty paths preserved.
+- Next: P2.6, then P3.3c/P3.3d.

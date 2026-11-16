@@ -109,6 +109,18 @@
 
 **Finish:** evidence then C: `fix: preserve host state and stop failed bootstrap stages`.
 
+## P2.5a — Bootstrap fixture isolation
+
+**Status:** CODE VERIFIED. **Depends on:** P2.5. **Addresses:** #0067.
+
+**Allowed changes:** shared bootstrap fixture and its behavioral tests, ledger and evidence.
+
+**Implement:** interpret curl output options only in the curl stub. Run bootstrap subprocesses with a disposable working directory. Remove only identified generated fixture artifacts. Production behavior stays unchanged.
+
+**Verify:** V; exercise APT options and assert no curl-style output files appear. Check workspace status after the suite. If artifacts recur, inspect executable-specific stub dispatch and subprocess working directories.
+
+**Finish:** evidence then C: `test: isolate bootstrap command option stubs`. See [evidence](evidence/P2.5a.md).
+
 ## P2.6 — Treat timer contention as an explicit skip
 
 **Status:** TODO. **Effort:** Medium. **Depends on:** P2.4. **Addresses:** R14/#0063.

@@ -17,7 +17,7 @@ class BootstrapReliabilityTests(unittest.TestCase):
     def run_bootstrap(self, *args, **settings):
         env = dict(self.env, **settings)
         return subprocess.run(['/bin/bash', str(self.script), '--non-interactive', *args],
-                              env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True,
+                              env=env, cwd=self.root, stdin=subprocess.DEVNULL, text=True, capture_output=True,
                               start_new_session=True, timeout=10)
 
     def calls(self):
@@ -76,6 +76,12 @@ class BootstrapReliabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.root / 'child').exists())
         self.assertFalse(any(call['command'] == 'apt-get' for call in self.calls()))
+
+    def test_apt_options_are_not_interpreted_as_curl_output_files(self):
+        result = self.run_bootstrap(TEST_MISSING_PACKAGES='sqlite3')
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertFalse((self.root / 'Acquire::Retries=3').exists())
+        self.assertFalse((self.root / 'APT::Update::Error-Mode=any').exists())
 
     def test_failed_or_partial_clone_never_launches_child(self):
         self.fresh_payload()
@@ -141,7 +147,7 @@ class BootstrapReliabilityTests(unittest.TestCase):
         with MaintenanceLock(test_root=self.root) as owner:
             env = dict(self.env, LEANSTACK_MAINTENANCE_FD=str(owner.fd), TEST_CHILD_EXIT='0')
             result = subprocess.run(['/bin/bash', str(self.script), '--non-interactive', '--dry-run'],
-                                    env=env, pass_fds=(owner.fd,), stdin=subprocess.DEVNULL,
+                                    env=env, cwd=self.root, pass_fds=(owner.fd,), stdin=subprocess.DEVNULL,
                                     text=True, capture_output=True, start_new_session=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             with self.assertRaises(MaintenanceBusy):

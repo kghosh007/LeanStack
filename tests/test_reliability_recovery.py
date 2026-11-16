@@ -315,5 +315,96 @@ class ControlDatabaseRecoveryTests(unittest.TestCase):
         self.assertEqual(self.value(self.root / 'operation/control-before.db'), 'new')
 
 
+class UpgradeOperationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-upgrade-record-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        config = self.root / 'config'
+        config.mkdir()
+        (config / 'fixture.conf').write_text('original\n')
+        self.backup = create_backup(self.root / 'backup', {}, {'fixture': config}, ROOT,
+                                    require_mariadb=False)
+        self.context = {'schema_version': 1, 'code_before': {'fixture': 'baseline'},
+                        'package_changes_started': False, 'database_format_changed': False}
+
+    def start(self):
+        with mock.patch.object(recovery, 'prepare_recovery_context', return_value=self.context.copy()):
+            return recovery.UpgradeOperation.create(self.root / 'operation', self.lock,
+                                                    self.backup, ROOT, [ROOT / 'bootstrap.sh'])
+
+    def test_record_precedes_mutation_and_flags_survive_reload(self):
+        operation = self.start()
+        self.assertEqual(operation.record['phase'], 'prepared')
+        self.assertEqual(operation.record['backup'], str(Path(self.backup).resolve()))
+        operation.mark('packages', package_changes_started=True)
+        loaded = recovery.UpgradeOperation.load(operation.directory, self.lock)
+        self.assertTrue(loaded.record['context']['package_changes_started'])
+        self.assertEqual(loaded.record['context']['code_before'], self.context['code_before'])
+        loaded.mark('catalogs', database_format_changed=True)
+        self.assertEqual(recovery.classify_recovery(loaded.record['context']), 'external_recovery_required')
+        with self.assertRaises(ValueError):
+            loaded.mark('unsafe reset', package_changes_started=False)
+
+    def test_unverifiable_source_is_explicit_and_never_automatic_recovery(self):
+        with mock.patch.object(recovery, 'prepare_recovery_context', side_effect=recovery.RecoveryRequired('unknown')):
+            operation = recovery.UpgradeOperation.create(self.root / 'operation', self.lock,
+                                                        self.backup, ROOT, [])
+        self.assertIsNone(operation.record['context']['code_before'])
+        self.assertEqual(recovery.classify_recovery(operation.record['context']), 'code_recovery_required')
+
+    def test_busy_or_failed_record_write_prevents_following_work(self):
+        operation = self.start()
+        before = (operation.directory / 'upgrade.json').read_bytes()
+        with mock.patch.object(recovery, 'write_operation', side_effect=OSError('full')):
+            with self.assertRaises(OSError):
+                operation.mark('packages', package_changes_started=True)
+        self.assertEqual((operation.directory / 'upgrade.json').read_bytes(), before)
+        self.lock.close()
+        with self.assertRaises((OSError, ValueError, RuntimeError)):
+            operation.mark('unowned')
+
+    def test_load_rejects_public_record_and_creation_preserves_existing(self):
+        operation = self.start()
+        with self.assertRaises(FileExistsError):
+            self.start()
+        path = operation.directory / 'upgrade.json'
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            recovery.UpgradeOperation.load(operation.directory, self.lock)
+
+    def test_new_operation_parent_entry_must_be_synced_before_return(self):
+        sync = recovery.sync_directory
+        def failed(path):
+            if Path(path) == self.root:
+                raise OSError('parent sync failed')
+            sync(path)
+        with mock.patch.object(recovery, 'sync_directory', side_effect=failed):
+            with self.assertRaisesRegex(OSError, 'parent sync failed'):
+                self.start()
+        self.assertTrue((self.root / 'operation/upgrade.json').is_file())
+
+    def test_payload_inventory_covers_source_installed_missing_and_extra_commands(self):
+        import deployment
+        core = self.root / 'source/core'
+        (core / 'bin').mkdir(parents=True)
+        (core / 'bin/extra-command').write_text('fixture')
+        (core / 'migrations').mkdir()
+        (core / 'migrations/001.sql').write_text('SELECT 1;')
+        (core / '__pycache__').mkdir()
+        (core / '__pycache__/fixture.pyc').write_bytes(b'cache')
+        paths = set(deployment.control_payload_paths(core.parent, self.root / 'host'))
+        self.assertIn(core / 'migrations/001.sql', paths)
+        self.assertIn(self.root / 'host/usr/local/bin/extra-command', paths)
+        for helper in deployment.HELPERS:
+            self.assertIn(self.root / 'host/etc/lsctl/lib' / helper, paths)
+            self.assertIn(self.root / 'host/opt/leanstack/core/lib' / helper, paths)
+        for command in deployment.COMMANDS:
+            self.assertIn(self.root / 'host/usr/local/bin' / command, paths)
+        self.assertFalse(any('__pycache__' in path.parts for path in paths))
+
+
 if __name__ == '__main__':
     unittest.main()

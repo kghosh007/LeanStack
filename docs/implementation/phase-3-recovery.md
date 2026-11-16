@@ -58,7 +58,7 @@ These are source changes first. A live major database upgrade remains blocked un
 
 ## P3.3 — Bound configuration rollback and state restoration honestly
 
-**Execution split:** P3.3a implements verified file transaction primitives; P3.3b implements lock-checked SQLite restoration and compatibility classification; P3.3c integrates staged managed configuration into upgrader writers; P3.3d replaces autoupdate recovery and records operation phases. Each substep has its own verification/commit. P3.4 depends on all four. This separates filesystem publication, database compatibility and caller integration instead of creating one broad recovery rewrite.
+**Execution split:** P3.3a implements verified file transaction primitives; P3.3b implements lock-checked SQLite restoration and compatibility classification; P3.3c1 records durable upgrade boundaries; P3.3c2 integrates Angie writers; P3.3c3 integrates service tuning writers; P3.3c4 integrates remaining managed tenant/template writers; P3.3d replaces autoupdate recovery and records operation phases. Each substep has its own verification/commit. P3.4 depends on all four. This separates filesystem publication, database compatibility and caller integration instead of creating one broad recovery rewrite.
 
 **P3.3a status:** CODE VERIFIED; caller integration/native validation remain P3.3c/P3.3d/P8.2. See [evidence](evidence/P3.3a.md). The new shared helper is deployed but does not yet replace live rollback paths. R01/R16 remain open.
 
@@ -107,3 +107,36 @@ These are source changes first. A live major database upgrade remains blocked un
 **If failure:** retain before/after artifacts and selected tenant maintenance state. Do not proceed to other tenants or print generic completion. Restore the selected tenant from its prior verified backup only through the documented recovery route.
 
 **Finish:** evidence then C: `fix: require verified explicit tenant restores`.
+
+### P3.3c1 — Persist upgrade recovery boundaries
+
+**Status:** CODE VERIFIED; native interruption/reexecution evidence remains P8.2. See [evidence](evidence/P3.3c1.md).
+**Effort:** High. **Depends on:** P3.3b, P2.4–P2.6. **Addresses:** #0056/#0057/#0068.
+
+**Read/allowlist:** `core/lib/recovery.py` context/operation helpers, `core/lib/deployment.py` registered payload inventory, upgrader core/stack orchestration and recommended packages, recovery/upgrade/locking tests, ledger and evidence.
+
+**Implement:** retain the verified backup identity and pre-mutation source/installed payload hashes in a private durable record under maintenance ownership. Capture missing registered installed paths too. Unknown source identity must explicitly refuse automatic control recovery without preventing a recorded upgrade. Persist sticky package/data-format flags before the relevant commands, including external repository setup scripts that may install prerequisites. Pass the original operation across the known post-pull child; never replace its baseline with a new-code backup. Record failures without masking the original nonzero exit. Preserve dry-run and inherited ownership.
+
+**Verify:** V; real temporary leases and manifests; private record reload, unknown identity, failed durable write, irreversible flags, complete payload inventory; command-time assertions prove flags precede repository/package mutation; reexecution retains original record and exit. No live mutation.
+
+**Failure:** failed persistence stops the next mutation. Retain the previous record and backup. Code changes or package/data-format flags require explicit recovery classification, never a claim of complete rollback.
+
+**Finish:** evidence then C: `fix: persist upgrade recovery boundaries before mutation`.
+
+### P3.3c2 — Stage Angie configuration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c1.
+
+First fix #0069: persist the new transaction directory entry before publication, with a failed-parent-sync regression. Use `ConfigTransaction` in `reconcile_angie_tls` and `reconcile_angie_tuning`. Read their callers and current candidate/fallback tests first. Build a complete private candidate Angie configuration view, preserve include semantics, run native candidate syntax validation before exact-path publication, and retain fallback curve behavior only after validation. Persist transaction identity in the upgrade operation. Validate and check the affected service after publication; failures restore only recorded paths and preserve unrelated files. Replace the existing ad hoc broad write/restore logic. Verify pre-publication, partial-publication, fallback and recovery failure cases, then V and commit: `fix: stage and track Angie upgrade configuration`.
+
+### P3.3c3 — Stage service tuning configuration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c2.
+
+Read MariaDB, PHP, Valkey and kernel tuning writers and direct dispatch callers. Apply the same exact-path transaction boundary to these managed files; use actual supported native candidate validators, preserve custom configuration and metadata, and check affected services. Package/data-format changes retain external-recovery classification. Explicitly gate unsupported validation instead claiming success. Verify each writer's invalid candidate, publication and activation failures; run V and commit: `fix: stage managed service tuning configuration`.
+
+### P3.3c4 — Complete managed writer integration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3.
+
+Read template/profile, tenant configuration, ACL, repository and version writers and specialized CLI dispatch. Inventory every write, copy and deletion before editing. Integrate managed configuration with exact recorded transactions and relevant native validation; separate package, payload, tenant content and kernel runtime effects in operation records. Never recursively restore broad trees. Keep later ACL activation policy in P4.3. Ensure migration-only, tenant-only and tuning commands establish the appropriate backup/operation boundary. Verify failure before/after publication, exact cleanup, operator-file preservation and honest partial status; run V and commit: `fix: complete managed upgrade configuration tracking`.

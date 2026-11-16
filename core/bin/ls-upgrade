@@ -88,11 +88,36 @@ class LeanStackUpgrader:
         self.failed_stage = None
         self.upgrade_stage = None
         self.package_changes_started = False
+        self.recovery_operation = None
 
     def log(self, msg: str, color: str = Colors.RESET, prefix: str = ">>>"):
         if self.quiet:
             return
         print(f"{color}{prefix} {msg}{Colors.RESET}")
+
+    def begin_recovery(self, backup):
+        from pathlib import Path
+        import uuid
+        deployment = deployment_helper()
+        from recovery import UpgradeOperation, sync_directory
+        paths = deployment.control_payload_paths(self.base_dir, os.environ.get("LEANSTACK_ROOT") or "/")
+        operations = Path(self.backup_dir) / "operations"
+        operations.mkdir(mode=0o700, exist_ok=True)
+        sync_directory(operations.parent)
+        self.recovery_operation = UpgradeOperation.create(
+            operations / uuid.uuid4().hex,
+            self.maintenance_lock, backup, self.base_dir, paths)
+
+    def record_recovery_stage(self, phase, **flags):
+        self.upgrade_stage = phase
+        if self.recovery_operation is not None:
+            self.recovery_operation.mark(phase, **flags)
+
+    def record_recovery_failure(self):
+        try:
+            self.record_recovery_stage("failed: " + str(self.failed_stage))
+        except Exception:
+            print("ERROR: Could not persist failure status; retain the last durable recovery record.", file=sys.stderr)
 
     TARGET_SSL_CIPHERS = (
         "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
@@ -2900,6 +2925,8 @@ from           noreply@{domain}
                 if refreshed.returncode:
                     self.log("Required APT metadata refresh failed.", Colors.RED, prefix="❌")
                     return False
+                self.record_recovery_stage("recommended packages", package_changes_started=True)
+                self.package_changes_started = True
                 res = subprocess.run(
                     ["apt-get", "install", "-y", "-qq"] + missing,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False
@@ -3002,6 +3029,7 @@ from           noreply@{domain}
 
     def run_upgrade_command(self, stage, command, **options):
         self.upgrade_stage = stage
+        self.record_recovery_stage(stage)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, timeout=600, **options)
         if result.returncode:
@@ -3035,8 +3063,10 @@ from           noreply@{domain}
             if not self.preflight_check():
                 raise RuntimeError("Preflight failed")
             self.upgrade_stage = "upgrade backup"
-            self.create_upgrade_backup("stack_" + target,
-                                       require_mariadb=True if target in ("mariadb", "all") else None)
+            backup = self.create_upgrade_backup("stack_" + target,
+                                               require_mariadb=True if target in ("mariadb", "all") else None)
+            self.upgrade_stage = "recovery preparation"
+            self.begin_recovery(backup)
             from pathlib import Path
             import tempfile
             import uuid
@@ -3055,8 +3085,11 @@ from           noreply@{domain}
                     self.upgrade_stage = "MariaDB repository setup"
                     for relative in ("etc/apt/keyrings/mariadb-keyring.pgp", "etc/apt/sources.list.d/mariadb.list", "etc/apt/sources.list.d/mariadb.list.save"):
                         (root / relative).unlink(missing_ok=True)
+                    self.record_recovery_stage("MariaDB repository setup", package_changes_started=True)
+                    self.package_changes_started = True
                     self.run_upgrade_command("MariaDB repository setup", ["bash", str(script), "--skip-maxscale", "--mariadb-server-version=mariadb-" + series], env=env)
                 self.run_upgrade_command("MariaDB apt metadata", metadata, env=env)
+                self.record_recovery_stage("MariaDB packages", package_changes_started=True, database_format_changed=True)
                 self.package_changes_started = True
                 self.run_upgrade_command("MariaDB packages", install + ["mariadb-server", "mariadb-client"], env=env)
                 self.upgrade_stage = "MariaDB tuning"
@@ -3101,6 +3134,7 @@ from           noreply@{domain}
                 sources.parent.mkdir(parents=True, exist_ok=True)
                 sources.write_text(f"deb https://download.en.angie.software/angie/{os_info['ID']}/{os_info['VERSION_ID']} {os_info['VERSION_CODENAME']} main\n")
                 self.run_upgrade_command("Angie apt metadata", metadata, env=env)
+                self.record_recovery_stage("Angie packages", package_changes_started=True)
                 self.package_changes_started = True
                 self.run_upgrade_command("Angie packages", install + ["angie", "angie-module-brotli", "angie-module-cache-purge"], env=env)
                 self.upgrade_stage = "Angie configuration"
@@ -3133,6 +3167,7 @@ from           noreply@{domain}
                     raise RuntimeError("Valkey snapshot was not acknowledged")
                 deployment_helper().install_file(root / "var/lib/valkey/dump.rdb", Path(self.backup_dir) / ("valkey_" + uuid.uuid4().hex + ".rdb"), mode=0o600)
                 self.run_upgrade_command("Valkey apt metadata", metadata, env=env)
+                self.record_recovery_stage("Valkey packages", package_changes_started=True)
                 self.package_changes_started = True
                 self.run_upgrade_command("Valkey packages", install + ["valkey-server", "valkey-tools"], env=env)
                 self.upgrade_stage = "Valkey service discovery"
@@ -3160,6 +3195,7 @@ from           noreply@{domain}
                     active_versions = [version for version in versions if subprocess.run(
                         ["systemctl", "is-active", "--quiet", f"php{version}-fpm"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0]
+                    self.record_recovery_stage("PHP packages", package_changes_started=True)
                     self.package_changes_started = True
                     self.run_upgrade_command("PHP packages", install + packages, env=env)
                     self.upgrade_stage = "PHP reload"
@@ -3170,10 +3206,12 @@ from           noreply@{domain}
                 else:
                     self.log("PHP update skipped: no supported installed PHP runtime found.", Colors.YELLOW)
             self.upgrade_stage = "complete"
+            self.record_recovery_stage("complete")
             self.log(f"Stack upgrade completed for {target}; runtime recovery certification remains separate.", Colors.GREEN)
             return True
         except Exception as error:
             self.failed_stage = self.upgrade_stage
+            self.record_recovery_failure()
             if self.package_changes_started:
                 state = "Package state may be partial; recovery review is required."
             elif self.failed_stage in ("component validation", "privilege/tool preflight", "preflight", "upgrade backup"):
@@ -3193,9 +3231,11 @@ from           noreply@{domain}
             success = self._run_upgrade()
             if not success:
                 raise RuntimeError("Required upgrade stage failed")
+            self.record_recovery_stage("complete")
             return True
         except Exception as error:
             self.failed_stage = self.upgrade_stage
+            self.record_recovery_failure()
             print(f"ERROR: Upgrade failed at {self.failed_stage} ({type(error).__name__}); preserve the backup and review partial state before retry.", file=sys.stderr)
             return False
 
@@ -3212,12 +3252,16 @@ from           noreply@{domain}
             return False
 
         self.upgrade_stage = "upgrade backup"
-        self.create_upgrade_backup("core_upgrade")
+        if self.recovery_operation is None:
+            backup = self.create_upgrade_backup("core_upgrade")
+            self.upgrade_stage = "recovery preparation"
+            self.begin_recovery(backup)
 
         # 2. Git pull
         pulled = False
-        if not self.no_git_pull:
+        if not self.no_git_pull and "--post-pull" not in sys.argv:
             self.upgrade_stage = "repository update"
+            self.record_recovery_stage(self.upgrade_stage)
             pulled = self.git_pull_latest()
             if pulled and not self.dry_run and "--post-pull" not in sys.argv:
                 new_script = os.path.join(self.core_dir, "bin", "ls-upgrade")
@@ -3227,8 +3271,11 @@ from           noreply@{domain}
                     self.log("Re-executing upgrade with updated code...", Colors.CYAN, prefix="  🔄")
                     try:
                         options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
+                        recovery_args = (["--recovery-operation", str(self.recovery_operation.directory)]
+                                         if self.recovery_operation is not None else [])
+                        self.record_recovery_stage("reexecution")
                         result = subprocess.run(
-                            [sys.executable, new_script, "--post-pull"] + [a for a in sys.argv[1:] if a != "--post-pull"],
+                            [sys.executable, new_script, "--post-pull", *recovery_args] + [a for a in sys.argv[1:] if a != "--post-pull"],
                             **options,
                         )
                         # Python reports signals as negative; CLI exits use 128 + signal.
@@ -3239,10 +3286,12 @@ from           noreply@{domain}
 
         # 4. Migrations
         self.upgrade_stage = "migrations"
+        self.record_recovery_stage(self.upgrade_stage)
         applied = self.run_migrations()
 
         # 5. Binaries & Recommended Packages & PHP Repo
         self.upgrade_stage = "payload deployment"
+        self.record_recovery_stage(self.upgrade_stage)
         self.sync_binaries()
         self.upgrade_stage = "recommended packages"
         if not self.reconcile_recommended_packages():
@@ -3293,6 +3342,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Simulate upgrade steps without altering system files")
     parser.add_argument("--force", action="store_true", help="Re-apply all migrations and sync routines")
     parser.add_argument("--post-pull", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-operation", help=argparse.SUPPRESS)
     parser.add_argument("--delegated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--repo-dir", help="Path to LeanStack repository directory")
     parser.add_argument("--db-file", help="Path to SQLite sites.db file")
@@ -3348,6 +3398,11 @@ def main():
                 result = subprocess.run([sys.executable, opt_real, "--delegated"] + sys.argv[1:], **options)
                 return result.returncode if result.returncode >= 0 else 128 - result.returncode
         try:
+            if args.recovery_operation:
+                if args.dry_run or not args.post_pull:
+                    raise ValueError("Recovery operation is only valid for an owned post-pull continuation")
+                from recovery import UpgradeOperation
+                upgrader.recovery_operation = UpgradeOperation.load(args.recovery_operation, lock)
             return dispatch_upgrade(args, upgrader)
         except Exception as error:
             stage = upgrader.upgrade_stage or "dispatch"

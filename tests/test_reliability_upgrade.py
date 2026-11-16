@@ -117,12 +117,16 @@ class StackUpgradeTests(unittest.TestCase):
         self.fail_stage = None
         self.output_by_stage = {}
         self.fallback_fails = False
+        self.recovery_flags = {}
+        self.operation = mock.Mock()
+        self.operation.mark.side_effect = lambda phase, **flags: self.recovery_flags.update(flags)
         self.patchers = [
             mock.patch.dict(os.environ, LEANSTACK_ROOT=str(self.root)),
             mock.patch.object(UPGRADE.os, 'geteuid', return_value=0),
             mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: '/fixture/' + name),
             mock.patch.object(self.upgrader, 'preflight_check', side_effect=lambda: self.events.append('preflight') or True),
             mock.patch.object(self.upgrader, 'create_upgrade_backup', side_effect=lambda *args, **kwargs: self.events.append('backup') or str(self.root / 'backup')),
+            mock.patch.object(self.upgrader, 'begin_recovery', side_effect=lambda backup: setattr(self.upgrader, 'recovery_operation', self.operation)),
             mock.patch.object(self.upgrader, 'reconcile_mariadb_tuning', return_value=True),
             mock.patch.object(self.upgrader, 'reconcile_angie_tls', return_value=True),
             mock.patch.object(self.upgrader, 'reconcile_database_permissions', side_effect=lambda: self.events.append('permissions') or 0),
@@ -152,6 +156,33 @@ class StackUpgradeTests(unittest.TestCase):
             output = 'leanstack-angie-ready\n'
         output = self.output_by_stage.get(stage, output)
         return subprocess.CompletedProcess(args, result, output, '')
+
+    def test_package_boundary_is_recorded_before_command_and_stays_sticky_on_failure(self):
+        original = self.run_command
+        def checked(args, **options):
+            if args[0] == 'bash':
+                self.assertTrue(self.recovery_flags['package_changes_started'])
+            if args[:2] == ['apt-get', 'install']:
+                self.assertTrue(self.recovery_flags['package_changes_started'])
+                if self.upgrader.upgrade_stage == 'MariaDB packages':
+                    self.assertTrue(self.recovery_flags['database_format_changed'])
+            return original(args, **options)
+        with mock.patch.object(UPGRADE.subprocess, 'run', side_effect=checked):
+            for component in ('mariadb', 'angie', 'php', 'valkey'):
+                self.recovery_flags.clear()
+                self.fail_stage = {'mariadb':'MariaDB', 'angie':'Angie', 'php':'PHP', 'valkey':'Valkey'}[component] + ' packages'
+                self.assertFalse(self.upgrader.stack_upgrade(component))
+                self.assertTrue(self.recovery_flags['package_changes_started'])
+
+    def test_record_failure_stops_before_package_command(self):
+        def failed(phase, **flags):
+            if flags:
+                raise OSError('record disk full')
+        self.operation.mark.side_effect = failed
+        self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.assertEqual(self.upgrader.failed_stage, 'MariaDB repository setup')
+        self.assertNotIn('MariaDB repository setup', self.events)
+        self.assertNotIn('MariaDB packages', self.events)
 
     def test_mariadb_order_reaches_narrow_permission_path(self):
         self.assertTrue(self.upgrader.stack_upgrade('mysql', '13.0.2'))
@@ -239,6 +270,7 @@ class CoreUpgradeTests(unittest.TestCase):
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         self.events = []
         results = {'preflight_check': True, 'create_upgrade_backup': 'fixture', 'git_pull_latest': False,
+                   'begin_recovery': None,
                    'run_migrations': 0, 'sync_binaries': None, 'reconcile_recommended_packages': True,
                    'configure_sury_php_repo': True, 'sync_templates_and_profiles': None,
                    'reconcile_angie_tls': True, 'reconcile_mariadb_tuning': True, 'reconcile_valkey_tuning': True,
@@ -254,7 +286,7 @@ class CoreUpgradeTests(unittest.TestCase):
 
     def test_backup_precedes_repository_and_zero_counts_are_success(self):
         self.assertTrue(self.upgrader.run_upgrade())
-        self.assertEqual(self.events[:3], ['preflight_check', 'create_upgrade_backup', 'git_pull_latest'])
+        self.assertEqual(self.events[:4], ['preflight_check', 'create_upgrade_backup', 'begin_recovery', 'git_pull_latest'])
         self.assertEqual(self.events[-1], 'record_version')
 
     def test_required_false_or_exception_stops_and_reports_stage(self):
@@ -281,6 +313,22 @@ class CoreUpgradeTests(unittest.TestCase):
         self.assertEqual(self.events, ['preflight_check'])
         self.assertEqual(self.upgrader.failed_stage, 'upgrade backup')
 
+    def test_reexecution_passes_original_record_without_replacing_baseline(self):
+        operation = mock.Mock()
+        operation.directory = Path('/disposable/original-operation')
+        self.upgrader.recovery_operation = operation
+        with mock.patch.object(self.upgrader, 'git_pull_latest', return_value=True), \
+             mock.patch.object(UPGRADE.os.path, 'isfile', return_value=True), \
+             mock.patch.object(UPGRADE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 23)) as run, \
+             mock.patch.object(sys, 'argv', ['ls-upgrade', '--quiet']), self.assertRaises(SystemExit) as caught:
+            self.upgrader.run_upgrade()
+        self.assertEqual(caught.exception.code, 23)
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index('--recovery-operation') + 1], str(operation.directory))
+        self.upgrader.create_upgrade_backup.assert_not_called()
+        self.upgrader.begin_recovery.assert_not_called()
+        operation.mark.assert_any_call('reexecution')
+
     def test_json_exception_reports_failed_stage_without_traceback(self):
         output, errors = io.StringIO(), io.StringIO()
         with mock.patch.object(UPGRADE, 'LeanStackUpgrader') as constructor, \
@@ -294,6 +342,20 @@ class CoreUpgradeTests(unittest.TestCase):
 
 
 class DryRunAndRepositoryTests(unittest.TestCase):
+    def test_recommended_package_install_is_marked_before_execution(self):
+        upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), force=True, quiet=True)
+        operation = mock.Mock()
+        upgrader.recovery_operation = operation
+        def command(args, **options):
+            if args[:2] == ['apt-get', 'install']:
+                operation.mark.assert_called_with('recommended packages', package_changes_started=True)
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch.object(UPGRADE.os, 'geteuid', return_value=0), \
+             mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: '/fixture/apt-get' if name == 'apt-get' else None), \
+             mock.patch.object(UPGRADE.subprocess, 'run', side_effect=command):
+            self.assertTrue(upgrader.reconcile_recommended_packages())
+        self.assertTrue(upgrader.package_changes_started)
+
     def test_legacy_wrapper_preserves_planned_json_and_failure_exit(self):
         for component, expected in (('mysql', 0), ('invalid', 1)):
             with self.subTest(component=component):

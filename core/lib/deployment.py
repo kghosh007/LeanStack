@@ -72,6 +72,21 @@ def validate_source(core):
             raise ValueError(f"Required payload is not a regular file: {path.name}")
 
 
+def control_payload_paths(source, root="/"):
+    """Inventory source and every registered installed command/helper location."""
+    source, root = Path(source).resolve(), Path(root).resolve()
+    paths = set()
+    for directory in ("core", "installer", "systemd"):
+        paths.update(path for path in (source / directory).rglob("*")
+                     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
+    commands = set(COMMANDS)
+    commands.update(path.name for path in (source / "core/bin").iterdir() if path.is_file())
+    paths.update(root / "usr/local/bin" / name for name in commands)
+    for directory in ("etc/lsctl/lib", "opt/leanstack/core/lib"):
+        paths.update(root / directory / name for name in HELPERS)
+    return sorted(paths)
+
+
 def verify_payload(core, binary_target, helper_target):
     """Check the finished command/helper set against the same source payload."""
     core = Path(core)

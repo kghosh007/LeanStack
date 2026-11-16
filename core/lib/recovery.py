@@ -133,6 +133,55 @@ def classify_recovery(context):
     return 'bounded_control_recovery'
 
 
+class UpgradeOperation:
+    """Persist the backup identity and conservative recovery boundary before work."""
+    @classmethod
+    def create(cls, directory, lock, backup, source, paths):
+        require_lock(lock)
+        verify_backup(backup)
+        operation = cls()
+        operation.directory = Path(directory).resolve()
+        operation.directory.mkdir(mode=0o700, exist_ok=False)
+        operation.lock = lock
+        try:
+            context = prepare_recovery_context(source, paths)
+        except (RecoveryRequired, OSError, ValueError, subprocess.SubprocessError):
+            context = {'schema_version': 1, 'code_before': None,
+                       'package_changes_started': False, 'database_format_changed': False}
+        operation.record = {'schema_version': 1, 'kind': 'upgrade', 'phase': 'prepared',
+                            'backup': str(Path(backup).resolve()), 'context': context}
+        operation.mark('prepared')
+        sync_directory(operation.directory.parent)
+        return operation
+
+    @classmethod
+    def load(cls, directory, lock):
+        require_lock(lock)
+        operation = cls()
+        operation.directory = Path(directory).resolve()
+        operation.lock = lock
+        for path in (operation.directory, operation.directory / 'upgrade.json'):
+            metadata = path.lstat()
+            expected = stat.S_ISDIR if path == operation.directory else stat.S_ISREG
+            if not expected(metadata.st_mode) or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
+                raise ValueError('Upgrade record must be private and owned by the recovery user')
+        operation.record = json.loads((operation.directory / 'upgrade.json').read_text())
+        if operation.record.get('schema_version') != 1 or operation.record.get('kind') != 'upgrade':
+            raise ValueError('Unsupported upgrade record')
+        if not isinstance(operation.record.get('context'), dict) or not Path(operation.record['backup']).is_absolute():
+            raise ValueError('Invalid upgrade recovery context')
+        verify_backup(operation.record['backup'])
+        return operation
+
+    def mark(self, phase, **flags):
+        for name, value in flags.items():
+            if name not in ('package_changes_started', 'database_format_changed') or value is not True:
+                raise ValueError('Recovery flags can only advance to true')
+        record = dict(self.record, phase=phase, context=dict(self.record['context'], **flags))
+        write_operation(self.directory, 'upgrade.json', record, self.lock)
+        self.record = record
+
+
 def sqlite_details(path):
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as connection:
         if connection.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or connection.execute('PRAGMA foreign_key_check').fetchall():

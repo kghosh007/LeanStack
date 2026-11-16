@@ -602,6 +602,7 @@ def fixture_run(self):
 LeanStackUpgrader.run_upgrade = fixture_run
 LeanStackUpgrader.preflight_check = lambda self: True
 LeanStackUpgrader.create_upgrade_backup = lambda self, *args, **kwargs: "fixture"
+LeanStackUpgrader.begin_recovery = lambda self, *args, **kwargs: None
 LeanStackUpgrader.git_pull_latest = lambda self: True
 LeanStackUpgrader.sync_binaries = lambda self: None
 LeanStackUpgrader.sync_templates_and_profiles = lambda self: None

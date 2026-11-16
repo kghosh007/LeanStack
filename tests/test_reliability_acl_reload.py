@@ -513,6 +513,41 @@ class TransactionalAclTests(unittest.TestCase):
                 self.update(self.root / 'unused', self.root / 'socket', self.original, expected)
         self.assertFalse((self.root / 'operation').exists())
 
+    def test_tenant_cli_uses_stdin_and_inherited_lease(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            args = [sys.executable, str(ROOT / 'core/lib/valkey.py'), '--acl', str(acl),
+                    '--credentials', str(self.private), '--socket', socket, '--operations', str(self.root / 'operations')]
+            for action, payload in [('check', ''), ('set', 'selected\nSelected123\nselected_\n'), ('delete', 'selected\n')]:
+                result = subprocess.run([*args, action], input=payload, capture_output=True, text=True,
+                                        timeout=5, **self.lock.child_options())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('Selected123', result.stdout + result.stderr)
+                if action == 'set':
+                    user = valkey.get_user(self.credentials, socket, 'selected')
+                    self.assertIn('on', user['flags'])
+                    self.assertEqual(user['keys'], '~selected_*')
+            self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+            self.assertIn(valkey.admin_acl_line(self.credentials), acl.read_text())
+
+    def test_tenant_cli_invalid_input_and_busy_lock_do_not_mutate_acl(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            args = [sys.executable, str(ROOT / 'core/lib/valkey.py'), '--acl', str(acl),
+                    '--credentials', str(self.private), '--socket', socket, '--operations', str(self.root / 'operations')]
+            for payload in ('default\npass\nselected_\n', 'selected\npass bad\nselected_\n', 'selected\npass\n*\n',
+                            'selected\npass\nselected_\nuser injected on\n'):
+                result = subprocess.run([*args, 'set'], input=payload, capture_output=True, text=True,
+                                        timeout=5, **self.lock.child_options())
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(acl.read_text(), self.original)
+            env = dict(os.environ, LEANSTACK_ROOT=str(self.root))
+            env.pop('LEANSTACK_MAINTENANCE_FD', None)
+            result = subprocess.run([*args, 'delete'], input='other\n', env=env,
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
+            self.assertEqual(acl.read_text(), self.original)
+
 
 if __name__ == '__main__':
     unittest.main()

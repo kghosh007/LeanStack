@@ -217,11 +217,12 @@ write_pool_file() {
     mv "$staged" "$dest"
 }
 
-valkey_tenant_acl_line() {
-    local user="$1"
-    local pass="$2"
-    local prefix="$3"
-    echo "user ${user} on >${pass} resetkeys ~${prefix}* -@all +@read +@write +@set +@sortedset +@list +@hash +@string +@bitmap +@hyperloglog +@geo +@stream +@pubsub +@transaction +ping +echo +auth +hello +quit +info +unlink +expire +ttl +pexpire +pttl +scan +type +exists +del +persist +touch +eval +evalsha +select -flushdb -flushall"
+valkey_acl() {
+    local action="$1"
+    shift
+    printf '%s\n' "$@" | command python3 "${LIB_DIR}/valkey.py" "$action" \
+        --acl /etc/valkey/users.acl --credentials /etc/leanstack/valkey-admin.json \
+        --socket /run/valkey/valkey.sock --operations /var/backups/lsctl/operations || return $?
 }
 
 grant_valkey_socket() {
@@ -1384,6 +1385,12 @@ else:
             [ "$CONFIRM" != "$DOMAIN" ] && { echo "Aborted."; exit 1; }
         fi
 
+        MANAGE_VALKEY=0
+        if [ -z "${LEANSTACK_ROOT:-}" ] || [ -f /etc/valkey/users.acl ]; then
+            valkey_acl check
+            MANAGE_VALKEY=1
+        fi
+
         echo ">>> Executing deep multi-tier teardown for: ${DOMAIN}..."
 
         ANGIE_CONF_DIR="${LEANSTACK_ANGIE_DIR:-/etc/angie}"
@@ -1415,6 +1422,10 @@ else:
             fi
         else
             [ -f "$DUMP_FILE" ] && chmod 600 "$DUMP_FILE" 2>/dev/null || true
+        fi
+
+        if [ "$MANAGE_VALKEY" -eq 1 ]; then
+            valkey_acl delete "$USER_NAME"
         fi
 
         # 2. Web Server & ACME Purge
@@ -1454,17 +1465,9 @@ EOF
         if [[ "$CACHE_PREFIX" =~ ^[A-Za-z0-9_.:-]{3,64}$ ]]; then
             valkey-cli -s /run/valkey/valkey.sock --scan --pattern "${CACHE_PREFIX}*" 2>/dev/null | xargs -r valkey-cli -s /run/valkey/valkey.sock del 2>/dev/null || true
         fi
-        if [ -f /etc/valkey/users.acl ]; then
-            sed -i "/^user ${USER_NAME} /d" /etc/valkey/users.acl 2>/dev/null || true
-            if type -P setfacl >/dev/null && [ -d /run/valkey ]; then
-                setfacl -x "u:${USER_NAME}" /run/valkey 2>/dev/null || true
-                setfacl -x "u:${USER_NAME}" /run/valkey/valkey.sock 2>/dev/null || true
-            fi
-            ACL_DEL_RES=$(valkey-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
-            if [[ "$ACL_DEL_RES" != *"OK"* ]]; then
-                systemctl restart valkey 2>/dev/null || systemctl restart valkey-server 2>/dev/null || true
-                grant_valkey_socket
-            fi
+        if [ "$MANAGE_VALKEY" -eq 1 ] && type -P setfacl >/dev/null && [ -d /run/valkey ]; then
+            setfacl -x "u:${USER_NAME}" /run/valkey 2>/dev/null || true
+            setfacl -x "u:${USER_NAME}" /run/valkey/valkey.sock 2>/dev/null || true
         fi
 
         # 6. Tenant User Filesystem Removal
@@ -1656,14 +1659,27 @@ except Exception:
             exit 0
         fi
 
+        valkey_acl check
+
         RAND_PREFIX=$(openssl rand -hex 3)
         TABLE_PREFIX="wp_${RAND_PREFIX}_"
         RAND_SALT=$(openssl rand -hex 3)
         CACHE_KEY_SALT="${RAND_SALT}_"
 
         # Rollback Trap
+        USER_CREATED=0
+        ACL_ATTEMPTED=0
         cleanup_on_error() {
+            trap - ERR
             echo "❌ Provisioning failed. Executing automatic rollback..."
+            if [ "$USER_CREATED" -ne 1 ]; then
+                echo "ERROR: Tenant ownership was not established; inspect partial user creation before retrying." >&2
+                exit 1
+            fi
+            if [ "$ACL_ATTEMPTED" -eq 1 ] && ! valkey_acl delete "$USER_NAME"; then
+                echo "ERROR: ACL rollback incomplete; tenant resources retained for controlled recovery." >&2
+                exit 1
+            fi
             mariadb <<EOF 2>/dev/null || true
 DROP DATABASE IF EXISTS \`${DB_NAME:-${USER_NAME}_db}\`;
 DROP USER IF EXISTS '${DB_USER:-${USER_NAME}_u}'@'localhost';
@@ -1673,15 +1689,6 @@ EOF
             rm -f "/etc/angie/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
             rm -rf "/var/cache/angie/sites/${DOMAIN}" 2>/dev/null || true
             rm -rf "/etc/angie/tenant-custom/${DOMAIN}" 2>/dev/null || true
-            if [ -f /etc/valkey/users.acl ]; then
-                sed -i "/user ${USER_NAME} /d" /etc/valkey/users.acl 2>/dev/null || true
-                local acl_del_res=""
-                acl_del_res=$(valkey-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
-                if [[ "$acl_del_res" != *"OK"* ]]; then
-                    systemctl restart valkey 2>/dev/null || systemctl restart valkey-server 2>/dev/null || true
-                    grant_valkey_socket
-                fi
-            fi
             if [ -n "$USER_NAME" ] && ! is_system_user "$USER_NAME"; then
                 userdel -r "$USER_NAME" 2>/dev/null || rm -rf "/home/${USER_NAME}"
             fi
@@ -1697,7 +1704,10 @@ EOF
 
         groupadd -f tenants
         groupadd -f valkey
-        useradd -m -s /bin/false -U -G tenants -d "/home/${USER_NAME}" "$USER_NAME"
+        if ! useradd -m -s /bin/false -U -G tenants -d "/home/${USER_NAME}" "$USER_NAME"; then
+            cleanup_on_error
+        fi
+        USER_CREATED=1
         grep -q " ${DOMAIN}" /etc/hosts || echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts
 
         mkdir -p "$WEB_ROOT" "$LOG_DIR" "/home/${USER_NAME}/tmp"
@@ -1757,31 +1767,9 @@ define( 'NONCE_SALT',       '$(openssl rand -hex 32)' );"
         VALKEY_PASS=$(openssl rand -hex 16)
         VALKEY_DB=0
 
-        ACL_FILE="/etc/valkey/users.acl"
-        if [ -d "/etc/valkey" ]; then
-            if [ ! -f "$ACL_FILE" ]; then
-                echo "user default off" > "$ACL_FILE"
-            elif grep -q "^user default " "$ACL_FILE"; then
-                sed -i 's/^user default .*/user default off/' "$ACL_FILE"
-            else
-                sed -i '1s/^/user default off\n/' "$ACL_FILE"
-            fi
-            sed -i "/^user ${USER_NAME} /d" "$ACL_FILE" 2>/dev/null || true
-            valkey_tenant_acl_line "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT" >> "$ACL_FILE"
-            chown valkey:valkey "$ACL_FILE" 2>/dev/null || true
-            chmod 640 "$ACL_FILE" 2>/dev/null || true
-            grant_valkey_socket
-            ACL_ADD_RES=""
-            if type -P valkey-cli &>/dev/null; then
-                ACL_ADD_RES=$(valkey-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
-            elif type -P redis-cli &>/dev/null; then
-                ACL_ADD_RES=$(redis-cli -s /run/valkey/valkey.sock acl load 2>&1 || true)
-            fi
-            if [[ "$ACL_ADD_RES" != *"OK"* ]]; then
-                systemctl restart valkey 2>/dev/null || systemctl restart valkey-server 2>/dev/null || systemctl restart redis-server 2>/dev/null || true
-                grant_valkey_socket
-            fi
-        fi
+        ACL_ATTEMPTED=1
+        valkey_acl set "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"
+        grant_valkey_socket
 
         # Generate wp-config.php
         WP_CONFIG="${WEB_ROOT}/wp-config.php"

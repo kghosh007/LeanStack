@@ -10,6 +10,18 @@ import stat
 import subprocess
 from contextlib import contextmanager
 
+# Object-cache commands only. SELECT is allowed because the Redis Object Cache
+# settings probe always sends it, even for database 0. FLUSHDB and FLUSHALL stay
+# denied: they ignore the key pattern and would wipe every site on database 0.
+# +select is after -@all, and -flushdb -flushall stay after +@write, because the
+# last matching rule wins. The key pattern is applied by the caller.
+TENANT_ACL_COMMANDS = (
+    '-@all +@read +@write +@set +@sortedset +@list +@hash +@string '
+    '+@bitmap +@hyperloglog +@geo +@stream +@pubsub +@transaction '
+    '+ping +echo +auth +hello +quit +info +unlink +expire +ttl +pexpire +pttl '
+    '+scan +type +exists +del +persist +touch +eval +evalsha +select -flushdb -flushall'
+)
+
 
 ADMIN_CREDENTIAL = 'etc/leanstack/valkey-admin.json'
 ADMIN_USERNAME = 'leanstack-admin'
@@ -349,3 +361,69 @@ def reload_acl(acl_path, credential_path, socket, content, expected_users, opera
                 raise AdminUnavailable('ACL recovery required; retain operation artifacts and stop further mutation') from None
             raise AdminUnavailable('ACL update failed; prior file and live user state restored') from None
         raise AdminUnavailable('ACL update failed before publication; retain operation artifacts') from None
+
+
+def tenant_acl_line(user, password, prefix):
+    if (not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}', user) or user in ('default', ADMIN_USERNAME)
+            or not re.fullmatch(r'[A-Za-z0-9]+', password) or not re.fullmatch(r'[A-Za-z0-9_.:-]{3,64}', prefix)):
+        raise AdminUnavailable('Invalid tenant ACL parameters')
+    return f'user {user} on >{password} resetkeys ~{prefix}* {TENANT_ACL_COMMANDS}'
+
+
+def update_tenant_acl(acl_path, credential_path, socket, user, operation, lock, *, password=None, prefix=None):
+    from recovery import require_lock
+    require_lock(lock)
+    original = Path(acl_path).read_bytes().decode('utf-8')
+    removed = set(_admin_matches(original, user))
+    content = ''.join(line for line in original.splitlines(keepends=True) if line.rstrip('\r\n') not in removed)
+    expected = None
+    if password is not None:
+        rule = tenant_acl_line(user, password, prefix)
+        content += ('\n' if content and not content.endswith('\n') else '') + rule + '\n'
+        expected = {'enabled': True, 'passwords': [hashlib.sha256(password.encode()).hexdigest()], 'keys': f'~{prefix}*'}
+    return reload_acl(acl_path, credential_path, socket, content, {user: expected}, operation, lock)
+
+
+def main(argv=None):
+    import argparse
+    import sys
+    import uuid
+    from maintenance import MaintenanceLock, MaintenanceBusy
+    parser = argparse.ArgumentParser(description='Checked tenant ACL updates; tenant values arrive on stdin')
+    parser.add_argument('action', choices=('check', 'set', 'delete'))
+    parser.add_argument('--acl', default='/etc/valkey/users.acl')
+    parser.add_argument('--credentials', default='/' + ADMIN_CREDENTIAL)
+    parser.add_argument('--socket', default='/run/valkey/valkey.sock')
+    parser.add_argument('--operations', default='/var/backups/lsctl/operations')
+    args = parser.parse_args(argv)
+    operation = None
+    try:
+        with MaintenanceLock() as lock:
+            if args.action == 'check':
+                credentials = load_admin(args.credentials)
+                if _admin_matches(Path(args.acl).read_text(), credentials['username']) != [admin_acl_line(credentials)]:
+                    raise AdminUnavailable('Administration ACL requires controlled initialization or recovery')
+                verify_admin(args.credentials, args.socket)
+            else:
+                raw = sys.stdin.read(4097)
+                fields = raw.splitlines()
+                if len(raw) > 4096 or len(fields) != (3 if args.action == 'set' else 1):
+                    raise AdminUnavailable('Invalid tenant ACL input')
+                parent = Path(args.operations)
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                operation = parent / ('valkey-acl-' + uuid.uuid4().hex)
+                options = {'password': fields[1], 'prefix': fields[2]} if args.action == 'set' else {}
+                update_tenant_acl(args.acl, args.credentials, args.socket, fields[0], operation, lock, **options)
+        return 0
+    except MaintenanceBusy:
+        print('BUSY: maintenance ownership unavailable', file=sys.stderr)
+        return 75
+    except (AdminUnavailable, OSError, ValueError) as error:
+        print('ERROR: ' + str(error), file=sys.stderr)
+        if operation is not None and operation.is_dir():
+            print('Recovery artifacts: ' + str(operation), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -211,10 +211,10 @@ class TestTenantIsolation(unittest.TestCase):
         self.assertIn("user default off", lsctl)
         self.assertNotIn("+select +flushdb", lsctl)
         self.assertNotIn("-select -flushdb", lsctl)
-        acl_fn = lsctl.split("valkey_tenant_acl_line()", 1)[1].split("grant_valkey_socket()", 1)[0]
-        self.assertIn("+eval +evalsha +select -flushdb -flushall", acl_fn)
-        self.assertNotIn("+flushdb", acl_fn)
-        self.assertNotIn("+flushall", acl_fn)
+        from provision import TENANT_ACL_COMMANDS
+        self.assertIn("+eval +evalsha +select -flushdb -flushall", TENANT_ACL_COMMANDS)
+        self.assertNotIn("+flushdb", TENANT_ACL_COMMANDS)
+        self.assertNotIn("+flushall", TENANT_ACL_COMMANDS)
         self.assertIn(
             'Valkey tenant ACL can still flush a database or read every key',
             lsctl,

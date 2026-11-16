@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from deployment import ANGIE_READINESS_CONF
 from maintenance import MaintenanceLock, MaintenanceBusy
 import valkey
+from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
 
 CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
@@ -350,27 +351,6 @@ session.cookie_secure = 1
 session.cookie_samesite = Lax
 {apc_settings}disable_functions = {disable_funcs}
 """
-
-
-# Object-cache commands only. SELECT is allowed because the Redis Object Cache
-# settings probe always sends it, even for database 0. FLUSHDB and FLUSHALL stay
-# denied: they ignore the key pattern and would wipe every site on database 0.
-# +select is after -@all, and -flushdb -flushall stay after +@write, because the
-# last matching rule wins. The key pattern is applied by the caller.
-TENANT_ACL_COMMANDS = (
-    "-@all +@read +@write +@set +@sortedset +@list +@hash +@string "
-    "+@bitmap +@hyperloglog +@geo +@stream +@pubsub +@transaction "
-    "+ping +echo +auth +hello +quit +info +unlink +expire +ttl +pexpire +pttl "
-    "+scan +type +exists +del +persist +touch +eval +evalsha +select -flushdb -flushall"
-)
-
-
-def tenant_acl_line(user, password, prefix):
-    """One Valkey user limited to keys that start with prefix.
-
-    resetkeys runs before the pattern. A later resetkeys would wipe it.
-    """
-    return f"user {user} on >{password} resetkeys ~{prefix}* {TENANT_ACL_COMMANDS}"
 
 
 def _whitelists():

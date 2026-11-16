@@ -376,7 +376,7 @@ class ControlMutationTests(LockProcessFixture):
         for name in ("lib", "config", "templates"):
             (self.payload / "core" / name).symlink_to(LIB.parent / name)
         (self.payload / "installer").symlink_to(LIB.parents[1] / "installer")
-        for name in ("lsctl", "ls-upgrade", "ls-db-tune", "ls-autoupdate", "ls-watcher", "ls-gatekeeper"):
+        for name in getattr(self, 'binaries', ("lsctl", "ls-upgrade", "ls-db-tune", "ls-autoupdate", "ls-watcher", "ls-gatekeeper")):
             source = (LIB.parent / "bin" / name).read_text()
             source = source.replace("/opt/leanstack", str(self.payload))
             source = source.replace("/usr/local/bin/", str(self.bin) + "/")

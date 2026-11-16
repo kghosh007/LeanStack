@@ -46,9 +46,9 @@
 
 ## P4.3 — Reload tenant ACLs without routine cache restarts
 
-**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c1 verifies transactional ACL reloads; P4.3c2 integrates site lifecycle callers; P4.3c3 integrates upgrader reconciliation. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
+**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c1 verifies transactional ACL reloads; P4.3c2 integrates site lifecycle callers; P4.3c3 integrates upgrader reconciliation. Verify and commit each independently. P3.3c3d depends on P4.3a–P4.3c3 because live CONFIG operations require the same administration channel.
 
-**Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 only; tenant ACL security redesign remains deferred.
+**Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 plus operational follow-ups #0088/#0090; tenant ACL security redesign remains deferred.
 
 **Read:** lsctl `valkey_tenant_acl_line`, socket group setup and ACL LOAD calls; create/delete/error cleanup; upgrader ACL generation; provision Valkey configuration; existing Redis ACL tests.
 
@@ -108,7 +108,7 @@ Integrate new-install credentials and hashed ACL identity before initial service
 
 ### P4.3c — Integrate transactional ACL reloads
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3b.
+**Status:** IN PROGRESS; c1/c2 code and native component verified; c3 upgrader integration remains pending. **Effort:** High. **Depends on:** P4.3b.
 
 Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated reload path with recorded prior file bytes, stable administration rule, expected-user verification and bounded failure recovery. Replace ignored errors and automatic restart fallbacks. Preserve tenant rules and socket-group behavior. Verify every real entry point, invalid ACL, missing identity, recovery failure, retained sentinel/PID, inherited ownership and credential redaction. Run V and commit: `fix: apply tenant ACL updates through authenticated reload`. Resume P3.3c3d afterward.
 
@@ -144,7 +144,7 @@ Implement checked file publication and authenticated ACL LOAD in the existing Va
 
 #### P4.3c2 — Site lifecycle ACL integration
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3c1.
+**Status:** CODE VERIFIED; native CLI/lifecycle component verified; full-host/release validation pending. See [evidence](evidence/P4.3c2.md) and [seven-file scope](evidence/P4.3c2-upload.md). **Effort:** High. **Depends on:** P4.3c1.
 
 Read create/delete/error cleanup and their fixture entry points. Replace in-place ACL editing and unauthenticated load/restart fallbacks with the shared transaction. Pass tenant passwords through stdin, retain actual inherited ownership and preserve tenant rules/socket-group behavior. Fail before destructive teardown when administration is unavailable; failed cleanup must retain actionable recovery information and nonzero status. Verify real remapped entry points, another tenant's ACL/PID/sentinel, create rollback and missing/failed management channel. Run V; native lifecycle evidence requires scoped approval for any new source paths. Commit: `fix: use authenticated ACL transactions in site lifecycle`.
 
@@ -153,3 +153,15 @@ Read create/delete/error cleanup and their fixture entry points. Replace in-plac
 **Status:** TODO. **Effort:** High. **Depends on:** P4.3c2.
 
 Replace per-site/global direct ACL publication and restart fallbacks in the upgrader. Preserve administration identity and tenant command rules, verify affected users and propagate failures through existing upgrade stages. Keep unrelated live CONFIG tuning in P3.3c3d; do not claim success from ignored unauthenticated CONFIG calls. Verify reconciliation/default-off/invalid ACL/recovery behavior, idempotence, inherited ownership and retained other-tenant PID/sentinel. Run V and scoped native checks. Commit: `fix: reconcile tenant ACLs through authenticated reload`.
+
+#### P4.3c4 — Authenticated site cache-key cleanup
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2. **Addresses:** #0088. This follow-up does not block P3.3c3d's administration prerequisite, but remains a release gate.
+
+Read site deletion key scanning, existing tenant credential/prefix readers and cache command rules. Use the tenant's existing authorized credentials to scan/delete only that prefix in bounded batches before revoking its ACL. Do not broaden administration data access or use FLUSHDB/FLUSHALL. Require checked command results and an explicit cleanup-required result when credentials/cache are unavailable; remove the unconditional zero-orphans claim. Verify literal prefix isolation, empty result, concurrent/large key sets, missing/invalid credentials, command failure and preserved other-tenant sentinel/PID. Run V and native cache tests. Commit: `fix: check authenticated tenant cache cleanup`.
+
+#### P4.3c5 — Create command failure dispatch and resource ownership
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2. **Addresses:** #0090. Independent of P3.3c3d; remains a release gate.
+
+Read Bash maintenance wrappers, ERR propagation and every required create-stage command. Reproduce failed wrapped commands with temporary entry fixtures before editing. Preserve each command's nonzero status and dispatch rollback exactly once, without running cleanup inside an unowned child or changing close-only flock ownership. Track actual resource ownership before any deletion; retain uncertain partial resources for explicit recovery. Verify injected failures at user creation, core download, database creation, FPM validation, configuration publication and registration, including pre-existing collision resources and rollback failures. Run V, strict real-process locking/lifecycle checks and native fixtures. Commit: `fix: preserve create failure and cleanup ownership boundaries`.

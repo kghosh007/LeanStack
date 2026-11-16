@@ -198,7 +198,10 @@ sudo() {
         self.env["FIXTURE_HOST"] = str(host)
         stubs = """
 mariadb() { cat > "$FIXTURE_HOST/database-cleanup.sql"; }
-valkey-cli() { printf 'OK\n'; }
+valkey_acl() {
+    [ "$1" = delete ] && [ "$2" = new_site ] || return 1
+    sed -i '/^user new_site /d' "$FIXTURE_HOST/etc/valkey/users.acl"
+}
 systemctl() { :; }
 angie() { return 0; }
 grant_valkey_socket() { :; }
@@ -209,7 +212,7 @@ userdel() {
 """
         result = self.bash(
             self.wrapper + self.function("is_system_user") + stubs + cleanup +
-            "\ntrap cleanup_on_error ERR\n" + self.registration() +
+            "\nUSER_CREATED=1\nACL_ATTEMPTED=1\ntrap cleanup_on_error ERR\n" + self.registration() +
             '\ntrap - ERR\nprintf "unexpected-success\\n"\n'
         )
         self.assertNotEqual(result.returncode, 0)

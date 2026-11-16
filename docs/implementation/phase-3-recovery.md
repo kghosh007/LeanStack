@@ -62,6 +62,10 @@ These are source changes first. A live major database upgrade remains blocked un
 
 **P3.3a status:** CODE VERIFIED; caller integration/native validation remain P3.3c/P3.3d/P8.2. See [evidence](evidence/P3.3a.md). The new shared helper is deployed but does not yet replace live rollback paths. R01/R16 remain open.
 
+**New integration dependency:** P2.4 must serialize installer publication before P3.3c/P3.3d can rely on stable code/configuration under maintenance ownership. P3.3b remains a source primitive until that integration gate passes. Installer schema children already use the upgrader lock, but the surrounding payload/configuration publication currently does not.
+
+**P3.3b status:** CODE VERIFIED; integration and native recovery remain pending. See [evidence](evidence/P3.3b.md). The helper verifies source/payload identity and refuses automatic control DB restoration after package/data-format changes, changed/unknown code or a dirty tracked source baseline. It never resets a checkout. Callers must persist complete registered payload inventory before mutation and set package/data-format flags durably before those stages. Control artifact mappings bind each snapshot to its canonical original destination; legacy manifests without mappings cannot drive automatic control restores. DELETE/WAL recovery retains a verified current-state snapshot, uses native checkpoint/journal conversion and SQLite exclusive-lock checks, closes its connections before atomic replacement, and never manually removes sidecars. Read-only status calls can finish on the prior DELETE-mode inode. All writers and code publishers must follow maintenance ownership; out-of-band root writers must be quiesced. Corrupt/unreadable live DBs, unknown policies and unresolved busy readers/writers require operator recovery. R01/R16 remain open until integration/P8.2.
+
 **Effort:** High. **Depends on:** P3.2. **Addresses:** R01 and R16.
 
 **Read:** `ls-autoupdate.rollback_system`, post-upgrade checks; upgrader managed file writes/reload paths; backup manifest; migration runner; shared lock helper.

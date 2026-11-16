@@ -100,6 +100,12 @@ def verify_backup(folder):
     for record in artifacts.values():
         if record['type'] == 'full_server_sql':
             verify_sql(folder / record['path'], [])
+    if 'control_databases' in manifest:
+        controls = {row['path'] for row in artifacts.values() if row['type'] == 'control_sqlite'}
+        if set(manifest['control_databases']) != controls or any(
+                not isinstance(path, str) or not Path(path).is_absolute() or '..' in Path(path).parts
+                for path in manifest['control_databases'].values()):
+            raise RuntimeError('Invalid control database target mapping')
     for item in manifest['configuration']:
         relative = Path(item['path'])
         if relative.is_absolute() or '..' in relative.parts:
@@ -165,6 +171,7 @@ def create_backup(destination, control_databases, config_roots, source_dir,
     manifest = {'schema_version': 1, 'backup_id': destination.name, 'started_at': utc_now(),
                 'finished_at': None, 'source_revision': 'unknown', 'package_versions': {},
                 'database_version': None, 'artifacts': [], 'tenants': [], 'configuration': [],
+                'control_databases': {},
                 'mariadb_required': require_mariadb, 'consistency': consistency,
                 'verification': 'incomplete'}
     published = False
@@ -196,7 +203,9 @@ def create_backup(destination, control_databases, config_roots, source_dir,
         for name, source in control_databases.items():
             if Path(name).name != name or name in ('.', '..') or name in reserved:
                 raise ValueError('Invalid control database artifact name')
-            sqlite_backup(str(source), str(folder / name))
+            source_path = Path(source).resolve(strict=True)
+            sqlite_backup(str(source_path), str(folder / name))
+            manifest['control_databases'][name] = str(source_path)
             estimated += (folder / name).stat().st_size
             manifest['artifacts'].append(artifact_record(folder, folder / name, 'control_sqlite'))
         if require_mariadb:

@@ -74,3 +74,21 @@
 **If failure:** inspect target address/Host, redirects, IPv4/IPv6 binding and exact body before changing expected codes. Do not probe a public client hostname as the only host-health signal.
 
 **Finish:** evidence then C: `fix: report transport and application health accurately`.
+
+## P2.4 — Serialize installer host mutations
+
+**Status:** TODO. Added after P3.3b investigation found installer publication outside shared ownership. Complete before P3.3c/P3.3d recovery integration.
+
+**Effort:** High. **Depends on:** P1.3, P2.2. **Addresses:** R14/#0058.
+
+**Read:** `installer/tui.py` run/pipeline/phase-6/phase-7 execution; `installer/provision.py.apply_document`, CLI entry point and subprocess helpers; shared maintenance ownership contract.
+
+**Allowed changes:** those installer files, affected installer/locking fixtures, ownership documentation and evidence. Reuse P1.3 primitives; do not introduce a second lock path.
+
+**Implement:** acquire shared maintenance ownership before host APT/configuration/payload/service mutation. Retain ownership through the host pipeline and release it on every failure. Reuse same-process ownership explicitly for nested provisioning; known upgrader/schema children inherit the actual FD, while ordinary tools close it. Preserve offline rendering and dry-run without host mutation. Contention must return a truthful busy result before any host phase executes.
+
+**Verify:** V, actual temporary lock contention, no later phase or payload publication on busy, failure cleanup and nested schema-child ownership/exit propagation. Existing installer fixtures must explicitly use disposable lock roots instead of touching `/run`. Native fresh/reinstall concurrency remains P8.1/P8.2.
+
+**If failure:** inspect the first mutation boundary and whether a nested helper reopened its parent's lock. Pass real ownership; never bypass contention with an environment boolean or unlink the canonical inode.
+
+**Finish:** evidence then C: `fix: serialize installer host mutation with maintenance ownership`.

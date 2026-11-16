@@ -5,11 +5,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from contextlib import closing
+import re
 import shutil
+import sqlite3
 import stat
+import subprocess
 import tempfile
 
-from backup import artifact_record, sync_directory
+from backup import artifact_record, sync_directory, verify_backup
+from db import backup as sqlite_backup
 
 
 def require_lock(lock):
@@ -34,6 +39,220 @@ def signature(path):
 
 def content_metadata(value):
     return {name: value[name] for name in ('sha256', 'xattrs_sha256', 'mode', 'uid', 'gid')}
+
+
+def replace_file(source, target, owner):
+    target = Path(target)
+    descriptor, temporary = tempfile.mkstemp(prefix='.ls-config-', dir=target.parent)
+    os.close(descriptor)
+    try:
+        os.chown(temporary, *owner)
+        shutil.copy2(source, temporary)
+        for name in set(os.listxattr(temporary)) - set(os.listxattr(source)):
+            os.removexattr(temporary, name)
+        with open(temporary, 'rb') as stream:
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+        sync_directory(target.parent)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def write_operation(directory, name, record, lock):
+    require_lock(lock)
+    directory = Path(directory)
+    metadata = directory.stat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise ValueError('Operation directory must be private and owned by the recovery user')
+    if Path(name).name != name:
+        raise ValueError('Invalid operation record name')
+    descriptor, temporary = tempfile.mkstemp(prefix='.operation-', dir=directory)
+    try:
+        with os.fdopen(descriptor, 'w') as stream:
+            json.dump(record, stream, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / name)
+        sync_directory(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class RecoveryRequired(RuntimeError):
+    pass
+
+
+def capture_code_state(source_dir, paths):
+    """Hash the complete registered control payload supplied by the caller."""
+    source_dir = str(Path(source_dir).resolve())
+    revision = subprocess.run(['git', '-C', source_dir, 'rev-parse', 'HEAD'],
+                              capture_output=True, text=True, timeout=10)
+    status = subprocess.run(['git', '-C', source_dir, 'status', '--porcelain', '--untracked-files=no'],
+                            capture_output=True, text=True, timeout=10)
+    if revision.returncode or status.returncode or not re.fullmatch(r'[0-9a-f]{40,64}', revision.stdout.strip()):
+        raise RecoveryRequired('Source identity cannot be verified')
+    files = {}
+    for item in paths:
+        path = Path(item).absolute()
+        if not os.path.lexists(path):
+            files[str(path)] = None
+        else:
+            metadata = path.stat()
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RecoveryRequired('Registered control payload must contain regular files')
+            files[str(path)] = {'sha256': artifact_record(path.parent, path, 'code')['sha256'],
+                                'mode': stat.S_IMODE(metadata.st_mode),
+                                'link': os.readlink(path) if path.is_symlink() else None}
+    if not files or not any(files.values()):
+        raise RecoveryRequired('Registered control payload inventory is empty')
+    return {'source_dir': source_dir, 'revision': revision.stdout.strip(),
+            'tracked_source_clean': not status.stdout.strip(), 'files': files}
+
+
+def prepare_recovery_context(source_dir, paths):
+    return {'schema_version': 1, 'code_before': capture_code_state(source_dir, paths),
+            'package_changes_started': False, 'database_format_changed': False}
+
+
+def classify_recovery(context):
+    if not isinstance(context, dict) or type(context.get('schema_version')) is not int or context['schema_version'] != 1 or not all(key in context for key in
+            ('code_before', 'package_changes_started', 'database_format_changed')):
+        return 'recovery_required'
+    if context['package_changes_started'] is not False or context['database_format_changed'] is not False:
+        return 'external_recovery_required'
+    before = context['code_before']
+    if not isinstance(before, dict) or not isinstance(before.get('files'), dict):
+        return 'code_recovery_required'
+    try:
+        current = capture_code_state(before['source_dir'], before['files'])
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        return 'code_recovery_required'
+    if not before.get('tracked_source_clean') or current != before:
+        return 'code_recovery_required'
+    return 'bounded_control_recovery'
+
+
+def sqlite_details(path):
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as connection:
+        if connection.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or connection.execute('PRAGMA foreign_key_check').fetchall():
+            raise RuntimeError('Control database integrity verification failed')
+        schema = connection.execute("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").fetchall()
+        columns = {row[1] for row in connection.execute('PRAGMA table_info(sites)')}
+        if not {'domain', 'db_name'}.issubset(columns):
+            raise RuntimeError('Snapshot lacks the registered control database schema')
+        return hashlib.sha256(json.dumps(schema).encode()).hexdigest()
+
+
+def restore_control_database(backup_directory, artifact, destination, operation_directory,
+                             context, lock, timeout_seconds=5.0):
+    """Restore only a compatible control DB; never import tenant/server SQL.
+
+    All registered writers must obey maintenance ownership. Read-only status calls
+    can finish on the prior DELETE-mode inode after replacement. Out-of-band root
+    database writers are unsupported and must be quiesced by the operator.
+    """
+    require_lock(lock)
+    classification = classify_recovery(context)
+    if classification != 'bounded_control_recovery':
+        raise RecoveryRequired('Automatic control restore refused: ' + classification)
+    backup_directory, destination = Path(backup_directory).resolve(), Path(destination).resolve(strict=True)
+    manifest = verify_backup(backup_directory)
+    if manifest['source_revision'] != context['code_before']['revision']:
+        raise RecoveryRequired('Backup and recorded code revision do not match')
+    if not any(row['path'] == artifact and row['type'] == 'control_sqlite' for row in manifest['artifacts']):
+        raise ValueError('Selected artifact is not a verified control database')
+    if manifest.get('control_databases', {}).get(artifact) != str(destination):
+        raise RecoveryRequired('Backup control artifact target mapping does not match destination')
+    if destination.is_relative_to(backup_directory) or destination.stat().st_nlink != 1:
+        raise RecoveryRequired('Control destination cannot be a backup artifact or hard link')
+    directory = Path(operation_directory).resolve()
+    if destination.is_relative_to(directory) or directory.is_relative_to(backup_directory):
+        raise ValueError('Restore operation directory overlaps protected data')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = directory.stat()
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise ValueError('Restore operation directory must be private and owned by the recovery user')
+    if any(os.path.lexists(directory / name) for name in ('control-restore.json', 'control-before.db')):
+        raise FileExistsError('Control restore operation already exists; retain it and use a new operation directory')
+    record = {'schema_version': 1, 'kind': 'control_database_restore', 'phase': 'prepared',
+              'destination': str(destination), 'backup_id': manifest['backup_id'], 'artifact': artifact,
+              'journal_before': None, 'database_replaced': False}
+    write_operation(directory, 'control-restore.json', record, lock)
+    detached = False
+    replacement_started = False
+    try:
+        expected_schema = sqlite_details(backup_directory / artifact)
+        sqlite_backup(str(destination), str(directory / 'control-before.db'), timeout_seconds)
+        candidate_directory = Path(tempfile.mkdtemp(prefix='.ls-control-restore-', dir=destination.parent))
+        candidate = candidate_directory / 'control.db'
+        record['candidate'] = str(candidate)
+        write_operation(directory, 'control-restore.json', record, lock)
+        sqlite_backup(str(backup_directory / artifact), str(candidate), timeout_seconds)
+        if sqlite_details(candidate) != expected_schema:
+            raise RuntimeError('Control candidate schema mismatch')
+        original = destination.stat()
+        generated_time = candidate.stat()
+        shutil.copystat(destination, candidate)
+        os.utime(candidate, ns=(generated_time.st_atime_ns, generated_time.st_mtime_ns))
+        record['phase'] = 'quiescing_control_database'
+        write_operation(directory, 'control-restore.json', record, lock)
+        with closing(sqlite3.connect(destination, timeout=timeout_seconds, isolation_level=None)) as connection:
+            mode = connection.execute('PRAGMA journal_mode').fetchone()[0]
+            if mode not in ('delete', 'wal'):
+                raise RecoveryRequired('Unsupported live control journal policy')
+            record['journal_before'] = mode
+            write_operation(directory, 'control-restore.json', record, lock)
+            if mode == 'wal':
+                if connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] != 0:
+                    raise RecoveryRequired('Live SQLite WAL is busy; no replacement performed')
+                if connection.execute('PRAGMA journal_mode=DELETE').fetchone()[0] != 'delete':
+                    raise RecoveryRequired('Could not detach live SQLite WAL')
+                detached = True
+            connection.execute('BEGIN EXCLUSIVE')
+            connection.rollback()
+        # Native SQLite closed/checkpointed its own sidecars; never unlink them.
+        if any(Path(str(destination) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
+            raise RecoveryRequired('Live SQLite sidecars remain; no replacement performed')
+        record['phase'] = 'replacing_control_database'
+        write_operation(directory, 'control-restore.json', record, lock)
+        replacement_started = True
+        replace_file(candidate, destination, [original.st_uid, original.st_gid])
+        record['database_replaced'] = True
+        if sqlite_details(destination) != expected_schema:
+            raise RecoveryRequired('Restored control schema verification failed')
+        with closing(sqlite3.connect(destination, timeout=timeout_seconds)) as connection:
+            if connection.execute('PRAGMA journal_mode=' + mode).fetchone()[0] != mode:
+                raise RecoveryRequired('Restored control journal policy verification failed')
+        with open(destination, 'rb') as stream:
+            os.fsync(stream.fileno())
+        sync_directory(destination.parent)
+        record['phase'] = 'control_database_restored'
+        write_operation(directory, 'control-restore.json', record, lock)
+        return record
+    except Exception as error:
+        if replacement_started:
+            try:
+                current = destination.stat()
+                record['database_replaced'] = (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino)
+            except OSError:
+                record['database_replaced'] = True
+        if detached and not record['database_replaced']:
+            try:
+                with closing(sqlite3.connect(destination, timeout=timeout_seconds)) as connection:
+                    if connection.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                        raise RecoveryRequired('Original journal policy could not be restored')
+            except Exception:
+                record['phase'] = 'recovery_required'
+        record['phase'] = 'recovery_required' if record['database_replaced'] or record['phase'] == 'recovery_required' else 'failed_before_replacement'
+        record['error_type'] = type(error).__name__
+        try:
+            write_operation(directory, 'control-restore.json', record, lock)
+        except OSError as record_error:
+            raise RecoveryRequired('Control recovery operation record could not be synced') from record_error
+        if record['phase'] == 'recovery_required':
+            raise RecoveryRequired('Control database recovery requires operator review') from error
+        raise
 
 
 class ConfigTransaction:
@@ -74,16 +293,7 @@ class ConfigTransaction:
         return transaction
 
     def _write_record(self):
-        require_lock(self.lock)
-        candidate = self.directory / 'operation.pending'
-        with open(candidate, 'w') as stream:
-            os.chmod(candidate, 0o600)
-            json.dump(self.record, stream, indent=2)
-            stream.write('\n')
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(candidate, self.directory / 'operation.json')
-        sync_directory(self.directory)
+        write_operation(self.directory, 'operation.json', self.record, self.lock)
 
     def stage(self, path, content, mode=None, owner=None):
         require_lock(self.lock)
@@ -139,21 +349,6 @@ class ConfigTransaction:
             raise
         self._write_record()
 
-    def _replace(self, source, target, owner):
-        descriptor, temporary = tempfile.mkstemp(prefix='.ls-config-', dir=target.parent)
-        os.close(descriptor)
-        try:
-            os.chown(temporary, *owner)
-            shutil.copy2(source, temporary)
-            for name in set(os.listxattr(temporary)) - set(os.listxattr(source)):
-                os.removexattr(temporary, name)
-            with open(temporary, 'rb') as stream:
-                os.fsync(stream.fileno())
-            os.replace(temporary, target)
-            sync_directory(target.parent)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-
     def publish(self):
         require_lock(self.lock)
         if self.record['phase'] != 'validated':
@@ -183,7 +378,7 @@ class ConfigTransaction:
                         metadata = directory.stat()
                         self.record['new_directories'].append({'path': name, 'device': metadata.st_dev, 'inode': metadata.st_ino})
                         self._write_record()
-                self._replace(candidate, target, entry['owner'])
+                replace_file(candidate, target, entry['owner'])
                 expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
                 if content_metadata(signature(target)) != content_metadata(expected):
                     raise RuntimeError('Published configuration bytes/metadata mismatch')
@@ -224,7 +419,7 @@ class ConfigTransaction:
                     if captured is None or any(captured[key] != entry['before'][key]
                                                for key in ('sha256', 'xattrs_sha256', 'mode', 'mtime_ns')):
                         raise RuntimeError('Prior configuration artifact checksum mismatch')
-                    self._replace(original, target, [entry['before']['uid'], entry['before']['gid']])
+                    replace_file(original, target, [entry['before']['uid'], entry['before']['gid']])
                     if content_metadata(signature(target)) != content_metadata(entry['before']):
                         raise RuntimeError('Restored configuration bytes/metadata mismatch')
             for entry in reversed(self.record['new_directories']):

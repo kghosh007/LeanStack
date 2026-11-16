@@ -2,6 +2,9 @@
 import json
 import os
 from pathlib import Path
+from contextlib import closing
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core/lib'))
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction
+import recovery
+from backup import create_backup, verify_backup
 
 
 class ConfigTransactionTests(unittest.TestCase):
@@ -149,6 +154,165 @@ class ConfigTransactionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.transaction.publish()
         self.assertEqual(self.config.read_text(), 'original\n')
+
+
+class ControlDatabaseRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-control-restore-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.live = self.root / 'sites.db'
+        with closing(sqlite3.connect(self.live)) as connection, connection:
+            connection.execute('CREATE TABLE sites(domain TEXT, db_name TEXT, payload TEXT)')
+            connection.execute("INSERT INTO sites VALUES ('fixture.example','fixture_db','old')")
+        self.live.chmod(0o600)
+        self.backup = Path(create_backup(self.root / 'backup', {'sites.db': self.live}, {}, ROOT))
+        revision = verify_backup(self.backup)['source_revision']
+        self.code = self.root / 'control.py'
+        self.code.write_text('fixture = 1\n')
+        self.git_dirty = False
+        def git(args, **options):
+            return subprocess.CompletedProcess(args, 0, ('M tracked.py\n' if self.git_dirty else '')
+                                               if 'status' in args else revision + '\n', '')
+        patcher = mock.patch.object(recovery.subprocess, 'run', side_effect=git)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.context = recovery.prepare_recovery_context(ROOT, [self.code])
+        self.update('new')
+
+    def update(self, value):
+        with closing(sqlite3.connect(self.live)) as connection, connection:
+            connection.execute('UPDATE sites SET payload=?', (value,))
+
+    def value(self, path=None):
+        with closing(sqlite3.connect(path or self.live)) as connection:
+            return connection.execute('SELECT payload FROM sites').fetchone()[0]
+
+    def restore(self, directory='operation', **options):
+        return recovery.restore_control_database(self.backup, 'sites.db', self.live,
+                                                 self.root / directory, self.context, self.lock, **options)
+
+    def test_delete_and_wal_restore_exact_data_schema_and_modes(self):
+        for mode in ('delete', 'wal'):
+            with self.subTest(mode=mode):
+                self.update('new')
+                with closing(sqlite3.connect(self.live)) as connection:
+                    self.assertEqual(connection.execute('PRAGMA journal_mode=' + mode).fetchone()[0], mode)
+                old_inode = self.live.stat().st_ino
+                result = self.restore(mode)
+                self.assertEqual(result['phase'], 'control_database_restored')
+                self.assertEqual(self.value(), 'old')
+                self.assertEqual(self.value(self.root / mode / 'control-before.db'), 'new')
+                self.assertNotEqual(self.live.stat().st_ino, old_inode)
+                self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
+                with closing(sqlite3.connect(self.live)) as connection:
+                    self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone()[0], mode)
+                    self.assertEqual(connection.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
+    def test_code_changes_dirty_source_and_package_changes_refuse_database_restore(self):
+        for setting in ('code', 'dirty', 'packages', 'format'):
+            original = self.code.read_text()
+            with self.subTest(setting=setting):
+                self.context['package_changes_started'] = setting == 'packages'
+                self.context['database_format_changed'] = setting == 'format'
+                self.git_dirty = setting == 'dirty'
+                if setting == 'code':
+                    self.code.write_text('fixture = 2\n')
+                with self.assertRaises(recovery.RecoveryRequired):
+                    self.restore(setting)
+                self.assertEqual(self.value(), 'new')
+                self.code.write_text(original)
+        for incomplete in ({}, {'schema_version': 1, 'code_before': None,
+                                'package_changes_started': False, 'database_format_changed': False}):
+            self.assertNotEqual(recovery.classify_recovery(incomplete), 'bounded_control_recovery')
+
+    def test_corrupt_backup_and_live_writer_are_not_overwritten(self):
+        with closing(sqlite3.connect(self.live)) as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute("UPDATE sites SET payload='uncommitted'")
+            with self.assertRaises((RuntimeError, sqlite3.Error)):
+                self.restore('busy', timeout_seconds=0.1)
+            connection.rollback()
+        self.assertEqual(self.value(), 'new')
+        source = self.backup / 'sites.db'
+        source.write_bytes(source.read_bytes() + b'corrupt checksum')
+        with self.assertRaises(RuntimeError):
+            self.restore('corrupt')
+        self.assertEqual(self.value(), 'new')
+
+    def test_failed_replacement_keeps_live_data_and_restores_journal_policy(self):
+        with closing(sqlite3.connect(self.live)) as connection:
+            connection.execute('PRAGMA journal_mode=WAL')
+        with mock.patch.object(recovery, 'replace_file', side_effect=OSError('injected publication failure')):
+            with self.assertRaises(OSError):
+                self.restore()
+        self.assertEqual(self.value(), 'new')
+        with closing(sqlite3.connect(self.live)) as connection:
+            self.assertEqual(connection.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+
+    def test_postpublication_failure_is_explicit_and_prior_state_survives(self):
+        replace = recovery.replace_file
+        published = False
+        def publish(*args, **options):
+            nonlocal published
+            replace(*args, **options)
+            published = True
+        details = recovery.sqlite_details
+        def fail_verify(path):
+            if Path(path) == self.live and published:
+                raise OSError('injected verification failure')
+            return details(path)
+        with mock.patch.object(recovery, 'replace_file', side_effect=publish), \
+             mock.patch.object(recovery, 'sqlite_details', side_effect=fail_verify):
+            with self.assertRaises(recovery.RecoveryRequired):
+                self.restore()
+        record = json.loads((self.root / 'operation/control-restore.json').read_text())
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(self.value(self.root / 'operation/control-before.db'), 'new')
+
+    def test_closed_maintenance_ownership_blocks_restore(self):
+        self.lock.close()
+        with self.assertRaises(ValueError):
+            self.restore()
+        self.assertEqual(self.value(), 'new')
+
+    def test_valid_snapshot_cannot_restore_into_a_different_control_target(self):
+        other = self.root / 'other.db'
+        with closing(sqlite3.connect(other)) as connection, connection:
+            connection.execute('CREATE TABLE sentinel(value)')
+            connection.execute("INSERT INTO sentinel VALUES ('retain')")
+        with self.assertRaisesRegex(recovery.RecoveryRequired, 'target mapping'):
+            recovery.restore_control_database(self.backup, 'sites.db', other,
+                                              self.root / 'operation', self.context, self.lock)
+        with closing(sqlite3.connect(other)) as connection:
+            self.assertEqual(connection.execute('SELECT value FROM sentinel').fetchone()[0], 'retain')
+
+    def test_reusing_restore_directory_preserves_prior_operation_record(self):
+        self.restore()
+        record = self.root / 'operation/control-restore.json'
+        before = record.read_bytes()
+        self.update('later')
+        with self.assertRaises(FileExistsError):
+            self.restore()
+        self.assertEqual(record.read_bytes(), before)
+        self.assertEqual(self.value(), 'later')
+
+    def test_sync_failure_after_actual_replacement_is_not_reported_as_unmodified(self):
+        sync = recovery.sync_directory
+        def fail_target_parent(path):
+            if Path(path) == self.live.parent:
+                raise OSError('target directory sync failed')
+            sync(path)
+        with mock.patch.object(recovery, 'sync_directory', side_effect=fail_target_parent):
+            with self.assertRaises(recovery.RecoveryRequired):
+                self.restore()
+        record = json.loads((self.root / 'operation/control-restore.json').read_text())
+        self.assertTrue(record['database_replaced'])
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(self.value(self.root / 'operation/control-before.db'), 'new')
 
 
 if __name__ == '__main__':

@@ -165,9 +165,21 @@ Read all PHP INI writers and package/module side effects. Stage each installed v
 
 #### P3.3c3d — Stage Valkey tuning
 
-**Status:** WAITING FOR P4.3b1/P4.3b2/P4.3c. **Effort:** High. **Depends on:** P3.3c3c, P4.3a, P4.3b1/P4.3b2, P4.3c.
+**Status:** READY; P4.3b1/P4.3b2/P4.3c1–P4.3c3 code/native components verified. Split into d1 administration capability transition and d2 tuning transaction to bound context. **Effort:** High. **Depends on:** P3.3c3c, P4.3a, P4.3b1/P4.3b2, P4.3c.
 
 Read persistent and live maxmemory paths plus P4.3's admin/ACL requirements. Do not invent a native check-config option. Determine a safe supported candidate validation path that cannot read/write live persistence or connect to replication peers; gate unsupported validation explicitly. Record/check live CONFIG acknowledgement and current value before changing it, and restore only recorded file/runtime values on failure. Never restart shared cache merely to apply maxmemory. Verify failure and no unrelated cache data loss; run V and commit: `fix: stage and verify Valkey tuning configuration`.
+
+##### P3.3c3d1 — Checked administration capability transition
+
+**Status:** CODE VERIFIED; native Valkey component verified; tuning caller/release checks remain d2/Phase 8. See [evidence](evidence/P3.3c3d1.md). **Effort:** High. **Depends on:** P4.3c3.
+
+Reuse the schema-1 private identity and existing ACL LOAD channel. Recognize only the exact prior administration rule and the exact tuning rule adding CONFIG GET/SET; normal tenant mutations must preserve whichever known profile exists, never silently promote/downgrade it. Under the actual lease, record/stage the one-rule capability transition, verify the prior live identity/profile, authenticated load, resulting command profile and a checked maxmemory read. Preserve password, tenant rules, PID and data. Unknown or disk/live-mismatched profiles require controlled reconciliation. On failure, restore exact prior ACL bytes and verify the full prior administration state; uncertain recovery is explicit. No restart and no data commands. Verify fresh/legacy profiles, no-op, unknown/mismatched identity, failed publication/load/probe/registration/recovery, redaction and actual Valkey GET/SET support. Run V and approved native component checks. Commit: `feat: upgrade Valkey tuning capabilities through checked reload`.
+
+##### P3.3c3d2 — Transactional maxmemory publication and runtime recovery
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3d1, P3.3c3c.
+
+Read the existing tuning caller and shared CONFIG channel. Use a native validation path that cannot touch live logs/persistence, load modules/includes, expose sockets/TCP, or contact peers; command-line overrides alone must not be assumed to eliminate config parse-time effects. Gate unsupported configurations explicitly and label validation scope. Record current maxmemory and checked CONFIG acknowledgement/readback before reporting success. Stage exact managed file bytes/metadata and recover both file/runtime on failure without restart. Do not claim rollback can recover evicted cache data; gate unsafe automatic reductions/restrictions unless the operation has an explicitly supported no-loss boundary. Preserve dry-run/offline host exclusion. Verify invalid config/value, unavailable credentials, publication/set/readback/recovery failure, operator-file changes, no-op and other-tenant PID/sentinel. Run V and native scoped tests. Commit: `fix: stage and verify Valkey tuning configuration`.
 
 #### P3.3c3e — Stage kernel and limits tuning
 

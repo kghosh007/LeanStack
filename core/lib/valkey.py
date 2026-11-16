@@ -65,6 +65,10 @@ def admin_acl_line(credentials):
             '+ping +acl|load +acl|getuser')
 
 
+def tuning_admin_acl_line(credentials):
+    return admin_acl_line(credentials) + ' +config|get +config|set'
+
+
 def command(credentials, socket, *arguments):
     credentials = validate_admin(credentials)
     client = shutil.which('valkey-cli') or shutil.which('redis-cli')
@@ -104,6 +108,13 @@ def _admin_matches(content, username):
     return matches
 
 
+def _known_admin_rule(content, credentials):
+    matches = _admin_matches(content, credentials['username'])
+    if len(matches) != 1 or matches[0] not in (admin_acl_line(credentials), tuning_admin_acl_line(credentials)):
+        raise AdminUnavailable('Administration ACL requires controlled initialization or recovery')
+    return matches[0]
+
+
 def prepare_admin(acl_path, credential_path, operation, lock):
     """Prepare files only; the caller owns the stopped-service/startup boundary."""
     from recovery import ConfigTransaction, require_lock
@@ -118,7 +129,8 @@ def prepare_admin(acl_path, credential_path, operation, lock):
     rule = admin_acl_line(credentials)
     matches = _admin_matches(original, credentials['username'])
     if matches:
-        if existing and matches == [rule]:
+        if existing:
+            _known_admin_rule(original, credentials)
             return {'status': 'already_prepared', 'requires_activation': True}
         raise AdminUnavailable('Existing administration identity does not match private credentials; controlled recovery is required')
     content = original + ('\n' if original and not original.endswith('\n') else '') + rule + '\n'
@@ -238,12 +250,14 @@ def cache_preflight(acl_path, credential_path, config_path, desired, socket, loc
         content = Path(acl_path).read_bytes().decode('utf-8') if Path(acl_path).exists() else ''
         username = credentials['username'] if credentials else ADMIN_USERNAME
         matches = _admin_matches(content, username)
-        if matches and (not credentials or matches != [admin_acl_line(credentials)]):
-            raise AdminUnavailable('Cache administration files require controlled recovery')
+        if matches:
+            if not credentials:
+                raise AdminUnavailable('Cache administration files require controlled recovery')
+            _known_admin_rule(content, credentials)
         if state['active']:
             if not matches or Path(config_path).read_bytes() != desired.encode('utf-8'):
                 raise AdminUnavailable('Running cache configuration changes require an explicit stopped-service procedure')
-            verify_admin(credential_path, socket)
+            check_acl(acl_path, credential_path, socket, lock)
     except (OSError, UnicodeError):
         raise AdminUnavailable('Cache preflight files are unavailable') from None
     return state
@@ -316,10 +330,12 @@ def reload_acl(acl_path, credential_path, socket, content, expected_users, opera
         original = Path(acl_path).read_bytes().decode('utf-8')
     except (OSError, UnicodeError):
         raise AdminUnavailable('An owned readable ACL file is required for live updates') from None
-    rule = admin_acl_line(credentials)
-    if _admin_matches(original, credentials['username']) != [rule] or _admin_matches(content, credentials['username']) != [rule]:
+    rule = _known_admin_rule(original, credentials)
+    if _admin_matches(content, credentials['username']) != [rule]:
         raise AdminUnavailable('ACL update must preserve the exact administration identity')
     verify_admin(credential_path, socket)
+    if not _admin_profile_matches(get_user(credentials, socket, credentials['username']), credentials, rule):
+        raise AdminUnavailable('Administration capability state requires controlled reconciliation')
     before = {name: get_user(credentials, socket, name) for name in expected_users}
 
     def matches(actual, expected):
@@ -423,10 +439,82 @@ def check_acl(acl_path, credential_path, socket, lock):
     from recovery import require_lock
     require_lock(lock)
     credentials = load_admin(credential_path)
-    if _admin_matches(Path(acl_path).read_text(), credentials['username']) != [admin_acl_line(credentials)]:
-        raise AdminUnavailable('Administration ACL requires controlled initialization or recovery')
+    rule = _known_admin_rule(Path(acl_path).read_text(), credentials)
     verify_admin(credential_path, socket)
+    if not _admin_profile_matches(get_user(credentials, socket, credentials['username']), credentials, rule):
+        raise AdminUnavailable('Administration capability state requires controlled reconciliation')
     return credentials
+
+
+def get_maxmemory(credentials, socket):
+    values = command(credentials, socket, 'CONFIG', 'GET', 'maxmemory')
+    if isinstance(values, list) and len(values) % 2 == 0:
+        values = dict(zip(values[::2], values[1::2]))
+    value = values.get('maxmemory') if isinstance(values, dict) else None
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]+', value):
+        raise AdminUnavailable('Valkey maxmemory readback is invalid')
+    return int(value)
+
+
+def _admin_profile_matches(user, credentials, rule):
+    expected = set(rule.split(' resetchannels ', 1)[1].split())
+    return (user is not None and 'on' in user['flags'] and 'nopass' not in user['flags']
+            and user.get('passwords') == [hashlib.sha256(credentials['password'].encode()).hexdigest()]
+            and isinstance(user.get('commands'), str) and set(user['commands'].split()) == expected and user.get('keys') == ''
+            and user.get('channels') == '' and not user.get('selectors', []))
+
+
+def ensure_tuning_admin(acl_path, credential_path, socket, operation, lock, *, on_prepared=None):
+    """Upgrade only the known management profile; preserve identity and cache data."""
+    from recovery import ConfigTransaction, require_lock
+    require_lock(lock)
+    credentials = check_acl(acl_path, credential_path, socket, lock)
+    original = Path(acl_path).read_bytes().decode('utf-8')
+    prior_rule = _known_admin_rule(original, credentials)
+    target_rule = tuning_admin_acl_line(credentials)
+    before = get_user(credentials, socket, credentials['username'])
+    if not _admin_profile_matches(before, credentials, prior_rule):
+        raise AdminUnavailable('Administration capability state requires controlled reconciliation')
+    if prior_rule == target_rule:
+        get_maxmemory(credentials, socket)
+        return {'status': 'ready'}
+    content = ''.join(target_rule + line[len(prior_rule):] if line.rstrip('\r\n') == prior_rule else line
+                      for line in original.splitlines(keepends=True))
+    transaction = ConfigTransaction(operation, lock)
+    transaction.record.update(role='valkey-tuning-capability', runtime_scope='acl-only', live_admin_before=before)
+    try:
+        transaction._write_record()
+        if on_prepared is not None:
+            on_prepared(transaction.directory)
+        transaction.stage(acl_path, content)
+        transaction.validate(lambda candidates: load_admin(credential_path) == credentials
+                             and _known_admin_rule(Path(candidates[str(Path(acl_path).resolve())]).read_text(), credentials) == target_rule)
+        transaction.publish()
+        transaction.record['phase'] = 'activating_tuning_capability'
+        transaction._write_record()
+        if command(credentials, socket, 'ACL', 'LOAD') != 'OK':
+            raise AdminUnavailable('Administration capability load was not acknowledged')
+        verify_admin(credential_path, socket)
+        if not _admin_profile_matches(get_user(credentials, socket, credentials['username']), credentials, target_rule):
+            raise AdminUnavailable('Administration tuning capability verification failed')
+        transaction.record['maxmemory_probe'] = get_maxmemory(credentials, socket)
+        transaction.record['phase'] = 'tuning_capability_active'
+        transaction._write_record()
+        return {'status': 'active', 'operation': str(transaction.directory)}
+    except Exception:
+        if any(entry['publish_attempted'] for entry in transaction.record['files']):
+            try:
+                restored = transaction.rollback(
+                    lambda paths: Path(acl_path).read_bytes() == original.encode('utf-8') and load_admin(credential_path) == credentials,
+                    lambda paths: command(credentials, socket, 'ACL', 'LOAD') == 'OK'
+                                  and verify_admin(credential_path, socket)
+                                  and get_user(credentials, socket, credentials['username']) == before)
+            except Exception:
+                restored = False
+            if not restored:
+                raise AdminUnavailable('Administration capability recovery required; retain operation artifacts') from None
+            raise AdminUnavailable('Administration capability upgrade failed; prior file and live identity restored') from None
+        raise AdminUnavailable('Administration capability upgrade failed before publication; retain operation artifacts') from None
 
 
 def main(argv=None):

@@ -332,7 +332,7 @@ class CacheStartupBoundaryTests(unittest.TestCase):
         config = self.root / 'valkey.conf'; config.write_text('desired')
         state = {'service':'valkey-server.service','active':True,'pid':123}
         with mock.patch.object(valkey, 'cache_inventory', return_value=state), \
-             mock.patch.object(valkey, 'verify_admin', return_value=True) as verify:
+             mock.patch.object(valkey, 'check_acl', return_value=True) as verify:
             self.assertEqual(valkey.cache_preflight(acl, private, config, 'desired', self.root / 'socket', self.lock), state)
             verify.assert_called_once()
             verify.reset_mock()
@@ -578,6 +578,213 @@ class TransactionalAclTests(unittest.TestCase):
                                   {'selected':{'enabled':True}}, self.root / 'register', self.lock,
                                   on_prepared=register)
             self.assertEqual(acl.read_text(), self.original)
+
+
+class TuningAdministrationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-tuning-admin-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.credentials = valkey.new_admin()
+        self.private = self.root / 'admin.json'
+        self.private.write_text(json.dumps(self.credentials)); self.private.chmod(0o600)
+        self.original = ('user default off\n' + valkey.admin_acl_line(self.credentials) + '\n'
+                         'user other on >Other123 ~other:* -@all +ping +get +set\n')
+        self.server = shutil.which('valkey-server') or shutil.which('redis-server')
+        if not self.server:
+            self.skipTest('Valkey/Redis server unavailable')
+
+    def upgrade(self, acl, socket, name='capability'):
+        return valkey.ensure_tuning_admin(acl, self.private, socket, self.root / name, self.lock)
+
+    def test_profile_upgrade_and_repeat_preserve_identity_tenants_and_pid(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            before = self.private.read_bytes()
+            other = {'schema_version':1, 'username':'other', 'password':'Other123'}
+            self.assertEqual(valkey.command(other, socket, 'SET', 'other:sentinel', 'preserved'), 'OK')
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.command(self.credentials, socket, 'CONFIG', 'GET', 'maxmemory')
+            self.assertEqual(self.upgrade(acl, socket)['status'], 'active')
+            self.assertEqual(valkey.get_maxmemory(self.credentials, socket), 0)
+            self.assertEqual(valkey.command(self.credentials, socket, 'CONFIG', 'SET', 'maxmemory', str(128 * 1024 * 1024)), 'OK')
+            self.assertEqual(valkey.get_maxmemory(self.credentials, socket), 128 * 1024 * 1024)
+            self.assertEqual(self.upgrade(acl, socket, 'repeat')['status'], 'ready')
+            self.assertFalse((self.root / 'repeat').exists())
+            self.assertEqual(self.private.read_bytes(), before)
+            self.assertEqual(valkey.command(other, socket, 'GET', 'other:sentinel'), 'preserved')
+            self.assertIsNone(process.poll())
+            self.assertIn(valkey.tuning_admin_acl_line(self.credentials), acl.read_text())
+            self.assertNotIn(self.credentials['password'], (self.root / 'capability/operation.json').read_text())
+
+    def test_already_tuning_profile_is_verified_without_publication(self):
+        content = self.original.replace(valkey.admin_acl_line(self.credentials), valkey.tuning_admin_acl_line(self.credentials))
+        with acl_server(self.server, content) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            with mock.patch.object(valkey, '_systemctl', side_effect=AssertionError('No service operation')):
+                self.assertEqual(self.upgrade(acl, socket)['status'], 'ready')
+            self.assertFalse((self.root / 'capability').exists())
+            self.assertEqual(acl.read_text(), content)
+            self.assertEqual(valkey.prepare_admin(acl, self.private, self.root / 'prepare', self.lock)['status'], 'already_prepared')
+            valkey.update_tenant_acl(acl, self.private, socket, 'selected', self.root / 'tenant', self.lock,
+                                     password='Selected123', prefix='selected_')
+            self.assertIn(valkey.tuning_admin_acl_line(self.credentials), acl.read_text())
+            self.assertEqual(valkey.get_maxmemory(self.credentials, socket), 0)
+            config = self.root / 'valkey.conf'; config.write_text('desired')
+            state = {'service':'valkey-server.service', 'active':True, 'pid':process.pid}
+            with mock.patch.object(valkey, 'cache_inventory', return_value=state):
+                self.assertEqual(valkey.cache_preflight(acl, self.private, config, 'desired', socket, self.lock), state)
+
+    def test_unknown_rule_or_disk_live_profile_drift_refuses_before_publication(self):
+        for changed in (valkey.admin_acl_line(self.credentials) + ' +info', valkey.tuning_admin_acl_line(self.credentials)):
+            with self.subTest(rule=changed.split()[-1]), acl_server(self.server, self.original) as (process, socket, work):
+                acl = Path(work) / 'users.acl'
+                content = self.original.replace(valkey.admin_acl_line(self.credentials), changed)
+                acl.write_text(content)
+                with self.assertRaises(valkey.AdminUnavailable):
+                    self.upgrade(acl, socket)
+                self.assertEqual(acl.read_text(), content)
+                self.assertFalse((self.root / 'capability').exists())
+                self.assertIsNone(process.poll())
+
+    def test_failed_publication_load_or_probe_restores_prior_profile(self):
+        import recovery
+        for failure in ('publication', 'load', 'probe'):
+            with self.subTest(failure=failure), acl_server(self.server, self.original) as (process, socket, work):
+                acl = Path(work) / 'users.acl'; acl.chmod(0o640)
+                before = valkey.get_user(self.credentials, socket, self.credentials['username'])
+                if failure == 'probe':
+                    patch = mock.patch.object(valkey, 'get_maxmemory', side_effect=valkey.AdminUnavailable('probe failed'))
+                else:
+                    module, name = (recovery, 'replace_file') if failure == 'publication' else (valkey, 'command')
+                    original = getattr(module, name)
+                    failed = []
+                    def fail_once(*args):
+                        selected = failure == 'publication' or args[2:] == ('ACL', 'LOAD')
+                        if selected and not failed:
+                            failed.append(True)
+                            raise OSError('injected failure')
+                        return original(*args)
+                    patch = mock.patch.object(module, name, side_effect=fail_once)
+                with patch, self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                    self.upgrade(acl, socket, failure)
+                self.assertEqual(acl.read_text(), self.original)
+                self.assertEqual(acl.stat().st_mode & 0o777, 0o640)
+                self.assertEqual(valkey.get_user(self.credentials, socket, self.credentials['username']), before)
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.get_maxmemory(self.credentials, socket)
+                self.assertEqual(json.loads((self.root / failure / 'operation.json').read_text())['phase'], 'configuration_restored')
+
+    def test_failed_runtime_recovery_is_explicit(self):
+        original = valkey.command
+        def fail_load(credentials, socket, *args):
+            if args == ('ACL', 'LOAD'):
+                raise valkey.AdminUnavailable('load failure')
+            return original(credentials, socket, *args)
+        with acl_server(self.server, self.original) as (process, socket, work), \
+             mock.patch.object(valkey, 'command', side_effect=fail_load):
+            acl = Path(work) / 'users.acl'
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.upgrade(acl, socket)
+            self.assertEqual(acl.read_text(), self.original)
+            self.assertEqual(json.loads((self.root / 'capability/operation.json').read_text())['phase'], 'recovery_required')
+
+    def test_registration_failure_prevents_profile_publication(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            def register(directory):
+                self.assertEqual(acl.read_text(), self.original)
+                self.assertEqual(json.loads((directory / 'operation.json').read_text())['runtime_scope'], 'acl-only')
+                raise OSError('record failure')
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'before publication'):
+                valkey.ensure_tuning_admin(acl, self.private, socket, self.root / 'register', self.lock, on_prepared=register)
+            self.assertEqual(acl.read_text(), self.original)
+
+    def test_maxmemory_readback_checks_native_reply_shape(self):
+        for reply in ({'maxmemory':'123'}, ['maxmemory','123']):
+            with mock.patch.object(valkey, 'command', return_value=reply):
+                self.assertEqual(valkey.get_maxmemory(self.credentials, '/fixture'), 123)
+        for reply in ({}, [], ['maxmemory'], {'maxmemory':True}, {'maxmemory':'-1'}, {'maxmemory':'invalid'}):
+            with mock.patch.object(valkey, 'command', return_value=reply):
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.get_maxmemory(self.credentials, '/fixture')
+
+    def test_normal_tenant_transaction_cannot_promote_administration_profile(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            changed = self.original.replace(valkey.admin_acl_line(self.credentials), valkey.tuning_admin_acl_line(self.credentials))
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.reload_acl(acl, self.private, socket, changed, {'other':{'enabled':True}},
+                                  self.root / 'silent-upgrade', self.lock)
+            self.assertEqual(acl.read_text(), self.original)
+            self.assertFalse((self.root / 'silent-upgrade').exists())
+
+    def test_invalid_identity_or_missing_lease_never_publishes_capabilities(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            self.private.chmod(0o644)
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.upgrade(acl, socket)
+            self.private.chmod(0o600)
+            self.private.write_text(json.dumps(dict(self.credentials, password='Changed123')))
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.upgrade(acl, socket)
+            self.lock.close()
+            with self.assertRaises(ValueError):
+                self.upgrade(acl, socket)
+            self.assertEqual(acl.read_text(), self.original)
+            self.assertFalse((self.root / 'capability').exists())
+
+    def test_lost_lease_retains_transition_and_drift_requires_reconciliation(self):
+        original = valkey.command
+        def interrupt(credentials, socket, *args):
+            if args == ('ACL', 'LOAD'):
+                self.lock.close()
+                raise valkey.AdminUnavailable('interrupted')
+            return original(credentials, socket, *args)
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            with mock.patch.object(valkey, 'command', side_effect=interrupt):
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                    self.upgrade(acl, socket)
+            self.assertIn(valkey.tuning_admin_acl_line(self.credentials), acl.read_text())
+            self.assertEqual(json.loads((self.root / 'capability/operation.json').read_text())['phase'], 'activating_tuning_capability')
+            with MaintenanceLock(test_root=self.root) as owner:
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'controlled reconciliation'):
+                    valkey.ensure_tuning_admin(acl, self.private, socket, self.root / 'retry', owner)
+            self.assertFalse((self.root / 'retry').exists())
+
+    def test_tenant_edit_cannot_activate_a_disk_only_tuning_profile(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            changed = self.original.replace(valkey.admin_acl_line(self.credentials), valkey.tuning_admin_acl_line(self.credentials))
+            acl.write_text(changed)
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'controlled reconciliation'):
+                valkey.update_tenant_acl(acl, self.private, socket, 'selected', self.root / 'implicit-promote', self.lock,
+                                         password='Selected123', prefix='selected_')
+            self.assertEqual(acl.read_text(), changed)
+            self.assertFalse((self.root / 'implicit-promote').exists())
+
+    def test_tenant_edit_cannot_downgrade_a_live_tuning_profile(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            self.upgrade(acl, socket)
+            acl.write_text(self.original)
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'controlled reconciliation'):
+                valkey.update_tenant_acl(acl, self.private, socket, 'selected', self.root / 'implicit-downgrade', self.lock,
+                                         password='Selected123', prefix='selected_')
+            self.assertEqual(acl.read_text(), self.original)
+            self.assertEqual(valkey.get_maxmemory(self.credentials, socket), 0)
+            self.assertFalse((self.root / 'implicit-downgrade').exists())
+
+    def test_management_preflight_rejects_disk_live_capability_drift(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            acl.write_text(self.original.replace(valkey.admin_acl_line(self.credentials), valkey.tuning_admin_acl_line(self.credentials)))
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'controlled reconciliation'):
+                valkey.check_acl(acl, self.private, socket, self.lock)
 
 
 if __name__ == '__main__':

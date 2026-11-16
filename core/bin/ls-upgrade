@@ -703,6 +703,19 @@ class LeanStackUpgrader:
                 raise RuntimeError('Template file recovery required; retain operation artifacts') from None
             raise RuntimeError('Template publication failed; prior selected files restored') from None
 
+    def _sync_systemd_files(self):
+        """Publish recorded unit bytes and aliases without manager actions."""
+        if self.dry_run:
+            self.log('[Dry-Run] Would verify systemd provenance and publish selected files; nothing written.', Colors.YELLOW)
+            return True
+        from pathlib import Path
+        root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+        def rooted(value):
+            path = Path(value)
+            return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
+        return deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
+            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, self._configuration_transaction)
+
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""
         self.log("Synchronizing templates & operational profiles...", Colors.CYAN)
@@ -711,6 +724,7 @@ class LeanStackUpgrader:
         if os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/':
             self.log('Offline template/profile files checked; remaining host effects are not applied.', Colors.YELLOW)
             return True
+        self._sync_systemd_files()
         if not self.dry_run:
             os.makedirs(target_tpl, exist_ok=True)
             # Legacy directory link
@@ -738,7 +752,6 @@ class LeanStackUpgrader:
 
         # Install regular unit payloads and reconcile only known compatibility aliases.
         if not self.dry_run:
-            deployment_helper().install_units(self.systemd_dir, "/etc/systemd/system", self.run_background_command)
             if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl"):
                 # Self-heal missing grubenv on cloud VPS images to eliminate failed grub2-common.service
                 if os.path.isfile("/usr/lib/systemd/system/grub2-common.service") or os.path.isfile("/lib/systemd/system/grub2-common.service"):

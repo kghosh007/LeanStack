@@ -571,3 +571,11 @@ sudo cpctl sync-tenants
 # 7. Comprehensive diagnostic check
 sudo cpctl doctor
 ```
+
+### Recorded systemd file publication (implementation in progress)
+
+The upgrader records selected systemd unit/drop-in files and compatibility aliases before publication. Private `/etc/lsctl/systemd-state.json` stores generated-file digests. It updates only files matching the previously recorded digest; exact current-source legacy bytes may be adopted without replacing the file. Unknown differences, masks, parent symlinks and conflicting aliases require operator review. Existing legacy `timers.target.wants/ls-cron.timer` links also block this path; do not disable an unknown unit by name or delete its link automatically.
+
+Retain private `systemd-*` operation artifacts and the provenance file with verified configuration backups. Partial file publication restores only recorded files and owned new links. Operator changes, uncertain link creation or loss of the maintenance lease require recovery review. Never invent provenance digests or delete a custom unit to bypass refusal. Compare the generated baseline and intentional operator changes before planning a controlled migration.
+
+This boundary verifies source bytes and metadata. Its records explicitly mark native semantic validation and manager activation pending. It does not certify merged drop-in semantics, enabled/active states or service health. Manager activation/recovery, installer integration and full-host/interruption validation remain separate pending implementation steps.

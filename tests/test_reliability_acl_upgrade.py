@@ -32,6 +32,14 @@ class UpgradeAclTests(unittest.TestCase):
                  'activate_background_units', 'reconcile_valkey_socket')
         self.fixture.inject_python('ls-upgrade', 'for name in ' + repr(names) + ':\n'
                                    '    setattr(LeanStackUpgrader, name, lambda self, *args, **kwargs: True)\n')
+        # Exercise real backup framing without contacting a MariaDB service.
+        self.fixture.stub('mariadb', '''case "$*" in
+*"SELECT VERSION()"*) echo 11.4.0-fixture;;
+*"COALESCE(SUM"*) echo 0;;
+*"JSON_OBJECT"*) exit 0;;
+*) cat >/dev/null;;
+esac''')
+        self.fixture.stub('mariadb-dump', "printf '%s\\n' '-- MariaDB dump fixture' 'USE `fixture`;' '-- Dump completed on fixture'")
         script = str(self.fixture.bin / 'ls-upgrade')
         loader = SourceFileLoader('acl_upgrade_fixture', script)
         spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -40,6 +48,13 @@ class UpgradeAclTests(unittest.TestCase):
         self.upgrader = self.module.LeanStackUpgrader(repo_dir=str(self.fixture.payload),
                                                       db_file=self.fixture.env['LEANSTACK_DB'], quiet=True)
         self.upgrader.backup_dir = str(self.root / 'backups')
+        # Direct method tests use the same private root/PATH as CLI tests.
+        for name in ('create_upgrade_backup', 'begin_recovery'):
+            original = getattr(self.upgrader, name)
+            def scoped(*args, original=original, **kwargs):
+                with mock.patch.dict('os.environ', self.fixture.env):
+                    return original(*args, **kwargs)
+            setattr(self.upgrader, name, scoped)
         self.lock = MaintenanceLock(test_root=self.host)
         self.addCleanup(self.lock.close)
         self.upgrader.maintenance_lock = self.lock
@@ -168,7 +183,7 @@ valkey.command = failed_acl_command
         status = json.loads(result.stdout)
         self.assertEqual(status['status'], 'failed')
         self.assertEqual(status['failed_stage'], 'tenant ACL reconciliation')
-        records = list((self.host / 'var/backups/lsctl').glob('valkey-acl-*/operation.json'))
+        records = list((self.host / 'var/backups/lsctl').rglob('valkey-acl-*/operation.json'))
         self.assertEqual(len(records), 1)
         self.assertEqual(json.loads(records[0].read_text())['phase'], 'recovery_required')
         self.assertEqual(self.acl.read_text(), self.original)
@@ -337,3 +352,125 @@ class TenantFollowupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'], 'planned')
         self.base.unchanged_other()
+
+
+class SpecializedBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.base = UpgradeAclTests(); self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        self.upgrader = self.base.upgrader
+
+    def test_actual_tenant_dispatch_creates_verified_backup_and_conservative_scope(self):
+        import backup
+        import recovery
+        result = self.base.cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = list((self.base.host / 'var/backups/lsctl/operations').glob('*/upgrade.json'))
+        self.assertEqual(len(records), 1)
+        record = json.loads(records[0].read_text())
+        self.assertEqual(record['phase'], 'complete')
+        self.assertEqual(record['command_scope'], 'tenant-only')
+        self.assertIs(record['context']['untracked_mutations_started'], True)
+        self.assertEqual(recovery.classify_recovery(record['context']), 'external_recovery_required')
+        operation = recovery.UpgradeOperation.load(records[0].parent, self.base.lock)
+        with self.assertRaises(ValueError):
+            operation.mark('unsafe downgrade', untracked_mutations_started=False)
+        self.assertIs(operation.record['context']['untracked_mutations_started'], True)
+        manifest = backup.verify_backup(record['backup'])
+        self.assertIn('sites.db', manifest['control_databases'])
+        self.assertTrue(manifest['mariadb_required'])
+        self.assertEqual({t['database'] for t in manifest['tenants']}, {'fixture'})
+        self.base.unchanged_other()
+
+    def test_empty_tenant_inventory_needs_no_mariadb_dump(self):
+        with closing(sqlite3.connect(self.upgrader.db_file)) as connection:
+            connection.execute('DELETE FROM sites')
+            connection.commit()
+        self.base.fixture.stub('mariadb-dump', 'exit 99')
+        result = self.base.cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['tenants_synced'], 0)
+        records = list((self.base.host / 'var/backups/lsctl/operations').glob('*/upgrade.json'))
+        self.assertEqual(len(records), 1)
+        import backup
+        self.assertFalse(backup.verify_backup(json.loads(records[0].read_text())['backup'])['mariadb_required'])
+
+    def test_registration_failure_prevents_migration(self):
+        self.upgrader.begin_recovery = mock.Mock(side_effect=OSError('record failed'))
+        self.upgrader.run_migrations = mock.Mock(return_value=1)
+        args = SimpleNamespace(reconcile_tuning=False, stack_upgrade=None, migrate_only=True,
+                               sync_tenants_only=False, dry_run=False, json=True)
+        with self.assertRaises(OSError):
+            self.base.module.dispatch_upgrade(args, self.upgrader)
+        self.upgrader.run_migrations.assert_not_called()
+        self.assertEqual(self.upgrader.failed_stage, 'migration-only recovery preparation')
+
+    def test_dry_run_avoids_backup_and_operation_setup(self):
+        import io
+        from contextlib import redirect_stdout
+        self.upgrader.dry_run = True
+        self.upgrader.create_upgrade_backup = mock.Mock(side_effect=AssertionError('No dry-run backup'))
+        self.upgrader.begin_recovery = mock.Mock(side_effect=AssertionError('No dry-run operation'))
+        self.upgrader.run_migrations = lambda: 0
+        args = SimpleNamespace(reconcile_tuning=False, stack_upgrade=None, migrate_only=True,
+                               sync_tenants_only=False, dry_run=True, json=True)
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            self.base.module.dispatch_upgrade(args, self.upgrader)
+        self.assertEqual(caught.exception.code, 0)
+        self.upgrader.create_upgrade_backup.assert_not_called()
+        self.upgrader.begin_recovery.assert_not_called()
+
+    def test_backup_failure_prevents_tenant_mutation_and_retains_failed_stage(self):
+        self.base.fixture.inject_python('ls-upgrade', "def failed_backup(self, *args, **kwargs):\n"
+                                       "    raise OSError('injected backup failure')\n"
+                                       "LeanStackUpgrader.create_upgrade_backup = failed_backup\n")
+        before = self.base.wp_config.read_bytes()
+        result = self.base.cli()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['failed_stage'], 'tenant-only backup')
+        self.assertEqual(self.base.wp_config.read_bytes(), before)
+        self.assertEqual(self.base.acl.read_text(), self.base.original)
+        self.base.unchanged_other()
+
+    def test_tuning_stops_at_first_required_failure_and_marks_operation_failed(self):
+        import io
+        from contextlib import redirect_stdout
+        events = []
+        for method in ('reconcile_mariadb_tuning', 'reconcile_valkey_tuning', 'reconcile_angie_tuning',
+                       'reconcile_php_opcache', 'reconcile_kernel_tuning', 'reload_services'):
+            def call(*args, method=method, **kwargs):
+                self.assertIsNotNone(self.upgrader.recovery_operation)
+                events.append(method)
+                return method != 'reconcile_valkey_tuning'
+            setattr(self.upgrader, method, call)
+        args = SimpleNamespace(reconcile_tuning=True, dry_run=False, json=True)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            self.base.module.dispatch_upgrade(args, self.upgrader)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(events, ['reconcile_mariadb_tuning', 'reconcile_valkey_tuning'])
+        self.assertEqual(json.loads(output.getvalue())['failed_stage'], 'Valkey tuning')
+        self.assertEqual(self.upgrader.recovery_operation.record['phase'], 'failed: Valkey tuning')
+
+    def test_migration_dispatch_records_backup_before_work_and_reuses_existing_operation(self):
+        import io
+        from contextlib import redirect_stdout
+        import backup
+        seen = []
+        def migrate():
+            operation = self.upgrader.recovery_operation
+            self.assertIsNotNone(operation)
+            self.assertIn('sites.db', backup.verify_backup(operation.record['backup'])['control_databases'])
+            seen.append(operation.directory)
+            return 3
+        self.upgrader.run_migrations = migrate
+        args = SimpleNamespace(reconcile_tuning=False, stack_upgrade=None, migrate_only=True,
+                               sync_tenants_only=False, dry_run=False, json=True)
+        for repeat in range(2):
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+                self.base.module.dispatch_upgrade(args, self.upgrader)
+            self.assertEqual(caught.exception.code, 0)
+            self.assertEqual(json.loads(output.getvalue())['migrations_applied'], 3)
+        self.assertEqual(seen[0], seen[1])
+        self.assertFalse(self.upgrader.recovery_operation.record['context'].get('untracked_mutations_started', False))

@@ -8,6 +8,8 @@ Inventory baseline: `90e2ad2`, 16 November 2026. Method names are authoritative;
 
 ## P3.3c4b — Specialized command recovery boundaries
 
+Status: code/native component verified; remaining writer and full-host recovery gates remain open. See [evidence](evidence/P3.3c4b.md). Tenant/tuning operations intentionally classify external recovery while untracked writer groups remain.
+
 Read `dispatch_upgrade`, `run_upgrade`, `begin_recovery`, `record_recovery_stage`, `create_upgrade_backup`, `run_migrations` and `UpgradeOperation`. Tenant-only, migration-only and tuning-only dispatch must establish the appropriate verified backup and durable operation before mutation. Reuse existing backup and operation primitives; do not create another workflow engine. Keep dry-run free of backup/host mutation. Inventory exactly which control/configuration/site artifacts each command can change; the current generic configuration backup alone must not be asserted to cover tenant WordPress files. Record explicit unsupported recovery scope until selected artifacts are covered. Verify backup/registration failure before work, nested reuse, exact failed stage, partial status and no success/version publication after failure. This is a prerequisite for the later writer groups.
 
 ## P3.3c4c — Control payload and compatibility aliases

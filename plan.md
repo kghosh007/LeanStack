@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a code/native component verified; P3.3c4b next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a–P3.3c4b code/native component verified; P3.3c4c next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -461,3 +461,13 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0093 is fixed. The [remaining writer inventory](docs/implementation/MANAGED_WRITER_INVENTORY.md) splits P3.3c4 into nine bounded groups c4a–c4i; total intended steps/commits is now 69. Parent P3.3c4 remains open. #0099 installer sysctl, remaining tenant/APCu/reload writers and specialized backup scope remain pending.
 - Recovery: preserve the enclosing operation and exact failed stage; no rollback of untracked tenant/payload writes is claimed. Other tenant sentinel/PID survives; shared VPS services/packages/kernel remain unchanged. Unrelated dirty paths preserved.
 - Next: P3.3c4b specialized command recovery boundaries, before remaining writer conversion. No PR or push.
+
+
+### P3.3c4b — Specialized command recovery boundaries
+- Status: **CODE VERIFIED; NATIVE COMPONENT VERIFIED; REMAINING WRITER/RELEASE VALIDATION PENDING**. Starting HEAD: `dbbff50`.
+- Migration-only/tenant-only/tuning-only dispatch now establishes verified backup and durable recovery operation before mutation, reuses verified existing operations, preserves exact failed stage and rejects invalid success counts. Tuning stops on first required failure. Backup defaults honor LEANSTACK_ROOT; offline tuning scopes service paths and skips host activation. Empty tenant inventory does not require a SQL dump.
+- Registered tenant SQL/full-server backup is required for tenant-only work; tuning/migration capture control/configuration. Tenant WordPress files and other remaining effects are not yet fully captured, so tenant/tuning records set sticky untracked_mutations_started and refuse bounded automatic recovery. Complete command status does not waive this gate.
+- Verification: 556 Python tests/no skips (78.280s), 22 strict upgrader cases (8.552s before final sticky assertion), 10/10 shell pillars, Python 3.10 grammar and whitespace. Previously approved nine-path native iteration: 91 tests/no skips, OK, 42.825s, exit 0, guarded Ubuntu 24.04/Valkey 7.2.13; hashes remain current. [Evidence](docs/implementation/evidence/P3.3c4b.md).
+- #0100 is fixed for specialized boundary recording. Two legacy mocks were updated to the initialized failed_stage and aggregate backup contract; actual failure/no-migration assertions remain. Native SQL framing uses explicit fake executables; no actual DB/package/deployment/PHP/web/kernel mutation occurs. Unrelated dirty paths preserved.
+- Recovery: retain private operation/backup/child transaction artifacts. Untracked mutation flags cannot be cleared through mark; aggregate recovery and actual SQL/full-host/platform/interruption tests remain pending.
+- Next: P3.3c4c control payload/compatibility aliases, then remaining writer groups. No PR or push.

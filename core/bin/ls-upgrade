@@ -23,7 +23,7 @@ import time
 import argparse
 import json
 import importlib.util
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, contextmanager
 from typing import Dict, Any, List, Tuple, Optional
 
 
@@ -84,7 +84,7 @@ class LeanStackUpgrader:
         else:
             self.db_file = "/var/lib/lsctl/sites.db"
 
-        self.backup_dir = "/var/backups/lsctl"
+        self.backup_dir = os.path.join(os.environ.get("LEANSTACK_ROOT") or "/", "var/backups/lsctl")
         self.version_file = "/etc/leanstack/version.json"
         self.failed_stage = None
         self.upgrade_stage = None
@@ -119,6 +119,35 @@ class LeanStackUpgrader:
             self.record_recovery_stage("failed: " + str(self.failed_stage))
         except Exception:
             print("ERROR: Could not persist failure status; retain the last durable recovery record.", file=sys.stderr)
+
+    @contextmanager
+    def specialized_operation(self, command, *, require_mariadb=False, untracked=False):
+        """Record a verified recovery boundary before specialized mutations."""
+        if self.dry_run:
+            yield
+            return
+        deployment_helper()
+        from recovery import require_lock
+        from backup import verify_backup
+        require_lock(self.maintenance_lock)
+        self.failed_stage = None
+        try:
+            if self.recovery_operation is None:
+                self.upgrade_stage = command + " backup"
+                backup = self.create_upgrade_backup(command, require_mariadb=require_mariadb)
+                self.upgrade_stage = command + " recovery preparation"
+                self.begin_recovery(backup)
+            else:
+                self.upgrade_stage = command + " backup verification"
+                verify_backup(self.recovery_operation.record['backup'])
+            self.recovery_operation.record['command_scope'] = command
+            self.record_recovery_stage(command + " prepared", **({'untracked_mutations_started':True} if untracked else {}))
+            yield
+            self.record_recovery_stage("complete")
+        except Exception:
+            self.failed_stage = self.upgrade_stage
+            self.record_recovery_failure()
+            raise
 
     def _verify_angie_service(self):
         for command in (["systemctl", "--no-ask-password", "reload", "angie"],
@@ -3582,7 +3611,7 @@ def main():
                 upgrader.recovery_operation = UpgradeOperation.load(args.recovery_operation, lock)
             return dispatch_upgrade(args, upgrader)
         except Exception as error:
-            stage = upgrader.upgrade_stage or "dispatch"
+            stage = upgrader.failed_stage or upgrader.upgrade_stage or "dispatch"
             if args.json:
                 print(json.dumps({"status": "failed", "failed_stage": stage, "error_type": type(error).__name__}))
             else:
@@ -3592,23 +3621,40 @@ def main():
 
 def dispatch_upgrade(args, upgrader):
     if args.reconcile_tuning:
-        ok_m = upgrader.reconcile_mariadb_tuning()
-        ok_v = upgrader.reconcile_valkey_tuning()
-        ok_a = upgrader.reconcile_angie_tuning()
-        ok_p = upgrader.reconcile_php_opcache()
-        ok_k = upgrader.reconcile_kernel_tuning()
-        success = ok_m and ok_v and ok_a and ok_p and ok_k
-        if not args.dry_run and success:
-            success = bool(upgrader.reload_services())
+        results = dict(mariadb=False, valkey=False, angie=False, php_opcache=False, kernel=False)
+        success = False
+        try:
+            with upgrader.specialized_operation('tuning-only', untracked=True):
+                from pathlib import Path
+                root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+                offline = root != Path('/') and not args.dry_run
+                for key, stage, action, options in (
+                        ('mariadb', 'MariaDB tuning', upgrader.reconcile_mariadb_tuning,
+                         {'conf_dir':str(root / 'etc/mysql/mariadb.conf.d')}),
+                        ('valkey', 'Valkey tuning', upgrader.reconcile_valkey_tuning, {}),
+                        ('angie', 'Angie tuning', upgrader.reconcile_angie_tuning,
+                         {'angie_conf':str(root / 'etc/angie/angie.conf')}),
+                        ('php_opcache', 'PHP tuning', upgrader.reconcile_php_opcache,
+                         {'php_root':str(root / 'etc/php')}),
+                        ('kernel', 'kernel tuning', upgrader.reconcile_kernel_tuning, {})):
+                    upgrader.upgrade_stage = stage
+                    if not args.dry_run:
+                        upgrader.record_recovery_stage(stage)
+                    results[key] = bool(action(**(options if offline else {})))
+                    if not results[key]:
+                        raise RuntimeError('Required tuning failed: ' + stage)
+                if not args.dry_run and not offline:
+                    upgrader.record_recovery_stage('service activation')
+                    if not upgrader.reload_services():
+                        raise RuntimeError('Required tuning service activation failed')
+                success = True
+        except Exception:
+            success = False
         if args.json:
-            print(json.dumps({
-                "status": ("planned" if args.dry_run else "ok") if success else "failed",
-                "mariadb": ok_m,
-                "valkey": ok_v,
-                "angie": ok_a,
-                "php_opcache": ok_p,
-                "kernel": ok_k
-            }))
+            result = dict(status=("planned" if args.dry_run else "ok") if success else "failed", **results)
+            if not success:
+                result['failed_stage'] = upgrader.failed_stage or upgrader.upgrade_stage
+            print(json.dumps(result))
         else:
             message = "Tuning reconciliation completed." if success else "Tuning reconciliation failed; inspect partial state."
             print(message)
@@ -3634,23 +3680,29 @@ def dispatch_upgrade(args, upgrader):
         sys.exit(0 if success else 1)
 
     if args.migrate_only:
-        upgrader.upgrade_stage = "migration backup"
-        try:
-            upgrader.backup_database()
-        except Exception as error:
-            print(f"ERROR: Required SQLite backup failed: {error}", file=sys.stderr)
-            if args.json:
-                print(json.dumps({"status": "failed", "error": "Required SQLite backup failed"}))
-            sys.exit(1)
-        upgrader.upgrade_stage = "migrations"
-        applied = upgrader.run_migrations()
+        with upgrader.specialized_operation('migration-only'):
+            if not args.dry_run:
+                upgrader.record_recovery_stage('migrations')
+            applied = upgrader.run_migrations()
+            if type(applied) is not int or applied < 0:
+                raise RuntimeError('Migrations did not return a verified count')
         if args.json:
             print(json.dumps({"status": "planned" if args.dry_run else "ok", "migrations_applied": applied}))
         sys.exit(0)
 
     if args.sync_tenants_only:
-        upgrader.upgrade_stage = "tenant reconciliation"
-        count = upgrader.sync_tenants()
+        needs_mariadb = False
+        if not args.dry_run and os.path.isfile(upgrader.db_file):
+            from pathlib import Path
+            upgrader.upgrade_stage = 'tenant inventory'
+            with closing(sqlite3.connect(Path(upgrader.db_file).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+                needs_mariadb = connection.execute('SELECT 1 FROM sites LIMIT 1').fetchone() is not None
+        with upgrader.specialized_operation('tenant-only', require_mariadb=needs_mariadb, untracked=True):
+            if not args.dry_run:
+                upgrader.record_recovery_stage('tenant reconciliation')
+            count = upgrader.sync_tenants()
+            if type(count) is not int or count < 0:
+                raise RuntimeError('Tenant reconciliation did not return a verified count')
         if args.json:
             print(json.dumps({"status": "planned" if args.dry_run else "ok", "tenants_synced": count}))
         sys.exit(0)

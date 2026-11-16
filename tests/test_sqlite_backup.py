@@ -302,19 +302,20 @@ class TestSQLiteBackup(unittest.TestCase):
         packages.assert_not_called()
 
     def test_migrate_only_requires_backup_and_reports_failure(self):
+        upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.work / 'missing.db'), quiet=True)
         with mock.patch.dict(os.environ, {"LEANSTACK_ROOT": str(self.work)}), \
-             mock.patch.object(UPGRADE, "LeanStackUpgrader") as constructor, \
+             mock.patch.object(UPGRADE, "LeanStackUpgrader", return_value=upgrader), \
+             mock.patch.object(upgrader, "create_upgrade_backup", side_effect=OSError("backup unavailable")), \
+             mock.patch.object(upgrader, "run_migrations") as migrate, \
              mock.patch.object(sys, "argv", ["ls-upgrade", "--delegated", "--migrate-only", "--json"]):
-            upgrader = constructor.return_value
-            upgrader.backup_database.side_effect = OSError("backup unavailable")
-            output = io.StringIO()
-            errors = io.StringIO()
-            with redirect_stdout(output), redirect_stderr(errors), self.assertRaises(SystemExit) as exit_result:
-                UPGRADE.main()
-            self.assertEqual(exit_result.exception.code, 1)
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                self.assertEqual(UPGRADE.main(), 1)
             self.assertEqual(json.loads(output.getvalue())["status"], "failed")
-            self.assertIn("backup unavailable", errors.getvalue())
-            upgrader.run_migrations.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue())["failed_stage"], "migration-only backup")
+            self.assertEqual(errors.getvalue(), "")
+            self.assertNotIn("backup unavailable", output.getvalue())
+            migrate.assert_not_called()
 
     def autoupdate_functions(self):
         source = (ROOT / "core/bin/ls-autoupdate").read_text()

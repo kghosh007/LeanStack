@@ -391,6 +391,14 @@ Upgrader kernel tuning stages only its managed sysctl and limits files. Live tun
 
 Limits files affect future sessions. Successful publication does not change limits in existing shells or service processes. Offline roots publish only their scoped files and report runtime unchecked; dry-run changes nothing. Full platform and live kernel recovery checks remain pending. Installer kernel activation is a separate pending integration; this upgrader guarantee does not apply to the installer's current optional global sysctl application.
 
+### 4.9 Specialized command recovery records
+
+`ls-upgrade --migrate-only`, `--sync-tenants-only` and `--reconcile-tuning` establish a verified backup and durable operation before mutation. Backup or operation-registration failure stops the command. Existing operations are reused only after backup verification. Dry-run creates neither. `LEANSTACK_ROOT` scopes the default backup directory; offline tuning passes scoped paths to service tuners and skips host activation.
+
+Tenant-only reconciliation requires tenant/full-server SQL artifacts when registered sites exist. Empty site inventory does not require a MariaDB dump. Tuning-only and migration-only capture control/configuration state without dumping unchanged tenant databases. These backups do not yet cover every tenant WordPress file or control payload mutation. Tenant-only and tuning-only operations therefore retain a sticky `untracked_mutations_started` flag and require external recovery; a SQLite/configuration copy must not be presented as complete rollback. Remaining writer integration and full-host drills are release gates.
+
+Private records are under `/var/backups/lsctl/operations/<operation>/upgrade.json`, or the corresponding offline root. Preserve the recorded backup, failed stage and registered child transactions after failure. Tuning stops at its first required failure; later tuners and activation are not run. In failure JSON, false component values can mean not verified because execution stopped. A completed command is not a certification that all associated state can be automatically recovered.
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

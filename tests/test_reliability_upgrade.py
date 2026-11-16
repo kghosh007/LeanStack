@@ -334,6 +334,7 @@ class CoreUpgradeTests(unittest.TestCase):
         with mock.patch.object(UPGRADE, 'LeanStackUpgrader') as constructor, \
              mock.patch.object(sys, 'argv', ['ls-upgrade', '--delegated', '--dry-run', '--json']), \
              redirect_stdout(output), redirect_stderr(errors):
+            constructor.return_value.failed_stage = None
             constructor.return_value.upgrade_stage = 'fixture-stage'
             constructor.return_value.run_upgrade.side_effect = RuntimeError('private diagnostic')
             self.assertEqual(UPGRADE.main(), 1)

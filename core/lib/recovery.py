@@ -120,7 +120,8 @@ def classify_recovery(context):
     if not isinstance(context, dict) or type(context.get('schema_version')) is not int or context['schema_version'] != 1 or not all(key in context for key in
             ('code_before', 'package_changes_started', 'database_format_changed')):
         return 'recovery_required'
-    if context['package_changes_started'] is not False or context['database_format_changed'] is not False:
+    if (context['package_changes_started'] is not False or context['database_format_changed'] is not False
+            or context.get('untracked_mutations_started', False) is not False):
         return 'external_recovery_required'
     before = context['code_before']
     if not isinstance(before, dict) or not isinstance(before.get('files'), dict):
@@ -176,7 +177,7 @@ class UpgradeOperation:
 
     def mark(self, phase, **flags):
         for name, value in flags.items():
-            if name not in ('package_changes_started', 'database_format_changed') or value is not True:
+            if name not in ('package_changes_started', 'database_format_changed', 'untracked_mutations_started') or value is not True:
                 raise ValueError('Recovery flags can only advance to true')
         record = dict(self.record, phase=phase, context=dict(self.record['context'], **flags))
         write_operation(self.directory, 'upgrade.json', record, self.lock)

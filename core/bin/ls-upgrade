@@ -49,8 +49,9 @@ class Colors:
 
 class LeanStackUpgrader:
 
-    def __init__(self, repo_dir: str = None, db_file: str = None, dry_run: bool = False, force: bool = False, quiet: bool = False, no_git_pull: bool = False):
+    def __init__(self, repo_dir: str = None, db_file: str = None, dry_run: bool = False, force: bool = False, quiet: bool = False, no_git_pull: bool = False, allow_cache_eviction: bool = False):
         self.dry_run = dry_run
+        self.allow_cache_eviction = allow_cache_eviction
         self.maintenance_lock = None
         self.force = force
         self.quiet = quiet
@@ -1556,56 +1557,64 @@ opcache.jit_hot_loop = 1
             self.log(f"Reconciled PHP OPcache ({opcache_mb}M) & date.timezone=UTC across installed PHP versions.", Colors.GREEN, prefix="  ✔")
         return True
 
-    def reconcile_valkey_tuning(self, valkey_conf: str = "/etc/valkey/valkey.conf") -> bool:
-        """
-        Reconciles Valkey in-memory cache memory bounds:
-        - Automatically scales maxmemory to 10% of total host RAM (clamped between 128MB and 2048MB).
-        - Ensures unix domain socket (/run/valkey/valkey.sock) and disabled TCP port 0.
-        - Dynamic live update via valkey-cli if service is active.
-        """
-        if not os.path.isfile(valkey_conf):
-            return False
-
+    def reconcile_valkey_tuning(self, valkey_conf: str = "/etc/valkey/valkey.conf", check_syntax: bool = None) -> bool:
+        """Apply computed cache caps through recorded file/runtime transactions."""
+        if self.dry_run:
+            self.log("[Dry-Run] Would validate and reconcile Valkey memory; no files or runtime changed.", Colors.YELLOW)
+            return True
+        from pathlib import Path
+        import uuid
+        deployment_helper()
+        import valkey
+        operation = None
         try:
+            root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve()
+            standard = Path("/etc/valkey").resolve()
+            path = Path(valkey_conf)
+            if root != Path("/") and path.is_relative_to(standard) and not path.is_relative_to(root):
+                path = root / path.relative_to("/")
+            if not path.is_file():
+                return False
             ram_mb = 2048
             if os.path.exists("/proc/meminfo"):
-                try:
-                    with open("/proc/meminfo", "r") as f:
-                        for line in f:
-                            if line.startswith("MemTotal:"):
-                                ram_mb = int(line.split()[1]) // 1024
-                                break
-                except Exception:
-                    pass
-            valkey_mb = max(128, min(int(ram_mb * 0.10), 2048))
-
-            with open(valkey_conf, "r", encoding="utf-8") as f:
-                content = f.read()
-
-            modified = False
-            m_mem = re.search(r"^[ \t]*maxmemory\s+(\d+)(mb|m)?", content, re.M | re.I)
-            if not m_mem or int(m_mem.group(1)) != valkey_mb:
-                if m_mem:
-                    content = re.sub(r"^[ \t]*maxmemory\s+.*", f"maxmemory {valkey_mb}mb", content, flags=re.M)
-                else:
-                    content += f"\nmaxmemory {valkey_mb}mb\n"
-                modified = True
-
-            if modified and not self.dry_run:
-                with open(valkey_conf, "w", encoding="utf-8") as f:
-                    f.write(content)
-                self.log(f"Reconciled Valkey maxmemory ({valkey_mb}mb) in {valkey_conf}", Colors.GREEN, prefix="  ✔")
-
-                # Live apply if running
-                cli_bin = shutil.which("valkey-cli") or shutil.which("redis-cli")
-                sock_candidates = ["/run/valkey/valkey.sock", "/run/redis/redis-server.sock"]
-                v_sock = next((s for s in sock_candidates if os.path.exists(s)), None)
-                if cli_bin and v_sock:
-                    subprocess.run([cli_bin, "-s", v_sock, "config", "set", "maxmemory", f"{valkey_mb}mb"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                with open("/proc/meminfo", "r") as stream:
+                    for line in stream:
+                        if line.startswith("MemTotal:"):
+                            ram_mb = int(line.split()[1]) // 1024
+                            break
+            megabytes = max(128, min(int(ram_mb * 0.10), 2048))
+            content = path.read_bytes().decode('utf-8')
+            candidate = valkey.maxmemory_candidate(content, megabytes)
+            live = root == Path("/") and self._live_configuration_root(path.parent, [path], "/etc/valkey") is not None
+            if not live:
+                if candidate == content:
+                    self.log("Offline Valkey memory matches; native/runtime validation unchecked.", Colors.YELLOW)
+                    return True
+                native = check_syntax is True
+                transaction = self._configuration_transaction('valkey-memory',
+                    'isolated-maxmemory-remapped-io' if native else 'offline-structure-only', [], False)
+                operation = transaction.directory
+                transaction.stage(path, candidate)
+                transaction.validate(lambda paths: not native or valkey.validate_maxmemory_candidate(
+                    paths[str(path.resolve())], transaction.directory, self.maintenance_lock))
+                transaction.publish_checked(lambda: True, lambda: True)
+                self.log("Offline Valkey memory file reconciled; runtime unchecked.", Colors.YELLOW)
+                return True
+            parent = self.recovery_operation.directory if self.recovery_operation is not None else Path(self.backup_dir)
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            register = self.recovery_operation.add_configuration if self.recovery_operation is not None else None
+            socket = next((name for name in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
+                                             "/var/run/valkey/valkey.sock") if os.path.exists(name)), "/run/valkey/valkey.sock")
+            valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
+                parent / ('valkey-capability-' + uuid.uuid4().hex), self.maintenance_lock, on_prepared=register)
+            operation = parent / ('valkey-memory-' + uuid.uuid4().hex)
+            result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
+                megabytes, operation, self.maintenance_lock,
+                allow_eviction=self.allow_cache_eviction, on_prepared=register)
+            self.log(f"Verified Valkey memory ({megabytes}mb), status={result['status']}.", Colors.GREEN, prefix="  ✔")
             return True
-        except Exception as e:
-            self.log(f"Notice: Valkey tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
+        except Exception as error:
+            self.log(f"Valkey memory reconciliation failed ({type(error).__name__}); {error}; operation={operation}. Retain recovery artifacts.", Colors.RED)
             return False
 
     def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf", check_syntax: bool = None) -> bool:
@@ -3386,6 +3395,7 @@ from           noreply@{domain}
 def main():
     parser = argparse.ArgumentParser(description="LeanStack Autonomous Upgrade & Migration Engine")
     parser.add_argument("--dry-run", action="store_true", help="Simulate upgrade steps without altering system files")
+    parser.add_argument("--allow-cache-eviction", action="store_true", help="Allow Valkey cap reductions and potentially evicting rollback; evicted entries cannot be restored")
     parser.add_argument("--force", action="store_true", help="Re-apply all migrations and sync routines")
     parser.add_argument("--post-pull", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--recovery-operation", help=argparse.SUPPRESS)
@@ -3433,7 +3443,8 @@ def main():
             dry_run=args.dry_run,
             force=args.force,
             quiet=(args.quiet or args.json),
-            no_git_pull=args.no_git_pull
+            no_git_pull=args.no_git_pull,
+            allow_cache_eviction=args.allow_cache_eviction
         )
         upgrader.maintenance_lock = lock
         # Delegation is a known control child; ordinary subprocesses keep defaults.

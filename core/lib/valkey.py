@@ -648,6 +648,143 @@ def validate_maxmemory_candidate(candidate, operation, lock, *, startup_seconds=
     return True
 
 
+def maxmemory_candidate(content, megabytes):
+    """Change only the managed memory directive, preserving equivalent values."""
+    if type(megabytes) is not int or megabytes <= 0:
+        raise AdminUnavailable('Valkey memory target must be a positive integer in MiB')
+    matches = list(re.finditer(r'^[ \t]*maxmemory(?:[ \t]+[^\r\n]*)?(?=\r?$)', content, re.M | re.I))
+    if len(matches) > 1:
+        raise AdminUnavailable('Valkey maxmemory candidate is ambiguous')
+    if not matches:
+        return content + ('\n' if content and not content.endswith('\n') else '') + f'maxmemory {megabytes}mb\n'
+    match = matches[0]
+    value = re.fullmatch(r'maxmemory[ \t]+([0-9]+)(b|k|kb|m|mb|g|gb)?[ \t]*', match[0].strip(), re.I)
+    factors = {'':1, 'b':1, 'k':1000, 'kb':1024, 'm':1000000, 'mb':1024**2, 'g':1000000000, 'gb':1024**3}
+    if value and int(value[1]) * factors[(value[2] or '').lower()] == megabytes * 1024**2:
+        return content
+    return content[:match.start()] + f'maxmemory {megabytes}mb' + content[match.end():]
+
+
+def apply_maxmemory(config_path, acl_path, credential_path, socket, megabytes, operation, lock, *,
+                    allow_eviction=False, on_prepared=None):
+    """Publish and verify memory settings; settings recovery cannot restore evicted data."""
+    from recovery import ConfigTransaction, content_metadata, require_lock, signature
+    require_lock(lock)
+    if type(allow_eviction) is not bool:
+        raise AdminUnavailable('Cache eviction consent must be an explicit boolean')
+    config_path = Path(config_path).resolve()
+    config_before = signature(config_path)
+    content = config_path.read_bytes().decode('utf-8')
+    if signature(config_path) != config_before:
+        raise AdminUnavailable('Valkey configuration changed while reading')
+    candidate = maxmemory_candidate(content, megabytes)
+    target = megabytes * 1024**2
+    credentials = check_acl(acl_path, credential_path, socket, lock)
+    if _known_admin_rule(Path(acl_path).read_text(), credentials) != tuning_admin_acl_line(credentials):
+        raise AdminUnavailable('Valkey tuning capability transition is required')
+    acl_path = Path(acl_path).resolve()
+    identity_before, acl_before = signature(credential_path), signature(acl_path)
+    before = get_maxmemory(credentials, socket)
+
+    def lowers(new, old):
+        return new != 0 and (old == 0 or new < old)
+
+    if lowers(target, before) and not allow_eviction:
+        raise AdminUnavailable('Valkey memory reduction requires explicit cache eviction opt-in')
+    if candidate == content and before == target:
+        if signature(config_path) != config_before:
+            raise AdminUnavailable('Valkey configuration changed during verification')
+        return {'status': 'ready'}
+
+    transaction = ConfigTransaction(operation, lock)
+    transaction.record.update(role='valkey-maxmemory', runtime_scope='maxmemory-only',
+                              validation_scope='isolated-maxmemory-remapped-io',
+                              runtime_before=before, runtime_target=target,
+                              allow_cache_eviction=allow_eviction, runtime_attempts=[])
+
+    def channel():
+        require_lock(lock)
+        if signature(credential_path) != identity_before or signature(acl_path) != acl_before:
+            raise AdminUnavailable('Valkey administration files changed; automatic tuning refused')
+        if check_acl(acl_path, credential_path, socket, lock) != credentials:
+            raise AdminUnavailable('Valkey administration identity changed')
+
+    def set_memory(value, expected, purpose):
+        channel()
+        if get_maxmemory(credentials, socket) != expected:
+            raise AdminUnavailable('Valkey runtime memory changed; automatic tuning refused')
+        if lowers(value, expected) and not allow_eviction:
+            raise AdminUnavailable('Valkey runtime recovery requires explicit cache eviction opt-in')
+        attempt = {'value':value, 'purpose':purpose, 'acknowledged':False}
+        transaction.record['runtime_attempts'].append(attempt)
+        transaction._write_record()
+        if command(credentials, socket, 'CONFIG', 'SET', 'maxmemory', str(value)) != 'OK':
+            raise AdminUnavailable('Valkey memory update was not acknowledged')
+        attempt['acknowledged'] = True
+        transaction._write_record()
+        if get_maxmemory(credentials, socket) != value:
+            raise AdminUnavailable('Valkey memory update readback did not match')
+        attempt['verified'] = True
+        transaction._write_record()
+
+    try:
+        transaction._write_record()
+        if on_prepared is not None:
+            on_prepared(transaction.directory)
+        transaction.stage(config_path, candidate)
+        if transaction.record['files'][0]['before'] != config_before:
+            raise AdminUnavailable('Valkey configuration changed before staging')
+        transaction.validate(lambda paths: validate_maxmemory_candidate(
+            paths[str(config_path.resolve())], transaction.directory, lock))
+        channel()
+        if get_maxmemory(credentials, socket) != before:
+            raise AdminUnavailable('Valkey runtime memory changed before publication')
+        transaction.publish()
+        if before != target:
+            set_memory(target, before, 'apply')
+        channel()
+        entry = transaction.record['files'][0]
+        expected_file = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+        if (content_metadata(signature(config_path)) != content_metadata(expected_file)
+                or get_maxmemory(credentials, socket) != target):
+            raise AdminUnavailable('Valkey file/runtime postcondition failed')
+        transaction.record['phase'] = 'maxmemory_active'
+        transaction._write_record()
+        return {'status':'active', 'operation':str(transaction.directory)}
+    except Exception:
+        published = any(entry['publish_attempted'] for entry in transaction.record['files'])
+        if not published:
+            raise AdminUnavailable('Valkey memory update failed before publication; retain operation artifacts') from None
+        try:
+            channel()
+            entry = transaction.record['files'][0]
+            current_file = signature(config_path)
+            expected_file = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+            if current_file is None or content_metadata(current_file) not in (
+                    content_metadata(entry['before']), content_metadata(expected_file)):
+                raise AdminUnavailable('Operator configuration changed; automatic recovery refused')
+            current = get_maxmemory(credentials, socket)
+            if current not in (before, target):
+                raise AdminUnavailable('Operator runtime changed; automatic recovery refused')
+            if current != before:
+                if not transaction.record['runtime_attempts']:
+                    raise AdminUnavailable('Unowned runtime change; automatic recovery refused')
+                set_memory(before, current, 'recovery')
+            def verify_runtime(paths):
+                channel()
+                return get_maxmemory(credentials, socket) == before
+            if not transaction.rollback(lambda paths: True, verify_runtime):
+                raise AdminUnavailable('Valkey memory recovery failed')
+        except Exception:
+            try:
+                transaction.record['phase'] = 'recovery_required'
+                transaction._write_record()
+            except Exception:
+                pass
+            raise AdminUnavailable('Valkey memory recovery required; retain operation artifacts; settings cannot restore evicted data') from None
+        raise AdminUnavailable('Valkey memory update failed; prior file and runtime restored; settings cannot restore evicted data') from None
+
+
 def main(argv=None):
     import argparse
     import sys

@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1 and P3.3c3d2a code/native component verified; P3.3c3d2b next (prerequisite for P3.3c3d); integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -431,3 +431,13 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0096 is fixed, including guarded controller-death proof with an unguarded negative control. #0080 remains open for actual tuner integration. The user's latest eviction choice supersedes the earlier answer in the same batch: safe default, explicit operator opt-in. d2 now has two bounded steps; total intended step commits is 61.
 - Recovery: child cleanup and private diagnostics precede success; retain operation artifacts on failure. Shared host services/packages remain unchanged. Unrelated dirty paths remain unstaged.
 - Next: P3.3c3d2b file/runtime integration and configurable eviction policy. No PR or push.
+
+
+### P3.3c3d2b — Transactional file/runtime memory tuning
+- Status: **CODE VERIFIED; NATIVE COMPONENT VERIFIED; FULL HOST/RELEASE VALIDATION PENDING**. Starting HEAD: `15a45bb`.
+- Connected actual tuner to checked capability transition, isolated native validation, recorded file publication and authenticated CONFIG acknowledgement/readback. Runtime attempts persist before execution; recovery verifies old files/runtime or explicitly requires operator intervention. Operator drift and lease loss stop automatic recovery. No cache restart is used.
+- Default refuses cap reductions, including unlimited-to-finite. Per-invocation `--allow-cache-eviction` permits reductions and potentially evicting recovery. `--force` does not grant consent. An increase can require manual recovery if reversing it could evict data. Restoring settings cannot recover evicted entries; successful capability transitions remain recorded independently.
+- Verification: 536 Python tests/no skips (70.384s), 69 strict shared cases (11.914s), 13 strict actual-upgrader cases (3.496s), 10/10 shell pillars, Python 3.10 grammar and whitespace. Previously approved nine-path native iteration: 82 tests/no skips, OK, 29.505s, exit 0, guarded Ubuntu 24.04/Valkey 7.2.13. [Evidence](docs/implementation/evidence/P3.3c3d2b.md).
+- #0080 is fixed at component/caller level. #0097 found and fixed: recovery cannot change externally modified runtime before this operation's first recorded SET. Another tenant's sentinel/PID remains intact; offline/dry-run paths exclude live administration/server work. Unrelated dirty paths preserved.
+- Recovery: retain private capability/memory operations; inspect current disk/runtime before retrying. Full-host/platform/interruption and integration recovery remain release gates. No PR or push.
+- Next: P3.3c3e kernel/limits transaction.

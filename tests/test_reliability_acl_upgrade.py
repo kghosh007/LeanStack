@@ -184,3 +184,103 @@ valkey.command = failed_acl_command
         self.assertEqual(json.loads(result.stdout)['status'], 'planned')
         self.assertEqual(self.wp_config.read_bytes(), before)
         self.assertEqual(self.acl.read_text(), self.original)
+
+
+class UpgradeMemoryTests(unittest.TestCase):
+    def setUp(self):
+        base = UpgradeAclTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        for name in ('fixture', 'root', 'host', 'upgrader', 'credentials', 'private', 'acl', 'socket', 'process', 'module'):
+            setattr(self, name, getattr(base, name))
+        self.base = base
+        self.config = self.host / 'etc/valkey/valkey.conf'
+        self.config.write_text('port 0\nmaxmemory 128mb\nmaxmemory-policy allkeys-lru\n')
+
+    def test_actual_caller_transitions_capability_and_sets_computed_memory(self):
+        self.upgrader.allow_cache_eviction = True
+        self.assertTrue(self.upgrader.reconcile_valkey_tuning())
+        self.assertIn(valkey.tuning_admin_acl_line(self.credentials), self.acl.read_text())
+        target = valkey.get_maxmemory(self.credentials, self.socket)
+        self.assertGreaterEqual(target, 128 * 1024 * 1024)
+        self.assertLessEqual(target, 2048 * 1024 * 1024)
+        self.assertIn('maxmemory ' + str(target // 1024**2) + 'mb', self.config.read_text())
+        records = list((self.root / 'backups').glob('valkey-memory-*/operation.json'))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(records[0].read_text())['phase'], 'maxmemory_active')
+        before = self.config.stat()
+        self.assertTrue(self.upgrader.reconcile_valkey_tuning())
+        self.assertEqual(self.config.stat(), before)
+        self.base.unchanged_other()
+
+    def test_upgrade_record_registers_both_capability_and_memory_before_mutation(self):
+        parent = self.root / 'recovery'; parent.mkdir(mode=0o700)
+        registered = []
+        def register(directory):
+            record = json.loads((Path(directory) / 'operation.json').read_text())
+            self.assertEqual(record['phase'], 'staging')
+            self.assertEqual(self.config.read_text(), 'port 0\nmaxmemory 128mb\nmaxmemory-policy allkeys-lru\n')
+            registered.append(record['runtime_scope'])
+        self.upgrader.recovery_operation = SimpleNamespace(directory=parent, add_configuration=register)
+        self.upgrader.allow_cache_eviction = True
+        self.assertTrue(self.upgrader.reconcile_valkey_tuning())
+        self.assertEqual(registered, ['acl-only', 'maxmemory-only'])
+        self.base.unchanged_other()
+
+    def test_default_refusal_propagates_through_actual_tuning_dispatch(self):
+        from types import SimpleNamespace
+        from contextlib import redirect_stdout
+        import io
+        before = self.config.read_bytes()
+        for name in ('reconcile_mariadb_tuning', 'reconcile_angie_tuning', 'reconcile_php_opcache', 'reconcile_kernel_tuning'):
+            setattr(self.upgrader, name, lambda: True)
+        self.upgrader.reload_services = mock.Mock(side_effect=AssertionError('No activation on failure'))
+        self.upgrader.force = True
+        args = SimpleNamespace(reconcile_tuning=True, dry_run=False, json=True)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            self.module.dispatch_upgrade(args, self.upgrader)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'failed')
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 0)
+        self.base.unchanged_other()
+
+    def test_dry_run_and_offline_root_never_use_live_admin_or_native_server(self):
+        self.upgrader.dry_run = True
+        self.config.unlink()
+        self.private.unlink()
+        with mock.patch.object(valkey, 'check_acl', side_effect=AssertionError('No host identity')), \
+             mock.patch.object(valkey, 'validate_maxmemory_candidate', side_effect=AssertionError('No server')):
+            self.assertTrue(self.upgrader.reconcile_valkey_tuning())
+            self.upgrader.dry_run = False
+            self.config.write_text('port 0\nmaxmemory 128mb\n')
+            with mock.patch.dict('os.environ', LEANSTACK_ROOT=str(self.host)):
+                self.assertTrue(self.upgrader.reconcile_valkey_tuning())
+        records = list((self.root / 'backups').glob('valkey-memory-*/operation.json'))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(records[0].read_text())['runtime_scope'], 'offline')
+        self.base.unchanged_other()
+
+    def test_missing_identity_invalid_candidate_and_native_failure_report_false(self):
+        before = self.config.read_bytes()
+        self.private.chmod(0o644)
+        self.assertFalse(self.upgrader.reconcile_valkey_tuning())
+        self.assertEqual(self.config.read_bytes(), before)
+        self.private.chmod(0o600)
+        self.config.write_bytes(before + b'unknown-invalid-directive yes\n')
+        invalid = self.config.read_bytes()
+        self.upgrader.allow_cache_eviction = True
+        self.assertFalse(self.upgrader.reconcile_valkey_tuning())
+        self.assertEqual(self.config.read_bytes(), invalid)
+        self.base.unchanged_other()
+
+    def test_real_cli_exposes_explicit_eviction_consent_and_dry_run(self):
+        self.fixture.inject_python('ls-upgrade', "for name in ('reconcile_angie_tuning', 'reconcile_kernel_tuning'):\n"
+                                   "    setattr(LeanStackUpgrader, name, lambda self: True)\n")
+        self.config.unlink()
+        self.private.unlink()
+        result = self.base.cli('--dry-run', '--reconcile-tuning', '--allow-cache-eviction')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'planned')
+        self.base.unchanged_other()

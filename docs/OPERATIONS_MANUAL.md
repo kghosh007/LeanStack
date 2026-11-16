@@ -375,6 +375,16 @@ Provisioning verifies the stopped-service boundary, suppresses package auto-star
 
 ---
 
+### 4.7 Valkey memory tuning and cache eviction
+
+The upgrader computes a cache cap of 10% of host RAM, bounded to 128–2048 MiB. Live tuning validates a private configuration copy, publishes the managed file transactionally and checks authenticated CONFIG SET acknowledgement and numeric readback. It does not restart the shared cache. Missing administration credentials or unsupported configuration modes stop tuning.
+
+By default, tuning refuses cap reductions, including changing unlimited memory (`maxmemory 0`) to a finite cap. Add `--allow-cache-eviction` to the `ls-upgrade` invocation to permit reductions and potentially evicting rollback. This consent applies to that invocation; `--force` does not grant it. Restoring a setting cannot restore evicted entries. WordPress normally rebuilds cache entries, but eviction can cause load spikes or affect cache-dependent plugin state.
+
+An increase can succeed without consent. If a later failure would require reducing the cap again, automatic rollback is refused without consent and reports recovery required. Keep the private operation artifacts under `/var/backups/lsctl/valkey-memory-*`, or the enclosing upgrade operation. Inspect recorded attempts, current file and current runtime before choosing recovery; do not blindly rerun or restart cache. Operator changes and lost ownership also prevent automatic recovery. A successful administration capability transition can remain active after a later memory-tuning refusal.
+
+Dry-run does not inspect credentials or change files/runtime. Offline roots update only their scoped files and report runtime unchecked. Native validation remaps I/O; it does not certify original path permissions, persistence or restart behavior. Full-host and supported-platform release evidence remains pending.
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

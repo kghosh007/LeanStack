@@ -165,7 +165,7 @@ Read all PHP INI writers and package/module side effects. Stage each installed v
 
 #### P3.3c3d — Stage Valkey tuning
 
-**Status:** READY; P4.3b1/P4.3b2/P4.3c1–P4.3c3 code/native components verified. Split into d1 administration capability transition and d2 tuning transaction to bound context. **Effort:** High. **Depends on:** P3.3c3c, P4.3a, P4.3b1/P4.3b2, P4.3c.
+**Status:** CODE VERIFIED; NATIVE COMPONENT VERIFIED; FULL HOST/RELEASE VALIDATION PENDING. Split into d1 administration capability transition and d2 tuning transaction to bound context. **Effort:** High. **Depends on:** P3.3c3c, P4.3a, P4.3b1/P4.3b2, P4.3c.
 
 Read persistent and live maxmemory paths plus P4.3's admin/ACL requirements. Do not invent a native check-config option. Determine a safe supported candidate validation path that cannot read/write live persistence or connect to replication peers; gate unsupported validation explicitly. Record/check live CONFIG acknowledgement and current value before changing it, and restore only recorded file/runtime values on failure. Never restart shared cache merely to apply maxmemory. Verify failure and no unrelated cache data loss; run V and commit: `fix: stage and verify Valkey tuning configuration`.
 
@@ -177,7 +177,7 @@ Reuse the schema-1 private identity and existing ACL LOAD channel. Recognize onl
 
 ##### P3.3c3d2 — Transactional maxmemory publication and runtime recovery
 
-**Status:** Split into d2a isolated native validation and d2b publication/runtime recovery. Latest confirmed policy: safe default; explicit operator opt-in permits cache eviction. **Effort:** High. **Depends on:** P3.3c3d1, P3.3c3c.
+**Status:** CODE VERIFIED; NATIVE COMPONENT VERIFIED. Split into d2a isolated native validation and d2b publication/runtime recovery. Latest confirmed policy: safe default; explicit operator opt-in permits cache eviction. **Effort:** High. **Depends on:** P3.3c3d1, P3.3c3c.
 
 Read the existing tuning caller and shared CONFIG channel. Use a native validation path that cannot touch live logs/persistence, load modules/includes, expose sockets/TCP, or contact peers; command-line overrides alone must not be assumed to eliminate config parse-time effects. Gate unsupported configurations explicitly and label validation scope. Record current maxmemory and checked CONFIG acknowledgement/readback before reporting success. Stage exact managed file bytes/metadata and recover both file/runtime on failure without restart. Do not claim rollback can recover evicted cache data; gate unsafe automatic reductions/restrictions unless the operation has an explicitly supported no-loss boundary. Preserve dry-run/offline host exclusion. Verify invalid config/value, unavailable credentials, publication/set/readback/recovery failure, operator-file changes, no-op and other-tenant PID/sentinel. Run V and native scoped tests. Commit: `fix: stage and verify Valkey tuning configuration`.
 
@@ -189,7 +189,7 @@ Add only a bounded validator to the existing Valkey module. Parse a private copy
 
 ###### P3.3c3d2b — File/runtime tuning integration
 
-**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3d2a. Confirmed eviction policy: safe default plus explicit operator opt-in.
+**Status:** CODE VERIFIED; NATIVE COMPONENT VERIFIED; FULL HOST/RELEASE VALIDATION PENDING. [Evidence](evidence/P3.3c3d2b.md). **Effort:** High. **Depends on:** P3.3c3d2a. Confirmed eviction policy: safe default plus explicit operator opt-in.
 
 Wire the recorded capability transition and isolated validator into the actual tuner. Preserve maxmemory policy calculations, exact file metadata, dry-run/offline host exclusion and current runtime readback. Record every runtime attempt before CONFIG SET and require acknowledgement/effective value. Detect external drift and never overwrite operator changes. Implement the chosen configurable eviction default explicitly; restoring settings cannot restore evicted cache entries. Verify failure before/after publication/set/readback, exact or explicitly refused recovery, no-op, reductions and another tenant's PID/sentinel. Run V and native actual-caller tests. Commit: `fix: stage and verify Valkey tuning configuration`.
 

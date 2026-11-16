@@ -38,6 +38,18 @@ class AdministrationTests(unittest.TestCase):
         self.assertNotIn('+@all', rule)
         self.assertNotIn('~*', rule)
 
+    def test_memory_candidate_preserves_equivalent_units_and_rejects_ambiguity(self):
+        for value in ('128mb', '134217728', '131072kb'):
+            content = 'port 0\n  MAXMEMORY ' + value + '\n'
+            self.assertEqual(valkey.maxmemory_candidate(content, 128), content)
+        self.assertEqual(valkey.maxmemory_candidate('maxmemory 64mb\r\n', 128), 'maxmemory 128mb\r\n')
+        self.assertEqual(valkey.maxmemory_candidate('port 0', 128), 'port 0\nmaxmemory 128mb\n')
+        for value in (0, -1, True, '128'):
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.maxmemory_candidate('', value)
+        with self.assertRaises(valkey.AdminUnavailable):
+            valkey.maxmemory_candidate('maxmemory 64mb\nmaxmemory 128mb\n', 128)
+
     def test_public_symlink_invalid_or_missing_credentials_are_refused(self):
         self.path.chmod(0o640)
         with self.assertRaises(valkey.AdminUnavailable):
@@ -785,6 +797,250 @@ class TuningAdministrationTests(unittest.TestCase):
             acl.write_text(self.original.replace(valkey.admin_acl_line(self.credentials), valkey.tuning_admin_acl_line(self.credentials)))
             with self.assertRaisesRegex(valkey.AdminUnavailable, 'controlled reconciliation'):
                 valkey.check_acl(acl, self.private, socket, self.lock)
+
+
+class MaxmemoryTransactionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-memory-transaction-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.credentials = valkey.new_admin()
+        self.private = self.root / 'admin.json'
+        self.private.write_text(json.dumps(self.credentials)); self.private.chmod(0o600)
+        self.server = shutil.which('valkey-server') or shutil.which('redis-server')
+        if not self.server:
+            self.skipTest('Valkey/Redis server unavailable')
+        acl = ('user default off\n' + valkey.tuning_admin_acl_line(self.credentials) + '\n'
+               'user other on >Other123 ~other:* -@all +ping +get +set\n')
+        context = acl_server(self.server, acl)
+        self.process, self.socket, work = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        self.acl = Path(work) / 'users.acl'
+        self.config = self.root / 'valkey.conf'
+        self.config.write_text('port 0\nmaxmemory 128mb\nmaxmemory-policy allkeys-lru\n')
+        self.config.chmod(0o640)
+        os.utime(self.config, ns=(1234567890000000000, 1234567890000000000))
+        self.original = self.config.read_bytes()
+        self.other = dict(schema_version=1, username='other', password='Other123')
+        valkey.command(self.other, self.socket, 'SET', 'other:sentinel', 'preserved')
+        valkey.command(self.credentials, self.socket, 'CONFIG', 'SET', 'maxmemory', str(128 * 1024 * 1024))
+
+    def apply(self, mb=256, name='memory', **options):
+        return valkey.apply_maxmemory(self.config, self.acl, self.private, self.socket, mb,
+                                      self.root / name, self.lock, **options)
+
+    def unchanged_other(self):
+        self.assertEqual(valkey.command(self.other, self.socket, 'GET', 'other:sentinel'), 'preserved')
+        self.assertIsNone(self.process.poll())
+
+    def test_success_and_verified_noop_preserve_metadata_pid_and_other_tenant(self):
+        before = self.config.stat()
+        registered = []
+        def register(directory):
+            record = json.loads((Path(directory) / 'operation.json').read_text())
+            self.assertEqual(record['runtime_scope'], 'maxmemory-only')
+            self.assertEqual(self.config.read_bytes(), self.original)
+            self.assertEqual(record['runtime_before'], 128 * 1024 * 1024)
+            registered.append(directory)
+        result = self.apply(on_prepared=register)
+        self.assertEqual(result['status'], 'active')
+        self.assertEqual(len(registered), 1)
+        self.assertIn('maxmemory 256mb', self.config.read_text())
+        self.assertEqual(self.config.stat().st_mode, before.st_mode)
+        self.assertEqual(self.config.stat().st_uid, before.st_uid)
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 256 * 1024 * 1024)
+        record = json.loads((self.root / 'memory/operation.json').read_text())
+        self.assertEqual(record['phase'], 'maxmemory_active')
+        self.assertTrue(record['runtime_attempts'][0]['acknowledged'])
+        self.assertNotIn(self.credentials['password'], json.dumps(record))
+        signature = self.config.stat()
+        with mock.patch.object(valkey, 'validate_maxmemory_candidate', side_effect=AssertionError('No native startup for noop')):
+            self.assertEqual(self.apply(name='noop')['status'], 'ready')
+        self.assertFalse((self.root / 'noop').exists())
+        self.assertEqual(self.config.stat(), signature)
+        self.unchanged_other()
+
+    def test_reduction_and_unlimited_to_finite_require_explicit_opt_in(self):
+        for current in (0, 512 * 1024 * 1024):
+            valkey.command(self.credentials, self.socket, 'CONFIG', 'SET', 'maxmemory', str(current))
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'eviction'):
+                self.apply(name='refused-' + str(current))
+            self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), current)
+            self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(self.apply(allow_eviction=True)['status'], 'active')
+        self.unchanged_other()
+
+    def test_invalid_config_registration_and_missing_identity_never_publish_or_set(self):
+        for failure in ('native', 'register', 'identity'):
+            self.config.write_bytes(self.original)
+            if failure == 'native':
+                self.config.write_text(self.config.read_text() + 'unknown-invalid-directive yes\n')
+            elif failure == 'identity':
+                self.private.chmod(0o644)
+            before = self.config.read_bytes()
+            register = (lambda directory: (_ for _ in ()).throw(OSError('registration failed'))) if failure == 'register' else None
+            with self.assertRaises((valkey.AdminUnavailable, OSError)):
+                self.apply(name=failure, on_prepared=register)
+            self.private.chmod(0o600)
+            self.assertEqual(self.config.read_bytes(), before)
+            self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 128 * 1024 * 1024)
+        self.unchanged_other()
+
+    def test_failed_set_before_execution_restores_exact_file_and_runtime(self):
+        before = self.config.stat()
+        original = valkey.command
+        def fail(credentials, socket, *args):
+            if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                raise valkey.AdminUnavailable('injected set failure')
+            return original(credentials, socket, *args)
+        with mock.patch.object(valkey, 'command', side_effect=fail):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                self.apply()
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(self.config.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 128 * 1024 * 1024)
+        self.unchanged_other()
+
+    def test_uncertain_set_increase_refuses_evicting_rollback_without_opt_in(self):
+        original = valkey.command
+        def uncertain(credentials, socket, *args):
+            value = original(credentials, socket, *args)
+            if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                raise valkey.AdminUnavailable('lost response')
+            return value
+        with mock.patch.object(valkey, 'command', side_effect=uncertain):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.apply()
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 256 * 1024 * 1024)
+        self.assertIn('maxmemory 256mb', self.config.read_text())
+        record = json.loads((self.root / 'memory/operation.json').read_text())
+        self.assertEqual(record['phase'], 'recovery_required')
+        self.assertEqual(len(record['runtime_attempts']), 1)
+        self.unchanged_other()
+
+    def test_opt_in_recovers_uncertain_set_and_records_both_attempts_before_execution(self):
+        original = valkey.command
+        attempts = []
+        def uncertain(credentials, socket, *args):
+            if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                record = json.loads((self.root / 'memory/operation.json').read_text())
+                self.assertEqual(record['runtime_attempts'][-1]['value'], int(args[-1]))
+                self.assertFalse(record['runtime_attempts'][-1]['acknowledged'])
+                attempts.append(args)
+            value = original(credentials, socket, *args)
+            if len(attempts) == 1 and args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                raise valkey.AdminUnavailable('lost response')
+            return value
+        with mock.patch.object(valkey, 'command', side_effect=uncertain):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                self.apply(allow_eviction=True)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.config.read_bytes(), self.original)
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 128 * 1024 * 1024)
+        self.unchanged_other()
+
+    def test_operator_file_or_runtime_drift_refuses_automatic_recovery(self):
+        original = valkey.command
+        for drift in ('file', 'runtime'):
+            self.config.write_bytes(self.original)
+            original(self.credentials, self.socket, 'CONFIG', 'SET', 'maxmemory', str(128 * 1024 * 1024))
+            def change(credentials, socket, *args):
+                value = original(credentials, socket, *args)
+                if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                    if drift == 'file':
+                        self.config.write_text('operator changed this\n')
+                    else:
+                        original(credentials, socket, 'CONFIG', 'SET', 'maxmemory', str(384 * 1024 * 1024))
+                    raise valkey.AdminUnavailable('uncertain result')
+                return value
+            with mock.patch.object(valkey, 'command', side_effect=change):
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                    self.apply(name=drift, allow_eviction=True)
+            if drift == 'file':
+                self.assertEqual(self.config.read_text(), 'operator changed this\n')
+            else:
+                self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 384 * 1024 * 1024)
+        self.unchanged_other()
+
+    def test_validation_file_drift_and_pre_set_runtime_drift_are_preserved(self):
+        original = valkey.validate_maxmemory_candidate
+        def change_file(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.config.write_text('operator-owned replacement\n')
+            return result
+        with mock.patch.object(valkey, 'validate_maxmemory_candidate', side_effect=change_file):
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.apply(name='file-drift')
+        self.assertEqual(self.config.read_text(), 'operator-owned replacement\n')
+        self.config.write_bytes(self.original)
+        import recovery
+        publish = recovery.ConfigTransaction.publish
+        def change_runtime(transaction):
+            publish(transaction)
+            valkey.command(self.credentials, self.socket, 'CONFIG', 'SET', 'maxmemory', str(256 * 1024**2))
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', change_runtime):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.apply(name='runtime-drift', allow_eviction=True)
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 256 * 1024**2)
+        self.unchanged_other()
+
+    def test_lease_loss_after_set_retains_artifacts_and_never_performs_recovery_set(self):
+        original = valkey.command
+        calls = []
+        def lose_lock(credentials, socket, *args):
+            value = original(credentials, socket, *args)
+            if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                calls.append(args)
+                self.lock.close()
+            return value
+        with mock.patch.object(valkey, 'command', side_effect=lose_lock):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+                self.apply(allow_eviction=True)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue((self.root / 'memory/operation.json').exists())
+        self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 256 * 1024**2)
+        self.unchanged_other()
+
+    def test_publication_failure_and_rejected_ack_or_readback_recover_when_opted_in(self):
+        import recovery
+        for failure in ('publish', 'ack', 'readback', 'rollback'):
+            self.config.write_bytes(self.original)
+            valkey.command(self.credentials, self.socket, 'CONFIG', 'SET', 'maxmemory', str(128 * 1024 * 1024))
+            original = valkey.command
+            calls = []
+            def fail(credentials, socket, *args):
+                value = original(credentials, socket, *args)
+                if args[:3] == ('CONFIG', 'SET', 'maxmemory'):
+                    calls.append(args)
+                    if len(calls) == 1:
+                        if failure == 'ack': return 'NOT-OK'
+                        if failure == 'readback': return value
+                        if failure == 'rollback': raise valkey.AdminUnavailable('lost result')
+                    if failure == 'rollback': raise valkey.AdminUnavailable('rollback failed')
+                if failure == 'readback' and calls and len(calls) == 1 and args == ('CONFIG', 'GET', 'maxmemory'):
+                    if not getattr(fail, 'rejected', False):
+                        fail.rejected = True
+                        raise valkey.AdminUnavailable('read failed')
+                return value
+            replacement = recovery.replace_file
+            published = []
+            def partial(*args):
+                replacement(*args)
+                if not published:
+                    published.append(True)
+                    raise OSError('post-publication failure')
+            with mock.patch.object(valkey, 'command', side_effect=fail), \
+                 mock.patch.object(recovery, 'replace_file', side_effect=partial if failure == 'publish' else replacement):
+                with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required' if failure == 'rollback' else 'restored'):
+                    self.apply(name=failure, allow_eviction=True)
+            if failure == 'rollback':
+                self.assertIn('maxmemory 256mb', self.config.read_text())
+            else:
+                self.assertEqual(self.config.read_bytes(), self.original)
+            self.assertEqual(valkey.get_maxmemory(self.credentials, self.socket), 128 * 1024 * 1024)
+            self.unchanged_other()
 
 
 class ValkeyCandidateValidationTests(unittest.TestCase):

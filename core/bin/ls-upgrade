@@ -468,7 +468,7 @@ class LeanStackUpgrader:
         import hashlib
         import stat
         deployment = deployment_helper()
-        from recovery import require_lock, signature, sync_directory
+        from recovery import link_signature, require_lock, signature
         deployment.validate_source(self.core_dir)
         target_dir = "/usr/local/bin"
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
@@ -503,27 +503,17 @@ class LeanStackUpgrader:
 
         unchanged = {path:value for path,value in before_files.items() if path not in changes}
 
-        def link_state(path):
-            if not os.path.lexists(path):
-                return None
-            metadata = os.lstat(path)
-            if not stat.S_ISLNK(metadata.st_mode):
-                return {'kind':'other'}
-            return {'kind':'symlink', 'target':os.readlink(path), 'device':metadata.st_dev,
-                    'inode':metadata.st_ino, 'uid':metadata.st_uid, 'gid':metadata.st_gid,
-                    'mtime_ns':metadata.st_mtime_ns, 'ctime_ns':metadata.st_ctime_ns}
-
         known_links, new_links = {}, []
         for name, target in aliases:
             path = binary_target / name
-            current = link_state(path)
+            current = link_signature(path)
             if current is not None:
                 if (current['kind'] != 'symlink'
                         or os.path.normpath(path.parent / current['target']) != os.path.normpath(binary_target / target)):
                     raise RuntimeError('Unknown compatibility alias; operator review required before publication')
                 known_links[str(path)] = current
             else:
-                new_links.append({'path':str(path), 'target':target, 'create_attempted':False, 'created':None})
+                new_links.append(str(path))
 
         def verify_sources():
             if any(signature(path) != before for path,before in unchanged.items()):
@@ -531,7 +521,7 @@ class LeanStackUpgrader:
             deployment.validate_source(self.core_dir)
             if any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest for path,digest in sources.items()):
                 raise RuntimeError('Payload source changed during publication')
-            if any(link_state(path) != before for path,before in known_links.items()):
+            if any(link_signature(path) != before for path,before in known_links.items()):
                 raise RuntimeError('Operator compatibility alias changed')
 
         def verify_payload():
@@ -550,7 +540,7 @@ class LeanStackUpgrader:
         try:
             transaction = self._configuration_transaction('payload', 'source-hashes-and-required-set', [], False)
             transaction.record.update(role='control-payload', runtime_scope='payload-only',
-                                      source_hashes=sources, known_links=known_links, aliases=new_links,
+                                      source_hashes=sources,
                                       unchanged_files={str(p):value for p,value in unchanged.items()})
             transaction._write_record()
             for path,(content,mode) in changes.items():
@@ -558,60 +548,31 @@ class LeanStackUpgrader:
                 entry = transaction.record['files'][-1]
                 if entry['path'] != str(path) or entry['before'] != before_files[path]:
                     raise RuntimeError('Payload destination changed before staging')
+            for name,target in aliases:
+                path = binary_target / name
+                transaction.stage_link(path, target, before=known_links.get(str(path)))
             def validate(candidates):
                 verify_sources()
                 return all(Path(candidate).read_bytes() == contents[Path(path)] for path,candidate in candidates.items())
             transaction.validate(validate)
             transaction.publish()
-            for entry in new_links:
-                require_lock(self.maintenance_lock)
-                entry['create_attempted'] = True
-                transaction._write_record()
-                os.symlink(entry['target'], entry['path'])
-                created = link_state(entry['path'])
-                if (created is None or created.get('kind') != 'symlink' or created['target'] != entry['target']
-                        or created['uid'] != os.geteuid()):
-                    raise RuntimeError('Created compatibility link changed before identity capture')
-                entry['created'] = created
-                sync_directory(Path(entry['path']).parent)
-                transaction._write_record()
             require_lock(self.maintenance_lock)
             verify_payload()
-            if any(link_state(entry['path']) != entry['created'] for entry in new_links):
-                raise RuntimeError('Published compatibility alias changed')
+            for entry in transaction.record['links']:
+                expected = entry['before'] if entry['before'] is not None else entry['created']
+                if link_signature(entry['path']) != expected:
+                    raise RuntimeError('Published compatibility alias changed')
             transaction.record['phase'] = 'payload_active'
             transaction._write_record()
             return True
         except Exception:
-            attempted = transaction is not None and (any(e['publish_attempted'] for e in transaction.record['files'])
-                                                     or any(e['create_attempted'] for e in new_links))
-            if not attempted:
+            if transaction is None or not transaction.publication_attempted():
                 raise RuntimeError('Control payload failed before publication; retain operation artifacts') from None
             try:
-                require_lock(self.maintenance_lock)
-                if (any(link_state(path) != before for path,before in known_links.items())
-                        or any(signature(path) != before for path,before in unchanged.items())):
-                    raise RuntimeError('Operator payload/alias changed; recovery refused')
-                transaction.record['phase'] = 'restoring_payload_aliases'
-                transaction._write_record()
-                for entry in reversed(new_links):
-                    if not entry['create_attempted']:
-                        continue
-                    current = link_state(entry['path'])
-                    if current is None:
-                        continue
-                    if entry['created'] is None or current != entry['created']:
-                        raise RuntimeError('Unowned compatibility alias; recovery refused')
-                    os.unlink(entry['path'])
-                    sync_directory(Path(entry['path']).parent)
-                if not transaction.rollback(lambda paths: True, lambda paths: True):
-                    raise RuntimeError('Recorded payload restoration failed')
+                restored = transaction.rollback(lambda paths: True, lambda paths: True)
             except Exception:
-                try:
-                    transaction.record['phase'] = 'recovery_required'
-                    transaction._write_record()
-                except Exception:
-                    pass
+                restored = False
+            if not restored:
                 raise RuntimeError('Control payload recovery required; retain operation artifacts') from None
             raise RuntimeError('Control payload publication failed; prior selected files and owned aliases restored') from None
 

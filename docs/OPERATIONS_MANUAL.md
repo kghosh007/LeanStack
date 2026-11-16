@@ -405,7 +405,7 @@ Upgrader payload deployment stages exact command/helper bytes and verifies the c
 
 Correct existing compatibility links are preserved. Unknown aliases, regular files at compatibility names and symlinks at canonical file destinations require operator review before publication. Do not delete or replace an unfamiliar file merely because its name starts with `cp-`. Keep a private verified copy and establish ownership before a controlled migration.
 
-Partial failures restore recorded selected files and remove only new links whose recorded identity still matches. Operator edits, changed link identity, uncertain link creation or lost ownership require recovery review. Retain `payload-*` operation artifacts. Generic file rollback alone does not restore compatibility links; aggregate recovery must understand this payload role. This currently covers upgrader deployment; installer payload integration and full-host/interruption validation remain separate pending steps.
+Partial failures restore recorded selected files and remove only new links whose recorded identity still matches. Operator edits, changed link identity, uncertain link creation or lost ownership require recovery review. Retain `payload-*` operation artifacts. Shared configuration schema 2 includes link recovery; schema-1 readers refuse these records. File-only records remain schema 1. Compatible readers migrate earlier caller-local payload link journals before recovery. Aggregate runtime recovery, installer integration and full-host/interruption validation remain separate pending steps.
 
 ### 4.11 Managed template provenance and operator profiles
 

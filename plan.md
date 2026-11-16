@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a–P3.3c4c code/native component verified; P3.3c4d1 and P3.3c4c1 code/native component verified; P3.3c4d2a next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a–P3.3c4c code/native component verified; P3.3c4d1 and P3.3c4c1 code/native component verified; P3.3c4d2a code/native component verified; P3.3c4d2b next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -498,3 +498,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0107 is fixed separately before extraction. #0106 remains open for a shared recorded-link primitive. d2 splits into d2a shared journal and d2b systemd payload/runtime; together with this bounded extra defect commit, total intended steps/commits is 77.
 - Recovery: only the validated created symlink is owned; unknown state remains unclaimed. All destinations are private; synthetic commands are not executed. No shared host state changed; unrelated dirty paths preserved.
 - Next: P3.3c4d2a, then d2b. No PR or push.
+
+
+### P3.3c4d2a — Shared recorded links
+- Status: **CODE VERIFIED; NATIVE COMPONENT VERIFIED; SYSTEMD/AGGREGATE/RELEASE VALIDATION PENDING**. Starting HEAD: `51106e3`.
+- ConfigTransaction now journals no-clobber links with owned identity, load/replay, parent cleanup and file/link-only recovery. Actual payload publication uses this shared path; duplicate caller recovery was removed. Linked records use schema 2 so older readers refuse them; file-only schema 1 remains supported. Legacy caller journals migrate before recovery.
+- Verification: 588 Python tests/no skips (73.200s), twelve strict journal cases (0.049s), 32 strict actual-upgrader cases (8.935s before the format-only change), 10/10 shell pillars, Python 3.10 grammar and whitespace. [Candidate evidence](docs/implementation/evidence/P3.3c4d2a.md).
+- #0106/#0108 are resolved: user installed the persistent replacement public key; pinned host identity and batch SSH succeed. The guarded final candidate runs 123 tests/no skips on Ubuntu 24.04/Python 3.12.3/Valkey 7.2.13, OK, 58.789s, exit 0. Source/archive/extracted/reused hashes match; the lost pre-format result is not used.
+- Recovery: preserve schema-2 records/artifacts, refuse unknown ownership, and use a compatible reader. Systemd/aggregate/installer/interruption and full host/platform gates remain pending. No shared host services/packages/kernel/GRUB/TLS/database/client data changed; unrelated dirty paths preserved. Next: d2b systemd payload/runtime. No PR or push.

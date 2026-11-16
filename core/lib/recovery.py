@@ -38,6 +38,22 @@ def signature(path):
             'device': metadata.st_dev, 'inode': metadata.st_ino}
 
 
+def link_signature(path):
+    """Capture a link without following its target; non-links remain unclaimed."""
+    if not os.path.lexists(path):
+        return None
+    metadata = os.lstat(path)
+    if not stat.S_ISLNK(metadata.st_mode):
+        return {'kind':'other'}
+    target = os.readlink(path)
+    after = os.lstat(path)
+    names = ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mtime_ns', 'st_ctime_ns')
+    if any(getattr(metadata, name) != getattr(after, name) for name in names):
+        raise RuntimeError('Link changed while capturing its identity')
+    return {'kind':'symlink', 'target':target, 'device':metadata.st_dev, 'inode':metadata.st_ino,
+            'uid':metadata.st_uid, 'gid':metadata.st_gid, 'mtime_ns':metadata.st_mtime_ns, 'ctime_ns':metadata.st_ctime_ns}
+
+
 def content_metadata(value):
     return {name: value[name] for name in ('sha256', 'xattrs_sha256', 'mode', 'uid', 'gid')}
 
@@ -410,7 +426,7 @@ def restore_control_database(backup_directory, artifact, destination, operation_
 
 
 class ConfigTransaction:
-    """Stage text files privately, then publish only validated candidates.
+    """Stage files and no-clobber links privately, then publish only validated candidates.
 
     Caller supplies native validation/service checks and retains actual maintenance
     ownership. Original and candidate artifacts survive recovery for diagnosis.
@@ -421,7 +437,7 @@ class ConfigTransaction:
         self.directory.mkdir(mode=0o700, exist_ok=False)
         self.lock = lock
         self.record = {'schema_version': 1, 'kind': 'configuration', 'phase': 'staging',
-                       'files': [], 'new_directories': []}
+                       'files': [], 'links': [], 'new_directories': []}
         self._write_record()
         sync_directory(self.directory.parent)
 
@@ -439,13 +455,101 @@ class ConfigTransaction:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077:
             raise ValueError('Operation record must be a private regular file owned by the recovery user')
         transaction.record = json.loads(record_path.read_text())
-        if transaction.record.get('schema_version') != 1 or transaction.record.get('kind') != 'configuration':
+        if (type(transaction.record.get('schema_version')) is not int
+                or transaction.record['schema_version'] not in (1, 2) or transaction.record.get('kind') != 'configuration'):
             raise ValueError('Unsupported configuration operation record')
         for index, entry in enumerate(transaction.record['files']):
             path = Path(entry['path'])
             if entry['index'] != index or not path.is_absolute() or path.resolve() != path or path.is_relative_to(transaction.directory):
                 raise ValueError('Invalid managed configuration path or artifact index')
+        if not transaction.record.get('links') and (transaction.record.get('aliases') or transaction.record.get('known_links')):
+            # Earlier payload callers kept an equivalent journal outside the shared API.
+            transaction.record['links'] = [dict(entry, before=None) for entry in transaction.record.get('aliases', [])]
+            transaction.record['schema_version'] = 2
+            transaction.record['links'] += [dict(path=path, target=Path(before['target']).name,
+                before=before, create_attempted=False, created=None)
+                for path,before in transaction.record.get('known_links', {}).items()]
+        if transaction.record['schema_version'] == 2 and 'links' not in transaction.record:
+            raise ValueError('Linked operation is missing its inventory')
+        transaction.record.setdefault('links', [])
+        transaction._validate_links()
         return transaction
+
+    def _validate_links(self):
+        links = self.record.get('links', [])
+        if not isinstance(links, list) or (links and self.record['schema_version'] != 2):
+            raise ValueError('Invalid recorded link inventory')
+        paths = set(entry['path'] for entry in self.record['files'])
+        for entry in links:
+            try:
+                path, target = Path(entry['path']), entry['target']
+                if (not path.is_absolute() or path.parent.resolve() / path.name != path
+                        or path.is_relative_to(self.directory) or str(path) in paths
+                        or not isinstance(target, str) or not target or '\0' in target
+                        or Path(target).name != target or target in ('.', '..')
+                        or type(entry['create_attempted']) is not bool):
+                    raise ValueError('Invalid managed link path or target')
+                paths.add(str(path))
+                for name in ('before', 'created'):
+                    value = entry[name]
+                    if value is None:
+                        continue
+                    numbers = ('device', 'inode', 'uid', 'gid', 'mtime_ns', 'ctime_ns')
+                    if (not isinstance(value, dict) or value.get('kind') != 'symlink'
+                            or not isinstance(value.get('target'), str) or '\0' in value['target']
+                            or any(type(value.get(key)) is not int for key in numbers)
+                            or (name == 'created' and value['target'] != target)
+                            or os.path.normpath(path.parent / value['target']) != os.path.normpath(path.parent / target)):
+                        raise ValueError('Invalid recorded link identity')
+                if entry['before'] is not None and entry['create_attempted']:
+                    raise ValueError('Existing links cannot be claimed created')
+                if entry['created'] is not None and (not entry['create_attempted'] or entry['created']['uid'] != os.geteuid()):
+                    raise ValueError('Invalid recorded link ownership')
+            except (KeyError, TypeError):
+                raise ValueError('Invalid recorded link entry') from None
+
+    def publication_attempted(self):
+        return (any(entry['publish_attempted'] for entry in self.record['files'])
+                or any(entry['create_attempted'] for entry in self.record.get('links', [])))
+
+    def stage_link(self, path, target, *, before):
+        require_lock(self.lock)
+        if self.record['phase'] not in ('staging', 'validated', 'validation_failed'):
+            raise RuntimeError('Cannot stage links after publication starts')
+        path = Path(path).absolute()
+        path = path.parent.resolve() / path.name
+        if (not isinstance(target, str) or not target or '\0' in target or Path(target).name != target
+                or target in ('.', '..') or path.is_relative_to(self.directory)
+                or any(entry['path'] == str(path) for entry in [*self.record['files'], *self.record.get('links', [])])):
+            raise ValueError('Invalid or duplicate managed link')
+        current = link_signature(path)
+        if current != before or (current is not None and (current.get('kind') != 'symlink'
+                or os.path.normpath(path.parent / current['target']) != os.path.normpath(path.parent / target))):
+            raise ValueError('Unknown or changed link requires operator reconciliation')
+        self.record['schema_version'] = 2
+        self.record.setdefault('links', []).append(dict(path=str(path), target=target, before=before,
+                                                       create_attempted=False, created=None))
+        self._validate_links()
+        self.record['phase'] = 'staging'
+        self._write_record()
+
+    def _prepare_parent(self, target):
+        missing = []
+        parent = target.parent
+        while not parent.exists():
+            missing.append(str(parent)); parent = parent.parent
+        for name in reversed(missing):
+            directory = Path(name)
+            try:
+                directory.mkdir(mode=0o755)
+            except FileExistsError:
+                if not directory.is_dir():
+                    raise
+            else:
+                metadata = directory.stat()
+                self.record['new_directories'].append({'path':name, 'device':metadata.st_dev, 'inode':metadata.st_ino})
+                self._write_record()
+                sync_directory(directory.parent)
 
     def _write_record(self):
         write_operation(self.directory, 'operation.json', self.record, self.lock)
@@ -454,6 +558,10 @@ class ConfigTransaction:
         require_lock(self.lock)
         if self.record['phase'] not in ('staging', 'validated', 'validation_failed'):
             raise RuntimeError('Cannot stage files after publication starts')
+        logical = Path(path).absolute()
+        logical = logical.parent.resolve() / logical.name
+        if any(entry['path'] == str(logical) for entry in self.record.get('links', [])):
+            raise ValueError('Managed file overlaps a staged link')
         path = Path(path).resolve()
         if path.is_relative_to(self.directory):
             raise ValueError('Configuration target cannot be inside its operation directory')
@@ -509,35 +617,40 @@ class ConfigTransaction:
         if self.record['phase'] != 'validated':
             raise RuntimeError('Configuration candidates must validate before publication')
         try:
+            self._validate_links()
+            for entry in self.record.get('links', []):
+                if link_signature(entry['path']) != entry['before']:
+                    raise RuntimeError('Managed link changed after validation')
             for entry in self.record['files']:
                 target = Path(entry['path'])
                 candidate = self.directory / f'{entry["index"]}.candidate'
                 if signature(target) != entry['before'] or signature(candidate) != entry['candidate']:
                     raise RuntimeError('Configuration or candidate changed after validation')
-                missing = []
-                parent = target.parent
-                while not parent.exists():
-                    missing.append(str(parent))
-                    parent = parent.parent
                 entry['publish_attempted'] = True
                 self.record['phase'] = 'publishing'
                 self._write_record()
-                for name in reversed(missing):
-                    directory = Path(name)
-                    try:
-                        directory.mkdir(mode=0o755)
-                    except FileExistsError:
-                        if not directory.is_dir():
-                            raise
-                    else:
-                        metadata = directory.stat()
-                        self.record['new_directories'].append({'path': name, 'device': metadata.st_dev, 'inode': metadata.st_ino})
-                        self._write_record()
-                        sync_directory(directory.parent)
+                self._prepare_parent(target)
                 replace_file(candidate, target, entry['owner'])
                 expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
                 if content_metadata(signature(target)) != content_metadata(expected):
                     raise RuntimeError('Published configuration bytes/metadata mismatch')
+            for entry in self.record.get('links', []):
+                require_lock(self.lock)
+                if entry['before'] is not None:
+                    if link_signature(entry['path']) != entry['before']:
+                        raise RuntimeError('Existing managed link changed')
+                    continue
+                entry['create_attempted'] = True
+                self._write_record()
+                self._prepare_parent(Path(entry['path']))
+                os.symlink(entry['target'], entry['path'])
+                created = link_signature(entry['path'])
+                if (created is None or created.get('kind') != 'symlink'
+                        or created['target'] != entry['target'] or created['uid'] != os.geteuid()):
+                    raise RuntimeError('Created link changed before identity capture')
+                entry['created'] = created
+                sync_directory(Path(entry['path']).parent)
+                self._write_record()
             self.record['phase'] = 'published'
             self._write_record()
         except Exception:
@@ -555,7 +668,7 @@ class ConfigTransaction:
             self.record['phase'] = 'active'
             self._write_record()
         except Exception as error:
-            if any(entry['publish_attempted'] for entry in self.record['files']):
+            if self.publication_attempted():
                 try:
                     restored = self.rollback(lambda paths: validate_restored(), lambda paths: check_services())
                 except Exception:
@@ -566,10 +679,24 @@ class ConfigTransaction:
 
     def rollback(self, validate_restored, check_services):
         require_lock(self.lock)
-        paths = [entry['path'] for entry in self.record['files'] if entry['publish_attempted']]
+        paths = ([entry['path'] for entry in self.record['files'] if entry['publish_attempted']]
+                 + [entry['path'] for entry in self.record.get('links', []) if entry['create_attempted']])
         try:
             self.record['phase'] = 'restoring_configuration'
             self._write_record()
+            self._validate_links()
+            if any(signature(path) != before for path,before in self.record.get('unchanged_files', {}).items()):
+                raise RuntimeError('Unchanged managed file changed; recovery refused')
+            for entry in reversed(self.record.get('links', [])):
+                current = link_signature(entry['path'])
+                if entry['before'] is not None:
+                    if current != entry['before']:
+                        raise RuntimeError('Operator managed link changed; recovery refused')
+                elif entry['create_attempted'] and current is not None:
+                    if entry['created'] is None or current != entry['created']:
+                        raise RuntimeError('Unowned managed link; recovery refused')
+                    os.unlink(entry['path'])
+                    sync_directory(Path(entry['path']).parent)
             for entry in reversed(self.record['files']):
                 if not entry['publish_attempted']:
                     continue

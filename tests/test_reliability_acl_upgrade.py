@@ -619,15 +619,17 @@ class PayloadDeploymentTests(unittest.TestCase):
                 self.upgrader.sync_binaries()
         self.assertEqual(target.read_bytes(), b'operator edit to unchanged file')
 
-    def test_lost_lease_after_publication_stops_alias_mutation(self):
+    def test_lost_lease_after_file_write_stops_alias_mutation(self):
         import recovery
-        original = recovery.ConfigTransaction.publish
-        def lose(transaction):
-            original(transaction)
+        original = recovery.replace_file
+        writes = []
+        def lose(*args):
+            original(*args); writes.append(args)
             self.lock.close()
-        with mock.patch.object(recovery.ConfigTransaction, 'publish', lose):
+        with mock.patch.object(recovery, 'replace_file', side_effect=lose):
             with self.assertRaisesRegex(RuntimeError, 'recovery required'):
                 self.upgrader.sync_binaries()
+        self.assertEqual(len(writes), 1)
         self.assertFalse((self.bin / 'cp-upgrade').is_symlink())
 
     def test_dry_run_avoids_operation_and_destination_changes(self):

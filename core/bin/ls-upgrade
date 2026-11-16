@@ -793,6 +793,7 @@ class LeanStackUpgrader:
         angie_conf = os.path.join(angie_dir, "angie.conf")
         http_d_dir = os.path.join(angie_dir, "http.d")
         opt_conf = os.path.join(http_d_dir, "00-optimization.conf")
+        readiness_conf = os.path.join(http_d_dir, "00-leanstack-readiness.conf")
         sites_avail_dir = os.path.join(angie_dir, "sites-available")
         sites_enabled_dir = os.path.join(angie_dir, "sites-enabled")
 
@@ -875,12 +876,16 @@ class LeanStackUpgrader:
 
         # 4. Reconcile tenant vhosts in sites-available/*.conf and http.d/*.conf
         for fp in tracked_files:
-            if fp in (angie_conf, opt_conf):
+            if fp in (angie_conf, opt_conf, readiness_conf):
                 continue
             curr = modified_files.get(fp, original_contents[fp])
             new_vhost, v_changed = self._reconcile_vhost_http2_content(curr)
             if v_changed:
                 modified_files[fp] = new_vhost
+
+        readiness_text = deployment_helper().ANGIE_READINESS_CONF
+        if original_contents.get(readiness_conf) != readiness_text:
+            modified_files[readiness_conf] = readiness_text
 
         if self.dry_run:
             if modified_files:
@@ -890,10 +895,13 @@ class LeanStackUpgrader:
         # Write modified files
         for fp, new_text in modified_files.items():
             try:
+                os.makedirs(os.path.dirname(fp), exist_ok=True)
                 with open(fp, "w", encoding="utf-8") as f:
                     f.write(new_text)
             except Exception as e:
                 self.log(f"Error writing {fp}: {e}", Colors.RED, prefix="❌")
+                if readiness_conf not in original_contents and os.path.exists(readiness_conf):
+                    os.unlink(readiness_conf)
                 for r_fp, orig_text in original_contents.items():
                     try:
                         with open(r_fp, "w", encoding="utf-8") as rf:
@@ -930,6 +938,8 @@ class LeanStackUpgrader:
 
                 if res.returncode != 0:
                     self.log("Angie syntax test failed during TLS reconciliation; restoring backed-up configurations!", Colors.RED, prefix="❌")
+                    if readiness_conf not in original_contents and os.path.exists(readiness_conf):
+                        os.unlink(readiness_conf)
                     for r_fp, orig_text in original_contents.items():
                         try:
                             with open(r_fp, "w", encoding="utf-8") as rf:

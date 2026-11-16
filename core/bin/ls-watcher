@@ -26,7 +26,7 @@ fi
 # Ordinary executables close the lock FD; known control dispatch uses command/exec.
 # Presence/path probes use type -P so aliases never pretend a tool is installed.
 shopt -s expand_aliases
-for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
+for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof cmp; do
     alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
 done
 unset maintenance_command
@@ -78,6 +78,37 @@ finally:
 }
 
 # 4. Angie Health & Syntax Check with Quarantine Self-Healing
+restart_angie() {
+    local reason="$1" now ignored last=0
+    local state_dir="/run/lsctl"
+    if ! read -r now ignored < /proc/uptime; then
+        log "[ERROR] Angie recovery deferred: cannot read monotonic clock; reason=$reason"
+        return 0
+    fi
+    now="${now%%.*}"
+    if [[ ! "$now" =~ ^[0-9]+$ ]]; then
+        log "[ERROR] Angie recovery deferred: invalid monotonic clock; reason=$reason"
+        return 0
+    fi
+    if [ -f "$state_dir/angie-restart.uptime" ]; then
+        read -r last < "$state_dir/angie-restart.uptime" || last=0
+        if [[ ! "$last" =~ ^[0-9]+$ ]]; then last=0; fi
+        if (( now >= last && now - last < 300 )); then
+            log "[WARN] Angie restart cooldown (300s); reason=$reason"
+            return 0
+        fi
+    fi
+    # Record attempts, including failed restarts, while holding maintenance ownership.
+    if ! mkdir -p "$state_dir" || ! printf '%s\n' "$now" > "$state_dir/angie-restart.uptime"; then
+        log "[ERROR] Angie recovery deferred: cannot record cooldown; reason=$reason"
+        return 0
+    fi
+    log "[RECOVER] Restarting Angie; reason=$reason"
+    if ! systemctl restart angie; then
+        log "[ERROR] Angie restart failed; reason=$reason"
+    fi
+}
+
 check_angie() {
     if ! type -P angie &>/dev/null; then
         return 0
@@ -134,26 +165,43 @@ check_angie() {
         if [ "$quarantined" -eq 1 ]; then
             if angie -t 2>/dev/null; then
                 log "[RECOVER] Angie syntax restored to clean state after quarantining broken configuration. Reloading Angie..."
-                systemctl reload angie 2>/dev/null || systemctl restart angie 2>/dev/null || true
+                systemctl reload angie 2>/dev/null || restart_angie "syntax restored; reload failed"
             else
                 log "[ERROR] Angie syntax still contains errors after quarantine pass. Manual inspection needed."
             fi
         fi
     fi
 
-    # 4b. HTTP / HTTPS Loopback Probes
+    # 4b. Process liveness and static readiness are separate from application health.
     if systemctl is-active --quiet angie 2>/dev/null || pidof angie &>/dev/null; then
+        log "[HEALTH] Angie process=active; application=unchecked (PHP/DB/tenant checks are separate)"
         if type -P curl &>/dev/null; then
-            local http_code
-            http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 5 -H "Host: 127.0.0.1" http://127.0.0.1/ 2>/dev/null || echo "000")
-            if [ "$http_code" == "000" ]; then
-                log "[WARN] Angie HTTP loopback probe failed (timeout or connection refused). Restarting Angie..."
-                systemctl restart angie 2>/dev/null || true
+            local http_code transport_status=0 body_file
+            if ! body_file=$(mktemp); then
+                log "[WARN] Angie static readiness=unchecked; cannot create probe file"
+                return 0
             fi
+            http_code=$(curl -s --noproxy '*' --connect-timeout 2 --max-time 5 --max-filesize 1024 \
+                -o "$body_file" -w "%{http_code}" http://127.0.0.1:9089/__leanstack_ready 2>/dev/null) || transport_status=$?
+            if [ "$transport_status" -eq 0 ] && [ "$http_code" = "200" ] && \
+                    printf 'leanstack-angie-ready\n' | cmp -s "$body_file" -; then
+                log "[HEALTH] Angie static readiness=ready; application=unchecked"
+            else
+                local reported_code=invalid
+                if [[ "$http_code" =~ ^[1-5][0-9]{2}$ ]]; then reported_code="$http_code"; fi
+                log "[WARN] Angie static readiness=degraded; transport_exit=$transport_status; http_status=$reported_code; application=unchecked"
+                # HTTP/config/body failures need diagnosis, not a restart loop.
+                if [ "$transport_status" -eq 7 ] || [ "$transport_status" -eq 28 ]; then
+                    restart_angie "static probe transport_exit=$transport_status"
+                fi
+            fi
+            rm -f "$body_file"
+        else
+            log "[WARN] Angie static readiness=unchecked; curl unavailable"
         fi
     else
-        log "[RECOVER] Angie web server is inactive. Restarting service..."
-        systemctl restart angie 2>/dev/null || true
+        log "[WARN] Angie process=inactive; static readiness=unchecked; application=unchecked"
+        restart_angie "process inactive"
     fi
 }
 

@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4 and P2.1–P2.2 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4 and P2.1–P2.3 code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -24,7 +24,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
-| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.2 CODE VERIFIED; P2.3 TODO; live validation pending |
+| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.3 CODE VERIFIED; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | TODO |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
@@ -198,3 +198,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Evidence: [P2.2 verification](docs/implementation/evidence/P2.2.md). Required `inotify-tools` installation and checked unit activation are shared in outcome across installation and upgrade.
 - Issue #0049 source verified; R10/R12 and R14 remain open for their native/live checks. Deployment is per-file atomic, not a whole-host transaction. No production package/service changes; unrelated dirty paths preserved.
 - Next: P2.3, process health versus HTTP readiness.
+
+### P2.3 — Separate process health from static readiness
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `60289f0`.
+- Shared loopback-only port 9089 listener; exact-body probe with separate curl/HTTP results. Public default 444 remains. Static success explicitly leaves PHP/DB/application health unchecked.
+- Recovery attempts share a monotonic 300s cooldown, including failed restarts. HTTP/body failures remain degraded without automatic restarts. Upgrade failures restore/remove readiness configuration; repeated reconciliation does not inject tenant routes.
+- Verification: 304 Python tests/no skips, six strict health tests/no ResourceWarnings, 10/10 shell pillars, Bash syntax, Python 3.10 grammar, links and whitespace checks pass.
+- Evidence: [P2.3 verification](docs/implementation/evidence/P2.3.md). Issue #0015 source verified; R11 remains open for P8.1 native endpoint/FPM/recovery checks. No production mutation; unrelated dirty paths preserved.
+- Next: P3.1, complete verified upgrade backup artifacts. User authorizes sequential implementation until input or a roadblock is needed.

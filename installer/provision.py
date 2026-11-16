@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
+from deployment import ANGIE_READINESS_CONF
+
 try:
     from installer.probe import HardwareProbe, TuningCalculator
 except ImportError:
@@ -384,6 +387,7 @@ def render_files(profile, php_versions):
     kernel = profile["kernel"]
     angie = profile["angie"]
     files = {
+        "etc/angie/http.d/00-leanstack-readiness.conf": ANGIE_READINESS_CONF,
         "etc/sysctl.d/99-leanstack.conf": _sysctl(profile),
         "etc/security/limits.d/99-leanstack.conf": (
             "* soft nofile 65535\n* hard nofile 65535\n"

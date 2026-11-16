@@ -52,11 +52,13 @@
 
 ## P2.3 — Separate process health from HTTP readiness
 
+**Status:** CODE VERIFIED; native loopback endpoint and failed-FPM validation remain P8.1 gates. R11 remains open. See [evidence](evidence/P2.3.md).
+
 **Effort:** Medium. **Depends on:** P2.2. **Addresses:** R11.
 
 **Read:** `core/bin/ls-watcher.check_angie`, watcher restart logic; `installer/provision.py` default vhost generation; upgrader Angie reconciliation; CLI health output.
 
-**Allowed changes:** watcher, the two config writers, relevant health output, `tests/test_reliability_health.py`, affected existing health tests.
+**Allowed changes:** watcher, the two config writers, the readiness configuration constant in existing `core/lib/deployment.py`, relevant health output, `tests/test_reliability_health.py`, affected existing health tests. Reuse the deployed helper for identical installation/upgrade configuration.
 
 **Implement:**
 1. Capture curl exit status separately from its HTTP status string. Never concatenate a fallback `000` onto curl's `000`.
@@ -64,6 +66,8 @@
 3. Probe process state and Angie readiness independently. Define optional representative application checks separately; a static Angie response does not prove PHP or MariaDB health.
 4. Bound connect/total probe time. Prevent restart storms: only the existing intended repair trigger may restart a service, with recorded reason and cooldown/backoff if repeated failures currently loop.
 5. Preserve Valkey's previous NOAUTH-as-live behavior until P4.3 adds a suitable authenticated admin check.
+
+**Implemented endpoint:** reserve TCP `127.0.0.1:9089`, exact path `/__leanstack_ready`, exact response `leanstack-angie-ready\n`. The listener binds only IPv4 loopback; other paths reject with 444. It serves a static return with no tenant upstream or cache. Keep port 9089 unused before deployment; a conflict must fail native configuration/service validation. The watcher bypasses proxies, bounds connect/total times to 2s/5s, and compares the exact body. Refused/timed-out connections (curl 7/28), inactive processes and the existing syntax-recovery reload fallback can request a restart. HTTP/body/configuration errors are degraded and need diagnosis. Restart attempts share a monotonic 300s cooldown under `/run/lsctl`; failed restarts also consume the cooldown. Static success never establishes PHP, MariaDB or tenant health.
 
 **Verify:** V; curl exits 0/7/28, empty output, `000`, malformed output, wrong body, HTTP 200/404/500 and intentional default 444. Assert transport failures are recognized and the static check never reports application readiness. P8.1 validates the real loopback endpoint and failed FPM separately.
 

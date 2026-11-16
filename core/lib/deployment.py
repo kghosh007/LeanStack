@@ -11,6 +11,21 @@ HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployme
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
                     "ls-watcher.timer", "ls-autoupdate.timer")
 
+# Static Angie readiness only; PHP, database and tenant health need separate checks.
+ANGIE_READINESS_CONF = '''# Reserve loopback TCP port 9089 for LeanStack readiness.
+server {
+    listen 127.0.0.1:9089;
+    server_name _;
+    access_log off;
+    default_type text/plain;
+    location = /__leanstack_ready {
+        add_header Cache-Control "no-store" always;
+        return 200 "leanstack-angie-ready\\n";
+    }
+    location / { return 444; }
+}
+'''
+
 
 def install_file(source, destination, mode=None):
     source, destination = Path(source), Path(destination)

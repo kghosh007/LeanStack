@@ -928,7 +928,15 @@ class TestHardwareTuning(unittest.TestCase):
         tui_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer", "tui.py"))
         with open(tui_path, "r", encoding="utf-8") as f:
             tui_content = f.read()
-        self.assertIn('["systemctl", "enable", "--force", "--now", "cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service"', tui_content)
+        sys.path.insert(0, os.path.join(os.path.dirname(tui_path), "..", "core", "lib"))
+        from deployment import activate_units
+        commands = []
+        activate_units(commands.append)
+        enable = next(command for command in commands if "enable" in command)
+        self.assertIn("--force", enable)
+        for unit in ["cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service"]:
+            self.assertIn(unit, enable)
+        self.assertNotIn("ls-cron.timer", enable)
 
         provision_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer", "provision.py"))
         with open(provision_path, "r", encoding="utf-8") as f:

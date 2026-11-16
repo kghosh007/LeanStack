@@ -278,6 +278,7 @@ class InstallerFailureTests(unittest.TestCase):
             calls.append(argv)
             return subprocess.CompletedProcess(argv, 1 if "enable" in argv else 0, "", "enable failed")
         with mock.patch.object(tui.os, "listdir", return_value=[]), \
+             mock.patch.object(tui, "install_units"), \
              mock.patch.object(tui.os.path, "isdir", return_value=False), \
              mock.patch.object(tui.subprocess, "run", side_effect=command):
             with self.assertRaises(RuntimeError):
@@ -296,6 +297,8 @@ class InstallerFailureTests(unittest.TestCase):
                 if "--migrate-only" in argv:
                     raise RuntimeError("schema setup failed")
             with mock.patch.object(tui, "_run", side_effect=command), \
+                 mock.patch.object(tui, "install_helpers"), mock.patch.object(tui, "install_file"), \
+                 mock.patch.object(tui, "verify_payload"), \
                  mock.patch.object(tui, "_write_text") as version_write, \
                  mock.patch.object(tui.os, "makedirs"), mock.patch.object(tui.os, "symlink"), \
                  mock.patch.object(tui.os, "remove"), mock.patch.object(tui.shutil, "copy2"), \

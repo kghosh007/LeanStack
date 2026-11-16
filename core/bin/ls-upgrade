@@ -27,6 +27,16 @@ from contextlib import nullcontext
 from typing import Dict, Any, List, Tuple, Optional
 
 
+def deployment_helper():
+    for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
+                      "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
+        if os.path.isfile(os.path.join(directory, "deployment.py")):
+            sys.path.insert(0, directory)
+            break
+    import deployment
+    return deployment
+
+
 class Colors:
     GREEN = "\033[32m"
     CYAN = "\033[36m"
@@ -316,8 +326,12 @@ class LeanStackUpgrader:
     def sync_binaries(self):
         """Installs/updates control plane executables into /usr/local/bin."""
         self.log("Synchronizing control plane binaries to /usr/local/bin...", Colors.CYAN)
-        if not os.path.exists(self.bin_dir):
-            return
+        if not os.path.isdir(self.bin_dir):
+            raise FileNotFoundError("Required control-plane binary directory is missing")
+        deployment = deployment_helper()
+        if not self.dry_run:
+            for target in ("/opt/leanstack/core/lib", "/etc/lsctl/lib"):
+                deployment.install_helpers(os.path.join(self.core_dir, "lib"), target)
 
         target_dir = "/usr/local/bin"
         if not self.dry_run and not os.path.exists(target_dir):
@@ -335,13 +349,9 @@ class LeanStackUpgrader:
             dest = os.path.join(target_dir, b)
             if os.path.isfile(src) and not b.startswith("."):
                 if not self.dry_run:
-                    if os.path.islink(dest) or os.path.exists(dest):
-                        try:
-                            os.remove(dest)
-                        except Exception:
-                            pass
-                    shutil.copy2(src, dest)
-                    os.chmod(dest, 0o755)
+                    if os.path.islink(src):
+                        continue
+                    deployment.install_file(src, dest, mode=0o755)
                     self.log(f"Installed {dest}", Colors.DIM, prefix="  ✔")
                 else:
                     self.log(f"[Dry-Run] Would copy {src} -> {dest}", Colors.YELLOW, prefix="  [DRY-RUN]")
@@ -361,29 +371,12 @@ class LeanStackUpgrader:
         for leg_name, target_name in legacy_links:
             leg_path = os.path.join(target_dir, leg_name)
             if not self.dry_run:
-                try:
-                    if os.path.islink(leg_path) or os.path.exists(leg_path):
-                        os.remove(leg_path)
-                    os.symlink(target_name, leg_path)
-                except Exception:
-                    pass
+                if os.path.lexists(leg_path):
+                    os.remove(leg_path)
+                os.symlink(target_name, leg_path)
 
-        # Synchronize core/lib helpers
-        lib_src = os.path.join(self.core_dir, "lib")
-        if os.path.isdir(lib_src):
-            for lib_target in ["/opt/leanstack/core/lib", "/etc/lsctl/lib"]:
-                if not self.dry_run:
-                    try:
-                        os.makedirs(lib_target, exist_ok=True)
-                        for item in os.listdir(lib_src):
-                            if not item.startswith("."):
-                                s_file = os.path.join(lib_src, item)
-                                d_file = os.path.join(lib_target, item)
-                                if os.path.isfile(s_file):
-                                    shutil.copy2(s_file, d_file)
-                                    os.chmod(d_file, 0o755)
-                    except Exception:
-                        pass
+        if not self.dry_run:
+            deployment.verify_payload(self.core_dir, target_dir, "/etc/lsctl/lib")
 
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""
@@ -431,49 +424,10 @@ class LeanStackUpgrader:
                 shutil.copy2(self.profiles_src, target_prof)
                 self.log(f"Installed baseline profiles to {target_prof}", Colors.GREEN, prefix="  ✔")
 
-        # Systemd service unit files and drop-in overrides
-        if os.path.exists(self.systemd_dir) and os.path.isdir("/etc/systemd/system"):
-            for s in os.listdir(self.systemd_dir):
-                if s in ["cp-gatekeeper.service", "ls-cron.service", "ls-cron.timer"]:
-                    continue
-                if s.endswith(".service") or s.endswith(".timer"):
-                    src = os.path.join(self.systemd_dir, s)
-                    dest = f"/etc/systemd/system/{s}"
-                    if not self.dry_run:
-                        if os.path.islink(dest) or os.path.exists(dest):
-                            try:
-                                os.remove(dest)
-                            except Exception:
-                                pass
-                        shutil.copy2(src, dest)
-
-            # Ensure canonical and legacy unit symlinks exist
-            unit_symlinks = [
-                ("/etc/systemd/system/cp-gatekeeper.service", "ls-gatekeeper.service"),
-                ("/etc/systemd/system/ls-cron.service", "cp-cron.service"),
-                ("/etc/systemd/system/ls-cron.timer", "cp-cron.timer"),
-            ]
-            if not self.dry_run:
-                for link_path, target_name in unit_symlinks:
-                    try:
-                        if os.path.islink(link_path) or os.path.exists(link_path):
-                            os.remove(link_path)
-                        os.symlink(target_name, link_path)
-                    except Exception:
-                        pass
-
-            overrides_dir = os.path.join(self.systemd_dir, "overrides")
-            if os.path.isdir(overrides_dir):
-                for dropin in os.listdir(overrides_dir):
-                    s_dropin = os.path.join(overrides_dir, dropin)
-                    if os.path.isdir(s_dropin):
-                        d_dropin = f"/etc/systemd/system/{dropin}"
-                        if not self.dry_run:
-                            os.makedirs(d_dropin, exist_ok=True)
-                            for f in os.listdir(s_dropin):
-                                shutil.copy2(os.path.join(s_dropin, f), os.path.join(d_dropin, f))
-
-            if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl"):
+        # Install regular unit payloads and reconcile only known compatibility aliases.
+        if not self.dry_run:
+            deployment_helper().install_units(self.systemd_dir, "/etc/systemd/system", self.run_background_command)
+            if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl"):
                 # Self-heal missing grubenv on cloud VPS images to eliminate failed grub2-common.service
                 if os.path.isfile("/usr/lib/systemd/system/grub2-common.service") or os.path.isfile("/lib/systemd/system/grub2-common.service"):
                     if not os.path.exists("/boot/grub/grubenv"):
@@ -485,11 +439,6 @@ class LeanStackUpgrader:
                         except Exception:
                             pass
                     subprocess.run(["systemctl", "--no-ask-password", "reset-failed", "grub2-common.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-                subprocess.run(["systemctl", "--no-ask-password", "stop", "ls-watcher.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                subprocess.run(["systemctl", "--no-ask-password", "reset-failed", "ls-watcher.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                subprocess.run(["systemctl", "--no-ask-password", "daemon-reload"], check=False)
-                subprocess.run(["systemctl", "--no-ask-password", "enable", "--force", "--now", "cp-cron.timer", "ls-watcher.timer", "ls-autoupdate.timer"], check=False)
 
         # Ensure default fallback SSL certificate exists for Angie
         ssl_dir = "/etc/angie/ssl"
@@ -2721,9 +2670,7 @@ from           noreply@{domain}
                     if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
                         subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 self.log("PHP-FPM reloaded with updated socket permissions.", Colors.GREEN, prefix="  ✔")
-            subprocess.run(["systemctl", "--no-ask-password", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            subprocess.run(["systemctl", "--no-ask-password", "enable", "--force", "--now", "cp-cron.timer", "ls-watcher.timer", "ls-autoupdate.timer"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            self.log("Background Cron Queue, Autonomous Watcher & Auto-Update Timers active.", Colors.GREEN, prefix="  ✔")
+            self.activate_background_units()
 
         return synced_count
 
@@ -2789,6 +2736,20 @@ from           noreply@{domain}
         subprocess.run(["bash", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         self.log("Granted group tenants access to the Valkey socket.", Colors.GREEN, prefix="  ✔")
 
+    def run_background_command(self, command):
+        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+
+    def activate_background_units(self):
+        if not shutil.which("inotifywait"):
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            subprocess.run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "inotify-tools"],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+            if not shutil.which("inotifywait"):
+                raise FileNotFoundError("Required gatekeeper dependency inotifywait is missing")
+        deployment_helper().activate_units(self.run_background_command)
+
     def reload_services(self) -> bool:
         """Validates configuration syntax and reloads services gracefully."""
         self.log("Validating syntax and reloading services...", Colors.CYAN)
@@ -2811,10 +2772,11 @@ from           noreply@{domain}
                 if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
                     subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             self.log("PHP-FPM pools reloaded.", Colors.GREEN, prefix="  ✔")
-            subprocess.run(["systemctl", "--no-ask-password", "restart", "ls-gatekeeper.service"], check=False)
-            self.log("Syntax Gatekeeper restarted.", Colors.GREEN, prefix="  ✔")
-            subprocess.run(["systemctl", "--no-ask-password", "enable", "--force", "--now", "cp-cron.timer", "ls-watcher.timer", "ls-autoupdate.timer", "ls-gatekeeper.service"], check=False)
-            self.log("Background Cron Queue, Autonomous Watcher & Auto-Update Timers active.", Colors.GREEN, prefix="  ✔")
+            try:
+                self.activate_background_units()
+            except (OSError, subprocess.CalledProcessError) as error:
+                self.log(f"Required background activation failed: {error}", Colors.RED, prefix="❌")
+                return False
 
         return True
 

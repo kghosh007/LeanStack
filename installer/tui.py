@@ -22,6 +22,8 @@ from telemetry import (
 )
 from probe import HardwareProbe, TuningCalculator, format_summary_card
 from provision import _run, _write_text, sanitized_detail
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
+from deployment import install_file, install_helpers, install_units, activate_units, verify_payload
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5"):
@@ -273,6 +275,8 @@ class LeanStackInstaller:
         if self.dry_run:
             time.sleep(0.3)
             return
+        # Helpers must be complete before installing commands that import them.
+        install_helpers(os.path.join(self.base_dir, "core", "lib"), "/etc/lsctl/lib")
         # Install all control plane binaries into /usr/local/bin
         legacy_names = {
             "cpctl", "cp-upgrade", "cp-gatekeeper", "cp-nginx-linter",
@@ -289,9 +293,8 @@ class LeanStackInstaller:
                 src = os.path.join(bin_dir, b)
                 if os.path.isfile(src):
                     dest = f"/usr/local/bin/{b}"
-                    if os.path.islink(dest) or os.path.exists(dest):
-                        os.remove(dest)
-                    _run(["install", "-m", "0755", src, dest], phase="control-plane deployment")
+                    if not os.path.islink(src) and not b.startswith("."):
+                        install_file(src, dest, mode=0o755)
 
             legacy_links = [
                 ("cpctl", "lsctl"),
@@ -309,6 +312,8 @@ class LeanStackInstaller:
                 if os.path.islink(leg_path) or os.path.exists(leg_path):
                     os.remove(leg_path)
                 os.symlink(target_name, leg_path)
+
+        verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib")
 
         # Populate /etc/lsctl/templates and baseline profiles
         os.makedirs("/etc/lsctl/templates", exist_ok=True)
@@ -328,12 +333,6 @@ class LeanStackInstaller:
         if os.path.exists(tpl_dir):
             for t in os.listdir(tpl_dir):
                 shutil.copy2(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
-
-        lib_dir = os.path.join(self.base_dir, "core", "lib")
-        if os.path.exists(lib_dir):
-            os.makedirs("/etc/lsctl/lib", exist_ok=True)
-            for lib_file in os.listdir(lib_dir):
-                shutil.copy2(os.path.join(lib_dir, lib_file), os.path.join("/etc/lsctl/lib", lib_file))
 
         prof_src = os.path.join(self.base_dir, "core", "config", "profiles.yaml")
         if os.path.exists(prof_src) and not os.path.exists("/etc/lsctl/profiles.yaml"):
@@ -366,23 +365,9 @@ class LeanStackInstaller:
         if self.dry_run:
             time.sleep(0.3)
             return
-        # Copy systemd units and drop-in overrides
-        systemd_dir = os.path.join(self.base_dir, "systemd")
-        for f in os.listdir(systemd_dir):
-            if f.endswith(".service") or f.endswith(".timer"):
-                src = os.path.join(systemd_dir, f)
-                _run(["cp", "-P", src, f"/etc/systemd/system/{f}"], phase="service unit deployment")
-        overrides_dir = os.path.join(systemd_dir, "overrides")
-        if os.path.isdir(overrides_dir):
-            for dropin in os.listdir(overrides_dir):
-                s_dropin = os.path.join(overrides_dir, dropin)
-                if os.path.isdir(s_dropin):
-                    d_dropin = f"/etc/systemd/system/{dropin}"
-                    os.makedirs(d_dropin, exist_ok=True)
-                    for of in os.listdir(s_dropin):
-                        shutil.copy2(os.path.join(s_dropin, of), os.path.join(d_dropin, of))
-        _run(["systemctl", "daemon-reload"], phase="background service activation")
-        _run(["systemctl", "enable", "--force", "--now", "cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service", "ls-watcher.timer", "ls-autoupdate.timer"], phase="background service activation")
+        run = lambda command: _run(command, phase="background service deployment")
+        install_units(os.path.join(self.base_dir, "systemd"), "/etc/systemd/system", run)
+        activate_units(run)
 
     def render_completion_card(self):
         title = "LEANSTACK DRY RUN COMPLETE" if self.dry_run else "LEANSTACK DEPLOYMENT COMPLETE"

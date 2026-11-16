@@ -29,11 +29,13 @@
 
 ## P2.2 — Deploy helpers and service units consistently
 
+**Status:** CODE VERIFIED; installed-path/systemd validation remains P8.1. See [evidence](evidence/P2.2.md).
+
 **Effort:** Medium. **Depends on:** P2.1. **Addresses:** R12 and R10 dependency gap.
 
 **Read:** `installer/tui.py._run_phase6` and `_run_phase7`; `provision.install_packages`; upgrader helper/unit installation; `systemd/`; legacy wrappers.
 
-**Allowed changes:** installer deployment code, upgrader deployment code, affected units only if needed, install and upgrade tests.
+**Allowed changes:** installer deployment code, upgrader deployment code, shared `core/lib/deployment.py`, affected units only if needed, install/upgrade/deployment tests. The shared helper replaces duplicated copy/unit behavior in fresh installation and upgrade.
 
 **Implement:**
 1. Install `inotify-tools` as a required gatekeeper dependency. P6.1 defines behavior if it becomes unavailable later.

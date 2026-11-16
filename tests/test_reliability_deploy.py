@@ -1,0 +1,171 @@
+"""Real temporary filesystem deployment; service calls are recorded stubs."""
+import importlib.util
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core/lib"))
+from deployment import HELPERS, activate_units, install_file, install_helpers, install_units
+
+
+class DeploymentTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="ls-deploy-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def test_helpers_ignore_caches_and_tests_preserve_modes_and_repeat(self):
+        source, target = self.root / "source", self.root / "target"
+        shutil.copytree(ROOT / "core/lib", source)
+        (source / "__pycache__").mkdir(exist_ok=True)
+        (source / "test_fixture.py").write_text("not payload")
+        (source / "unknown.py").write_text("not payload")
+        install_helpers(source, target)
+        install_helpers(source, target)
+        self.assertEqual({p.name for p in target.iterdir()}, set(HELPERS))
+        for name in HELPERS:
+            self.assertEqual((source / name).read_bytes(), (target / name).read_bytes())
+            self.assertEqual((source / name).stat().st_mode & 0o777, (target / name).stat().st_mode & 0o777)
+        install_helpers(source, source)  # Installed repository is also a source.
+
+    def test_missing_required_helper_does_not_publish_partial_set(self):
+        source, target = self.root / "source", self.root / "target"
+        source.mkdir()
+        (source / "db.py").write_text("fixture")
+        with self.assertRaises(FileNotFoundError):
+            install_helpers(source, target)
+        self.assertFalse(target.exists())
+
+    def test_publication_failure_keeps_old_file_and_cleans_candidate(self):
+        source, target = self.root / "source", self.root / "target"
+        source.write_text("new")
+        target.write_text("old")
+        with mock.patch("deployment.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                install_file(source, target)
+        self.assertEqual(target.read_text(), "old")
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"source", "target"})
+
+    def test_units_reconcile_legacy_timer_before_alias_and_repeat(self):
+        target = self.root / "units"
+        target.mkdir()
+        (target / "ls-cron.timer").write_text("old standalone timer")
+        unrelated = target / "operator.timer"
+        unrelated.write_text("operator unit")
+        calls = []
+        def run(argv):
+            calls.append(argv)
+            if "disable" in argv:
+                self.assertTrue(os.path.lexists(target / "ls-cron.timer"))
+        for _ in range(2):
+            install_units(ROOT / "systemd", target, run)
+            activate_units(run)
+        self.assertEqual(os.readlink(target / "ls-cron.timer"), "cp-cron.timer")
+        self.assertEqual(os.readlink(target / "cp-gatekeeper.service"), "ls-gatekeeper.service")
+        self.assertEqual(unrelated.read_text(), "operator unit")
+        (target / "ls-cron.timer").unlink()
+        (target / "ls-cron.timer").symlink_to(target / "cp-cron.timer")
+        install_units(ROOT / "systemd", target, run)
+        self.assertEqual(sum("disable" in argv for argv in calls), 1)
+        for argv in calls:
+            if "enable" in argv:
+                self.assertIn("cp-cron.timer", argv)
+                self.assertNotIn("ls-cron.timer", argv)
+
+    def test_activation_failure_stops_following_operations(self):
+        for failed in ("daemon-reload", "enable", "restart"):
+            calls = []
+            def run(argv):
+                calls.append(argv)
+                if failed in argv:
+                    raise RuntimeError("injected systemd failure")
+            with self.subTest(failed=failed), self.assertRaises(RuntimeError):
+                activate_units(run)
+            self.assertIn(failed, calls[-1])
+
+    def test_upgrade_missing_dependency_stops_activation_and_attempts_required_install(self):
+        module = self.load_remapped("core/bin/ls-upgrade", "deploy_dependency")
+        upgrader = module.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            if "inotify-tools" in argv:
+                raise subprocess.CalledProcessError(23, argv, stderr="injected dependency failure")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.object(module.shutil, "which", return_value=None), \
+             mock.patch.object(module.subprocess, "run", side_effect=command):
+            with self.assertRaises(subprocess.CalledProcessError):
+                upgrader.activate_background_units()
+        self.assertIn("inotify-tools", calls[-1])
+        self.assertFalse(any(argv[0] == "systemctl" for argv in calls))
+
+    def test_checksum_mismatch_is_not_published(self):
+        source, target = self.root / "source", self.root / "target"
+        source.write_text("source bytes")
+        target.write_text("prior bytes")
+        def corrupt(_source, temporary):
+            Path(temporary).write_text("bad copy")
+        with mock.patch("deployment.shutil.copyfile", side_effect=corrupt):
+            with self.assertRaises(OSError):
+                install_file(source, target)
+        self.assertEqual(target.read_text(), "prior bytes")
+
+    def load_remapped(self, relative, name):
+        source = (ROOT / relative).read_text()
+        source = source.replace("/opt/leanstack", str(self.root / "payload"))
+        for prefix in ("/usr/local/", "/etc/", "/var/"):
+            source = source.replace(prefix, str(self.root / "host") + prefix)
+        script = self.root / (name + ".py")
+        script.write_text(source)
+        loader = SourceFileLoader(name, str(script))
+        spec = importlib.util.spec_from_loader(name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def payload(self):
+        payload = self.root / "payload"
+        shutil.copytree(ROOT / "core", payload / "core", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(ROOT / "systemd", payload / "systemd", symlinks=True)
+        (payload / "core/lib/__pycache__").mkdir()
+        (payload / "core/lib/test_ignore.py").write_text("not payload")
+        return payload
+
+    def test_fresh_installer_copies_helpers_before_schema_despite_cache(self):
+        sys.path.insert(0, str(ROOT / "installer"))
+        payload = self.payload()
+        module = self.load_remapped("installer/tui.py", "deploy_tui")
+        installer = module.LeanStackInstaller()
+        installer.base_dir = str(payload)
+        def run(argv, **kwargs):
+            if "--migrate-only" in argv:
+                for name in HELPERS:
+                    target = self.root / "host/etc/lsctl/lib" / name
+                    self.assertEqual(target.read_bytes(), (payload / "core/lib" / name).read_bytes())
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.object(module, "_run", side_effect=run):
+            installer._run_phase6({}, mock.Mock())
+        target = self.root / "host/etc/lsctl/lib"
+        self.assertEqual({p.name for p in target.iterdir()}, set(HELPERS))
+
+    def test_real_upgrade_sync_installs_matching_helpers_and_binaries(self):
+        payload = self.payload()
+        module = self.load_remapped("core/bin/ls-upgrade", "deploy_upgrade")
+        upgrader = module.LeanStackUpgrader(repo_dir=str(payload), quiet=True)
+        upgrader.sync_binaries()
+        for name in HELPERS:
+            self.assertEqual((self.root / "host/etc/lsctl/lib" / name).read_bytes(),
+                             (payload / "core/lib" / name).read_bytes())
+        self.assertEqual((self.root / "host/usr/local/bin/lsctl").read_bytes(),
+                         (payload / "core/bin/lsctl").read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

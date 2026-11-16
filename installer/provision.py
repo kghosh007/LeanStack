@@ -10,9 +10,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
 from deployment import ANGIE_READINESS_CONF
+from maintenance import MaintenanceLock, MaintenanceBusy
 
 try:
     from installer.probe import HardwareProbe, TuningCalculator
@@ -533,9 +535,10 @@ class ProvisionError(RuntimeError):
         super().__init__(f"[{phase}] {action}: {sanitized_detail(detail)}")
 
 
-def _run(cmd, *, phase="service activation", required=True, env=None):
+def _run(cmd, *, phase="service activation", required=True, env=None, maintenance_lock=None):
+    options = maintenance_lock.child_options(env) if maintenance_lock is not None else {"env": env}
     try:
-        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        result = subprocess.run(cmd, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, check=False)
     except OSError as error:
         result = subprocess.CompletedProcess(cmd, 127, "", str(error))
@@ -803,7 +806,39 @@ def host_services(php_versions):
             _run([sockets_bin if os.path.isfile(sockets_bin) else "ls-valkey-sockets"])
 
 
+@contextmanager
+def host_maintenance(existing=None, *, dry_run=False):
+    """Own the host mutation lease, or borrow validated same-process ownership."""
+    if dry_run:
+        yield None
+        return
+    root = os.environ.get("LEANSTACK_ROOT")
+    if root and os.path.abspath(root) != "/":
+        raise ProvisionError("preflight", "host root", "Offline roots require installer.provision --root; the host TUI cannot deploy them")
+    if existing is not None:
+        existing.child_options()
+        yield existing
+        return
+    # A live root spelling must not be interpreted as a temporary lock root.
+    if root:
+        os.environ.pop("LEANSTACK_ROOT")
+    try:
+        with MaintenanceLock(wait_seconds=0) as lock:
+            yield lock
+    finally:
+        if root:
+            os.environ["LEANSTACK_ROOT"] = root
+
+
 def apply_document(profile, php_versions, root, dry_run):
+    live = os.path.abspath(root) == "/"
+    if live and not dry_run and os.geteuid() != 0:
+        raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
+    with host_maintenance(dry_run=dry_run) if live else nullcontext():
+        return _apply_document(profile, php_versions, root, dry_run)
+
+
+def _apply_document(profile, php_versions, root, dry_run):
     files = render_files(profile, php_versions)
     lines = dry_run_lines(php_versions, files)
     if dry_run:
@@ -860,6 +895,12 @@ def main(argv=None):
     profile = _load_profile(args)
     try:
         apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1")
+    except MaintenanceBusy as error:
+        print(f"BUSY: {error}", file=sys.stderr)
+        return 75
+    except (OSError, ValueError) as error:
+        print(f"ERROR: Maintenance ownership failed: {sanitized_detail(error)}", file=sys.stderr)
+        return 1
     except ProvisionError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         print("Completed phases: " + (", ".join(error.completed) or "none"), file=sys.stderr)

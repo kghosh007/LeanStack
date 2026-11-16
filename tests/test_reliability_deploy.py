@@ -13,6 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core/lib"))
 from deployment import HELPERS, activate_units, install_file, install_helpers, install_units
+from test_reliability_install import temporary_host_lock
 
 
 class DeploymentTests(unittest.TestCase):
@@ -20,6 +21,7 @@ class DeploymentTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="ls-deploy-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.lock_root = temporary_host_lock(self)
 
     def test_helpers_ignore_caches_and_tests_preserve_modes_and_repeat(self):
         source, target = self.root / "source", self.root / "target"

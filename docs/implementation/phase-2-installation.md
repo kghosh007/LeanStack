@@ -77,13 +77,13 @@
 
 ## P2.4 — Serialize installer host mutations
 
-**Status:** TODO. Added after P3.3b investigation found installer publication outside shared ownership. Complete before P3.3c/P3.3d recovery integration.
+**Status:** CODE VERIFIED; native installer/reinstall concurrency remains P8.1/P8.2. See [evidence](evidence/P2.4.md). P2.5/P2.6 address newly discovered bootstrap preservation and timer-busy policy gaps before recovery integration.
 
 **Effort:** High. **Depends on:** P1.3, P2.2. **Addresses:** R14/#0058.
 
-**Read:** `installer/tui.py` run/pipeline/phase-6/phase-7 execution; `installer/provision.py.apply_document`, CLI entry point and subprocess helpers; shared maintenance ownership contract.
+**Read:** `install.sh` prerequisite/payload/handoff paths; `installer/tui.py` run/pipeline/phase-6/phase-7 execution; `installer/provision.py.apply_document`, CLI entry point and subprocess helpers; shared maintenance ownership contract.
 
-**Allowed changes:** those installer files, affected installer/locking fixtures, ownership documentation and evidence. Reuse P1.3 primitives; do not introduce a second lock path.
+**Allowed changes:** those installer files, `tests/test_installer_maintenance.py`, affected installer/deployment fixtures, ownership documentation and evidence. Reuse P1.3 primitives; do not introduce a second lock path. Native bootstrap acquisition is required before Python exists and uses the same inode/OFD protocol; Python validates/adopts the real FD afterward.
 
 **Implement:** acquire shared maintenance ownership before host APT/configuration/payload/service mutation. Retain ownership through the host pipeline and release it on every failure. Reuse same-process ownership explicitly for nested provisioning; known upgrader/schema children inherit the actual FD, while ordinary tools close it. Preserve offline rendering and dry-run without host mutation. Contention must return a truthful busy result before any host phase executes.
 
@@ -92,3 +92,33 @@
 **If failure:** inspect the first mutation boundary and whether a nested helper reopened its parent's lock. Pass real ownership; never bypass contention with an environment boolean or unlink the canonical inode.
 
 **Finish:** evidence then C: `fix: serialize installer host mutation with maintenance ownership`.
+
+## P2.5 — Preserve host state and check bootstrap prerequisites
+
+**Status:** TODO. **Effort:** High. **Depends on:** P2.4. **Addresses:** R12/#0061.
+
+**Read:** `install.sh` sections 3–5 and repository/payload detection; Python repository provisioning; existing bootstrap ownership fixture and installer tests.
+
+**Allowed changes:** bootstrap script, affected installer/bootstrap tests, bootstrap documentation and evidence. Keep the P2.4 ownership/handoff contract.
+
+**Implement:** preserve existing APT sources/keys, package state and existing source checkouts instead of deleting files or automatically repairing dpkg. Install missing bootstrap prerequisites before commands that depend on them. Check APT metadata/install and required fetch/payload results; stop at the failed stage. Reuse Python's checked third-party repository setup after prerequisites rather than duplicating it in Bash. Do not auto-pull an existing selected checkout before an upgrade backup. Fresh clone failure must never launch a partial payload. Keep dry-run free of host/package/source mutation. Honor noninteractive/headless launch without opening an unavailable `/dev/tty`.
+
+**Verify:** V with disposable executable stubs: failed APT update/install, missing prerequisites/download tools, fresh clone failure/incomplete payload, existing APT files/checkout unchanged, no downstream TUI on failure, dry-run without fetch and headless launch/exit propagation. No real package manager, network, root filesystem or service operation in tests.
+
+**If failure:** inspect completed bootstrap stages and preserve operator files and incomplete clone artifacts. Do not erase broken repositories, repair an interrupted package transaction automatically or claim a new revision when using existing source.
+
+**Finish:** evidence then C: `fix: preserve host state and stop failed bootstrap stages`.
+
+## P2.6 — Treat timer contention as an explicit skip
+
+**Status:** TODO. **Effort:** Medium. **Depends on:** P2.4. **Addresses:** R14/#0063.
+
+**Read:** `systemd/ls-watcher.service`, `systemd/ls-autoupdate.service`, their timer entry points and the busy exit contract.
+
+**Allowed changes:** those units, existing deployment verification if needed, ownership/operations documentation and evidence.
+
+**Implement:** make exit 75 a successful skipped oneshot result in these two units; preserve failure classification for other nonzero exits. Do not restart skipped work immediately or change timer frequency. Retain explicit busy logs.
+
+**Verify:** V, read-only native unit parsing using temporary executable paths when available, and deployed source-byte verification. Installed-path systemd status/skip behavior remains P8.1/P8.2. Do not infer application health from timer success.
+
+**Finish:** evidence then C: `fix: classify maintenance contention as skipped timer work`.

@@ -14,6 +14,7 @@ import subprocess
 import shutil
 import json
 import glob
+from contextlib import contextmanager
 from typing import Dict, Any, List, Optional
 
 from telemetry import (
@@ -21,7 +22,7 @@ from telemetry import (
     interactive_confirm, ProgressSpinner, clear_screen, hide_cursor, show_cursor
 )
 from probe import HardwareProbe, TuningCalculator, format_summary_card
-from provision import _run, _write_text, sanitized_detail
+from provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError, MaintenanceBusy
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
 from deployment import install_file, install_helpers, install_units, activate_units, verify_payload
 
@@ -33,6 +34,7 @@ class LeanStackInstaller:
         self.completed_phases = []
         self.failed_phase = None
         self.warnings = []
+        self.maintenance_lock = None
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def audit_environment(self) -> Dict[str, Any]:
@@ -149,7 +151,21 @@ class LeanStackInstaller:
                   "configuration/service before retrying; restore known-good files if needed.", file=sys.stderr)
         raise SystemExit(1)
 
+    @contextmanager
+    def _maintenance(self):
+        previous = self.maintenance_lock
+        with host_maintenance(previous, dry_run=self.dry_run) as lock:
+            self.maintenance_lock = lock
+            try:
+                yield lock
+            finally:
+                self.maintenance_lock = previous
+
     def sanitize_environment(self, audit: Dict[str, Any]):
+        with self._maintenance():
+            return self._sanitize_environment(audit)
+
+    def _sanitize_environment(self, audit: Dict[str, Any]):
         """Keep the legacy entry point, but never purge an existing host automatically."""
         title = "Non-destructive package preflight"
         spinner = ProgressSpinner(title)
@@ -185,9 +201,6 @@ class LeanStackInstaller:
         self.render_audit_card(audit)
         print("")
 
-        if audit["has_conflicts"] and not self.dry_run:
-            self.sanitize_environment(audit)
-
         # Step 3: Core System Configuration (unless non-interactive)
         if not self.non_interactive:
             print(f"\n{Style.BOLD}{Style.BRIGHT_CYAN}>>> Step 3/4: Core System Configuration{Style.RESET}\n")
@@ -211,9 +224,16 @@ class LeanStackInstaller:
 
         # Step 4: Execution Pipeline
         print(f"\n{Style.BOLD}{Style.BRIGHT_CYAN}>>> Step 4/4: Executing LeanStack Provisioning Pipeline...{Style.RESET}\n")
-        self.execute_pipeline(profile_data)
+        with self._maintenance():
+            if audit["has_conflicts"] and not self.dry_run:
+                self.sanitize_environment(audit)
+            self.execute_pipeline(profile_data)
 
     def execute_pipeline(self, tuning_data: Dict[str, Any]):
+        with self._maintenance():
+            return self._execute_pipeline(tuning_data)
+
+    def _execute_pipeline(self, tuning_data: Dict[str, Any]):
         phases = [
             ("Provision Valkey, MariaDB, Angie, and PHP from the tuning profile", self._run_provision),
             ("Phase 6: Master Control Plane (Deploying /usr/local/bin/cpctl)", self._run_phase6),
@@ -242,6 +262,10 @@ class LeanStackInstaller:
         self.render_completion_card()
 
     def _run_provision(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+        with self._maintenance():
+            return self._provision_child(tuning, spinner)
+
+    def _provision_child(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if not self.dry_run and os.path.abspath(os.environ.get("LEANSTACK_ROOT", "/")) != "/":
             raise RuntimeError("Offline roots require installer.provision --root; the host TUI cannot certify an offline render as deployment.")
         cmd = [
@@ -258,6 +282,7 @@ class LeanStackInstaller:
             cwd=self.base_dir,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **(self.maintenance_lock.child_options() if self.maintenance_lock else {}),
         )
         if proc.returncode != 0:
             for line in proc.stderr.splitlines():
@@ -272,6 +297,10 @@ class LeanStackInstaller:
             raise RuntimeError(f"provision dry-run did not list php{self.selected_php}")
 
     def _run_phase6(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+        with self._maintenance():
+            return self._deploy_control_plane(tuning, spinner)
+
+    def _deploy_control_plane(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if self.dry_run:
             time.sleep(0.3)
             return
@@ -350,7 +379,7 @@ class LeanStackInstaller:
 
         # Initialize schema before reporting an installed schema version.
         _run([sys.executable, os.path.join(bin_dir, "ls-upgrade"), "--migrate-only", "--no-git-pull",
-              "--repo-dir", self.base_dir], phase="control-plane schema")
+              "--repo-dir", self.base_dir], phase="control-plane schema", maintenance_lock=self.maintenance_lock)
 
         # Initialize version record
         version_data = {
@@ -362,6 +391,10 @@ class LeanStackInstaller:
         _write_text("/etc/leanstack/version.json", json.dumps(version_data, indent=2))
 
     def _run_phase7(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+        with self._maintenance():
+            return self._deploy_background_units(tuning, spinner)
+
+    def _deploy_background_units(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if self.dry_run:
             time.sleep(0.3)
             return
@@ -393,16 +426,28 @@ class LeanStackInstaller:
             content.append("Completed with warnings; review the optional-operation warnings above.")
         print("\n" + render_card(title, content, width=76, color=Style.BRIGHT_GREEN))
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="LeanStack TUI Installer")
     parser.add_argument("--dry-run", action="store_true", help="Simulate installation without modifying host system")
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
     parser.add_argument("--php", default="8.5", help="Default primary PHP runtime (Default: 8.5)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     installer = LeanStackInstaller(
         dry_run=args.dry_run,
         non_interactive=args.non_interactive,
         php_ver=args.php
     )
-    installer.run()
+    try:
+        installer.run()
+    except MaintenanceBusy as error:
+        print(f"BUSY: {error}", file=sys.stderr)
+        return 75
+    except (ProvisionError, OSError, ValueError) as error:
+        print(f"ERROR: {sanitized_detail(error)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,8 +2,8 @@
 
 P1.3 supplies the primitives. P1.4 integrates the six control entry points;
 [P1.4 evidence](evidence/P1.4.md) records local verification and remaining limits.
-P2.2 must deploy the helpers with the commands. P8.2 validates real systemd
-processes and termination.
+P2.2 deploys the helpers with the commands. P2.4 extends ownership to the bootstrap,
+TUI and host provisioning paths. P8.2 validates real systemd processes and termination.
 This is cooperative host serialization, not a tenant isolation boundary or a
 distributed lock.
 
@@ -221,3 +221,13 @@ boolean, or declare recovery complete solely because the descriptor closed.
 7. Add actual caller races and failure/termination tests in P1.4. P2.2 deploys
    both helper files together. P8.2 repeats against systemd, services and actual
    nested control commands. Primitive tests alone do not close R14.
+
+## Installer ownership
+
+Live bootstrap, TUI preflight/deployment and standalone host provisioning now use the same canonical lease. Bootstrap may run before Python is installed, so it opens the same regular inode without truncation and acquires native nonblocking `flock`. Inherited descriptors must match the canonical inode and already be exclusively owned. Python subsequently validates and adopts that actual descriptor; no environment boolean bypass exists.
+
+Bootstrap ordinary tools close the FD before execution. Its final Python TUI handoff retains it. TUI nested phases borrow same-process ownership; provisioning and schema children explicitly inherit through `child_options`. Ordinary Python subprocesses use normal FD closure. Busy live entry points return 75 before host mutation. Failure closes only owned descriptors and preserves an external parent's lease.
+
+Standalone offline provisioning and dry-run do not acquire the live lease. Host TUI/bootstrap reject an offline `LEANSTACK_ROOT`; normalized live root spellings use the canonical lease. Temporary test roots are valid only in fully disposable, remapped fixtures. Installer tests replace the canonical constant with a temporary path and stub host mutations rather than opening `/run`.
+
+P2.5 still removes destructive/unchecked bootstrap preflight behavior. P2.6 makes intentional timer exit 75 a skipped unit result. Native installer/timer concurrency and process termination remain P8 gates.

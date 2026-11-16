@@ -13,9 +13,29 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "installer"))
 from installer import provision
 import tui
+import maintenance
+
+
+def temporary_host_lock(test):
+    temporary = tempfile.TemporaryDirectory(prefix='ls-installer-lock-')
+    test.addCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    (root / 'run').mkdir()
+    patcher = mock.patch.object(maintenance, 'LOCK_PATH', root / 'run/ls-maintenance.lock')
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    environment = mock.patch.dict(os.environ)
+    environment.start()
+    test.addCleanup(environment.stop)
+    os.environ.pop('LEANSTACK_ROOT', None)
+    os.environ.pop(maintenance.FD_ENV, None)
+    return root
 
 
 class InstallerFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.lock_root = temporary_host_lock(self)
+
     def test_required_command_error_is_bounded_and_redacted(self):
         detail = "https://user:password@example.test/a?token=secret\nAuthorization: Bearer private-value\n\x1b[31m denied " + "x" * 3000
         with mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], 42, "", detail)):

@@ -131,6 +131,77 @@ else
     echo -e "${CYAN}  Auto-calculated Baseline:${NC} MariaDB Buffer Pool: ${CALC_BP} | Valkey Cache: ${CALC_VALKEY}"
 fi
 
+# Python may not exist yet. Acquire the same native flock before bootstrap writes;
+# the Python installer subsequently validates and adopts this actual descriptor.
+bootstrap_maintenance_acquire() {
+    local lock="/run/ls-maintenance.lock" identity opened result probe inherited=0
+    if ! command -v flock >/dev/null || ! command -v stat >/dev/null; then
+        echo "ERROR: flock and stat are required before installer mutation." >&2
+        return 1
+    fi
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        echo "ERROR: Invalid maintenance lock file." >&2
+        return 1
+    fi
+    if [ -n "${LEANSTACK_MAINTENANCE_FD:-}" ]; then
+        inherited=1
+        if [[ ! "$LEANSTACK_MAINTENANCE_FD" =~ ^[0-9]+$ ]] || [ "$LEANSTACK_MAINTENANCE_FD" -lt 3 ]; then
+            echo "ERROR: Invalid inherited maintenance descriptor." >&2
+            return 1
+        fi
+    else
+        local previous_umask
+        previous_umask=$(umask)
+        umask 077
+        exec {LEANSTACK_MAINTENANCE_FD}<> "$lock"
+        umask "$previous_umask"
+    fi
+    identity=$(stat -c '%d:%i' "$lock") || return 1
+    opened=$(stat -Lc '%d:%i' "/proc/$$/fd/$LEANSTACK_MAINTENANCE_FD") || return 1
+    if [ -L "$lock" ] || [ ! -f "$lock" ] || [ "$identity" != "$opened" ]; then
+        echo "ERROR: Maintenance descriptor does not match the canonical inode." >&2
+        return 1
+    fi
+    if [ "$inherited" -eq 1 ]; then
+        exec {probe}< "$lock"
+        if flock -s -n -E 75 "$probe"; then
+            exec {probe}<&-
+            echo "ERROR: Inherited maintenance descriptor is not exclusively owned." >&2
+            return 1
+        else
+            result=$?
+            exec {probe}<&-
+            [ "$result" -eq 75 ] || return "$result"
+        fi
+    fi
+    if flock -x -n -E 75 "$LEANSTACK_MAINTENANCE_FD"; then
+        export LEANSTACK_MAINTENANCE_FD
+    else
+        result=$?
+        echo "BUSY: Installer maintenance ownership unavailable (exit $result)." >&2
+        return "$result"
+    fi
+}
+
+bootstrap_external() (
+    exec {LEANSTACK_MAINTENANCE_FD}>&-
+    unset LEANSTACK_MAINTENANCE_FD
+    exec "$@"
+)
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    if [ -n "${LEANSTACK_ROOT:-}" ] && [ "$LEANSTACK_ROOT" != "/" ]; then
+        echo "ERROR: Offline roots require installer.provision --root; bootstrap targets the live host." >&2
+        exit 1
+    fi
+    bootstrap_maintenance_acquire || exit $?
+    shopt -s expand_aliases
+    for bootstrap_command in apt-get dpkg curl git rm find mkdir chmod; do
+        alias "$bootstrap_command=bootstrap_external $bootstrap_command"
+    done
+    unset bootstrap_command
+fi
+
 # 3. Prerequisites Installation & Pre-Flight APT Sanitization
 if [ "$DRY_RUN" -eq 0 ] && [ "$EUID" -eq 0 ]; then
     export DEBIAN_FRONTEND=noninteractive

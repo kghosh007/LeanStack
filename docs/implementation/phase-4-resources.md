@@ -46,7 +46,7 @@
 
 ## P4.3 — Reload tenant ACLs without routine cache restarts
 
-**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b bootstraps installation and controlled existing-host initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all three because live CONFIG operations require the same administration channel.
+**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2 integrates package/startup and controlled initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
 
 **Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 only; tenant ACL security redesign remains deferred.
 
@@ -102,7 +102,7 @@
 
 ### P4.3b — Bootstrap administration without silent cache loss
 
-**Status:** BLOCKED ON SSH SETUP; NATIVE VALIDATION PENDING. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
+**Status:** IN PROGRESS; guarded Ubuntu 24.04 package evidence obtained. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
 
 Integrate new-install credentials and hashed ACL identity before initial service start. Preserve existing tenant ACLs and credentials. Existing hosts without a usable administration channel must stop with a documented controlled initialization procedure; never silently restart a running shared cache to add management access. Persist configuration/recovery records and include the administration credential in private verified backups. Add guarded operator initialization only with explicit stopped-service/restart semantics. Verify first install, reinstall, missing/changed credentials, interrupted publication and no unattended restart, then V and commit: `fix: bootstrap persistent Valkey administration identity`.
 
@@ -111,3 +111,15 @@ Integrate new-install credentials and hashed ACL identity before initial service
 **Status:** TODO. **Effort:** High. **Depends on:** P4.3b.
 
 Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated reload path with recorded prior file bytes, stable administration rule, expected-user verification and bounded failure recovery. Replace ignored errors and automatic restart fallbacks. Preserve tenant rules and socket-group behavior. Verify every real entry point, invalid ACL, missing identity, recovery failure, retained sentinel/PID, inherited ownership and credential redaction. Run V and commit: `fix: apply tenant ACL updates through authenticated reload`. Resume P3.3c3d afterward.
+
+#### P4.3b1 — Persistent identity preparation and backup coverage
+
+**Status:** LOCAL CODE VERIFIED; native test blocked on explicit source-transfer approval after automatic review rejection. See [exact upload scope and results](evidence/P4.3b1-upload.md). **Effort:** High. **Depends on:** P4.3a, P3.3a.
+
+Implement file-only administration preparation under actual maintenance ownership using exact-path configuration transactions. Retain prior ACL bytes and credentials, refuse unknown identity collisions, publish a private credential and hashed rule, and record bootstrap-pending status without claiming live activation. Include the credential directory in verified upgrade/automatic backups. Verify idempotence, interrupted/failed publication, exact recovery, collision/private-file errors, password-free records and actual authenticated startup on the selected Valkey version. Run V and commit: `feat: prepare persistent Valkey administration identity`.
+
+#### P4.3b2 — Controlled installer package/startup handoff
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3b1.
+
+Native Ubuntu packages auto-start cache and already supply `valkey.service` as an alias of `valkey-server.service`. Preserve one vendor identity; do not publish a competing generated service. Exclude existing running/unmanaged or unknown legacy service adoption before package/config mutation. Establish a reversible package-start boundary for a fresh install without erasing an operator policy. Prepare identity before managed activation; verify authentication afterward. Reapply a usable unchanged cache without restarting it. Existing unmanaged/legacy hosts need an explicit stopped-service initialization/migration procedure, never an unattended cache flush. Verify actual package startup, first initialization, repeat application, missing identity, failed activation and interruption on the marked VM, then V and commit: `fix: bootstrap Valkey through a controlled service handoff`.

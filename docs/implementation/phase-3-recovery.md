@@ -165,7 +165,7 @@ Read all PHP INI writers and package/module side effects. Stage each installed v
 
 #### P3.3c3d — Stage Valkey tuning
 
-**Status:** WAITING FOR P4.3a–P4.3c. **Effort:** High. **Depends on:** P3.3c3c, P4.3a–P4.3c.
+**Status:** WAITING FOR P4.3b1/P4.3b2/P4.3c. **Effort:** High. **Depends on:** P3.3c3c, P4.3a, P4.3b1/P4.3b2, P4.3c.
 
 Read persistent and live maxmemory paths plus P4.3's admin/ACL requirements. Do not invent a native check-config option. Determine a safe supported candidate validation path that cannot read/write live persistence or connect to replication peers; gate unsupported validation explicitly. Record/check live CONFIG acknowledgement and current value before changing it, and restore only recorded file/runtime values on failure. Never restart shared cache merely to apply maxmemory. Verify failure and no unrelated cache data loss; run V and commit: `fix: stage and verify Valkey tuning configuration`.
 

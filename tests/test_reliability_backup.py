@@ -209,6 +209,8 @@ sys.exit(int(os.environ.get('TEST_DUMP_EXIT', '0')))
         upgrader = module.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.control), quiet=True)
         upgrader.backup_dir = str(self.root / 'backups')
         with mock.patch.object(backup, 'create_backup', side_effect=OSError('disk full')) as create, \
+             mock.patch.object(module.os, 'geteuid', return_value=0), \
+             mock.patch.object(upgrader, 'preflight_check', return_value=True), \
              mock.patch.object(module.subprocess, 'run') as run:
             self.assertFalse(upgrader.stack_upgrade('mariadb'))
         create.assert_called_once()

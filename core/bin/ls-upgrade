@@ -85,6 +85,9 @@ class LeanStackUpgrader:
 
         self.backup_dir = "/var/backups/lsctl"
         self.version_file = "/etc/leanstack/version.json"
+        self.failed_stage = None
+        self.upgrade_stage = None
+        self.package_changes_started = False
 
     def log(self, msg: str, color: str = Colors.RESET, prefix: str = ">>>"):
         if self.quiet:
@@ -108,21 +111,13 @@ class LeanStackUpgrader:
         if shutil.which("angie"):
             res = subprocess.run(["angie", "-t"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode != 0:
-                if not self.dry_run and os.path.isdir("/etc/angie"):
-                    self.log("Pre-flight detected Angie syntax issue; attempting automatic TLS/directive reconciliation...", Colors.YELLOW, prefix="  ⚠️")
-                    if self.reconcile_angie_tls():
-                        res = subprocess.run(["angie", "-t"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                if res.returncode != 0:
-                    self.log("Pre-flight failure: Angie web server configuration currently contains errors!", Colors.RED, prefix="❌")
-                    self.log(res.stderr.strip(), Colors.DIM)
-                    return False
+                self.log("Pre-flight failure: Angie web server configuration currently contains errors!", Colors.RED, prefix="❌")
+                self.log(res.stderr.strip(), Colors.DIM)
+                return False
             self.log("Angie configuration syntax verified: OK", Colors.GREEN, prefix="  ✔")
 
         # 2. Check Database path
         if not os.path.exists(self.db_file):
-            if not self.dry_run:
-                db_dir = os.path.dirname(self.db_file)
-                os.makedirs(db_dir, exist_ok=True)
             self.log(f"Database will be initialized at {self.db_file}", Colors.DIM, prefix="  ℹ")
 
         return True
@@ -249,11 +244,16 @@ class LeanStackUpgrader:
             if not self.dry_run:
                 os.makedirs(os.path.dirname(self.db_file), exist_ok=True)
 
-        conn = sqlite3.connect(db_target)
+        if self.dry_run and db_target != ":memory:":
+            from pathlib import Path
+            conn = sqlite3.connect(Path(db_target).resolve().as_uri() + "?mode=ro", uri=True)
+        else:
+            conn = sqlite3.connect(db_target)
         cur = conn.cursor()
 
         # Ensure migration tracking table exists
-        cur.execute("""
+        if not self.dry_run:
+            cur.execute("""
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 version INTEGER UNIQUE NOT NULL,
@@ -261,11 +261,12 @@ class LeanStackUpgrader:
                 applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        conn.commit()
+            conn.commit()
 
         # Fetch already applied migrations
-        cur.execute("SELECT version FROM schema_migrations;")
-        applied = set(row[0] for row in cur.fetchall())
+        applied = set()
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone():
+            applied = {row[0] for row in cur.execute("SELECT version FROM schema_migrations;")}
 
         if not os.path.exists(self.migrations_dir):
             conn.close()
@@ -964,6 +965,9 @@ class LeanStackUpgrader:
         - Subquery cache, semijoin, and index condition pushdown in optimizer_switch.
         - Adaptive hash index and secondary index change buffering.
         """
+        if self.dry_run and not os.path.isdir(conf_dir):
+            self.log(f"[Dry-Run] Would create and tune {conf_dir}; nothing written.", Colors.YELLOW)
+            return True
         if not os.path.isdir(conf_dir):
             if os.path.isdir("/etc/mysql") or "/etc/mysql" in conf_dir:
                 try:
@@ -2804,15 +2808,19 @@ from           noreply@{domain}
                 self.log(res.stderr.strip(), Colors.DIM)
                 return False
             if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
-                subprocess.run(["systemctl", "--no-ask-password", "reload", "angie"], check=False)
-                self.log("Angie reloaded with zero downtime.", Colors.GREEN, prefix="  ✔")
+                if subprocess.run(["systemctl", "--no-ask-password", "reload", "angie"], check=False).returncode:
+                    self.log("Required Angie reload failed.", Colors.RED, prefix="❌")
+                    return False
+                self.log("Angie reload acknowledged.", Colors.GREEN, prefix="  ✔")
 
         self.reconcile_valkey_socket()
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl"):
             for v_str in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
                 svc = f"php{v_str}-fpm"
                 if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                    subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                    if subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
+                        self.log(f"Required PHP-FPM reload failed: {svc}", Colors.RED, prefix="❌")
+                        return False
             self.log("PHP-FPM pools reloaded.", Colors.GREEN, prefix="  ✔")
             try:
                 self.activate_background_units()
@@ -2888,7 +2896,10 @@ from           noreply@{domain}
                 self.log(f"Installing recommended packages ({', '.join(missing)})...", Colors.CYAN, prefix="  📦")
                 env = os.environ.copy()
                 env["DEBIAN_FRONTEND"] = "noninteractive"
-                subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
+                refreshed = subprocess.run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
+                if refreshed.returncode:
+                    self.log("Required APT metadata refresh failed.", Colors.RED, prefix="❌")
+                    return False
                 res = subprocess.run(
                     ["apt-get", "install", "-y", "-qq"] + missing,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False
@@ -2935,10 +2946,12 @@ from           noreply@{domain}
             self.log(f"Configuring canonical Ondřej Surý PHP repository (packages.sury.org/php/ {codename})...", Colors.CYAN, prefix="  🐘")
             os.makedirs(keyrings_dir, exist_ok=True)
             if not os.path.exists(keyring_file) or os.path.getsize(keyring_file) == 0:
-                subprocess.run(
+                download = subprocess.run(
                     ["curl", "-fsSL", "--connect-timeout", "10", "--retry", "3", "https://packages.sury.org/php/apt.gpg", "-o", keyring_file],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
                 )
+                if download.returncode or not os.path.isfile(keyring_file) or not os.path.getsize(keyring_file):
+                    raise RuntimeError("Required Sury key download failed")
                 if os.path.exists(keyring_file):
                     os.chmod(keyring_file, 0o644)
 
@@ -2964,295 +2977,229 @@ from           noreply@{domain}
             self.log(f"Notice: Failed to configure Sury PHP repository: {e}", Colors.YELLOW, prefix="  ⚠️")
             return False
 
+    def create_upgrade_backup(self, label, require_mariadb=None):
+        """Use the deployed backup contract before repository/package mutation."""
+        if self.dry_run:
+            self.log("[Dry-Run] No upgrade backup created.", Colors.YELLOW)
+            return ""
+        from pathlib import Path
+        deployment_helper()
+        import backup
+        root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
+        roots = {name: root / "etc" / name for name in ("mysql", "angie", "php", "valkey")
+                 if (root / "etc" / name).is_dir()}
+        controls = {"sites.db": self.db_file} if os.path.isfile(self.db_file) else {}
+        legacy = root / "var/lib/cpctl/sites.db"
+        if legacy.is_file() and (not controls or not os.path.samefile(legacy, self.db_file)):
+            controls["sites_cpctl.db"] = legacy
+        if require_mariadb is None:
+            require_mariadb = "mysql" in roots
+        import uuid
+        destination = Path(self.backup_dir) / (label + "_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
+        return backup.create_backup(destination, controls, roots, self.base_dir,
+                                    require_mariadb=require_mariadb, full_server=True,
+                                    consistency=os.environ.get("LEANSTACK_BACKUP_CONSISTENCY", "transactional"))
+
+    def run_upgrade_command(self, stage, command, **options):
+        self.upgrade_stage = stage
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, timeout=600, **options)
+        if result.returncode:
+            raise RuntimeError(f"Required command exited {result.returncode}")
+        return result
+
     def stack_upgrade(self, component: str = "mariadb", version: Optional[str] = None) -> bool:
-        """
-        Upgrades server stack components (mariadb, angie, valkey, or all) to latest stable or a specified version:
-        - Requires a structurally verified backup set before touching MariaDB packages.
-        - Configures official vendor apt repository for the requested or default version (e.g. MariaDB 12.3.3 LTS or 13.0).
-        - Runs package upgrades with -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef".
-        - Executes mariadb-upgrade -u root afterwards.
-        - Restarts services cleanly.
-        """
-        raw_comp = (component or "mariadb").strip()
-        # Handle case where user provided version as first argument e.g. "12.3.3"
-        if re.match(r"^\d+\.\d+", raw_comp):
-            version = raw_comp
-            target_comp = "mariadb"
-        else:
-            target_comp = raw_comp.lower()
-
-        if target_comp in ["db", "mysql"]:
-            target_comp = "mariadb"
-        elif target_comp in ["web", "nginx"]:
-            target_comp = "angie"
-        elif target_comp in ["redis", "cache"]:
-            target_comp = "valkey"
-        elif target_comp in ["php", "php-fpm"]:
-            target_comp = "php"
-
-        print(f"\n{Colors.BOLD}{Colors.CYAN}=============================================================================={Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.CYAN}            LEANSTACK SERVER STACK UPGRADE ENGINE                             {Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.CYAN}=============================================================================={Colors.RESET}\n")
-
-        success = True
-        backup_dir = "/var/backups/lsctl/stack_upgrades"
-        ts = time.strftime("%Y%m%d_%H%M%S")
-
-        # -------------------------------------------------------------
-        # 1. MariaDB Database Tier Upgrade
-        # -------------------------------------------------------------
-        if target_comp in ["mariadb", "all"]:
-            req_ver = version.strip() if (version and target_comp != "all") else "12.3.3"
-            m = re.match(r"^(\d+\.\d+)", req_ver)
-            series = m.group(1) if m else "12.3"
-
-            self.log(f"Preparing MariaDB upgrade to target version {req_ver} (Series: {series})...", Colors.CYAN, prefix="  🚀")
-
-            # 1a. Required verified backup; logical SQL is not a major-version rollback guarantee.
-            if not self.dry_run:
+        """Check each required stage; a backup is not a zero-loss guarantee."""
+        self.failed_stage = None
+        self.upgrade_stage = "component validation"
+        self.package_changes_started = False
+        raw = (component or "mariadb").strip()
+        if re.match(r"^\d+\.\d+", raw):
+            version, raw = raw, "mariadb"
+        aliases = {"db": "mariadb", "mysql": "mariadb", "web": "angie", "nginx": "angie",
+                   "redis": "valkey", "cache": "valkey", "php-fpm": "php"}
+        target = aliases.get(raw.lower(), raw.lower())
+        try:
+            if target not in ("mariadb", "angie", "valkey", "php", "all"):
+                raise ValueError("Unknown stack component")
+            requested = (version or "12.3.3").removeprefix("mariadb-")
+            if target in ("mariadb", "all") and not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", requested):
+                raise ValueError("Invalid MariaDB version")
+            if self.dry_run:
+                self.log(f"[Dry-Run] Would require preflight, verified backup and checked upgrade stages for {target}; nothing applied.", Colors.YELLOW)
+                return True
+            self.upgrade_stage = "privilege/tool preflight"
+            if os.geteuid() != 0 or not shutil.which("apt-get"):
+                raise RuntimeError("Root access and apt-get are required")
+            self.upgrade_stage = "preflight"
+            if not self.preflight_check():
+                raise RuntimeError("Preflight failed")
+            self.upgrade_stage = "upgrade backup"
+            self.create_upgrade_backup("stack_" + target,
+                                       require_mariadb=True if target in ("mariadb", "all") else None)
+            from pathlib import Path
+            import tempfile
+            import uuid
+            root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            install = ["apt-get", "install", "-y", "-qq", "-o", "Dpkg::Options::=--force-confold",
+                       "-o", "Dpkg::Options::=--force-confdef"]
+            metadata = ["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"]
+            if target in ("mariadb", "all"):
+                series = ".".join(requested.split(".")[:2])
+                with tempfile.TemporaryDirectory(prefix="ls-mariadb-repo-") as temporary:
+                    script = Path(temporary) / "repo-setup"
+                    self.run_upgrade_command("MariaDB repository download", ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", str(script), "https://r.mariadb.com/downloads/mariadb_repo_setup"])
+                    if not script.is_file() or not script.stat().st_size:
+                        raise RuntimeError("Empty repository setup download")
+                    self.upgrade_stage = "MariaDB repository setup"
+                    for relative in ("etc/apt/keyrings/mariadb-keyring.pgp", "etc/apt/sources.list.d/mariadb.list", "etc/apt/sources.list.d/mariadb.list.save"):
+                        (root / relative).unlink(missing_ok=True)
+                    self.run_upgrade_command("MariaDB repository setup", ["bash", str(script), "--skip-maxscale", "--mariadb-server-version=mariadb-" + series], env=env)
+                self.run_upgrade_command("MariaDB apt metadata", metadata, env=env)
+                self.package_changes_started = True
+                self.run_upgrade_command("MariaDB packages", install + ["mariadb-server", "mariadb-client"], env=env)
+                self.upgrade_stage = "MariaDB tuning"
+                if not self.reconcile_mariadb_tuning():
+                    raise RuntimeError("MariaDB tuning failed")
                 try:
-                    # Use the same helper selected for checked payload deployment.
-                    deployment_helper()
-                    import backup
-                    roots = {name: os.path.join("/etc", name) for name in ("mysql", "angie", "php", "valkey")
-                             if os.path.isdir(os.path.join("/etc", name))}
-                    path = backup.create_backup(
-                        os.path.join(self.backup_dir, "stack_upgrades", f"mariadb_{ts}"),
-                        {"sites.db": self.db_file}, roots, self.base_dir,
-                        require_mariadb=True, full_server=True,
-                        consistency=os.environ.get("LEANSTACK_BACKUP_CONSISTENCY", "transactional"))
-                    self.log(f"Structurally verified backup saved at {path}; restore drill still required.", Colors.GREEN, prefix="  ✔")
-                except Exception as error:
-                    self.log(f"Required MariaDB backup failed ({type(error).__name__}); package changes aborted.", Colors.RED, prefix="❌")
-                    return False
-            else:
-                self.log("Dry-run: Would require a verified backup set before MariaDB package changes; no backup created.", Colors.DIM, prefix="  ℹ")
-
-            # 1b. Configure Vendor APT Repository via official mariadb_repo_setup
-            if not self.dry_run:
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("apt-get"):
-                    # Clean up any stale or invalid manual keyrings or lists
-                    for stale in [
-                        "/etc/apt/keyrings/mariadb-keyring.pgp",
-                        "/etc/apt/sources.list.d/mariadb.list",
-                        "/etc/apt/sources.list.d/mariadb.list.save",
-                    ]:
-                        if os.path.exists(stale):
-                            try:
-                                os.remove(stale)
-                            except Exception:
-                                pass
-
-                    server_ver_arg = f"mariadb-{series}" if not req_ver.startswith("mariadb-") else req_ver
-                    self.log(f"Configuring official MariaDB repository for {server_ver_arg} via mariadb_repo_setup...", Colors.CYAN, prefix="  📦")
-
-                    env = os.environ.copy()
-                    env["DEBIAN_FRONTEND"] = "noninteractive"
-                    repo_cmd = f"curl -LsS https://r.mariadb.com/downloads/mariadb_repo_setup | bash -s -- --skip-maxscale --mariadb-server-version='{server_ver_arg}'"
-                    res = subprocess.run(["bash", "-c", repo_cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-                    if res.returncode == 0:
-                        self.log(f"Official MariaDB repository configured successfully ({server_ver_arg}).", Colors.GREEN, prefix="  ✔")
-                    else:
-                        err_detail = (res.stderr or res.stdout or "").strip()
-                        self.log(f"Notice: mariadb_repo_setup: {err_detail}", Colors.YELLOW, prefix="  ⚠️")
-
-                    subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-
-                    # 1c. Upgrade packages preserving configuration files
-                    self.log(f"Installing MariaDB server & client (Series: {series})...", Colors.CYAN, prefix="  📦")
-                    up_cmd = [
-                        "apt-get", "install", "-y", "-qq",
-                        "-o", "Dpkg::Options::=--force-confold",
-                        "-o", "Dpkg::Options::=--force-confdef",
-                        "mariadb-server", "mariadb-client"
-                    ]
-                    res = subprocess.run(up_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, check=False)
-                    if res.returncode != 0:
-                        self.log(f"Warning: MariaDB package upgrade encountered a warning: {res.stderr.strip()}", Colors.YELLOW, prefix="  ⚠️")
-                    else:
-                        self.log("MariaDB packages upgraded successfully.", Colors.GREEN, prefix="  ✔")
-
-                    # 1d. Reconcile tuning and restart service
-                    self.reconcile_mariadb_tuning()
-                    res_restart = subprocess.run(["systemctl", "--no-ask-password", "restart", "mariadb"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-                    if res_restart.returncode != 0:
-                        self.log(f"Warning: MariaDB service restart returned non-zero code. Attempting fallback start...", Colors.YELLOW, prefix="  ⚠️")
-                        subprocess.run(["systemctl", "--no-ask-password", "start", "mariadb"], check=False)
-
-                    # 1e. Upgrade internal catalogs with mariadb-upgrade
-                    upgrade_tool = shutil.which("mariadb-upgrade") or shutil.which("mysql_upgrade")
-                    if upgrade_tool:
-                        self.log("Running mariadb-upgrade to update system tables...", Colors.CYAN, prefix="  🔄")
-                        res_up = subprocess.run([upgrade_tool, "-u", "root"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-                        if res_up.returncode == 0:
-                            self.log("mariadb-upgrade catalog verification completed.", Colors.GREEN, prefix="  ✔")
-                        else:
-                            self.log(f"Notice: mariadb-upgrade: {res_up.stderr.strip() or res_up.stdout.strip()}", Colors.YELLOW, prefix="  ⚠️")
-
-                    # 1f. Reconcile registered tenant database permissions
-                    self.log("Reconciling registered tenant database permissions...", Colors.CYAN, prefix="  🔄")
-                    self.reconcile_database_permissions()
-
-                    # Verify connectivity
-                    db_check = shutil.which("mariadb") or shutil.which("mysql")
-                    if db_check:
-                        chk_res = subprocess.run([db_check, "-e", "SELECT 1;"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                        if chk_res.returncode == 0:
-                            self.log("MariaDB server responsive and operational.", Colors.GREEN, prefix="  ✔")
-                        else:
-                            self.log("Notice: MariaDB ping check returned non-zero exit code.", Colors.YELLOW, prefix="  ⚠️")
-            else:
-                self.log(f"Dry-run: Would configure official MariaDB {series} repository, install packages with --force-confold, run mariadb-upgrade, and restart service.", Colors.DIM, prefix="  ℹ")
-
-        # -------------------------------------------------------------
-        # 2. Angie Web Tier Upgrade
-        # -------------------------------------------------------------
-        if target_comp in ["angie", "all"]:
-            self.log("Preparing Angie Web Server upgrade to latest stable...", Colors.CYAN, prefix="  🚀")
-            if not self.dry_run:
-                os.makedirs(backup_dir, exist_ok=True)
-                if os.path.isdir("/etc/angie"):
-                    angie_bak = os.path.join(backup_dir, f"angie_cfg_{ts}")
-                    try:
-                        shutil.copytree("/etc/angie", angie_bak, symlinks=True, ignore_dangling_symlinks=True)
-                        self.log(f"Backed up Angie configuration to {angie_bak}", Colors.GREEN, prefix="  ✔")
-                    except Exception as e:
-                        self.log(f"Notice: Angie config snapshot: {e}", Colors.DIM, prefix="  ℹ")
-
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("apt-get"):
-                    keyring = "/etc/apt/trusted.gpg.d/angie-signing.gpg"
-                    os.makedirs("/etc/apt/trusted.gpg.d", exist_ok=True)
-                    if not os.path.exists(keyring) or os.path.getsize(keyring) == 0:
-                        subprocess.run(["curl", "-fsSL", "-o", keyring, "https://angie.software/keys/angie-signing.gpg"], check=False)
-
-                    os_info = {"ID": "ubuntu", "VERSION_ID": "24.04", "VERSION_CODENAME": "noble"}
-                    if os.path.exists("/etc/os-release"):
+                    self.run_upgrade_command("MariaDB restart", ["systemctl", "--no-ask-password", "restart", "mariadb"])
+                except RuntimeError:
+                    self.run_upgrade_command("MariaDB fallback start", ["systemctl", "--no-ask-password", "start", "mariadb"])
+                self.upgrade_stage = "MariaDB catalogs"
+                tool = shutil.which("mariadb-upgrade") or shutil.which("mysql_upgrade")
+                if not tool:
+                    raise RuntimeError("Catalog upgrade tool unavailable")
+                self.run_upgrade_command("MariaDB catalogs", [tool, "-u", "root"])
+                self.upgrade_stage = "MariaDB permissions"
+                self.reconcile_database_permissions()
+                client = shutil.which("mariadb") or shutil.which("mysql")
+                if not client:
+                    raise RuntimeError("MariaDB readiness client unavailable")
+                ready = self.run_upgrade_command("MariaDB readiness", [client, "--user=root", "--batch", "--skip-column-names", "-e", "SELECT 1;"])
+                if ready.stdout.strip() != "1":
+                    raise RuntimeError("MariaDB SQL readiness response is invalid")
+            if target in ("angie", "all"):
+                self.upgrade_stage = "Angie repository"
+                key = root / "etc/apt/trusted.gpg.d/angie-signing.gpg"
+                key.parent.mkdir(parents=True, exist_ok=True)
+                if not key.is_file() or not key.stat().st_size:
+                    with tempfile.TemporaryDirectory(prefix="ls-angie-key-") as temporary:
+                        candidate = Path(temporary) / "key"
+                        self.run_upgrade_command("Angie repository download", ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", str(candidate), "https://angie.software/keys/angie-signing.gpg"])
+                        if not candidate.is_file() or not candidate.stat().st_size:
+                            raise RuntimeError("Empty Angie key download")
+                        deployment_helper().install_file(candidate, key, mode=0o644)
+                os_info = {"ID": "ubuntu", "VERSION_ID": "24.04", "VERSION_CODENAME": "noble"}
+                release = root / "etc/os-release"
+                if release.is_file():
+                    for line in release.read_text().splitlines():
+                        name, _, value = line.partition("=")
+                        if name in os_info:
+                            os_info[name] = value.strip().strip('"')
+                sources = root / "etc/apt/sources.list.d/angie.list"
+                sources.parent.mkdir(parents=True, exist_ok=True)
+                sources.write_text(f"deb https://download.en.angie.software/angie/{os_info['ID']}/{os_info['VERSION_ID']} {os_info['VERSION_CODENAME']} main\n")
+                self.run_upgrade_command("Angie apt metadata", metadata, env=env)
+                self.package_changes_started = True
+                self.run_upgrade_command("Angie packages", install + ["angie", "angie-module-brotli", "angie-module-cache-purge"], env=env)
+                self.upgrade_stage = "Angie configuration"
+                if not self.reconcile_angie_tls():
+                    raise RuntimeError("Angie configuration validation failed")
+                ssl_key = root / "etc/angie/ssl/default.key"
+                if ssl_key.is_file():
+                    import grp
+                    ssl_key.chmod(0o640)
+                    for group in ("angie", "www-data"):
                         try:
-                            with open("/etc/os-release") as f_os:
-                                for l in f_os:
-                                    k, _, v = l.partition("=")
-                                    k, v = k.strip(), v.strip().strip('"\'')
-                                    if k in os_info:
-                                        os_info[k] = v
-                        except Exception:
-                            pass
-
-                    sources_file = "/etc/apt/sources.list.d/angie.list"
-                    repo_url = f"https://download.en.angie.software/angie/{os_info['ID']}/{os_info['VERSION_ID']} {os_info['VERSION_CODENAME']} main\n"
-                    with open(sources_file, "w") as f_src:
-                        f_src.write(f"deb {repo_url}")
-
-                    env = os.environ.copy()
-                    env["DEBIAN_FRONTEND"] = "noninteractive"
-                    subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-                    up_cmd = [
-                        "apt-get", "install", "-y", "-qq",
-                        "-o", "Dpkg::Options::=--force-confold",
-                        "-o", "Dpkg::Options::=--force-confdef",
-                        "angie", "angie-module-brotli", "angie-module-cache-purge"
-                    ]
-                    subprocess.run(up_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-                    self.reconcile_angie_tls()
-
-                    # Ensure SSL fallback permissions
-                    ssl_key = "/etc/angie/ssl/default.key"
-                    if os.path.exists(ssl_key):
-                        try:
-                            os.chmod(ssl_key, 0o640)
-                            import grp
-                            for g_name in ["angie", "www-data"]:
-                                try:
-                                    g_ent = grp.getgrnam(g_name)
-                                    os.chown(ssl_key, 0, g_ent.gr_gid)
-                                    break
-                                except KeyError:
-                                    continue
-                        except Exception:
-                            pass
-
-                    subprocess.run(["systemctl", "--no-ask-password", "reload", "angie"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    self.log("Angie Web Server upgraded and reloaded cleanly.", Colors.GREEN, prefix="  ✔")
-            else:
-                self.log("Dry-run: Would configure official Angie repository, upgrade packages with --force-confold, and reload Angie.", Colors.DIM, prefix="  ℹ")
-
-        # -------------------------------------------------------------
-        # 3. Valkey In-Memory Tier Upgrade
-        # -------------------------------------------------------------
-        if target_comp in ["valkey", "all"]:
-            self.log("Preparing Valkey Object Store upgrade...", Colors.CYAN, prefix="  🚀")
-            if not self.dry_run:
-                os.makedirs(backup_dir, exist_ok=True)
-                if os.path.isdir("/etc/valkey"):
-                    v_bak = os.path.join(backup_dir, f"valkey_cfg_{ts}")
-                    try:
-                        shutil.copytree("/etc/valkey", v_bak, symlinks=True, ignore_dangling_symlinks=True)
-                        self.log(f"Backed up Valkey configuration to {v_bak}", Colors.GREEN, prefix="  ✔")
-                    except Exception as e:
-                        self.log(f"Notice: Valkey config snapshot: {e}", Colors.DIM, prefix="  ℹ")
-
-                cli_bin = shutil.which("valkey-cli") or shutil.which("redis-cli")
-                if cli_bin and os.path.exists("/run/valkey/valkey.sock"):
-                    subprocess.run([cli_bin, "-s", "/run/valkey/valkey.sock", "save"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                elif cli_bin:
-                    subprocess.run([cli_bin, "save"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-
-                if os.path.isfile("/var/lib/valkey/dump.rdb"):
-                    shutil.copy2("/var/lib/valkey/dump.rdb", os.path.join(backup_dir, f"valkey_dump_{ts}.rdb"))
-
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("apt-get"):
-                    env = os.environ.copy()
-                    env["DEBIAN_FRONTEND"] = "noninteractive"
-                    chk_pkg = subprocess.run(["apt-cache", "show", "valkey-server"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
-                    if chk_pkg.returncode == 0 and "Package: valkey-server" in chk_pkg.stdout:
-                        up_cmd = [
-                            "apt-get", "install", "-y", "-qq",
-                            "-o", "Dpkg::Options::=--force-confold",
-                            "-o", "Dpkg::Options::=--force-confdef",
-                            "valkey-server", "valkey-tools"
-                        ]
-                        subprocess.run(up_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-
-                    for svc in ["valkey-server", "valkey", "redis-server"]:
-                        if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                            subprocess.run(["systemctl", "--no-ask-password", "restart", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            os.chown(ssl_key, 0, grp.getgrnam(group).gr_gid)
                             break
-                    self.log("Valkey service restarted cleanly.", Colors.GREEN, prefix="  ✔")
+                        except KeyError:
+                            continue
+                self.run_upgrade_command("Angie reload", ["systemctl", "--no-ask-password", "reload", "angie"])
+                self.run_upgrade_command("Angie process readiness", ["systemctl", "is-active", "--quiet", "angie"])
+                ready = self.run_upgrade_command("Angie static readiness", ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])
+                if ready.stdout != "leanstack-angie-ready\n":
+                    raise RuntimeError("Angie static readiness body is invalid")
+            if target in ("valkey", "all"):
+                self.upgrade_stage = "Valkey snapshot"
+                client = shutil.which("valkey-cli") or shutil.which("redis-cli")
+                if not client:
+                    raise RuntimeError("Valkey client unavailable")
+                socket = root / "run/valkey/valkey.sock"
+                connection = [client, "-s", str(socket)] if socket.exists() else [client]
+                saved = self.run_upgrade_command("Valkey snapshot", connection + ["save"])
+                if saved.stdout.strip() != "OK":
+                    raise RuntimeError("Valkey snapshot was not acknowledged")
+                deployment_helper().install_file(root / "var/lib/valkey/dump.rdb", Path(self.backup_dir) / ("valkey_" + uuid.uuid4().hex + ".rdb"), mode=0o600)
+                self.run_upgrade_command("Valkey apt metadata", metadata, env=env)
+                self.package_changes_started = True
+                self.run_upgrade_command("Valkey packages", install + ["valkey-server", "valkey-tools"], env=env)
+                self.upgrade_stage = "Valkey service discovery"
+                service = None
+                for candidate in ("valkey-server", "valkey", "redis-server"):
+                    if subprocess.run(["systemctl", "is-active", "--quiet", candidate], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        service = candidate
+                        break
+                if not service:
+                    raise RuntimeError("No active Valkey service identity found")
+                self.run_upgrade_command("Valkey restart", ["systemctl", "--no-ask-password", "restart", service])
+                result = self.run_upgrade_command("Valkey readiness", connection + ["ping"])
+                if result.stdout.strip() != "PONG" and "NOAUTH" not in result.stdout:
+                    raise RuntimeError("Valkey process did not answer ping")
+            if target in ("php", "all"):
+                self.upgrade_stage = "PHP repository"
+                if not self.configure_sury_php_repo(target_root=str(root)):
+                    raise RuntimeError("PHP repository configuration failed")
+                self.run_upgrade_command("PHP apt metadata", metadata, env=env)
+                versions = [directory.name for directory in sorted((root / "etc/php").glob("*"))
+                            if directory.is_dir() and re.fullmatch(r"8\.[1-5]", directory.name)]
+                packages = ["php" + version + suffix for version in versions for suffix in ("-fpm", "-cli", "-common")]
+                if packages:
+                    self.upgrade_stage = "PHP service discovery"
+                    active_versions = [version for version in versions if subprocess.run(
+                        ["systemctl", "is-active", "--quiet", f"php{version}-fpm"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0]
+                    self.package_changes_started = True
+                    self.run_upgrade_command("PHP packages", install + packages, env=env)
+                    self.upgrade_stage = "PHP reload"
+                    if not self.reload_services():
+                        raise RuntimeError("PHP reload failed")
+                    for version in active_versions:
+                        self.run_upgrade_command(f"PHP {version} readiness", ["systemctl", "is-active", "--quiet", f"php{version}-fpm"])
+                else:
+                    self.log("PHP update skipped: no supported installed PHP runtime found.", Colors.YELLOW)
+            self.upgrade_stage = "complete"
+            self.log(f"Stack upgrade completed for {target}; runtime recovery certification remains separate.", Colors.GREEN)
+            return True
+        except Exception as error:
+            self.failed_stage = self.upgrade_stage
+            if self.package_changes_started:
+                state = "Package state may be partial; recovery review is required."
+            elif self.failed_stage in ("component validation", "privilege/tool preflight", "preflight", "upgrade backup"):
+                state = "No repository or package mutation started."
             else:
-                self.log("Dry-run: Would back up /etc/valkey, trigger snapshot, upgrade Valkey, and restart service.", Colors.DIM, prefix="  ℹ")
-
-        # -------------------------------------------------------------
-        # 4. PHP Runtime Tier & Security Patches (packages.sury.org)
-        # -------------------------------------------------------------
-        if target_comp in ["php", "all"]:
-            self.log("Preparing PHP runtime update via canonical packages.sury.org repository...", Colors.CYAN, prefix="  🚀")
-            if not self.dry_run:
-                self.configure_sury_php_repo()
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("apt-get"):
-                    env = os.environ.copy()
-                    env["DEBIAN_FRONTEND"] = "noninteractive"
-                    subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-                    pkgs = []
-                    for v in ["8.1", "8.2", "8.3", "8.4", "8.5"]:
-                        if os.path.exists(f"/etc/php/{v}"):
-                            pkgs.extend([f"php{v}-fpm", f"php{v}-cli", f"php{v}-common"])
-                    if pkgs:
-                        php_up_cmd = [
-                            "apt-get", "install", "-y", "-qq",
-                            "-o", "Dpkg::Options::=--force-confold",
-                            "-o", "Dpkg::Options::=--force-confdef"
-                        ] + pkgs
-                        subprocess.run(php_up_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, check=False)
-                        self.reload_services()
-                        self.log(f"PHP packages successfully updated from packages.sury.org ({', '.join(pkgs)}).", Colors.GREEN, prefix="  ✔")
-            else:
-                self.log("Dry-run: Would configure canonical packages.sury.org PHP repository, update package lists, and upgrade PHP packages.", Colors.DIM, prefix="  ℹ")
-
-        print(f"\n{Colors.BOLD}{Colors.GREEN}=============================================================================={Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.GREEN}✔ STACK UPGRADE FOR [{target_comp.upper()}] COMPLETED WITH ZERO DATA LOSS.{Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.GREEN}=============================================================================={Colors.RESET}\n")
-        return success
+                state = "Repository/configuration state may be partial; no package stage was started."
+            detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+            print(f"ERROR: Stack upgrade failed at {self.failed_stage}: {detail}. {state}", file=sys.stderr)
+            return False
 
     def run_upgrade(self) -> bool:
+        self.failed_stage = None
+        if self.dry_run:
+            self.log("[Dry-Run] Would validate, back up, update source, migrate, deploy, tune and activate services; nothing applied.", Colors.YELLOW)
+            return True
+        try:
+            success = self._run_upgrade()
+            if not success:
+                raise RuntimeError("Required upgrade stage failed")
+            return True
+        except Exception as error:
+            self.failed_stage = self.upgrade_stage
+            print(f"ERROR: Upgrade failed at {self.failed_stage} ({type(error).__name__}); preserve the backup and review partial state before retry.", file=sys.stderr)
+            return False
+
+    def _run_upgrade(self) -> bool:
         """Master orchestrator for the complete autonomous upgrade process."""
         if not self.quiet:
             print(f"\n{Colors.BOLD}{Colors.CYAN}=============================================================================={Colors.RESET}")
@@ -3260,12 +3207,17 @@ from           noreply@{domain}
             print(f"{Colors.BOLD}{Colors.CYAN}=============================================================================={Colors.RESET}\n")
 
         # 1. Preflight checks
+        self.upgrade_stage = "preflight"
         if not self.preflight_check():
             return False
+
+        self.upgrade_stage = "upgrade backup"
+        self.create_upgrade_backup("core_upgrade")
 
         # 2. Git pull
         pulled = False
         if not self.no_git_pull:
+            self.upgrade_stage = "repository update"
             pulled = self.git_pull_latest()
             if pulled and not self.dry_run and "--post-pull" not in sys.argv:
                 new_script = os.path.join(self.core_dir, "bin", "ls-upgrade")
@@ -3285,46 +3237,53 @@ from           noreply@{domain}
                         print(f"ERROR: Could not restart updated upgrader: {error}", file=sys.stderr)
                         return False
 
-        # 3. Database backup
-        try:
-            self.backup_database()
-        except Exception as error:
-            print(f"ERROR: Required SQLite backup failed: {error}", file=sys.stderr)
-            return False
-
         # 4. Migrations
+        self.upgrade_stage = "migrations"
         applied = self.run_migrations()
 
         # 5. Binaries & Recommended Packages & PHP Repo
+        self.upgrade_stage = "payload deployment"
         self.sync_binaries()
-        self.reconcile_recommended_packages()
-        self.configure_sury_php_repo()
+        self.upgrade_stage = "recommended packages"
+        if not self.reconcile_recommended_packages():
+            return False
+        self.upgrade_stage = "PHP repository"
+        if not self.configure_sury_php_repo():
+            return False
 
         # 6. Templates & Angie TLS reconciliation
+        self.upgrade_stage = "configuration deployment"
         self.sync_templates_and_profiles()
         if not self.reconcile_angie_tls():
             return False
 
         # 7. Hardware-Aware Auto-Tuning Reconciliation (MariaDB, Valkey, Angie, PHP OPcache, Kernel)
-        self.reconcile_mariadb_tuning()
-        self.reconcile_valkey_tuning()
-        self.reconcile_angie_tuning()
-        self.reconcile_php_opcache()
-        self.reconcile_kernel_tuning()
+        for stage, reconcile in (("MariaDB tuning", self.reconcile_mariadb_tuning),
+                                 ("Valkey tuning", self.reconcile_valkey_tuning),
+                                 ("Angie tuning", self.reconcile_angie_tuning),
+                                 ("PHP tuning", self.reconcile_php_opcache),
+                                 ("kernel tuning", self.reconcile_kernel_tuning)):
+            self.upgrade_stage = stage
+            if not reconcile():
+                return False
 
         # 8. Tenant reconciliation
+        self.upgrade_stage = "tenant reconciliation"
         self.sync_tenants()
 
         # 9. Reload
+        self.upgrade_stage = "service activation"
         if not self.reload_services():
             return False
 
         # 9. Record version
+        self.upgrade_stage = "version record"
         self.record_version(applied)
 
         if not self.quiet:
             print(f"\n{Colors.BOLD}{Colors.GREEN}=============================================================================={Colors.RESET}")
-            print(f"{Colors.BOLD}{Colors.GREEN}✔ LEANSTACK UPGRADE COMPLETED SUCCESSFULLY WITH ZERO DOWNTIME.{Colors.RESET}")
+            message = "DRY-RUN COMPLETE; NOTHING APPLIED." if self.dry_run else "LEANSTACK UPGRADE COMPLETED; RECOVERY VALIDATION REMAINS SEPARATE."
+            print(f"{Colors.BOLD}{Colors.GREEN}✔ {message}{Colors.RESET}")
             print(f"{Colors.BOLD}{Colors.GREEN}=============================================================================={Colors.RESET}\n")
         return True
 
@@ -3388,7 +3347,15 @@ def main():
                 options = lock.child_options() if lock else {}
                 result = subprocess.run([sys.executable, opt_real, "--delegated"] + sys.argv[1:], **options)
                 return result.returncode if result.returncode >= 0 else 128 - result.returncode
-        return dispatch_upgrade(args, upgrader)
+        try:
+            return dispatch_upgrade(args, upgrader)
+        except Exception as error:
+            stage = upgrader.upgrade_stage or "dispatch"
+            if args.json:
+                print(json.dumps({"status": "failed", "failed_stage": stage, "error_type": type(error).__name__}))
+            else:
+                print(f"ERROR: Upgrade failed at {stage} ({type(error).__name__}); preserve recovery artifacts.", file=sys.stderr)
+            return 1
 
 
 def dispatch_upgrade(args, upgrader):
@@ -3399,11 +3366,11 @@ def dispatch_upgrade(args, upgrader):
         ok_p = upgrader.reconcile_php_opcache()
         ok_k = upgrader.reconcile_kernel_tuning()
         success = ok_m and ok_v and ok_a and ok_p and ok_k
-        if not args.dry_run:
-            upgrader.reload_services()
+        if not args.dry_run and success:
+            success = bool(upgrader.reload_services())
         if args.json:
             print(json.dumps({
-                "status": "ok" if success else "failed",
+                "status": ("planned" if args.dry_run else "ok") if success else "failed",
                 "mariadb": ok_m,
                 "valkey": ok_v,
                 "angie": ok_a,
@@ -3411,7 +3378,8 @@ def dispatch_upgrade(args, upgrader):
                 "kernel": ok_k
             }))
         else:
-            print(f"\n{Colors.GREEN}{Colors.BOLD}✔ Hardware-aware auto-tuning reconciliation complete across all tiers.{Colors.RESET}")
+            message = "Tuning reconciliation completed." if success else "Tuning reconciliation failed; inspect partial state."
+            print(message)
         sys.exit(0 if success else 1)
 
     if args.stack_upgrade is not None:
@@ -3429,10 +3397,12 @@ def dispatch_upgrade(args, upgrader):
 
         success = upgrader.stack_upgrade(component=comp, version=ver)
         if args.json:
-            print(json.dumps({"status": "ok" if success else "failed", "component": comp, "version": ver}))
+            print(json.dumps({"status": ("planned" if args.dry_run else "ok") if success else "failed",
+                              "component": comp, "version": ver, "failed_stage": upgrader.failed_stage}))
         sys.exit(0 if success else 1)
 
     if args.migrate_only:
+        upgrader.upgrade_stage = "migration backup"
         try:
             upgrader.backup_database()
         except Exception as error:
@@ -3440,18 +3410,23 @@ def dispatch_upgrade(args, upgrader):
             if args.json:
                 print(json.dumps({"status": "failed", "error": "Required SQLite backup failed"}))
             sys.exit(1)
+        upgrader.upgrade_stage = "migrations"
         applied = upgrader.run_migrations()
         if args.json:
-            print(json.dumps({"status": "ok", "migrations_applied": applied}))
+            print(json.dumps({"status": "planned" if args.dry_run else "ok", "migrations_applied": applied}))
         sys.exit(0)
 
     if args.sync_tenants_only:
+        upgrader.upgrade_stage = "tenant reconciliation"
         count = upgrader.sync_tenants()
         if args.json:
             print(json.dumps({"status": "ok", "tenants_synced": count}))
         sys.exit(0)
 
     success = upgrader.run_upgrade()
+    if args.json:
+        print(json.dumps({"status": ("planned" if args.dry_run else "ok") if success else "failed",
+                          "failed_stage": upgrader.failed_stage}))
     sys.exit(0 if success else 1)
 
 

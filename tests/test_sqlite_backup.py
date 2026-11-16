@@ -293,11 +293,11 @@ class TestSQLiteBackup(unittest.TestCase):
         errors = io.StringIO()
         with redirect_stderr(errors), \
              mock.patch.object(upgrader, "preflight_check", return_value=True), \
-             mock.patch.object(upgrader, "backup_database", side_effect=OSError("backup unavailable")), \
+             mock.patch.object(upgrader, "create_upgrade_backup", side_effect=OSError("backup unavailable")), \
              mock.patch.object(upgrader, "run_migrations") as migrate, \
              mock.patch.object(upgrader, "reconcile_recommended_packages") as packages:
             self.assertFalse(upgrader.run_upgrade())
-        self.assertIn("Required SQLite backup failed", errors.getvalue())
+        self.assertIn("Upgrade failed at upgrade backup", errors.getvalue())
         migrate.assert_not_called()
         packages.assert_not_called()
 

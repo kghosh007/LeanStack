@@ -32,13 +32,13 @@ These are source changes first. A live major database upgrade remains blocked un
 
 **Execution split:** P3.2a extracts and verifies the shared database permission path (items 1–2). P3.2b checks component/core/autoupdate orchestration (items 3–6), depending on P3.2a. Commit and verify each separately. P3.3 depends on both. The source spans credential serialization and four component flows; keeping them separate bounds review context.
 
-**P3.2a status:** CODE VERIFIED; native SQL-mode/password checks remain P8.1/P8.2. See [evidence](evidence/P3.2a.md). P3.2b remains TODO. Tenant file synchronization invokes the shared permission gate before changing files when root; nonroot file-only synchronization explicitly reports unchecked DB permissions. Stack orchestration must require root and propagate this method's errors in P3.2b.
+**P3.2a/P3.2b status:** CODE VERIFIED; native SQL-mode/password, package and readiness checks remain P8.1/P8.2. See [P3.2a evidence](evidence/P3.2a.md) and [P3.2b evidence](evidence/P3.2b.md). Tenant file synchronization invokes the shared permission gate before changing files when root; nonroot file-only synchronization explicitly reports unchecked DB permissions. Stack orchestration requires root and propagates this method's errors. Configuration/package rollback remains P3.3; source verification does not close R01/R02's live gates.
 
 **Effort:** High. **Depends on:** P3.1. **Addresses:** R02 and R01.
 
 **Read:** `ls-upgrade.stack_upgrade`, `sync_tenants` including the DB grants block around baseline lines 2357–2371, `reconcile_mariadb_tuning`, reload/dispatch return handling; autoupdate update functions; existing non-dry-run test fixtures.
 
-**Allowed changes:** upgrader, autoupdate, upgrade tests, `tests/test_reliability_upgrade.py`.
+**Allowed changes:** upgrader, autoupdate, upgrade tests, `tests/test_reliability_upgrade.py`, and affected backup/lock/SQLite caller fixtures. Existing reexecution fixtures explicitly stub the newly required full backup; they must still test inherited ownership and child exit propagation. Dry-run migration/tuning corrections are included because they block the no-write acceptance contract.
 
 **Implement:**
 1. Replace the nonexistent `sync_active_tenants()` path deliberately. Extract the existing database permission reconciliation from `sync_tenants` into one narrow method, then reuse it there and after the MariaDB upgrade. Do not call the entire broad tenant/config/MU-plugin sync merely to fix a name.
@@ -47,6 +47,8 @@ These are source changes first. A live major database upgrade remains blocked un
 4. Return nonzero with the failed stage. A successful fallback start must still pass actual readiness. “Warning” must not hide an unsuccessful required stage.
 5. Make automatic package updates preserve exit status through logging pipelines. Keep optional CrowdSec/WP-CLI updates separately reported.
 6. Preserve dry-run, JSON and quiet interfaces; dry-run cannot imply a real backup or successful upgrade.
+
+**Implemented boundary:** preflight is read-only. Core and stack mutation require a P3.1 backup first. MariaDB repository downloads/setup, strict APT metadata, installation, tuning, restart/fallback, catalog upgrade, narrow permission reconciliation and exact SQL readiness all gate success. Angie checks download/install/configuration/reload plus process/static readiness; PHP checks packages/reload and previously active FPM services; Valkey checks acknowledged SAVE, its private RDB copy, packages/restart and process ping. The existing NOAUTH-as-live ping behavior remains until P4.3, while NOAUTH cannot acknowledge a required SAVE. Core dry-run reports planned stages without invoking mutating helpers. Migration dry-run reads existing SQLite without creating tracking tables. Explicit Git fetch/pull skips retain the existing installed-source behavior and do not claim a fetched revision. Failures report a stage and partial-state qualification; automatic package failures retain their actual Bash exit code through logging. This is failure propagation, not automatic package/database recovery.
 
 **Verify:** V and mocked non-dry-run orchestration that reaches the former missing-method call. Assert call ordering and no unrelated tenant file rewrite. Inject failure at each required stage; assert downstream mutation stops and final exit is nonzero. Include no-op current-version and legacy-wrapper cases.
 

@@ -90,23 +90,33 @@ create_snapshot() {
 }
 
 # 5. APT Stack Package Updates
+configure_php_repository() {
+    [ -f "/etc/apt/sources.list.d/sury-php.list" ] && return 0
+    local upgrader="${SCRIPT_DIR}/ls-upgrade"
+    [ -f "$upgrader" ] || upgrader="/usr/local/bin/ls-upgrade"
+    if [ ! -f "$upgrader" ]; then
+        log "[FATAL] Required PHP repository helper unavailable."
+        return 1
+    fi
+    command python3 -c 'import importlib.util, sys; from importlib.machinery import SourceFileLoader; spec = importlib.util.spec_from_loader("lsu", SourceFileLoader("lsu", sys.argv[1])); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); sys.exit(0 if module.LeanStackUpgrader().configure_sury_php_repo() else 1)' "$upgrader" || return $?
+}
+
 update_system_packages() {
     if ! type -P apt-get &>/dev/null; then
-        return 0
+        log "[FATAL] Required apt-get executable unavailable."
+        return 1
     fi
 
     # Ensure canonical Ondřej Surý PHP repository is configured for security updates
-    if [ ! -f "/etc/apt/sources.list.d/sury-php.list" ]; then
-        if [ -x "/usr/local/bin/ls-upgrade" ]; then
-            command python3 -c "import sys; sys.path.insert(0, '/usr/local/bin'); from importlib.machinery import SourceFileLoader; mod = SourceFileLoader('lsu', '/usr/local/bin/ls-upgrade').load_module(); u = mod.LeanStackUpgrader(); u.configure_sury_php_repo()" 2>/dev/null || true
-        elif [ -f "${SCRIPT_DIR}/ls-upgrade" ]; then
-            command python3 -c "import sys; from importlib.machinery import SourceFileLoader; mod = SourceFileLoader('lsu', '${SCRIPT_DIR}/ls-upgrade').load_module(); u = mod.LeanStackUpgrader(); u.configure_sury_php_repo()" 2>/dev/null || true
-        fi
-    fi
+    configure_php_repository || return $?
 
     log "[APT] Refreshing package lists..."
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq 2>/dev/null || true
+    apt-get update -qq -o APT::Update::Error-Mode=any || {
+        local code=$?
+        log "[FATAL] APT metadata refresh failed (exit $code)."
+        return "$code"
+    }
 
     local pkgs_to_update=()
     local patterns=("angie" "angie-module-*" "php*-fpm" "mariadb-server*" "mariadb-client*" "valkey*" "crowdsec*" "crowdsec-firewall-bouncer*")
@@ -135,7 +145,9 @@ update_system_packages() {
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
             "${pkgs_to_update[@]}" 2>&1 | while read -r line; do log "[APT] $line"; done || {
-                log "[WARN] Package upgrade returned non-critical notices."
+                local code=$?
+                log "[FATAL] Package upgrade failed (exit $code); package state may be partial. Recovery review is required."
+                return "$code"
             }
     else
         log "[APT] All stack packages are up to date."
@@ -145,16 +157,21 @@ update_system_packages() {
 # 6. CrowdSec Hub & Bouncer Updates
 update_crowdsec() {
     if type -P cscli &>/dev/null; then
+        local failed=0
         log "[CROWDSEC] Updating CrowdSec hub and parsers/scenarios..."
-        cscli hub update 2>/dev/null || true
-        cscli hub upgrade 2>/dev/null || true
+        cscli hub update 2>/dev/null || failed=1
+        cscli hub upgrade 2>/dev/null || failed=1
         if systemctl is-active --quiet crowdsec 2>/dev/null; then
-            systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec 2>/dev/null || true
+            systemctl reload crowdsec 2>/dev/null || systemctl restart crowdsec 2>/dev/null || failed=1
         fi
         if systemctl is-active --quiet crowdsec-firewall-bouncer 2>/dev/null; then
-            systemctl restart crowdsec-firewall-bouncer 2>/dev/null || true
+            systemctl restart crowdsec-firewall-bouncer 2>/dev/null || failed=1
         fi
-        log "[CROWDSEC] Hub and bouncers updated."
+        if [ "$failed" -ne 0 ]; then
+            log "[WARN] Optional CrowdSec update incomplete; inspect its service state."
+        else
+            log "[CROWDSEC] Hub and bouncers updated."
+        fi
     fi
 }
 
@@ -164,7 +181,7 @@ update_wp_cli() {
     type -P wp &>/dev/null && wp_bin=$(type -P wp)
     if [ -x "$wp_bin" ]; then
         log "[WP-CLI] Checking for WP-CLI updates..."
-        leanstack_maintenance_external "$wp_bin" cli update --yes --allow-root 2>/dev/null || true
+        leanstack_maintenance_external "$wp_bin" cli update --yes --allow-root 2>/dev/null || log "[WARN] Optional WP-CLI update failed."
     fi
 }
 
@@ -181,10 +198,12 @@ update_leanstack_core() {
         "${SCRIPT_DIR}/lsctl" update --quiet --no-git-pull || code=$?
     elif [ -x "/usr/local/bin/cp-upgrade" ]; then
         /usr/local/bin/cp-upgrade --quiet --no-git-pull || code=$?
+    else
+        code=127
     fi
     if [ "$code" -ne 0 ]; then
-        log "[FATAL] Core update and schema migration failed (exit code $code). Initiating rollback..."
-        rollback_system
+        log "[FATAL] Core update and schema migration failed (exit code $code). Preserve backup; recovery review is required."
+        return "$code"
     fi
 }
 
@@ -238,31 +257,41 @@ post_upgrade_verification() {
     # Zero-downtime graceful reloads
     log "[RELOAD] Performing zero-downtime graceful reloads..."
     if systemctl is-active --quiet angie 2>/dev/null; then
-        systemctl reload angie 2>/dev/null || true
+        systemctl reload angie || {
+            local code=$?
+            log "[FATAL] Required Angie reload failed (exit $code); recovery review is required."
+            return "$code"
+        }
         log "[RELOAD] Angie reloaded."
     fi
 
     if type -P systemctl &>/dev/null; then
         for svc in $(systemctl list-units --type=service --state=running 'php*-fpm*' --no-legend 2>/dev/null | awk '{print $1}'); do
-            [ -n "$svc" ] && systemctl reload "$svc" 2>/dev/null || true
+            if [ -n "$svc" ]; then
+                systemctl reload "$svc" || {
+                    local code=$?
+                    log "[FATAL] Required PHP-FPM reload failed for $svc (exit $code)."
+                    return "$code"
+                }
+            fi
         done
         log "[RELOAD] Active PHP-FPM pools reloaded."
     fi
 
-    log "[SUCCESS] Autonomous zero-downtime update completed successfully."
+    log "[SUCCESS] Required update stages completed; recovery validation remains separate."
 }
 
 main() {
     log "=========================================================="
     log "🚀 Starting LeanStack Autonomous Software & Security Update"
     log "=========================================================="
-    preflight_syntax_check
+    preflight_syntax_check || return $?
     create_snapshot || return $?
-    update_system_packages
+    update_system_packages || return $?
     update_crowdsec
     update_wp_cli
-    update_leanstack_core
-    post_upgrade_verification
+    update_leanstack_core || return $?
+    post_upgrade_verification || return $?
     log "=========================================================="
     log "✔ Update cycle finished cleanly."
     log "=========================================================="

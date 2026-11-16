@@ -1006,6 +1006,7 @@ server {
             self.assertIn("sury-php.gpg", content)
 
         # Test dry-run stack-upgrade for PHP component
+        self.upgrader.dry_run = True
         res_php = self.upgrader.stack_upgrade(component="php")
         self.assertTrue(res_php)
 

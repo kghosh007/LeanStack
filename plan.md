@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.3 and P3.1 code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.3 and P3.1–P3.2b code verified; configurable recovery defaults confirmed; live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -25,7 +25,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.3 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1/P3.2a CODE VERIFIED; P3.2b–P3.4 TODO; live validation pending |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1/P3.2a/P3.2b CODE VERIFIED; P3.3–P3.4 TODO; live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
@@ -225,3 +225,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Verification: 322 Python tests/no skips, five strict permission cases/no ResourceWarnings, 10/10 shell pillars, Python 3.10 grammar, links and whitespace checks pass. Evidence: [P3.2a verification](docs/implementation/evidence/P3.2a.md).
 - #0052/R02 remain open for non-dry orchestration coverage in P3.2b and native SQL-mode checks in P8.1/P8.2. No host account/database mutation; unrelated dirty paths preserved.
 - Next: P3.2b, required component/core/autoupdate stage propagation. Continue under the user's sequential authorization.
+
+### P3.2b — Checked required upgrade stages
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `14fce7c`.
+- Core backups now precede source/package mutation. Stack commands check repository downloads/setup, strict APT metadata/install, service activation, catalog/permission work and readiness. Main/autoupdate failures report the stage and stop downstream work; Bash logging preserves actual exits. Dry-run JSON is planned; runtime paths no longer promise zero loss/downtime.
+- Verification: 342 Python tests/no skips, 25 strict upgrade cases/no ResourceWarnings, 10/10 shell pillars, Bash syntax, Python 3.10 grammar, links and whitespace checks pass. Evidence: [P3.2b verification](docs/implementation/evidence/P3.2b.md).
+- #0052's missing-method integration and #0053's required-stage propagation are source verified. Additional blocking dry-run defects #0054/#0055 are fixed and tested. Existing reexecution/backup fixtures explicitly stub newly required gates; legacy wrapper exits/JSON and zero migration/tenant counts remain verified.
+- R01/R02 and broader #0006/#0010 remain open for remaining recovery work/native evidence. No host package/service/database mutation; unrelated dirty paths preserved. Major database deployment still requires P8.2 recovery proof.
+- Next: P3.3, bounded configuration rollback and honest state restoration.

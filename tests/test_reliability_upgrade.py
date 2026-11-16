@@ -3,13 +3,18 @@ from contextlib import closing
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import os
+import io
+import json
+import argparse
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from contextlib import redirect_stdout, redirect_stderr
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_loader('reliability_upgrade', SourceFileLoader('reliability_upgrade', str(ROOT / 'core/bin/ls-upgrade')))
@@ -93,6 +98,275 @@ class DatabasePermissionsTests(unittest.TestCase):
                 self.upgrader.sync_tenants()
         reconcile.assert_called_once()
         self.assertFalse((self.root / 'site').exists())
+
+
+class StackUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-stack-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / 'etc/php/8.5').mkdir(parents=True)
+        (self.root / 'etc/mysql').mkdir()
+        (self.root / 'etc/angie').mkdir()
+        (self.root / 'etc/valkey').mkdir()
+        (self.root / 'var/lib/valkey').mkdir(parents=True)
+        (self.root / 'var/lib/valkey/dump.rdb').write_bytes(b'fixture')
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.root / 'sites.db'), quiet=True)
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.events = []
+        self.fail_stage = None
+        self.output_by_stage = {}
+        self.fallback_fails = False
+        self.patchers = [
+            mock.patch.dict(os.environ, LEANSTACK_ROOT=str(self.root)),
+            mock.patch.object(UPGRADE.os, 'geteuid', return_value=0),
+            mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: '/fixture/' + name),
+            mock.patch.object(self.upgrader, 'preflight_check', side_effect=lambda: self.events.append('preflight') or True),
+            mock.patch.object(self.upgrader, 'create_upgrade_backup', side_effect=lambda *args, **kwargs: self.events.append('backup') or str(self.root / 'backup')),
+            mock.patch.object(self.upgrader, 'reconcile_mariadb_tuning', return_value=True),
+            mock.patch.object(self.upgrader, 'reconcile_angie_tls', return_value=True),
+            mock.patch.object(self.upgrader, 'reconcile_database_permissions', side_effect=lambda: self.events.append('permissions') or 0),
+            mock.patch.object(self.upgrader, 'sync_tenants', side_effect=AssertionError('broad tenant sync must not run')),
+            mock.patch.object(self.upgrader, 'configure_sury_php_repo', return_value=True),
+            mock.patch.object(self.upgrader, 'reload_services', return_value=True),
+            mock.patch.object(UPGRADE.subprocess, 'run', side_effect=self.run_command),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_command(self, args, **options):
+        stage = self.upgrader.upgrade_stage
+        self.events.append(stage)
+        result = 1 if stage == self.fail_stage else 0
+        if 'start' in args and self.fallback_fails:
+            result = 1
+        if '-o' in args and args[0].endswith('curl') and not result:
+            Path(args[args.index('-o') + 1]).write_bytes(b'fixture download')
+        output = '1\n'
+        if args[0].endswith('valkey-cli'):
+            output = 'PONG\n' if args[-1] == 'ping' else 'OK\n'
+        if args[0].endswith('apt-cache'):
+            output = 'Package: valkey-server\n'
+        if args[-1] == 'http://127.0.0.1:9089/__leanstack_ready':
+            output = 'leanstack-angie-ready\n'
+        output = self.output_by_stage.get(stage, output)
+        return subprocess.CompletedProcess(args, result, output, '')
+
+    def test_mariadb_order_reaches_narrow_permission_path(self):
+        self.assertTrue(self.upgrader.stack_upgrade('mysql', '13.0.2'))
+        self.assertEqual(self.events[:2], ['preflight', 'backup'])
+        self.assertLess(self.events.index('MariaDB packages'), self.events.index('permissions'))
+        self.assertLess(self.events.index('permissions'), self.events.index('MariaDB readiness'))
+        self.upgrader.sync_tenants.assert_not_called()
+
+    def test_each_required_mariadb_command_stops_downstream_stages(self):
+        stages = ['MariaDB repository download', 'MariaDB repository setup', 'MariaDB apt metadata',
+                  'MariaDB packages', 'MariaDB catalogs', 'MariaDB readiness']
+        for stage in stages:
+            with self.subTest(stage=stage):
+                self.events.clear()
+                self.fail_stage = stage
+                self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+                self.assertEqual(self.upgrader.failed_stage, stage)
+                self.assertEqual(self.events[-1], stage)
+
+    def test_restart_fallback_still_requires_sql_readiness(self):
+        self.fail_stage = 'MariaDB restart'
+        self.assertTrue(self.upgrader.stack_upgrade('mariadb'))
+        self.assertIn('MariaDB fallback start', self.events)
+        self.assertIn('MariaDB readiness', self.events)
+        self.events.clear()
+        self.fallback_fails = True
+        self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.assertNotIn('permissions', self.events)
+
+    def test_failed_preflight_backup_tuning_and_permissions_are_fatal(self):
+        for method in ('preflight_check', 'create_upgrade_backup', 'reconcile_mariadb_tuning', 'reconcile_database_permissions'):
+            with self.subTest(method=method), mock.patch.object(self.upgrader, method, side_effect=RuntimeError('injected')):
+                self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.upgrader.create_upgrade_backup.assert_called()
+
+    def test_other_components_require_checked_package_and_service_results(self):
+        for component, stage in [('angie', 'Angie packages'), ('angie', 'Angie reload'),
+                                  ('valkey', 'Valkey packages'), ('valkey', 'Valkey restart'),
+                                  ('valkey', 'Valkey readiness'), ('php', 'PHP packages'), ('php', 'PHP 8.5 readiness')]:
+            with self.subTest(component=component, stage=stage):
+                self.events.clear()
+                self.fail_stage = stage
+                self.assertFalse(self.upgrader.stack_upgrade(component))
+                self.assertEqual(self.upgrader.failed_stage, stage)
+
+    def test_all_components_succeed_and_dry_run_is_side_effect_free(self):
+        self.assertTrue(self.upgrader.stack_upgrade('all'))
+        self.events.clear()
+        self.upgrader.dry_run = True
+        self.assertTrue(self.upgrader.stack_upgrade('all'))
+        self.assertEqual(self.events, [])
+        self.assertFalse(self.upgrader.stack_upgrade('invalid'))
+
+    def test_privilege_and_missing_tools_fail_before_backup(self):
+        with mock.patch.object(UPGRADE.os, 'geteuid', return_value=1000):
+            self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.assertEqual(self.events, [])
+        with mock.patch.object(UPGRADE.shutil, 'which', return_value=None):
+            self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.assertEqual(self.events, [])
+
+    def test_success_exit_with_wrong_readiness_body_still_fails(self):
+        for component, stage in [('mariadb', 'MariaDB readiness'), ('angie', 'Angie static readiness'),
+                                  ('valkey', 'Valkey snapshot'), ('valkey', 'Valkey readiness')]:
+            with self.subTest(component=component, stage=stage):
+                self.output_by_stage = {stage: 'unexpected\n'}
+                self.assertFalse(self.upgrader.stack_upgrade(component))
+                self.assertEqual(self.upgrader.failed_stage, stage)
+        self.output_by_stage = {'Valkey readiness': 'NOAUTH Authentication required\n'}
+        self.assertTrue(self.upgrader.stack_upgrade('valkey'))
+
+    def test_json_dry_run_is_planned_and_quiet(self):
+        self.upgrader.dry_run = True
+        args = argparse.Namespace(reconcile_tuning=False, stack_upgrade=['mysql'], component=None,
+                                  component_version=None, dry_run=True, json=True)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as result:
+            UPGRADE.dispatch_upgrade(args, self.upgrader)
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'planned')
+
+
+class CoreUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.events = []
+        results = {'preflight_check': True, 'create_upgrade_backup': 'fixture', 'git_pull_latest': False,
+                   'run_migrations': 0, 'sync_binaries': None, 'reconcile_recommended_packages': True,
+                   'configure_sury_php_repo': True, 'sync_templates_and_profiles': None,
+                   'reconcile_angie_tls': True, 'reconcile_mariadb_tuning': True, 'reconcile_valkey_tuning': True,
+                   'reconcile_angie_tuning': True, 'reconcile_php_opcache': True, 'reconcile_kernel_tuning': True,
+                   'sync_tenants': 0, 'reload_services': True, 'record_version': None}
+        for name, value in results.items():
+            def call(*args, name=name, value=value, **kwargs):
+                self.events.append(name)
+                return value
+            patcher = mock.patch.object(self.upgrader, name, side_effect=call)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_backup_precedes_repository_and_zero_counts_are_success(self):
+        self.assertTrue(self.upgrader.run_upgrade())
+        self.assertEqual(self.events[:3], ['preflight_check', 'create_upgrade_backup', 'git_pull_latest'])
+        self.assertEqual(self.events[-1], 'record_version')
+
+    def test_required_false_or_exception_stops_and_reports_stage(self):
+        for method in ('preflight_check', 'reconcile_recommended_packages', 'configure_sury_php_repo',
+                       'reconcile_angie_tls', 'reconcile_mariadb_tuning', 'reconcile_valkey_tuning',
+                       'reconcile_angie_tuning', 'reconcile_php_opcache', 'reconcile_kernel_tuning', 'reload_services'):
+            with self.subTest(method=method), mock.patch.object(self.upgrader, method, return_value=False):
+                self.events.clear()
+                self.assertFalse(self.upgrader.run_upgrade())
+                self.assertNotIn('record_version', self.events)
+                self.assertIsNotNone(self.upgrader.failed_stage)
+        with mock.patch.object(self.upgrader, 'sync_tenants', side_effect=RuntimeError('injected')):
+            self.assertFalse(self.upgrader.run_upgrade())
+            self.assertEqual(self.upgrader.failed_stage, 'tenant reconciliation')
+
+    def test_core_dry_run_does_not_invoke_mutating_helpers(self):
+        self.upgrader.dry_run = True
+        self.assertTrue(self.upgrader.run_upgrade())
+        self.assertEqual(self.events, [])
+
+    def test_backup_failure_prevents_repository_mutation(self):
+        with mock.patch.object(self.upgrader, 'create_upgrade_backup', side_effect=OSError('disk full')):
+            self.assertFalse(self.upgrader.run_upgrade())
+        self.assertEqual(self.events, ['preflight_check'])
+        self.assertEqual(self.upgrader.failed_stage, 'upgrade backup')
+
+    def test_json_exception_reports_failed_stage_without_traceback(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with mock.patch.object(UPGRADE, 'LeanStackUpgrader') as constructor, \
+             mock.patch.object(sys, 'argv', ['ls-upgrade', '--delegated', '--dry-run', '--json']), \
+             redirect_stdout(output), redirect_stderr(errors):
+            constructor.return_value.upgrade_stage = 'fixture-stage'
+            constructor.return_value.run_upgrade.side_effect = RuntimeError('private diagnostic')
+            self.assertEqual(UPGRADE.main(), 1)
+        self.assertEqual(json.loads(output.getvalue())['failed_stage'], 'fixture-stage')
+        self.assertNotIn('private diagnostic', output.getvalue() + errors.getvalue())
+
+
+class DryRunAndRepositoryTests(unittest.TestCase):
+    def test_legacy_wrapper_preserves_planned_json_and_failure_exit(self):
+        for component, expected in (('mysql', 0), ('invalid', 1)):
+            with self.subTest(component=component):
+                result = subprocess.run(['/bin/bash', str(ROOT / 'core/bin/cp-upgrade'), '--delegated',
+                                         '--dry-run', '--quiet', '--json', '--stack-upgrade', component],
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['status'], 'planned' if expected == 0 else 'failed')
+
+    def test_migration_dry_run_does_not_create_tracking_table(self):
+        with tempfile.TemporaryDirectory(prefix='ls-migrate-dry-') as temporary:
+            path = Path(temporary) / 'sites.db'
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute('CREATE TABLE sentinel(value)')
+            before = path.read_bytes()
+            upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(path), dry_run=True, quiet=True)
+            self.assertGreater(upgrader.run_migrations(), 0)
+            self.assertEqual(path.read_bytes(), before)
+            with closing(sqlite3.connect(path)) as connection:
+                self.assertIsNone(connection.execute("SELECT name FROM sqlite_master WHERE name='schema_migrations'").fetchone())
+
+    def test_tuning_dry_run_does_not_create_missing_directory(self):
+        with tempfile.TemporaryDirectory(prefix='ls-tune-dry-') as temporary:
+            directory = Path(temporary) / 'etc/mysql/mariadb.conf.d'
+            upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), dry_run=True, quiet=True)
+            self.assertTrue(upgrader.reconcile_mariadb_tuning(str(directory)))
+            self.assertFalse(directory.exists())
+
+    def test_repository_download_failure_does_not_publish_source_list(self):
+        with tempfile.TemporaryDirectory(prefix='ls-repo-failure-') as temporary:
+            upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+            with mock.patch.object(UPGRADE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
+                self.assertFalse(upgrader.configure_sury_php_repo(target_root=temporary))
+            self.assertFalse((Path(temporary) / 'etc/apt/sources.list.d/sury-php.list').exists())
+
+
+class AutomaticUpgradeTests(unittest.TestCase):
+    def test_apt_pipeline_failure_survives_logging_and_stops_main(self):
+        source = (ROOT / 'core/bin/ls-autoupdate').read_text()
+        functions = '\n'.join(re.search(rf'(?ms)^{name}\(\) \{{\n.*?^\}}$', source).group()
+                              for name in ('update_system_packages', 'main'))
+        stubs = '''log() { echo "$*"; }
+SCRIPT_DIR=/nonexistent-fixture
+preflight_syntax_check() { :; }
+create_snapshot() { :; }
+configure_php_repository() { :; }
+apt-get() { if [ "$1" = "$APT_FAILURE" ]; then return 17; fi; return 0; }
+dpkg-query() { echo 'fixture install ok installed'; }
+update_crowdsec() { echo unexpected; }
+update_wp_cli() { echo unexpected; }
+update_leanstack_core() { echo unexpected; }
+post_upgrade_verification() { echo unexpected; }
+'''
+        for stage in ('update', 'install'):
+            with self.subTest(stage=stage):
+                result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + stubs + functions + '\nmain || exit $?'],
+                                        env=dict(os.environ, APT_FAILURE=stage), text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 17)
+                self.assertNotIn('unexpected', result.stdout)
+                self.assertNotIn('finished cleanly', result.stdout)
+
+    def test_reload_failure_propagates_even_when_main_is_conditional(self):
+        source = (ROOT / 'core/bin/ls-autoupdate').read_text()
+        function = re.search(r'(?ms)^post_upgrade_verification\(\) \{\n.*?^\}$', source).group()
+        stubs = '''log() { echo "$*"; }
+type() { return 0; }
+angie() { return 0; }
+systemctl() { if [ "$1" = reload ]; then return 19; fi; return 0; }
+'''
+        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + stubs + function + '\npost_upgrade_verification || exit $?'],
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 19)
+        self.assertNotIn('[SUCCESS]', result.stdout)
 
 
 if __name__ == '__main__':

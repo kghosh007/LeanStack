@@ -116,13 +116,17 @@ exit "$CURL_EXIT"''')
         spec.loader.exec_module(module)
         upgrader = module.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         upgrader.backup_dir = str(self.root / "backups")
+        module.deployment_helper()
+        from maintenance import MaintenanceLock
+        upgrader.maintenance_lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(upgrader.maintenance_lock.close)
         config = self.root / "angie"
         config.mkdir()
         main = config / "angie.conf"
         main.write_text("http { include /etc/angie/http.d/*.conf; }\n")
         readiness = config / "http.d/00-leanstack-readiness.conf"
         original = main.read_text()
-        with mock.patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+        with mock.patch('recovery.validate_angie_candidates', return_value=subprocess.CompletedProcess([], 1, '', 'invalid')):
             self.assertFalse(upgrader.reconcile_angie_tls(str(config), check_syntax=True))
         self.assertEqual(main.read_text(), original)
         self.assertFalse(readiness.exists())
@@ -131,7 +135,7 @@ exit "$CURL_EXIT"''')
         self.assertTrue(upgrader.reconcile_angie_tls(str(config), check_syntax=False))
         self.assertEqual(readiness.read_text(), expected)
         readiness.write_text("old readiness\n")
-        with mock.patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+        with mock.patch('recovery.validate_angie_candidates', return_value=subprocess.CompletedProcess([], 1, '', 'invalid')):
             self.assertFalse(upgrader.reconcile_angie_tls(str(config), check_syntax=True))
         self.assertEqual(readiness.read_text(), "old readiness\n")
         upgrader.dry_run = True

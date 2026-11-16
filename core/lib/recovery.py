@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from contextlib import closing
 import re
+import signal
 import shutil
 import sqlite3
 import stat
@@ -181,6 +182,56 @@ class UpgradeOperation:
         write_operation(self.directory, 'upgrade.json', record, self.lock)
         self.record = record
 
+    def add_configuration(self, directory):
+        directory = Path(directory).resolve()
+        if directory.parent != self.directory:
+            raise ValueError('Configuration transaction must belong to its upgrade operation')
+        record = dict(self.record, configurations=[*self.record.get('configurations', []), str(directory)])
+        write_operation(self.directory, 'upgrade.json', record, self.lock)
+        self.record = record
+
+
+def validate_angie_candidates(directory, candidates, operation, timeout=30):
+    """Test an unchanged include namespace in a private, read-only mount view."""
+    directory = Path(directory).resolve()
+    if Path(operation).resolve().is_relative_to(directory):
+        raise ValueError('Candidate operation must be outside the active configuration tree')
+    tools = [shutil.which(name) for name in ('unshare', 'mount', 'angie')]
+    if not all(tools):
+        raise RuntimeError('Angie candidate validation requires unshare, mount and angie')
+    with tempfile.TemporaryDirectory(prefix='angie-view-', dir=operation) as temporary:
+        view = Path(temporary) / 'configuration'
+        shutil.copytree(directory, view, symlinks=True)
+        for target, candidate in candidates.items():
+            relative = Path(target).resolve().relative_to(directory)
+            destination = view / relative
+            if not destination.parent.resolve().is_relative_to(view.resolve()):
+                raise ValueError('Candidate parent escapes the private configuration view')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.unlink(missing_ok=True)
+            shutil.copy2(candidate, destination)
+        # Absolute/relative includes and internal symlinks resolve exactly as on the host.
+        script = ('"$4" --bind -- "$1" "$2" && '
+                  '"$4" -o remount,bind,ro -- "$2" && exec "$3" -t -c "$2/angie.conf"')
+        command = [tools[0], '--mount', '--propagation', 'private', '/bin/sh', '-c', script,
+                   'leanstack-angie-check', str(view), str(directory), tools[2], tools[1]]
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True) as process:
+                try:
+                    process.wait(timeout=timeout)
+                except BaseException:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                    raise
+                streams = []
+                for stream in (output, errors):
+                    stream.seek(max(0, stream.tell() - 8192))
+                    streams.append(stream.read().decode('utf-8', errors='replace'))
+                return subprocess.CompletedProcess(command, process.returncode, *streams)
+
 
 def sqlite_details(path):
     with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0)) as connection:
@@ -313,11 +364,12 @@ class ConfigTransaction:
     def __init__(self, directory, lock):
         require_lock(lock)
         self.directory = Path(directory).resolve()
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        self.directory.mkdir(mode=0o700, exist_ok=False)
         self.lock = lock
         self.record = {'schema_version': 1, 'kind': 'configuration', 'phase': 'staging',
                        'files': [], 'new_directories': []}
         self._write_record()
+        sync_directory(self.directory.parent)
 
     @classmethod
     def load(cls, directory, lock):

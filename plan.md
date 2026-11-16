@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3b code verified; P3.3c2 next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c2 code verified; P3.3c3 next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -25,7 +25,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c1 CODE VERIFIED; P3.3c2–P3.4 TODO; integration/live validation pending |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c2 CODE VERIFIED; P3.3c3–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
@@ -297,3 +297,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - P3.3c is split into c1–c4 to bound durable state, Angie validation, other tuning and remaining writer integration. No host mutation; unrelated dirty paths preserved.
 - #0069 records missing parent-directory sync in existing configuration transactions; c2 must fix it before publication integration.
 - Next: P3.3c2. Source verification does not establish whole-system rollback or enterprise readiness.
+
+### P3.3c2 — Staged Angie configuration
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `98e0850`.
+- TLS/tuning use exact-path configuration transactions, private native candidate views, pre-publication validation, checked activation and bounded restoration. Transactions register under the original upgrade record before publication.
+- Verification: 409 Python tests/no skips (46.009s), 39 strict recovery tests (0.610s), 33 strict existing upgrade tests, six strict health tests, 10/10 shell pillars; Python 3.10 grammar and whitespace pass. [Evidence](docs/implementation/evidence/P3.3c2.md).
+- #0069/#0070 fixed: durable transaction directory identity and refusal of lossy configuration decoding. #0071 fixed: intentional fixture child inherits its real lease. #0056 remains open for remaining writers/autoupdate integration.
+- Native checks require root mount namespaces, util-linux and Angie. Local tests stub these executables; actual native configuration, service and interruption checks remain Phase 8. Offline output explicitly remains unchecked. Unrelated dirty paths preserved.
+- Next: P3.3c3. No host mount, package or service operation ran.

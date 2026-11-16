@@ -46,8 +46,12 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
             force=False
         )
         self.upgrader.backup_dir = self.backup_dir
+        cp_upgrade_mod.deployment_helper()
+        from maintenance import MaintenanceLock
+        self.upgrader.maintenance_lock = MaintenanceLock(test_root=self.test_dir)
 
     def tearDown(self):
+        self.upgrader.maintenance_lock.close()
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_schema_migrations_runner(self):
@@ -264,8 +268,9 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
             "--migrate-only",
             "--json"
         ]
-        env = dict(os.environ, LEANSTACK_ROOT=self.test_dir)
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, env=env)
+        options = self.upgrader.maintenance_lock.child_options()
+        options['env'] = dict(options['env'], LEANSTACK_ROOT=self.test_dir)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, **options)
         data = json.loads(res.stdout)
         self.assertEqual(data.get("status"), "ok")
         self.assertGreaterEqual(data.get("migrations_applied", 0), 2)
@@ -657,9 +662,9 @@ ssl_ecdh_curve X25519MLKEM768:x25519;
             call_results = [
                 MagicMock(returncode=1, stderr="SSL_CTX_set1_curves_list failed"),
                 MagicMock(returncode=0, stderr="syntax is ok"),
-                MagicMock(returncode=0, stderr=""),  # systemctl reload angie
             ]
-            with patch("subprocess.run", side_effect=call_results):
+            with patch("recovery.validate_angie_candidates", side_effect=call_results), \
+                 patch.object(upgrader, '_verify_angie_service', return_value=True):
                 ok = upgrader.reconcile_angie_tls(angie_dir=test_angie, check_syntax=True)
                 self.assertTrue(ok)
 
@@ -676,7 +681,7 @@ ssl_ecdh_curve X25519MLKEM768:x25519;
                 MagicMock(returncode=1, stderr="emerg: invalid config"),
                 MagicMock(returncode=1, stderr="emerg: still invalid"),
             ]
-            with patch("subprocess.run", side_effect=fail_results):
+            with patch("recovery.validate_angie_candidates", side_effect=fail_results):
                 ok_fail = upgrader.reconcile_angie_tls(angie_dir=test_angie, check_syntax=True)
                 self.assertFalse(ok_fail)
 

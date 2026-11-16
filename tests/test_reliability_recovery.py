@@ -34,6 +34,16 @@ class ConfigTransactionTests(unittest.TestCase):
     def phase(self):
         return json.loads((self.root / 'operation/operation.json').read_text())['phase']
 
+    def test_parent_directory_sync_is_required_before_transaction_returns(self):
+        sync = recovery.sync_directory
+        def failed(path):
+            if Path(path) == self.root:
+                raise OSError('parent sync failed')
+            sync(path)
+        with mock.patch.object(recovery, 'sync_directory', side_effect=failed):
+            with self.assertRaisesRegex(OSError, 'parent sync failed'):
+                ConfigTransaction(self.root / 'unsynced-operation', self.lock)
+
     def test_validate_before_publish_then_restore_bytes_and_metadata(self):
         os.setxattr(self.config, 'user.fixture', b'original')
         self.transaction.stage(self.config, 'replacement\n')
@@ -404,6 +414,182 @@ class UpgradeOperationTests(unittest.TestCase):
         for command in deployment.COMMANDS:
             self.assertIn(self.root / 'host/usr/local/bin' / command, paths)
         self.assertFalse(any('__pycache__' in path.parts for path in paths))
+
+
+class AngieConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        from test_reliability_upgrade import UPGRADE
+        self.module = UPGRADE
+        temporary = tempfile.TemporaryDirectory(prefix='ls-angie-transaction-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.config = self.root / 'angie'
+        self.config.mkdir()
+        self.main = self.config / 'angie.conf'
+        self.main.write_text('events { worker_connections 1024; }\nhttp { ssl_ecdh_curve old; }\n')
+        self.main.chmod(0o640)
+        self.original = self.main.read_bytes()
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.upgrader.maintenance_lock = self.lock
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.native = mock.patch.object(recovery, 'validate_angie_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
+        self.native.start()
+        self.addCleanup(self.native.stop)
+        self.service = mock.patch.object(self.upgrader, '_verify_angie_service', return_value=True)
+        self.check_service = self.service.start()
+        self.addCleanup(self.service.stop)
+
+    def transactions(self):
+        return [json.loads(path.read_text()) for path in (self.root / 'backups').rglob('operation.json')]
+
+    def test_native_rejection_does_not_publish_or_reload(self):
+        def reject(directory, candidates, operation, **options):
+            self.assertEqual(self.main.read_bytes(), self.original)
+            self.assertTrue(all(Path(path).is_file() for path in candidates.values()))
+            return subprocess.CompletedProcess([], 1, '', 'unrelated syntax error')
+        with mock.patch.object(recovery, 'validate_angie_candidates', side_effect=reject) as native:
+            self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(native.call_count, 1)
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.check_service.assert_not_called()
+
+    def test_failed_activation_restores_exact_paths_and_metadata(self):
+        unrelated = self.config / 'operator.conf'
+        unrelated.write_text('keep\n')
+        self.check_service.side_effect = [False, True]
+        self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertEqual(self.main.stat().st_mode & 0o777, 0o640)
+        self.assertFalse((self.config / 'http.d/00-leanstack-readiness.conf').exists())
+        self.assertEqual(unrelated.read_text(), 'keep\n')
+        self.assertEqual(self.transactions()[0]['phase'], 'configuration_restored')
+
+    def test_partial_publication_and_failed_recovery_are_explicit(self):
+        replace = recovery.replace_file
+        def failed(source, target, owner):
+            if str(source).endswith('.candidate') and str(target).endswith('readiness.conf'):
+                raise OSError('publish failed')
+            return replace(source, target, owner)
+        self.check_service.return_value = False
+        with mock.patch.object(recovery, 'replace_file', side_effect=failed):
+            self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertEqual(self.transactions()[0]['phase'], 'recovery_required')
+
+    def test_curve_fallback_is_validated_before_publication(self):
+        seen = []
+        def validate(directory, candidates, operation, **options):
+            self.assertEqual(self.main.read_bytes(), self.original)
+            content = Path(candidates[str(self.main)]).read_text()
+            seen.append(content)
+            failed = len(seen) == 1
+            return subprocess.CompletedProcess([], int(failed), '', 'SSL_CTX_set1_curves_list failed' if failed else '')
+        with mock.patch.object(recovery, 'validate_angie_candidates', side_effect=validate):
+            self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(len(seen), 2)
+        self.assertIn(self.upgrader.TARGET_SSL_CURVES_PQC, seen[0])
+        self.assertIn(self.upgrader.TARGET_SSL_CURVES_FALLBACK, self.main.read_text())
+
+    def test_tuning_uses_same_candidate_and_recovery_boundary(self):
+        self.check_service.side_effect = [False, True]
+        self.assertFalse(self.upgrader.reconcile_angie_tuning(str(self.main), check_syntax=True))
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertEqual(self.transactions()[0]['phase'], 'configuration_restored')
+
+    def test_missing_lease_prevents_any_publication(self):
+        self.upgrader.maintenance_lock = None
+        self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(self.main.read_bytes(), self.original)
+
+    def test_native_activation_checks_reload_and_process_and_stops_on_failure(self):
+        for statuses, expected in (([19], 1), ([0, 20], 2), ([0, 0], 2)):
+            with mock.patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], status) for status in statuses]) as run:
+                self.assertEqual(self.module.LeanStackUpgrader._verify_angie_service(self.upgrader), statuses == [0, 0])
+                self.assertEqual(run.call_count, expected)
+                self.assertEqual(run.call_args.kwargs['timeout'], 30)
+
+    def test_invalid_encoding_is_preserved_without_publication(self):
+        raw = self.original + b'# operator byte \xff\n'
+        self.main.write_bytes(raw)
+        self.assertFalse(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.assertEqual(self.main.read_bytes(), raw)
+        self.assertFalse((self.root / 'backups').exists())
+
+    def test_transaction_is_registered_before_any_live_replace(self):
+        backup = create_backup(self.root / 'backup', {}, {'angie': self.config}, ROOT, require_mariadb=False)
+        operation = recovery.UpgradeOperation.create(self.root / 'upgrade', self.lock, backup, ROOT, [self.main])
+        self.upgrader.recovery_operation = operation
+        replace = recovery.replace_file
+        def checked(source, target, owner):
+            record = json.loads((operation.directory / 'upgrade.json').read_text())
+            self.assertEqual(len(record['configurations']), 1)
+            self.assertTrue((Path(record['configurations'][0]) / 'operation.json').exists())
+            return replace(source, target, owner)
+        with mock.patch.object(recovery, 'replace_file', side_effect=checked):
+            self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+
+
+class AngieCandidateViewTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-native-view-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.config = self.root / 'angie'
+        self.config.mkdir()
+        self.main = self.config / 'angie.conf'
+        self.main.write_text('original\n')
+        (self.config / 'relative.conf').symlink_to('angie.conf')
+        self.candidate = self.root / 'candidate'
+        self.candidate.write_text('candidate\n')
+
+    def test_native_process_receives_complete_view_with_unchanged_include_paths(self):
+        fake = self.root / 'unshare'
+        fake.write_text('#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\n'
+                        'view=Path(sys.argv[-4]); active=Path(sys.argv[-3])\n'
+                        'assert (view/"angie.conf").read_text()=="candidate\\n"\n'
+                        'assert (view/"relative.conf").is_symlink()\n'
+                        'assert (active/"angie.conf").read_text()=="original\\n"\n'
+                        'print("syntax is ok")\n')
+        fake.chmod(0o755)
+        with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: str(fake) if name == 'unshare' else '/usr/bin/true'):
+            result = recovery.validate_angie_candidates(self.config, {str(self.main): str(self.candidate)}, self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('syntax is ok', result.stdout)
+        self.assertEqual(self.main.read_text(), 'original\n')
+        self.assertFalse(list(self.root.glob('angie-view-*')))
+
+    def test_timeout_reaps_native_process_and_removes_view(self):
+        fake = self.root / 'unshare'
+        fake.write_text('#!/bin/sh\nexec /bin/sleep 20\n')
+        fake.chmod(0o755)
+        with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: str(fake) if name == 'unshare' else '/usr/bin/true'):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                recovery.validate_angie_candidates(self.config, {}, self.root, timeout=0.05)
+        self.assertFalse(list(self.root.glob('angie-view-*')))
+
+    def test_large_native_diagnostics_are_drained_and_bounded(self):
+        fake = self.root / 'unshare'
+        fake.write_text('#!/usr/bin/python3\nimport sys\n'
+                        'sys.stdout.write("x"*200000)\nsys.stderr.write("y"*200000)\nraise SystemExit(17)\n')
+        fake.chmod(0o755)
+        with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: str(fake) if name == 'unshare' else '/usr/bin/true'):
+            result = recovery.validate_angie_candidates(self.config, {}, self.root)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual(len(result.stdout), 8192)
+        self.assertEqual(len(result.stderr), 8192)
+        self.assertFalse(list(self.root.glob('angie-view-*')))
+
+    def test_missing_native_tools_or_external_candidate_refuse_validation(self):
+        with mock.patch.object(recovery.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'requires'):
+                recovery.validate_angie_candidates(self.config, {}, self.root)
+        with mock.patch.object(recovery.shutil, 'which', return_value='/usr/bin/true'), \
+             mock.patch.object(recovery.subprocess, 'Popen') as command:
+            with self.assertRaises(ValueError):
+                recovery.validate_angie_candidates(self.config, {str(self.root / 'external'): str(self.candidate)}, self.root)
+        command.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -119,6 +119,78 @@ class LeanStackUpgrader:
         except Exception:
             print("ERROR: Could not persist failure status; retain the last durable recovery record.", file=sys.stderr)
 
+    def _verify_angie_service(self):
+        for command in (["systemctl", "--no-ask-password", "reload", "angie"],
+                        ["systemctl", "is-active", "--quiet", "angie"]):
+            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if result.returncode:
+                return False
+        return True
+
+    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None):
+        """Publish only validated recorded paths; retain artifacts after failure."""
+        from pathlib import Path
+        import uuid
+        deployment_helper()
+        from recovery import ConfigTransaction, require_lock, sync_directory, validate_angie_candidates
+        if not changes:
+            return True
+        transaction = None
+        native = check_syntax if check_syntax is not None else Path(directory).resolve() == Path('/etc/angie')
+        try:
+            require_lock(self.maintenance_lock)
+            if not native and Path(directory).resolve() == Path('/etc/angie'):
+                raise ValueError('Live Angie configuration requires native validation')
+            parent = (self.recovery_operation.directory if self.recovery_operation is not None
+                      else Path(self.backup_dir))
+            if not parent.exists():
+                parent.mkdir(mode=0o700)
+                sync_directory(parent.parent)
+            transaction = ConfigTransaction(parent / ('angie-' + uuid.uuid4().hex), self.maintenance_lock)
+            transaction.record['validation_scope'] = 'native-angie' if native else 'offline-structure-only'
+            transaction.record['services'] = ['angie']
+            if self.recovery_operation is not None:
+                self.recovery_operation.add_configuration(transaction.directory)
+            for path, content in changes.items():
+                transaction.stage(path, content)
+            results = []
+            def validate(candidates):
+                if not native:
+                    return True
+                result = validate_angie_candidates(directory, candidates, transaction.directory)
+                results.append(result)
+                return result.returncode == 0
+            try:
+                transaction.validate(validate)
+            except RuntimeError:
+                if (not results or not owner_file or 'SSL_CTX_set1_curves_list' not in (results[-1].stderr or '')
+                        or self.TARGET_SSL_CURVES_PQC not in changes.get(owner_file, '')):
+                    raise
+                transaction.stage(owner_file, changes[owner_file].replace(
+                    self.TARGET_SSL_CURVES_PQC, self.TARGET_SSL_CURVES_FALLBACK))
+                transaction.validate(validate)
+                self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
+            transaction.publish()
+            if native and not self._verify_angie_service():
+                raise RuntimeError('Angie activation/process verification failed')
+            if not native:
+                self.log('Offline Angie files updated; native validation and service state unchecked.', Colors.YELLOW)
+            return True
+        except Exception as error:
+            attempted = transaction and any(item['publish_attempted'] for item in transaction.record['files'])
+            restored = not attempted
+            if attempted:
+                try:
+                    restored = transaction.rollback(
+                        lambda paths: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
+                        lambda paths: not native or self._verify_angie_service())
+                except Exception:
+                    restored = False
+            status = 'recorded configuration restored' if attempted and restored else (
+                'recovery required' if attempted else 'active files unchanged')
+            self.log(f'Angie configuration failed ({type(error).__name__}); {status}. Retain operation artifacts.', Colors.RED)
+            return False
+
     TARGET_SSL_CIPHERS = (
         "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
         "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
@@ -803,13 +875,13 @@ class LeanStackUpgrader:
 
     def reconcile_angie_tls(self, angie_dir: str = "/etc/angie", check_syntax: bool = None) -> bool:
         """
-        Reconciles Angie global TLS configuration and tenant vhosts with zero-downtime safety:
-        1. Backs up /etc/angie/angie.conf, /etc/angie/http.d/*.conf, and /etc/angie/sites-available/*.conf.
+        Reconciles Angie TLS configuration and vhosts with bounded file recovery:
+        1. Records exact bytes and metadata for managed changed paths.
         2. Eliminates split-brain duplicate ssl_* and http2 directives between angie.conf and 00-optimization.conf.
         3. Updates ssl_ciphers (Mozilla Modern/Intermediate AEAD ECDHE), ssl_ecdh_curve (with prime256v1), and http2 on;.
         4. Injects http2 on; into existing tenant vhosts listening on 443 ssl.
-        5. Verifies configuration via angie -t, automatically falling back ssl_ecdh_curve if X25519MLKEM768 is unsupported,
-           reloading Angie on success, or restoring backups on unexpected syntax failure.
+        5. Validates candidates in a private native mount view before publication,
+           checks activation, and restores recorded paths if publication or activation fails.
         """
         if not os.path.isdir(angie_dir):
             return True
@@ -842,25 +914,14 @@ class LeanStackUpgrader:
         original_contents: Dict[str, str] = {}
         for fp in tracked_files:
             try:
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                with open(fp, "r", encoding="utf-8") as f:
                     original_contents[fp] = f.read()
-            except Exception:
-                pass
+            except (OSError, UnicodeError):
+                self.log('Angie configuration is unreadable or not valid UTF-8; active files unchanged.', Colors.RED)
+                return False
 
         if not original_contents:
             return True
-
-        if not self.dry_run:
-            try:
-                ts = time.strftime("%Y%m%d_%H%M%S")
-                tls_backup_dir = os.path.join(self.backup_dir, f"angie_tls_backup_{ts}")
-                os.makedirs(tls_backup_dir, exist_ok=True)
-                for fp, raw in original_contents.items():
-                    rel_name = os.path.relpath(fp, angie_dir).replace(os.sep, "__")
-                    with open(os.path.join(tls_backup_dir, rel_name), "w", encoding="utf-8") as bf:
-                        bf.write(raw)
-            except Exception:
-                pass
 
         # 2 & 3. Determine TLS owner and prevent split-brain duplicate directives
         angie_has_tls = False
@@ -918,64 +979,8 @@ class LeanStackUpgrader:
                 self.log(f"[Dry-Run] Would reconcile Angie TLS & HTTP/2 across {len(modified_files)} file(s)", Colors.YELLOW, prefix="  [DRY-RUN]")
             return True
 
-        # Write modified files
-        for fp, new_text in modified_files.items():
-            try:
-                os.makedirs(os.path.dirname(fp), exist_ok=True)
-                with open(fp, "w", encoding="utf-8") as f:
-                    f.write(new_text)
-            except Exception as e:
-                self.log(f"Error writing {fp}: {e}", Colors.RED, prefix="❌")
-                if readiness_conf not in original_contents and os.path.exists(readiness_conf):
-                    os.unlink(readiness_conf)
-                for r_fp, orig_text in original_contents.items():
-                    try:
-                        with open(r_fp, "w", encoding="utf-8") as rf:
-                            rf.write(orig_text)
-                    except Exception:
-                        pass
-                return False
-
-        # 5. Verify with angie -t, fallback curve if X25519MLKEM768 is unsupported, or rollback on failure
-        should_test = check_syntax if check_syntax is not None else (
-            bool(shutil.which("angie")) and (
-                os.path.abspath(angie_dir) == "/etc/angie"
-                or hasattr(subprocess.run, "_mock_name")
-                or hasattr(shutil.which, "_mock_name")
-            )
-        )
-
-        if should_test:
-            res = subprocess.run(["angie", "-t"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if res.returncode != 0:
-                # Attempt fallback to x25519:prime256v1:secp384r1 if PQC curve is unsupported by OpenSSL
-                if owner_file and os.path.isfile(owner_file):
-                    try:
-                        with open(owner_file, "r", encoding="utf-8") as f:
-                            owner_curr = f.read()
-                        if self.TARGET_SSL_CURVES_PQC in owner_curr:
-                            fallback_text = owner_curr.replace(self.TARGET_SSL_CURVES_PQC, self.TARGET_SSL_CURVES_FALLBACK)
-                            with open(owner_file, "w", encoding="utf-8") as f:
-                                f.write(fallback_text)
-                            self.log("OpenSSL does not support X25519MLKEM768; falling back ssl_ecdh_curve to x25519:prime256v1:secp384r1", Colors.YELLOW, prefix="  ⚠️")
-                            res = subprocess.run(["angie", "-t"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    except Exception:
-                        pass
-
-                if res.returncode != 0:
-                    self.log("Angie syntax test failed during TLS reconciliation; restoring backed-up configurations!", Colors.RED, prefix="❌")
-                    if readiness_conf not in original_contents and os.path.exists(readiness_conf):
-                        os.unlink(readiness_conf)
-                    for r_fp, orig_text in original_contents.items():
-                        try:
-                            with open(r_fp, "w", encoding="utf-8") as rf:
-                                rf.write(orig_text)
-                        except Exception:
-                            pass
-                    return False
-
-            if shutil.which("systemctl") and ((hasattr(os, "geteuid") and os.geteuid() == 0) or hasattr(subprocess.run, "_mock_name")):
-                subprocess.run(["systemctl", "--no-ask-password", "reload", "angie"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if not self._apply_angie_configuration(angie_dir, modified_files, check_syntax, owner_file):
+            return False
 
         if modified_files:
             self.log(f"Reconciled Angie TLS 1.2/1.3 ECDHE ciphers, curves & HTTP/2 across {len(modified_files)} file(s)", Colors.GREEN, prefix="  ✔")
@@ -1510,7 +1515,7 @@ opcache.jit_hot_loop = 1
             self.log(f"Notice: Valkey tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
             return False
 
-    def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf") -> bool:
+    def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf", check_syntax: bool = None) -> bool:
         """
         Reconciles Angie web server worker parameters and microcache limits:
         - Scales worker_connections (4096 / 8192 / 16384) based on CPU cores.
@@ -1550,8 +1555,8 @@ opcache.jit_hot_loop = 1
                 modified = True
 
             if modified and not self.dry_run:
-                with open(angie_conf, "w", encoding="utf-8") as f:
-                    f.write(content)
+                if not self._apply_angie_configuration(os.path.dirname(angie_conf), {angie_conf: content}, check_syntax):
+                    return False
                 self.log(f"Reconciled Angie worker_connections ({worker_conn}) and cache max_size ({cache_max})", Colors.GREEN, prefix="  ✔")
             return True
         except Exception as e:

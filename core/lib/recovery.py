@@ -475,8 +475,8 @@ class ConfigTransaction:
         candidate = self.directory / f'{entry["index"]}.candidate'
         if entry['before'] is not None:
             shutil.copy2(self.directory / f'{entry["index"]}.before', candidate)
-        with open(candidate, 'w', encoding='utf-8') as stream:
-            stream.write(content)
+        with open(candidate, 'wb') as stream:
+            stream.write(content.encode('utf-8') if isinstance(content, str) else content)
             stream.flush()
             os.fsync(stream.fileno())
         candidate.chmod(mode if mode is not None else (entry['before']['mode'] if entry['before'] else 0o644))

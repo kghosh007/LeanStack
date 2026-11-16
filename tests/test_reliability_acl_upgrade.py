@@ -474,3 +474,151 @@ class SpecializedBoundaryTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue())['migrations_applied'], 3)
         self.assertEqual(seen[0], seen[1])
         self.assertFalse(self.upgrader.recovery_operation.record['context'].get('untracked_mutations_started', False))
+
+
+class PayloadDeploymentTests(unittest.TestCase):
+    def setUp(self):
+        import deployment
+        self.fixture = locking.ControlMutationTests()
+        self.fixture.binaries = ('ls-upgrade',)
+        self.fixture.setUp(); self.addCleanup(self.fixture.doCleanups)
+        self.root, self.host = self.fixture.root, self.fixture.host
+        # Complete synthetic source inventory; only the remapped upgrader is real.
+        for name in deployment.COMMANDS:
+            path = self.fixture.bin / name
+            if not path.exists():
+                path.write_text('#!/bin/sh\n# disposable source ' + name + '\nexit 0\n')
+                path.chmod(0o755)
+        self.fixture.edit('ls-upgrade', 'target_dir = "/usr/local/bin"',
+                          'target_dir = ' + repr(str(self.host / 'usr/local/bin')))
+        self.opaque = self.fixture.bin / 'opaque-tool'
+        self.opaque.write_bytes(b'\x00\xffpayload\x00')
+        loader = SourceFileLoader('payload_upgrade_fixture', str(self.fixture.bin / 'ls-upgrade'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.module = importlib.util.module_from_spec(spec); loader.exec_module(self.module)
+        self.upgrader = self.module.LeanStackUpgrader(repo_dir=str(self.fixture.payload), quiet=True)
+        self.lock = MaintenanceLock(test_root=self.host); self.addCleanup(self.lock.close)
+        self.upgrader.maintenance_lock = self.lock
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.bin = self.host / 'usr/local/bin'; self.bin.mkdir(parents=True)
+        self.old = self.bin / 'lsctl'; self.old.write_bytes(b'old executable\x00')
+        self.old.chmod(0o710)
+        self.before = self.old.stat()
+        (self.bin / 'cpctl').symlink_to('lsctl')
+        (self.bin / 'operator-file').write_text('preserve')
+
+    def test_real_payload_and_binary_bytes_publish_and_repeat_without_changes(self):
+        import deployment
+        self.assertTrue(self.upgrader.sync_binaries())
+        for name in deployment.HELPERS:
+            self.assertEqual((self.host / 'etc/lsctl/lib' / name).read_bytes(), (self.fixture.payload / 'core/lib' / name).read_bytes())
+        self.assertEqual((self.bin / 'opaque-tool').read_bytes(), self.opaque.read_bytes())
+        self.assertEqual((self.bin / 'cp-upgrade').readlink(), Path('ls-upgrade'))
+        self.assertEqual((self.bin / 'operator-file').read_text(), 'preserve')
+        count = len(list((self.root / 'backups').glob('payload-*/operation.json')))
+        before = self.old.stat()
+        self.assertTrue(self.upgrader.sync_binaries())
+        self.assertEqual(self.old.stat(), before)
+        self.assertEqual(len(list((self.root / 'backups').glob('payload-*/operation.json'))), count)
+
+    def test_partial_file_publication_recovers_exact_originals(self):
+        import recovery
+        original = recovery.replace_file
+        count = []
+        def fail(source, destination, owner):
+            original(source, destination, owner)
+            count.append(destination)
+            if len(count) == 2: raise OSError('partial publication')
+        with mock.patch.object(recovery, 'replace_file', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'restored'):
+                self.upgrader.sync_binaries()
+        self.assertEqual(self.old.read_bytes(), b'old executable\x00')
+        self.assertEqual(self.old.stat().st_mode, self.before.st_mode)
+        self.assertEqual(self.old.stat().st_mtime_ns, self.before.st_mtime_ns)
+        self.assertEqual((self.bin / 'cpctl').readlink(), Path('lsctl'))
+        self.assertFalse((self.host / 'etc/lsctl/lib').exists())
+        self.assertEqual((self.bin / 'operator-file').read_text(), 'preserve')
+
+    def test_alias_failure_removes_only_owned_new_links_and_restores_files(self):
+        import recovery
+        original = recovery.os.symlink
+        def fail(target, path, *args, **kwargs):
+            if Path(path).name == 'cp-gatekeeper': raise OSError('alias failure')
+            return original(target, path, *args, **kwargs)
+        with mock.patch.object(recovery.os, 'symlink', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'restored'):
+                self.upgrader.sync_binaries()
+        self.assertEqual(self.old.read_bytes(), b'old executable\x00')
+        self.assertFalse((self.bin / 'cp-upgrade').is_symlink())
+        self.assertEqual((self.bin / 'cpctl').readlink(), Path('lsctl'))
+        self.assertEqual((self.bin / 'operator-file').read_text(), 'preserve')
+
+    def test_unknown_alias_and_canonical_symlink_stop_before_any_publication(self):
+        (self.bin / 'cpctl').unlink(); (self.bin / 'cpctl').write_text('operator alias')
+        with self.assertRaises(RuntimeError): self.upgrader.sync_binaries()
+        self.assertEqual((self.bin / 'cpctl').read_text(), 'operator alias')
+        self.assertFalse((self.host / 'etc/lsctl/lib').exists())
+        (self.bin / 'cpctl').unlink(); (self.bin / 'cpctl').symlink_to('lsctl')
+        self.old.unlink(); self.old.symlink_to(self.bin / 'operator-file')
+        with self.assertRaises(RuntimeError): self.upgrader.sync_binaries()
+        self.assertEqual((self.bin / 'operator-file').read_text(), 'preserve')
+
+    def test_operator_alias_race_requires_recovery_without_overwriting_operator(self):
+        import recovery
+        original = recovery.os.symlink
+        def race(target, path, *args, **kwargs):
+            if Path(path).name == 'cp-upgrade':
+                Path(path).write_text('operator raced')
+                raise FileExistsError('operator file appeared')
+            return original(target, path, *args, **kwargs)
+        with mock.patch.object(recovery.os, 'symlink', side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.sync_binaries()
+        self.assertEqual((self.bin / 'cp-upgrade').read_text(), 'operator raced')
+        records = list((self.root / 'backups').glob('payload-*/operation.json'))
+        self.assertEqual(json.loads(records[0].read_text())['phase'], 'recovery_required')
+
+    def test_operator_change_before_staging_is_never_overwritten(self):
+        import recovery
+        original = recovery.ConfigTransaction.stage
+        changed = []
+        def race(transaction, *args, **kwargs):
+            if not changed:
+                self.old.write_bytes(b'operator edit before capture')
+                changed.append(True)
+            return original(transaction, *args, **kwargs)
+        with mock.patch.object(recovery.ConfigTransaction, 'stage', race):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'):
+                self.upgrader.sync_binaries()
+        self.assertEqual(self.old.read_bytes(), b'operator edit before capture')
+        self.assertFalse((self.host / 'etc/lsctl/lib').exists())
+
+    def test_unchanged_file_modified_after_publication_requires_recovery(self):
+        import recovery
+        target = self.bin / 'ls-upgrade'
+        target.write_bytes((self.fixture.bin / 'ls-upgrade').read_bytes()); target.chmod(0o755)
+        original = recovery.ConfigTransaction.publish
+        def race(transaction):
+            original(transaction)
+            target.write_bytes(b'operator edit to unchanged file')
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', race):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.sync_binaries()
+        self.assertEqual(target.read_bytes(), b'operator edit to unchanged file')
+
+    def test_lost_lease_after_publication_stops_alias_mutation(self):
+        import recovery
+        original = recovery.ConfigTransaction.publish
+        def lose(transaction):
+            original(transaction)
+            self.lock.close()
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', lose):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.sync_binaries()
+        self.assertFalse((self.bin / 'cp-upgrade').is_symlink())
+
+    def test_dry_run_avoids_operation_and_destination_changes(self):
+        self.upgrader.dry_run = True
+        self.assertTrue(self.upgrader.sync_binaries())
+        self.assertEqual(self.old.read_bytes(), b'old executable\x00')
+        self.assertFalse((self.root / 'backups').exists())

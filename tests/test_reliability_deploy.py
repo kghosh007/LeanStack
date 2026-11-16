@@ -161,7 +161,11 @@ class DeploymentTests(unittest.TestCase):
         payload = self.payload()
         module = self.load_remapped("core/bin/ls-upgrade", "deploy_upgrade")
         upgrader = module.LeanStackUpgrader(repo_dir=str(payload), quiet=True)
-        upgrader.sync_binaries()
+        upgrader.backup_dir = str(self.root / "backups")
+        from maintenance import MaintenanceLock
+        with MaintenanceLock() as lease:
+            upgrader.maintenance_lock = lease
+            self.assertTrue(upgrader.sync_binaries())
         for name in HELPERS:
             self.assertEqual((self.root / "host/etc/lsctl/lib" / name).read_bytes(),
                              (payload / "core/lib" / name).read_bytes())

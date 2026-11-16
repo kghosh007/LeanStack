@@ -463,59 +463,153 @@ class LeanStackUpgrader:
         return applied_count
 
     def sync_binaries(self):
-        """Installs/updates control plane executables into /usr/local/bin."""
-        self.log("Synchronizing control plane binaries to /usr/local/bin...", Colors.CYAN)
-        if not os.path.isdir(self.bin_dir):
-            raise FileNotFoundError("Required control-plane binary directory is missing")
+        """Stage exact payload bytes and create only verified compatibility aliases."""
+        from pathlib import Path
+        import hashlib
+        import stat
         deployment = deployment_helper()
-        if not self.dry_run:
-            for target in ("/opt/leanstack/core/lib", "/etc/lsctl/lib"):
-                deployment.install_helpers(os.path.join(self.core_dir, "lib"), target)
-
+        from recovery import require_lock, signature, sync_directory
+        deployment.validate_source(self.core_dir)
         target_dir = "/usr/local/bin"
-        if not self.dry_run and not os.path.exists(target_dir):
-            os.makedirs(target_dir, exist_ok=True)
+        root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+        def rooted(path):
+            path = Path(path)
+            return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
+        binary_target = rooted(target_dir)
+        helper_targets = [rooted(path) for path in ('/opt/leanstack/core/lib', '/etc/lsctl/lib')]
+        aliases = [('cpctl', 'lsctl'), ('cp-upgrade', 'ls-upgrade'), ('cp-gatekeeper', 'ls-gatekeeper'),
+                   ('cp-nginx-linter', 'ls-nginx-linter'), ('cp-cron-queue', 'ls-cron-queue'),
+                   ('cp-cf-sync', 'ls-cf-sync'), ('cp-watcher', 'ls-watcher'),
+                   ('cp-autoupdate', 'ls-autoupdate'), ('cp-db-tune', 'ls-db-tune')]
+        if self.dry_run:
+            self.log('[Dry-Run] Would verify and publish control payload/compatibility aliases; nothing written.', Colors.YELLOW)
+            return True
+        require_lock(self.maintenance_lock)
+        items = [(Path(self.core_dir) / 'lib' / name, target / name, None)
+                 for target in helper_targets for name in deployment.HELPERS]
+        items += [(entry, binary_target / entry.name, 0o755) for entry in sorted(Path(self.bin_dir).iterdir())
+                  if entry.is_file() and not entry.is_symlink() and not entry.name.startswith(('.', 'cp-')) and entry.name != 'cpctl']
+        contents, sources, changes, before_files = {}, {}, {}, {}
+        for source, target, mode in items:
+            if source.is_symlink() or not source.is_file() or target.is_symlink():
+                raise RuntimeError('Unknown source/installed payload symlink; controlled reconciliation required')
+            before_files[target.resolve()] = signature(target.resolve())
+            content = source.read_bytes()
+            sources[str(source)] = hashlib.sha256(content).hexdigest()
+            contents[target.resolve()] = content
+            desired_mode = stat.S_IMODE(source.stat().st_mode) if mode is None else mode
+            if not target.exists() or target.read_bytes() != content or stat.S_IMODE(target.stat().st_mode) != desired_mode:
+                changes[target.resolve()] = (content, desired_mode)
 
-        legacy_names = {
-            "cpctl", "cp-upgrade", "cp-gatekeeper", "cp-nginx-linter",
-            "cp-cron-queue", "cp-cf-sync", "cp-watcher", "cp-autoupdate",
-            "cp-db-tune"
-        }
-        for b in os.listdir(self.bin_dir):
-            if b in legacy_names or b.startswith("cp-") or b == "cpctl":
-                continue
-            src = os.path.join(self.bin_dir, b)
-            dest = os.path.join(target_dir, b)
-            if os.path.isfile(src) and not b.startswith("."):
-                if not self.dry_run:
-                    if os.path.islink(src):
+        unchanged = {path:value for path,value in before_files.items() if path not in changes}
+
+        def link_state(path):
+            if not os.path.lexists(path):
+                return None
+            metadata = os.lstat(path)
+            if not stat.S_ISLNK(metadata.st_mode):
+                return {'kind':'other'}
+            return {'kind':'symlink', 'target':os.readlink(path), 'device':metadata.st_dev,
+                    'inode':metadata.st_ino, 'uid':metadata.st_uid, 'gid':metadata.st_gid,
+                    'mtime_ns':metadata.st_mtime_ns, 'ctime_ns':metadata.st_ctime_ns}
+
+        known_links, new_links = {}, []
+        for name, target in aliases:
+            path = binary_target / name
+            current = link_state(path)
+            if current is not None:
+                if (current['kind'] != 'symlink'
+                        or os.path.normpath(path.parent / current['target']) != os.path.normpath(binary_target / target)):
+                    raise RuntimeError('Unknown compatibility alias; operator review required before publication')
+                known_links[str(path)] = current
+            else:
+                new_links.append({'path':str(path), 'target':target, 'create_attempted':False, 'created':None})
+
+        def verify_sources():
+            if any(signature(path) != before for path,before in unchanged.items()):
+                raise RuntimeError('Unchanged installed payload changed externally')
+            deployment.validate_source(self.core_dir)
+            if any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest for path,digest in sources.items()):
+                raise RuntimeError('Payload source changed during publication')
+            if any(link_state(path) != before for path,before in known_links.items()):
+                raise RuntimeError('Operator compatibility alias changed')
+
+        def verify_payload():
+            verify_sources()
+            for target in helper_targets:
+                deployment.verify_payload(self.core_dir, binary_target, target)
+            for source,target,mode in items:
+                desired = stat.S_IMODE(source.stat().st_mode) if mode is None else mode
+                if target.is_symlink() or stat.S_IMODE(target.stat().st_mode) != desired:
+                    raise RuntimeError('Installed payload mode/type mismatch')
+
+        if not changes and not new_links:
+            verify_payload()
+            return True
+        transaction = None
+        try:
+            transaction = self._configuration_transaction('payload', 'source-hashes-and-required-set', [], False)
+            transaction.record.update(role='control-payload', runtime_scope='payload-only',
+                                      source_hashes=sources, known_links=known_links, aliases=new_links,
+                                      unchanged_files={str(p):value for p,value in unchanged.items()})
+            transaction._write_record()
+            for path,(content,mode) in changes.items():
+                transaction.stage(path, content, mode=mode)
+                entry = transaction.record['files'][-1]
+                if entry['path'] != str(path) or entry['before'] != before_files[path]:
+                    raise RuntimeError('Payload destination changed before staging')
+            def validate(candidates):
+                verify_sources()
+                return all(Path(candidate).read_bytes() == contents[Path(path)] for path,candidate in candidates.items())
+            transaction.validate(validate)
+            transaction.publish()
+            for entry in new_links:
+                require_lock(self.maintenance_lock)
+                entry['create_attempted'] = True
+                transaction._write_record()
+                os.symlink(entry['target'], entry['path'])
+                entry['created'] = link_state(entry['path'])
+                sync_directory(Path(entry['path']).parent)
+                transaction._write_record()
+            require_lock(self.maintenance_lock)
+            verify_payload()
+            if any(link_state(entry['path']) != entry['created'] for entry in new_links):
+                raise RuntimeError('Published compatibility alias changed')
+            transaction.record['phase'] = 'payload_active'
+            transaction._write_record()
+            return True
+        except Exception:
+            attempted = transaction is not None and (any(e['publish_attempted'] for e in transaction.record['files'])
+                                                     or any(e['create_attempted'] for e in new_links))
+            if not attempted:
+                raise RuntimeError('Control payload failed before publication; retain operation artifacts') from None
+            try:
+                require_lock(self.maintenance_lock)
+                if (any(link_state(path) != before for path,before in known_links.items())
+                        or any(signature(path) != before for path,before in unchanged.items())):
+                    raise RuntimeError('Operator payload/alias changed; recovery refused')
+                transaction.record['phase'] = 'restoring_payload_aliases'
+                transaction._write_record()
+                for entry in reversed(new_links):
+                    if not entry['create_attempted']:
                         continue
-                    deployment.install_file(src, dest, mode=0o755)
-                    self.log(f"Installed {dest}", Colors.DIM, prefix="  ✔")
-                else:
-                    self.log(f"[Dry-Run] Would copy {src} -> {dest}", Colors.YELLOW, prefix="  [DRY-RUN]")
-
-        # Create backwards-compatible legacy symlinks in /usr/local/bin
-        legacy_links = [
-            ("cpctl", "lsctl"),
-            ("cp-upgrade", "ls-upgrade"),
-            ("cp-gatekeeper", "ls-gatekeeper"),
-            ("cp-nginx-linter", "ls-nginx-linter"),
-            ("cp-cron-queue", "ls-cron-queue"),
-            ("cp-cf-sync", "ls-cf-sync"),
-            ("cp-watcher", "ls-watcher"),
-            ("cp-autoupdate", "ls-autoupdate"),
-            ("cp-db-tune", "ls-db-tune")
-        ]
-        for leg_name, target_name in legacy_links:
-            leg_path = os.path.join(target_dir, leg_name)
-            if not self.dry_run:
-                if os.path.lexists(leg_path):
-                    os.remove(leg_path)
-                os.symlink(target_name, leg_path)
-
-        if not self.dry_run:
-            deployment.verify_payload(self.core_dir, target_dir, "/etc/lsctl/lib")
+                    current = link_state(entry['path'])
+                    if current is None:
+                        continue
+                    if entry['created'] is None or current != entry['created']:
+                        raise RuntimeError('Unowned compatibility alias; recovery refused')
+                    os.unlink(entry['path'])
+                    sync_directory(Path(entry['path']).parent)
+                if not transaction.rollback(lambda paths: True, lambda paths: True):
+                    raise RuntimeError('Recorded payload restoration failed')
+            except Exception:
+                try:
+                    transaction.record['phase'] = 'recovery_required'
+                    transaction._write_record()
+                except Exception:
+                    pass
+                raise RuntimeError('Control payload recovery required; retain operation artifacts') from None
+            raise RuntimeError('Control payload publication failed; prior selected files and owned aliases restored') from None
 
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""

@@ -14,6 +14,8 @@ Read `dispatch_upgrade`, `run_upgrade`, `begin_recovery`, `record_recovery_stage
 
 ## P3.3c4c — Control payload and compatibility aliases
 
+Status: upgrader code/native component verified; installer/aggregate/full-host recovery remains pending. See [evidence](evidence/P3.3c4c.md).
+
 Read `sync_binaries`, `deployment.install_file`, `install_helpers`, `verify_payload`, `capture_code_state` and existing code restoration. Writes include both helper destinations, installed executables, deletion/replacement of legacy paths and creation of compatibility symlinks. Reuse recorded payload restoration rather than treating executable/symlink trees as text configuration. Retain exact selected path bytes, metadata and symlink targets; refuse unknown operator changes. Preserve missing-path state and verify the complete required payload before success. Test a mid-install failure, helper failure, partial alias replacement, operator alias/file drift and unchanged repeat. Never recursively restore a broad system tree.
 
 ## P3.3c4d — Global templates, profiles and service configuration

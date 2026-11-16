@@ -399,6 +399,14 @@ Tenant-only reconciliation requires tenant/full-server SQL artifacts when regist
 
 Private records are under `/var/backups/lsctl/operations/<operation>/upgrade.json`, or the corresponding offline root. Preserve the recorded backup, failed stage and registered child transactions after failure. Tuning stops at its first required failure; later tuners and activation are not run. In failure JSON, false component values can mean not verified because execution stopped. A completed command is not a certification that all associated state can be automatically recovered.
 
+### 4.10 Control payload deployment and compatibility aliases
+
+Upgrader payload deployment stages exact command/helper bytes and verifies the complete required source set before publication. It preserves selected original file metadata for recovery and records source hashes, unchanged destinations and compatibility-link identities. Reapplication with matching files, modes and aliases makes no changes. Offline roots scope installed destinations; dry-run creates no operation.
+
+Correct existing compatibility links are preserved. Unknown aliases, regular files at compatibility names and symlinks at canonical file destinations require operator review before publication. Do not delete or replace an unfamiliar file merely because its name starts with `cp-`. Keep a private verified copy and establish ownership before a controlled migration.
+
+Partial failures restore recorded selected files and remove only new links whose recorded identity still matches. Operator edits, changed link identity, uncertain link creation or lost ownership require recovery review. Retain `payload-*` operation artifacts. Generic file rollback alone does not restore compatibility links; aggregate recovery must understand this payload role. This currently covers upgrader deployment; installer payload integration and full-host/interruption validation remain separate pending steps.
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

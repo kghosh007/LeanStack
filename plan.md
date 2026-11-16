@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a–P3.3c4b code/native component verified; P3.3c4c next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4a–P3.3c4c code/native component verified; P3.3c4d next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -471,3 +471,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0100 is fixed for specialized boundary recording. Two legacy mocks were updated to the initialized failed_stage and aggregate backup contract; actual failure/no-migration assertions remain. Native SQL framing uses explicit fake executables; no actual DB/package/deployment/PHP/web/kernel mutation occurs. Unrelated dirty paths preserved.
 - Recovery: retain private operation/backup/child transaction artifacts. Untracked mutation flags cannot be cleared through mark; aggregate recovery and actual SQL/full-host/platform/interruption tests remain pending.
 - Next: P3.3c4c control payload/compatibility aliases, then remaining writer groups. No PR or push.
+
+
+### P3.3c4c — Upgrader control payload and compatibility aliases
+- Status: **CODE VERIFIED; NATIVE COMPONENT VERIFIED; INSTALLER/AGGREGATE/RELEASE VALIDATION PENDING**. Starting HEAD: `c5184b5`.
+- Reused ConfigTransaction for exact binary/text payload bytes, metadata and drift recovery. Validates complete required source and both helper destinations. Correct aliases retain identity; unknown aliases/canonical symlinks stop before publication. New aliases use no-clobber creation and durable identity records; recovery removes only owned matching new links before restoring selected files. No-op and offline-root behavior are checked.
+- Verification: 565 Python tests/no skips (75.129s), nine strict payload cases (0.959s), actual complete-source offline payload test, 10/10 shell pillars, Python 3.10 grammar and whitespace. Previously approved nine-path native iteration with approved helper reuse: 100 tests/no skips, OK, 52.656s, exit 0, guarded Ubuntu 24.04/Valkey 7.2.13; hashes remain current. [Evidence](docs/implementation/evidence/P3.3c4c.md).
+- #0101 is fixed for upgrader deployment. The mirrored symlink test now executes the actual transaction; an older deployment fixture supplies actual ownership/private backup scope. A fixture gotcha was fixed before root-native execution: standalone /usr/local/bin target_dir requires explicit remapping, unlike the older prefix-only replacement.
+- Recovery: unknown operator states, uncertain link creation and lease loss retain artifacts/recovery-required status. Generic file rollback alone does not restore payload links; P3.3d must interpret the role. Installer deployment remains separate. No host binaries/services/packages/kernel or client data are changed by tests; synthetic copied commands are never executed. Unrelated dirty paths preserved.
+- Next: P3.3c4d global templates/profiles/service configuration, split further if needed. No PR or push.

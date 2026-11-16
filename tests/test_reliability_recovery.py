@@ -918,5 +918,199 @@ class AngieCandidateViewTests(unittest.TestCase):
         command.assert_not_called()
 
 
+class KernelConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        from test_reliability_upgrade import UPGRADE
+        temporary = tempfile.TemporaryDirectory(prefix='ls-kernel-transaction-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.upgrader.maintenance_lock = self.lock
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.conf = self.root / 'sysctl.d/99-leanstack.conf'
+        self.limits = self.root / 'limits.d/99-leanstack.conf'
+        for path in (self.conf, self.limits):
+            path.parent.mkdir(); path.write_text('# original ' + path.parent.name + '\n'); path.chmod(0o640)
+        self.original = {p:p.read_bytes() for p in (self.conf, self.limits)}
+        self.current = {'unrelated.operator.key':'preserve'}
+        self.writes = []
+        self.calls = []
+        self.command_patch = mock.patch.object(UPGRADE.subprocess, 'run', side_effect=self.command)
+        self.command_patch.start(); self.addCleanup(self.command_patch.stop)
+        self.live_patch = mock.patch.object(self.upgrader, '_live_configuration_root', return_value=self.root)
+        self.live_patch.start(); self.addCleanup(self.live_patch.stop)
+
+    def command(self, args, **options):
+        self.calls.append(args)
+        self.assertEqual(args[0], 'sysctl')
+        self.assertNotIn('--system', args)
+        self.assertIn('timeout', options)
+        if args[1] == '-n':
+            value = self.current.setdefault(args[2], '1')
+            return subprocess.CompletedProcess(args, 0, value + '\n', '')
+        self.assertEqual(args[1], '-w')
+        key, value = args[2].split('=', 1)
+        self.current[key] = value
+        self.writes.append((key, value))
+        return subprocess.CompletedProcess(args, 0, key + ' = ' + value + '\n', '')
+
+    def apply(self):
+        return self.upgrader.reconcile_kernel_tuning(str(self.conf), str(self.limits))
+
+    def records(self):
+        return list((self.root / 'backups').glob('kernel-*/operation.json'))
+
+    def test_checked_scope_records_runtime_and_limits_pending_then_verified_noop(self):
+        self.assertTrue(self.apply())
+        record = json.loads(self.records()[0].read_text())
+        self.assertEqual(record['runtime_scope'], 'kernel-keys-only')
+        self.assertEqual(record['limits_effect'], 'future-sessions-pending')
+        self.assertEqual(record['phase'], 'kernel_active')
+        self.assertTrue(record['runtime_attempts'])
+        self.assertTrue(all(a['verified'] for a in record['runtime_attempts']))
+        self.assertEqual(self.current['unrelated.operator.key'], 'preserve')
+        self.assertEqual(self.conf.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.limits.stat().st_mode & 0o777, 0o640)
+        before = len(self.writes), self.conf.stat(), self.limits.stat(), len(self.records())
+        self.assertTrue(self.apply())
+        self.assertEqual((len(self.writes), self.conf.stat(), self.limits.stat(), len(self.records())), before)
+
+    def test_missing_key_stops_before_files_or_runtime_publication(self):
+        original = self.command
+        def unsupported(args, **options):
+            if args[1:3] == ['-n', 'net.core.default_qdisc']:
+                return subprocess.CompletedProcess(args, 1, '', 'unknown key')
+            return original(args, **options)
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=unsupported):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.writes, [])
+        for path, data in self.original.items(): self.assertEqual(path.read_bytes(), data)
+
+    def test_partial_runtime_failure_recovers_only_owned_keys_and_exact_files(self):
+        original = self.command
+        failed = []
+        def reject(args, **options):
+            value = original(args, **options)
+            if args[1] == '-w' and len(self.writes) == 2 and not failed:
+                failed.append(True)
+                return subprocess.CompletedProcess(args, 1, '', 'injected post-write failure')
+            return value
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=reject):
+            self.assertFalse(self.apply())
+        for path, data in self.original.items(): self.assertEqual(path.read_bytes(), data)
+        self.assertTrue(all(value == '1' for key, value in self.current.items() if key != 'unrelated.operator.key'))
+        self.assertEqual(self.current['unrelated.operator.key'], 'preserve')
+        record = json.loads(self.records()[0].read_text())
+        self.assertEqual(record['phase'], 'configuration_restored')
+        self.assertEqual(len([a for a in record['runtime_attempts'] if a['purpose'] == 'recovery']), 2)
+
+    def test_failed_recovery_and_external_runtime_change_remain_explicit(self):
+        original = self.command
+        def reject(args, **options):
+            value = original(args, **options)
+            if args[1] == '-w':
+                if len(self.writes) == 2:
+                    self.current[self.writes[0][0]] = 'operator-change'
+                if len(self.writes) >= 2:
+                    return subprocess.CompletedProcess(args, 1, '', 'injected failure')
+            return value
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=reject):
+            self.assertFalse(self.apply())
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'recovery_required')
+        self.assertEqual(self.current[self.writes[0][0]], 'operator-change')
+
+    def test_attempt_persisted_before_write_and_bad_readback_fails(self):
+        original = self.command
+        failed = []
+        def wrong(args, **options):
+            if args[1] == '-w':
+                record = json.loads(self.records()[0].read_text())
+                key, value = args[2].split('=', 1)
+                self.assertEqual(record['runtime_attempts'][-1]['key'], key)
+                self.assertEqual(record['runtime_attempts'][-1]['value'], value)
+                self.assertFalse(record['runtime_attempts'][-1].get('verified', False))
+            value = original(args, **options)
+            if args[1] == '-n' and self.writes and not failed:
+                failed.append(True)
+                return subprocess.CompletedProcess(args, 0, 'unexpected\n', '')
+            return value
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=wrong):
+            self.assertFalse(self.apply())
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'configuration_restored')
+
+    def test_runtime_only_failure_recovers_even_without_file_publication(self):
+        self.assertTrue(self.apply())
+        self.current['fs.file-max'] = '1'
+        original = self.command
+        failed = []
+        def reject(args, **options):
+            value = original(args, **options)
+            if args[1] == '-w' and not failed:
+                failed.append(True)
+                return subprocess.CompletedProcess(args, 1, '', 'lost result')
+            return value
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=reject):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.current['fs.file-max'], '1')
+        records = [json.loads(path.read_text()) for path in self.records()]
+        self.assertIn('configuration_restored', [r['phase'] for r in records])
+
+    def test_invalid_generated_key_or_value_stops_before_publication(self):
+        self.assertTrue(self.apply())
+        content = self.conf.read_text()
+        limits = self.limits.read_text()
+        for changed in (content + 'operator.unknown = 1\n', content.replace('vm.swappiness = 10', 'vm.swappiness = garbage')):
+            self.assertFalse(self.upgrader._apply_kernel_configuration(str(self.conf), str(self.limits), changed, limits))
+        self.assertEqual(self.conf.read_text(), content)
+
+    def test_offline_and_dry_run_exclude_all_runtime_calls(self):
+        self.live_patch.stop()
+        self.assertTrue(self.apply())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(self.records()[0].read_text())['runtime_scope'], 'offline')
+        self.upgrader.dry_run = True
+        self.conf.unlink(); self.limits.unlink()
+        self.assertTrue(self.apply())
+        self.assertFalse(self.conf.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_failed_new_file_publication_restores_absence(self):
+        self.conf.unlink(); self.limits.unlink()
+        with mock.patch.object(recovery, 'replace_file', side_effect=OSError('publication failed')):
+            self.assertFalse(self.apply())
+        self.assertFalse(self.conf.exists())
+        self.assertFalse(self.limits.exists())
+        self.assertEqual(self.writes, [])
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'configuration_restored')
+
+    def test_lost_lease_after_write_prevents_further_runtime_mutation(self):
+        original = self.command
+        def lose(args, **options):
+            value = original(args, **options)
+            if args[1] == '-w': self.lock.close()
+            return value
+        with mock.patch.object(recovery.subprocess, 'run', side_effect=lose):
+            self.assertFalse(self.apply())
+        self.assertEqual(len(self.writes), 1)
+        self.assertTrue(self.records())
+
+    def test_partial_publication_and_operator_file_change_do_not_claim_success(self):
+        original = recovery.replace_file
+        published = []
+        def fail(source, target, owner):
+            original(source, target, owner)
+            if not published:
+                published.append(True)
+                Path(target).write_text('operator replacement\n')
+                raise OSError('post-publication failure')
+        with mock.patch.object(recovery, 'replace_file', side_effect=fail):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.conf.read_text(), 'operator replacement\n')
+        self.assertEqual(self.writes, [])
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'recovery_required')
+
+
 if __name__ == '__main__':
     unittest.main()

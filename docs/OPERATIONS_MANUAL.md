@@ -385,6 +385,12 @@ An increase can succeed without consent. If a later failure would require reduci
 
 Dry-run does not inspect credentials or change files/runtime. Offline roots update only their scoped files and report runtime unchecked. Native validation remaps I/O; it does not certify original path permissions, persistence or restart behavior. Full-host and supported-platform release evidence remains pending.
 
+### 4.8 Kernel tuning and session limits
+
+Upgrader kernel tuning stages only its managed sysctl and limits files. Live tuning captures supported kernel values before publication, records each write, applies only its managed keys and checks readback. It does not run global `sysctl --system`. Missing keys or failed writes stop success reporting. Partial failures restore captured files and owned runtime values when those states are still recognized; operator changes, lost ownership or failed restoration require manual recovery from the retained `kernel-*` operation.
+
+Limits files affect future sessions. Successful publication does not change limits in existing shells or service processes. Offline roots publish only their scoped files and report runtime unchecked; dry-run changes nothing. Full platform and live kernel recovery checks remain pending. Installer kernel activation is a separate pending integration; this upgrader guarantee does not apply to the installer's current optional global sysctl application.
+
 ## 5. Tenant Custom Configurations & Security Policies
 
 LeanStack eliminates monolithic Nginx configurations by providing safe, isolated slots per tenant under `/home/<user>/nginx/`:

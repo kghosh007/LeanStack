@@ -925,7 +925,8 @@ server {
             l_content = f.read()
         self.assertIn("soft nofile 65535", l_content)
 
-        # Also verify unprivileged default run returns True safely
+        # Default paths are inspected only in dry-run; tests never publish host kernel files.
+        self.upgrader.dry_run = True
         res_default = self.upgrader.reconcile_kernel_tuning()
         self.assertTrue(res_default)
 

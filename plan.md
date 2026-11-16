@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1/P3.3c3d2a/P3.3c3d2b code/native component verified; P3.3c3e code verified; P3.3c4 next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -441,3 +441,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0080 is fixed at component/caller level. #0097 found and fixed: recovery cannot change externally modified runtime before this operation's first recorded SET. Another tenant's sentinel/PID remains intact; offline/dry-run paths exclude live administration/server work. Unrelated dirty paths preserved.
 - Recovery: retain private capability/memory operations; inspect current disk/runtime before retrying. Full-host/platform/interruption and integration recovery remain release gates. No PR or push.
 - Next: P3.3c3e kernel/limits transaction.
+
+
+### P3.3c3e — Kernel and session-limit transactions
+- Status: **CODE VERIFIED; LIVE KERNEL/RELEASE VALIDATION PENDING**. Starting HEAD: `4aca040`.
+- Replaced upgrader global sysctl application with supported-key preflight, managed file transactions, durable per-key attempts, checked writes/readback and owned runtime/file recovery. Numeric/vector/symbolic syntax is checked. Runtime-only failures, absent originals, operator drift and lease loss have explicit handling. Session limits remain future-sessions-pending.
+- Verification: 547 Python tests/no skips (68.739s), eleven strict kernel cases (0.382s), 10/10 shell pillars, Python 3.10 grammar and whitespace checks. All sysctl effects are stubbed; temporary managed paths use actual maintenance ownership. No host kernel setting or VPS state changed. [Evidence](docs/implementation/evidence/P3.3c3e.md).
+- #0098 is fixed for the upgrader. #0099 remains open: installer host_services still invokes optional global sysctl; P3.3c4 now explicitly includes its scoped integration. Existing default-path test was made dry-run to prevent accidental host writes.
+- Recovery: retain kernel operation records, original/candidate files and runtime attempts. Unknown operator states and failed restoration require manual recovery. Full platform/network/interruption and aggregate runtime recovery remain pending Phase 8; earlier cache-only VPS permission does not authorize kernel changes.
+- Next: P3.3c4 managed writer inventory/integration, including #0093/#0099. Unrelated dirty paths preserved; no PR or push.

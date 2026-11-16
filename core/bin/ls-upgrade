@@ -1670,6 +1670,9 @@ opcache.jit_hot_loop = 1
         Reconciles Linux kernel sysctl (/etc/sysctl.d/99-leanstack.conf)
         and file limits (/etc/security/limits.d/99-leanstack.conf) based on hardware resources.
         """
+        if self.dry_run:
+            self.log("[Dry-Run] Would reconcile kernel settings; no files or runtime changed.", Colors.YELLOW)
+            return True
         try:
             ram_mb = 2048
             if os.path.exists("/proc/meminfo"):
@@ -1728,53 +1731,171 @@ root hard nofile 65535
 www-data soft nofile 65535
 www-data hard nofile 65535
 """
-            modified = False
-            if not os.path.exists(conf_path):
-                modified = True
-            else:
-                with open(conf_path, "r", encoding="utf-8") as f:
-                    if f.read().strip() != sysctl_content.strip():
-                        modified = True
+            return self._apply_kernel_configuration(conf_path, limits_path, sysctl_content, limits_content)
+        except Exception as error:
+            self.log(f"Kernel tuning failed ({type(error).__name__}); retain operation artifacts.", Colors.RED)
+            return False
 
-            if modified and not self.dry_run:
-                try:
-                    os.makedirs(os.path.dirname(conf_path), exist_ok=True)
-                    with open(conf_path, "w", encoding="utf-8") as f:
-                        f.write(sysctl_content)
-                    if shutil.which("sysctl") and hasattr(os, "geteuid") and os.geteuid() == 0:
-                        subprocess.run(["sysctl", "--system"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                    self.log(f"Reconciled kernel sysctl parameters at {conf_path}", Colors.GREEN, prefix="  ✔")
-                except PermissionError as pe:
-                    if hasattr(os, "geteuid") and os.geteuid() != 0 and conf_path.startswith("/etc"):
-                        self.log(f"Notice: Kernel sysctl tuning reconciliation skipped (unprivileged): {pe}", Colors.DIM, prefix="  ℹ")
-                    else:
-                        raise
-
-            limits_modified = False
-            if not os.path.exists(limits_path):
-                limits_modified = True
-            else:
-                try:
-                    with open(limits_path, "r", encoding="utf-8") as f:
-                        if f.read().strip() != limits_content.strip():
-                            limits_modified = True
-                except Exception:
-                    limits_modified = True
-
-            if limits_modified and not self.dry_run:
-                try:
-                    os.makedirs(os.path.dirname(limits_path), exist_ok=True)
-                    with open(limits_path, "w", encoding="utf-8") as f:
-                        f.write(limits_content)
-                except PermissionError as pe:
-                    if hasattr(os, "geteuid") and os.geteuid() != 0 and limits_path.startswith("/etc"):
-                        self.log(f"Notice: Kernel limits tuning reconciliation skipped (unprivileged): {pe}", Colors.DIM, prefix="  ℹ")
-                    else:
-                        raise
-
+    def _apply_kernel_configuration(self, conf_path, limits_path, sysctl_content, limits_content):
+        """Apply only recorded kernel keys; PAM limits affect future sessions."""
+        from pathlib import Path
+        deployment_helper()
+        from recovery import content_metadata, require_lock, signature
+        if self.dry_run:
+            self.log("[Dry-Run] Would reconcile managed kernel files/keys; session limits remain pending.", Colors.YELLOW)
             return True
-        except Exception as e:
-            self.log(f"Notice: Kernel sysctl tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
+        transaction = None
+        try:
+            require_lock(self.maintenance_lock)
+            root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve()
+            paths = [Path(conf_path), Path(limits_path)]
+            paths = [root / p.relative_to('/') if root != Path('/') and p.is_relative_to(Path('/etc'))
+                     and not p.is_relative_to(root) else p for p in paths]
+            paths = [p.resolve() for p in paths]
+            conf, limits = paths
+            roots = [self._live_configuration_root(p.parent, [p], '/etc') for p in paths]
+            if root == Path('/') and any(roots) and not all(roots):
+                raise RuntimeError('Mixed live and offline kernel targets are refused')
+            live = root == Path('/') and all(roots)
+            allowed = {'fs.file-max', 'fs.inotify.max_user_watches', 'fs.inotify.max_user_instances',
+                'net.core.somaxconn', 'net.core.netdev_max_backlog', 'net.ipv4.tcp_max_syn_backlog',
+                'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_tw_reuse', 'net.ipv4.ip_local_port_range',
+                'net.ipv4.tcp_fastopen', 'net.core.rmem_default', 'net.core.rmem_max',
+                'net.core.wmem_default', 'net.core.wmem_max', 'net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem',
+                'net.core.default_qdisc', 'net.ipv4.tcp_congestion_control', 'vm.swappiness',
+                'vm.dirty_ratio', 'vm.dirty_background_ratio', 'vm.vfs_cache_pressure', 'vm.overcommit_memory'}
+            desired = {}
+            for line in sysctl_content.splitlines():
+                if not line.strip() or line.lstrip().startswith('#'):
+                    continue
+                key, separator, value = line.partition('=')
+                key, value = key.strip(), ' '.join(value.split())
+                if (not separator or key not in allowed or key in desired
+                        or not re.fullmatch(r'[a-z0-9]+(?: [0-9]+)*', value)):
+                    raise RuntimeError('Unsupported managed sysctl key/value or duplicate')
+                symbolic = {'net.core.default_qdisc':'fq', 'net.ipv4.tcp_congestion_control':'bbr'}
+                count = {'net.ipv4.ip_local_port_range':2, 'net.ipv4.tcp_rmem':3, 'net.ipv4.tcp_wmem':3}.get(key, 1)
+                if key in symbolic:
+                    valid = value == symbolic[key]
+                else:
+                    valid = len(value.split()) == count and all(part.isascii() and part.isdigit() for part in value.split())
+                if not valid:
+                    raise RuntimeError('Invalid generated sysctl value: ' + key)
+                desired[key] = value
+            if set(desired) != allowed:
+                raise RuntimeError('Managed kernel settings are incomplete')
+            limits_rules = [line.split() for line in limits_content.splitlines() if line.strip()]
+            expected_rules = [[name, kind, 'nofile', '65535'] for name in ('*', 'root', 'www-data') for kind in ('soft', 'hard')]
+            if limits_rules != expected_rules:
+                raise RuntimeError('Unsupported managed session limits')
+
+            def runtime(key, value=None):
+                require_lock(self.maintenance_lock)
+                arguments = ['sysctl', '-n', key] if value is None else ['sysctl', '-w', key + '=' + value]
+                result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                if result.returncode:
+                    raise RuntimeError('Managed sysctl read/write failed: ' + key)
+                result_value = ' '.join(result.stdout.split())
+                if value is None and (not result_value or len(result_value) > 4096):
+                    raise RuntimeError('Invalid managed sysctl readback: ' + key)
+                return result_value
+
+            before = {key:runtime(key) for key in desired} if live else {}
+            changes = {path:content for path,content in ((conf, sysctl_content), (limits, limits_content))
+                       if not path.exists() or path.read_bytes() != content.encode('utf-8')}
+            unchanged = {p:signature(p) for p in paths if p not in changes}
+            if not changes and (not live or before == desired):
+                self.log('Kernel settings verified; session limits affect future sessions only.' if live
+                         else 'Offline kernel files match; runtime unchecked.', Colors.YELLOW)
+                return True
+            transaction = self._configuration_transaction('kernel', 'managed-syntax-and-supported-keys' if live else 'offline-managed-syntax', [], live)
+            transaction.record.update(runtime_scope='kernel-keys-only' if live else 'offline',
+                                      runtime_before=before, runtime_target=desired,
+                                      runtime_attempts=[], limits_effect='future-sessions-pending',
+                                      unchanged_files={str(p):value for p,value in unchanged.items()})
+            transaction._write_record()
+            for path, content in changes.items():
+                transaction.stage(path, content)
+            transaction.validate(lambda candidates: all(Path(candidate).read_bytes() == changes[Path(path)].encode('utf-8')
+                                                       for path,candidate in candidates.items()))
+            if live and any(runtime(key) != value for key,value in before.items()):
+                raise RuntimeError('Kernel state changed before publication')
+            transaction.publish()
+
+            def verify_files():
+                if any(signature(p) != value for p,value in unchanged.items()):
+                    raise RuntimeError('Operator kernel file changed')
+                for entry in transaction.record['files']:
+                    expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+                    if content_metadata(signature(entry['path'])) != content_metadata(expected):
+                        raise RuntimeError('Managed kernel file changed')
+
+            def set_runtime(key, value, expected, purpose):
+                verify_files()
+                if runtime(key) != expected:
+                    raise RuntimeError('Kernel state changed externally: ' + key)
+                attempt = {'key':key, 'value':value, 'purpose':purpose, 'verified':False}
+                transaction.record['runtime_attempts'].append(attempt)
+                transaction._write_record()
+                runtime(key, value)
+                if runtime(key) != value:
+                    raise RuntimeError('Managed sysctl value did not take effect: ' + key)
+                attempt['verified'] = True
+                transaction._write_record()
+
+            if live:
+                for key,value in desired.items():
+                    if before[key] != value:
+                        set_runtime(key, value, before[key], 'apply')
+                if any(runtime(key) != value for key,value in desired.items()):
+                    raise RuntimeError('Kernel final readback differs')
+            verify_files()
+            transaction.record['phase'] = 'kernel_active' if live else 'offline_files_published'
+            transaction._write_record()
+            self.log('Kernel keys verified; session limits affect future sessions only.' if live
+                     else 'Offline kernel files published; runtime unchecked; session limits pending.', Colors.YELLOW)
+            return True
+        except Exception as error:
+            if transaction is not None and (any(e['publish_attempted'] for e in transaction.record['files'])
+                                            or transaction.record.get('runtime_attempts')):
+                try:
+                    require_lock(self.maintenance_lock)
+                    if any(signature(p) != value for p,value in unchanged.items()):
+                        raise RuntimeError('Operator kernel file changed; recovery refused')
+                    for entry in transaction.record['files']:
+                        if not entry['publish_attempted']:
+                            continue
+                        current = signature(entry['path'])
+                        expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+                        known = [content_metadata(expected)]
+                        if entry['before'] is not None:
+                            known.append(content_metadata(entry['before']))
+                        if current is None:
+                            if entry['before'] is not None:
+                                raise RuntimeError('Managed kernel file disappeared; recovery refused')
+                        elif content_metadata(current) not in known:
+                            raise RuntimeError('Operator kernel file changed; recovery refused')
+                    if live:
+                        attempts = list(transaction.record['runtime_attempts'])
+                        for attempt in reversed(attempts):
+                            key = attempt['key']
+                            current = runtime(key)
+                            if current == before[key]:
+                                continue
+                            if current != desired[key]:
+                                raise RuntimeError('Operator kernel value changed; recovery refused')
+                            set_runtime(key, before[key], current, 'recovery')
+                    if not transaction.rollback(lambda paths: True,
+                            lambda paths: not live or all(runtime(key) == value for key,value in before.items())):
+                        raise RuntimeError('Kernel restoration failed')
+                except Exception:
+                    try:
+                        transaction.record['phase'] = 'recovery_required'
+                        transaction._write_record()
+                    except Exception:
+                        pass
+            phase = transaction.record['phase'] if transaction is not None else 'unchanged'
+            self.log(f'Kernel tuning failed ({type(error).__name__}); phase={phase}; retain operation artifacts.', Colors.RED)
             return False
 
     def reconcile_pool_content(self, content: str, user: str, domain: str | None = None) -> tuple[str, bool]:

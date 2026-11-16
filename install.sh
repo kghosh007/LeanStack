@@ -11,6 +11,18 @@ set -euo pipefail
 LEANSTACK_VERSION="1.3.2"
 DEFAULT_REPO_URL="${LEANSTACK_REPO_URL:-https://github.com/kghosh007/LeanStack.git}"
 
+bootstrap_close_descriptor() {
+    if [[ "${LEANSTACK_MAINTENANCE_FD:-}" =~ ^[0-9]+$ ]] && [ "$LEANSTACK_MAINTENANCE_FD" -ge 3 ]; then
+        exec {LEANSTACK_MAINTENANCE_FD}>&-
+    fi
+    unset LEANSTACK_MAINTENANCE_FD
+}
+
+bootstrap_external() (
+    bootstrap_close_descriptor
+    exec "$@"
+)
+
 # Auto-detect local development clone vs default production target (pipe-safe)
 INSTALL_DIR="/opt/leanstack"
 SCRIPT_DIR=""
@@ -28,10 +40,11 @@ fi
 
 # Load centralized version if repository clone exists
 if [ -f "${INSTALL_DIR}/core/version.json" ] && command -v python3 >/dev/null 2>&1; then
-    LEANSTACK_VERSION="$(python3 -c "import json; print(json.load(open('${INSTALL_DIR}/core/version.json')).get('version', '1.3.0'))" 2>/dev/null || echo "1.3.0")"
+    LEANSTACK_VERSION="$(bootstrap_external python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", "1.3.0"))' "${INSTALL_DIR}/core/version.json" 2>/dev/null || echo "1.3.0")"
 fi
 
 DRY_RUN=0
+NON_INTERACTIVE=0
 
 # ANSI Color Codes
 CYAN='\033[0;36m'
@@ -44,8 +57,14 @@ NC='\033[0m'
 for arg in "$@"; do
     if [ "$arg" == "--dry-run" ]; then
         DRY_RUN=1
+    elif [ "$arg" == "--non-interactive" ]; then
+        NON_INTERACTIVE=1
     fi
 done
+if [ "$DRY_RUN" -eq 1 ]; then
+    bootstrap_close_descriptor
+    export PYTHONDONTWRITEBYTECODE=1
+fi
 
 echo -e "${CYAN}${BOLD}"
 echo "  ██╗     ███████╗ █████╗ ███╗   ██╗███████╗████████╗ █████╗  ██████╗██╗  ██╗"
@@ -113,7 +132,7 @@ fi
 
 echo -e "${GREEN}✔ Probed Resources:${NC} ${TOTAL_CORES} vCPUs, ${TOTAL_RAM_MB} MB RAM (~$(( (TOTAL_RAM_MB + 512) / 1024 )) GB), Storage: ${DISK_TYPE}"
 if [ -f "${INSTALL_DIR}/installer/probe.py" ] && command -v python3 >/dev/null 2>&1; then
-    (cd "$INSTALL_DIR" && python3 -m installer.probe --simulate-ram="$TOTAL_RAM_MB" --simulate-cores="$TOTAL_CORES") || true
+    (cd "$INSTALL_DIR" && bootstrap_external python3 -m installer.probe --simulate-ram="$TOTAL_RAM_MB" --simulate-cores="$TOTAL_CORES") || true
 else
     if [ "$TOTAL_RAM_MB" -le 2048 ]; then
         CALC_BP="512M"
@@ -183,12 +202,6 @@ bootstrap_maintenance_acquire() {
     fi
 }
 
-bootstrap_external() (
-    exec {LEANSTACK_MAINTENANCE_FD}>&-
-    unset LEANSTACK_MAINTENANCE_FD
-    exec "$@"
-)
-
 if [ "$DRY_RUN" -eq 0 ]; then
     if [ -n "${LEANSTACK_ROOT:-}" ] && [ "$LEANSTACK_ROOT" != "/" ]; then
         echo "ERROR: Offline roots require installer.provision --root; bootstrap targets the live host." >&2
@@ -196,91 +209,115 @@ if [ "$DRY_RUN" -eq 0 ]; then
     fi
     bootstrap_maintenance_acquire || exit $?
     shopt -s expand_aliases
-    for bootstrap_command in apt-get dpkg curl git rm find mkdir chmod; do
+    for bootstrap_command in apt-get dpkg dpkg-query curl git rm find mkdir chmod; do
         alias "$bootstrap_command=bootstrap_external $bootstrap_command"
     done
     unset bootstrap_command
 fi
 
-# 3. Prerequisites Installation & Pre-Flight APT Sanitization
-if [ "$DRY_RUN" -eq 0 ] && [ "$EUID" -eq 0 ]; then
+# 3. Bootstrap Prerequisites (preserve existing repositories and package state)
+if [ "$DRY_RUN" -eq 0 ]; then
     export DEBIAN_FRONTEND=noninteractive
-
-    # Pre-flight: Remove broken/stale third-party repo lists that choke apt-get update
-    echo -e "${CYAN}🧹 Pre-flight: Sanitizing repository sources & clearing APT locks...${NC}"
-    rm -f /etc/apt/sources.list.d/*angie*.list /etc/apt/sources.list.d/*angie*.sources /etc/apt/trusted.gpg.d/*angie*.gpg
-    rm -f /etc/apt/sources.list.d/*ondrej-ubuntu-php*.list /etc/apt/sources.list.d/*ondrej-ubuntu-php*.sources
-    find /etc/apt/sources.list.d/ -type f -empty -delete 2>/dev/null || true
-    dpkg --configure -a 2>/dev/null || true
-
-    # Configure canonical Ondřej Surý PHP repository (https://packages.sury.org/php/)
-    echo -e "${CYAN}🐘 Configuring official Ondřej Surý PHP repository (packages.sury.org/php/)...${NC}"
-    mkdir -p /etc/apt/keyrings
-    if [ ! -s /etc/apt/keyrings/sury-php.gpg ]; then
-        curl -fsSL --connect-timeout 10 --retry 3 https://packages.sury.org/php/apt.gpg -o /etc/apt/keyrings/sury-php.gpg 2>/dev/null || true
-        [ -f /etc/apt/keyrings/sury-php.gpg ] && chmod 644 /etc/apt/keyrings/sury-php.gpg 2>/dev/null || true
-    fi
-    SURY_CODENAME="${UBUNTU_CODENAME:-noble}"
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        SURY_CODENAME="${VERSION_CODENAME:-${UBUNTU_CODENAME:-noble}}"
-    fi
-    echo "deb [signed-by=/etc/apt/keyrings/sury-php.gpg] https://packages.sury.org/php/ ${SURY_CODENAME} main" > /etc/apt/sources.list.d/sury-php.list
-
-    # Audit core prerequisites
+    for tool in dpkg-query apt-get; do
+        if ! type -P "$tool" >/dev/null; then
+            echo "ERROR: Required bootstrap package tool unavailable: $tool" >&2
+            exit 1
+        fi
+    done
     MISSING_PKGS=()
     for pkg in python3 python3-minimal curl ca-certificates git sqlite3; do
-        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        if bootstrap_package_state=$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null); then
+            case "$bootstrap_package_state" in
+                installed) ;;
+                not-installed|config-files) MISSING_PKGS+=("$pkg") ;;
+                *) echo "ERROR: Bootstrap package $pkg is not fully configured ($bootstrap_package_state). Inspect dpkg before retrying." >&2; exit 1 ;;
+            esac
+        else
+            result=$?
+            if [ "$result" -ne 1 ]; then
+                echo "ERROR: Bootstrap package database check failed (exit $result). No automatic package repair performed." >&2
+                exit "$result"
+            fi
             MISSING_PKGS+=("$pkg")
         fi
     done
-
     if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
-        echo -e "${CYAN}📦 Installing missing bootstrap prerequisites (${MISSING_PKGS[*]})...${NC}"
-        apt-get update -qq -o Acquire::Retries=3 2>/dev/null || true
-        apt-get install -y -qq "${MISSING_PKGS[@]}" >/dev/null 2>&1 || apt-get install -y "${MISSING_PKGS[@]}"
-        echo -e "${GREEN}✔ Base prerequisites confirmed.${NC}"
-    else
-        echo -e "${GREEN}✔ Base prerequisites confirmed (python3, curl, git, sqlite3).${NC}"
+        echo "Installing missing bootstrap prerequisites: ${MISSING_PKGS[*]}"
+        if apt-get update -qq -o Acquire::Retries=3 -o APT::Update::Error-Mode=any; then
+            :
+        else
+            result=$?
+            echo "ERROR: Bootstrap APT metadata refresh failed (exit $result). Existing repositories were preserved." >&2
+            exit "$result"
+        fi
+        if apt-get install -y -qq "${MISSING_PKGS[@]}"; then
+            :
+        else
+            result=$?
+            echo "ERROR: Bootstrap prerequisite installation failed (exit $result). Inspect partial package state before retrying." >&2
+            exit "$result"
+        fi
     fi
 fi
+BOOTSTRAP_TOOLS=(python3)
+if [ "$DRY_RUN" -eq 0 ]; then BOOTSTRAP_TOOLS+=(curl git sqlite3); fi
+for tool in "${BOOTSTRAP_TOOLS[@]}"; do
+    if ! type -P "$tool" >/dev/null; then
+        echo "ERROR: Bootstrap prerequisite executable unavailable: $tool" >&2
+        exit 1
+    fi
+done
 
-# 4. Fetch or Update Repository Payload
-if [ "$DRY_RUN" -eq 0 ]; then
-    mkdir -p "$INSTALL_DIR"
-    if [ -d "${INSTALL_DIR}/.git" ]; then
-        echo -e "${CYAN}🔄 Updating existing LeanStack payload in ${INSTALL_DIR}...${NC}"
-        git -C "$INSTALL_DIR" fetch --tags --force origin 2>/dev/null || true
-        git -C "$INSTALL_DIR" pull --ff-only 2>/dev/null || true
-    else
-        echo -e "${CYAN}⬇️ Fetching LeanStack repository into ${INSTALL_DIR}...${NC}"
-        if ! git clone --depth 1 "$DEFAULT_REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
-            echo -e "${YELLOW}⚠️ Notice: Public git clone did not complete.${NC}"
-            if [ ! -f "${INSTALL_DIR}/installer/tui.py" ]; then
-                echo -e "${RED}❌ Unable to download LeanStack payload.${NC}"
-                echo -e "If using a private repository, please ensure an SSH deploy key or PAT is active, or run:"
-                echo -e "  git clone ${DEFAULT_REPO_URL} ${INSTALL_DIR}"
-                echo -e "  cd ${INSTALL_DIR} && sudo ./install.sh"
-                exit 1
-            fi
-        fi
-    fi
+# 4. Select an existing payload unchanged, or require a complete fresh clone.
+if [ -f "${INSTALL_DIR}/installer/tui.py" ]; then
+    echo "Using selected payload at ${INSTALL_DIR}; existing checkout is unchanged."
+elif [ "$DRY_RUN" -eq 1 ]; then
+    echo "ERROR: Dry-run requires an existing local payload; no source was fetched." >&2
+    exit 1
 else
-    # In dry-run via pipe on a system where /opt/leanstack does not exist yet
-    if [ ! -f "${INSTALL_DIR}/installer/tui.py" ]; then
-        TMP_PAYLOAD="/tmp/leanstack_dryrun_$$"
-        echo -e "${CYAN}⬇️ Fetching LeanStack payload for dry-run simulation...${NC}"
-        git clone --depth 1 "$DEFAULT_REPO_URL" "$TMP_PAYLOAD" 2>/dev/null || true
-        if [ -f "${TMP_PAYLOAD}/installer/tui.py" ]; then
-            INSTALL_DIR="$TMP_PAYLOAD"
-        fi
+    if [ -e "$INSTALL_DIR" ] && { [ ! -d "$INSTALL_DIR" ] || [ -n "$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; }; then
+        echo "ERROR: Install target contains an incomplete or unrelated payload. Existing files were preserved: $INSTALL_DIR" >&2
+        exit 1
     fi
+    mkdir -p "$(dirname "$INSTALL_DIR")"
+    if git clone --depth 1 "$DEFAULT_REPO_URL" "$INSTALL_DIR" 2>/dev/null; then
+        :
+    else
+        result=$?
+        echo "ERROR: Bootstrap payload clone failed (exit $result). Preserve partial files at $INSTALL_DIR and inspect before retrying." >&2
+        exit "$result"
+    fi
+fi
+if ! bootstrap_external python3 -B -c '
+import importlib.util, stat, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    relative = Path("core/lib/deployment.py")
+    if not stat.S_ISREG((root / relative).lstat().st_mode):
+        raise ValueError("deployment helper is not a regular file")
+    spec = importlib.util.spec_from_file_location("bootstrap_deployment", root / relative)
+    deployment = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deployment)
+    deployment.validate_source(root / "core")
+    for name in ("tui.py", "provision.py", "probe.py", "telemetry.py"):
+        relative = Path("installer") / name
+        if not stat.S_ISREG((root / relative).lstat().st_mode):
+            raise ValueError("installer source is not a regular file")
+except Exception as error:
+    print("ERROR: Required bootstrap payload validation failed (" + type(error).__name__ + ").", file=sys.stderr)
+    raise SystemExit(1)
+' "$INSTALL_DIR"; then
+    exit 1
+fi
+if [ "$DRY_RUN" -eq 0 ]; then
+    echo "Bootstrap prerequisites and selected source payload verified."
 fi
 
 # 5. Launch Interactive Antigravity-Style TUI Engine
 if [ -f "${INSTALL_DIR}/installer/tui.py" ]; then
     echo -e "${GREEN}🚀 Initializing LeanStack Hardware Prober & Installer TUI...${NC}\n"
-    if [ ! -t 0 ] && [ -c /dev/tty ]; then
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ] && [ -t 1 ] && [ -c /dev/tty ]; then
         exec python3 "${INSTALL_DIR}/installer/tui.py" "$@" </dev/tty
     else
         exec python3 "${INSTALL_DIR}/installer/tui.py" "$@"

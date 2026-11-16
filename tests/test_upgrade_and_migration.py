@@ -1014,20 +1014,25 @@ server {
         res_upgrader_sury = self.upgrader.configure_sury_php_repo()
         self.assertTrue(res_upgrader_sury)
 
-    def test_install_script_and_tui_sury_php_support(self):
-        """Verify install.sh and installer/tui.py correctly configure packages.sury.org/php/ and isolate stale PPAs."""
-        install_sh = os.path.join(BASE_DIR, "install.sh")
-        with open(install_sh, "r") as f:
-            sh_content = f.read()
-        self.assertIn("packages.sury.org/php/", sh_content)
-        self.assertIn("sury-php.gpg", sh_content)
-        self.assertIn("sury-php.list", sh_content)
-
-        tui_py = os.path.join(BASE_DIR, "installer", "tui.py")
-        with open(tui_py, "r") as f:
-            tui_content = f.read()
-        self.assertIn("*ondrej-ubuntu-php*.list", tui_content)
-        self.assertNotIn('"/etc/apt/sources.list.d/*ondrej*.list"', tui_content)
+    def test_payload_verification_rejects_missing_canonical_command(self):
+        """An old installed binary cannot hide a missing required source command."""
+        sys.path.insert(0, os.path.join(BASE_DIR, "core", "lib"))
+        from deployment import install_helpers, install_file, verify_payload
+        core = os.path.join(self.test_dir, "source")
+        binaries = os.path.join(self.test_dir, "binaries")
+        helpers = os.path.join(self.test_dir, "helpers")
+        for directory in ("bin", "lib"):
+            shutil.copytree(os.path.join(BASE_DIR, "core", directory), os.path.join(core, directory),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        install_helpers(os.path.join(core, "lib"), helpers)
+        for name in os.listdir(os.path.join(core, "bin")):
+            path = os.path.join(core, "bin", name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                install_file(path, os.path.join(binaries, name))
+        os.unlink(os.path.join(core, "bin", "ls-watcher"))
+        self.assertTrue(os.path.isfile(os.path.join(binaries, "ls-watcher")))
+        with self.assertRaises(FileNotFoundError):
+            verify_payload(core, binaries, helpers)
 
 
 if __name__ == "__main__":

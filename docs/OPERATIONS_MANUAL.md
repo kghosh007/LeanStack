@@ -129,6 +129,10 @@ cd /opt/leanstack
 sudo ./install.sh
 ```
 
+Bootstrap preserves existing APT sources, keys and source checkouts. It checks package state and installs only missing bootstrap prerequisites. Interrupted/unconfigured package state requires operator review; the script does not run automatic dpkg repair. Existing selected source is used unchanged; run `lsctl update` for managed source upgrades rather than expecting a reinstall to pull Git.
+
+Fresh clone or payload validation failure stops before the TUI starts. Preserve incomplete files for inspection and choose a new or repaired target deliberately before retrying. Required command failures report their stage and retain a nonzero exit status.
+
 #### Interactive Terminal Experience (TUI):
 The installer probes host hardware, calculates optimal database/cache/PHP buffers, and presents an interactive runtime selector.
 
@@ -143,6 +147,8 @@ Simulate the installation pipeline on any test machine without altering the syst
 ```bash
 /opt/leanstack/install.sh --dry-run --non-interactive
 ```
+
+Dry-run needs an existing local payload and Python, with no package installation, source fetch or maintenance lease. Headless automation should pass `--non-interactive`; it does not open `/dev/tty`.
 
 ---
 

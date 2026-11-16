@@ -100,13 +100,17 @@ sudo ./install.sh
 
 ### Non-Interactive / Scripted Deployments:
 ```bash
-sudo ./install.sh --non-interactive --profile=agency_woocommerce --php=8.4
+sudo ./install.sh --non-interactive --php=8.4
 ```
+
+Choose site profiles through `lsctl` after installation. Bootstrap uses an existing selected checkout unchanged; use `lsctl update` for managed upgrades. Existing APT sources and keys are preserved. Package database or repository errors stop installation for operator review.
 
 ### Dry-Run Simulation (Safe testing on any machine without root):
 ```bash
 ./install.sh --dry-run --non-interactive
 ```
+
+Dry-run requires an existing local payload and Python. It does not install prerequisites or fetch source.
 
 ---
 

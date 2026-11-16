@@ -95,11 +95,11 @@
 
 ## P2.5 — Preserve host state and check bootstrap prerequisites
 
-**Status:** TODO. **Effort:** High. **Depends on:** P2.4. **Addresses:** R12/#0061.
+**Status:** CODE VERIFIED; clean-host prerequisites/reinstall and native repositories remain P8.1 gates. See [evidence](evidence/P2.5.md). **Effort:** High. **Depends on:** P2.4. **Addresses:** R12/#0061.
 
 **Read:** `install.sh` sections 3–5 and repository/payload detection; Python repository provisioning; existing bootstrap ownership fixture and installer tests.
 
-**Allowed changes:** bootstrap script, affected installer/bootstrap tests, bootstrap documentation and evidence. Keep the P2.4 ownership/handoff contract.
+**Allowed changes:** bootstrap script, shared read-only source validation in `core/lib/deployment.py`, affected installer/bootstrap tests, bootstrap documentation and evidence. Reuse the same required command/helper inventory for bootstrap and installed-payload verification. Keep the P2.4 ownership/handoff contract.
 
 **Implement:** preserve existing APT sources/keys, package state and existing source checkouts instead of deleting files or automatically repairing dpkg. Install missing bootstrap prerequisites before commands that depend on them. Check APT metadata/install and required fetch/payload results; stop at the failed stage. Reuse Python's checked third-party repository setup after prerequisites rather than duplicating it in Bash. Do not auto-pull an existing selected checkout before an upgrade backup. Fresh clone failure must never launch a partial payload. Keep dry-run free of host/package/source mutation. Honor noninteractive/headless launch without opening an unavailable `/dev/tty`.
 

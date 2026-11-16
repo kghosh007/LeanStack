@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import fcntl
+import shutil
 import sys
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from test_reliability_install import temporary_host_lock
 from installer import provision
 import tui
 import maintenance
+from deployment import HELPERS, COMMANDS
 
 
 class InstallerMaintenanceTests(unittest.TestCase):
@@ -127,21 +129,30 @@ class InstallerMaintenanceTests(unittest.TestCase):
             pass
 
 
-class BootstrapMaintenanceTests(unittest.TestCase):
-    def test_bootstrap_busy_precedes_mutation_and_handoff_keeps_real_owner(self):
-        with tempfile.TemporaryDirectory(prefix='ls-bootstrap-') as temporary:
-            root = Path(temporary)
-            for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git'):
-                (root / name).mkdir(parents=True)
-            (root / 'installer/tui.py').write_text('# fixture')
-            (root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nNAME=Ubuntu\n')
-            source = (ROOT / 'install.sh').read_text().replace('"$EUID"', '"0"')
-            source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
-            for prefix in ('/etc/', '/var/', '/run/', '/opt/'):
-                source = source.replace(prefix, str(root) + prefix)
-            script = root / 'install.sh'
-            script.write_text(source)
-            ordinary = '''import json, os, sys
+def bootstrap_fixture(test):
+    temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-")
+    test.addCleanup(temporary.cleanup)
+    root = Path(temporary.name)
+    for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git', 'core/bin', 'core/lib'):
+        (root / name).mkdir(parents=True)
+    for name in ('tui.py', 'provision.py', 'probe.py', 'telemetry.py'):
+        (root / 'installer' / name).write_text('# fixture')
+    (root / 'installer/__init__.py').write_text('# fixture')
+    for name in COMMANDS:
+        (root / 'core/bin' / name).write_text('# fixture')
+    for name in HELPERS:
+        (root / 'core/lib' / name).write_text('# fixture')
+    shutil.copyfile(ROOT / 'core/lib/deployment.py', root / 'core/lib/deployment.py')
+    (root / 'core/version.json').write_text('{"version":"1.3.2"}')
+    (root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nNAME=Ubuntu\n')
+    source = (ROOT / 'install.sh').read_text().replace('"$EUID"', '"0"')
+    source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
+    source = source.replace('TMP_PAYLOAD="/tmp/leanstack_dryrun_$$"', f'TMP_PAYLOAD="{root}/dryrun-$$"')
+    for prefix in ('/etc/', '/var/', '/run/', '/opt/'):
+        source = source.replace(prefix, str(root) + prefix)
+    script = root / 'install.sh'
+    script.write_text(source)
+    ordinary = '''import json, os, sys, shutil
 from pathlib import Path
 root=Path(os.environ['FIXTURE'])
 identity=(root/'run/ls-maintenance.lock').stat() if (root/'run/ls-maintenance.lock').exists() else None
@@ -151,58 +162,86 @@ for item in Path('/proc/self/fd').iterdir():
         value=item.stat()
         inherited |= identity is not None and (value.st_dev,value.st_ino)==(identity.st_dev,identity.st_ino)
     except OSError: pass
-with open(root/'commands','a') as stream: stream.write(json.dumps({'command':Path(sys.argv[0]).name,'inherited':inherited})+'\\n')
+name=Path(sys.argv[0]).name
+operation=sys.argv[1] if len(sys.argv)>1 else ''
+with open(root/'commands','a') as stream: stream.write(json.dumps({'command':name,'operation':operation,'inherited':inherited})+'\\n')
+if (name=='dpkg' and operation=='-s') or (name=='dpkg-query' and operation=='-W'):
+    if os.environ.get('TEST_DPKG_FATAL'): raise SystemExit(2)
+    if sys.argv[-1] in os.environ.get('TEST_MISSING_PACKAGES','').split(','): raise SystemExit(1)
+    if name=='dpkg-query': print(os.environ.get('TEST_PACKAGE_STATE','installed'))
+if name=='apt-get' and operation==os.environ.get('TEST_APT_FAILURE'): raise SystemExit(17)
+if name=='git' and operation=='clone':
+    target=Path(sys.argv[-1])
+    if os.environ.get('TEST_PARTIAL_CLONE'):
+        (target/'installer').mkdir(parents=True,exist_ok=True)
+        (target/'installer/tui.py').write_text('# partial payload')
+        raise SystemExit(19)
+    if os.environ.get('TEST_GIT_FAILURE'): raise SystemExit(19)
+    shutil.copytree(os.environ['CLONE_TEMPLATE'],target,dirs_exist_ok=True)
+if name=='curl' and os.environ.get('TEST_CURL_FAILURE'): raise SystemExit(18)
 if '-o' in sys.argv: Path(sys.argv[sys.argv.index('-o')+1]).write_text('fixture key')
 '''
-            child = f'''import sys, os
+    child = f'''import sys, os
 from pathlib import Path
 sys.path.insert(0, {str(ROOT / 'core/lib')!r})
 from maintenance import MaintenanceLock
-with MaintenanceLock(test_root=os.environ['FIXTURE']) as lock:
-    assert lock.inherited
-    (Path(os.environ['FIXTURE'])/'child').write_text('inherited')
-raise SystemExit(23)
+if '-c' in sys.argv or '-m' in sys.argv:
+    os.execv(sys.executable,[sys.executable,*sys.argv[1:]])
+if '--dry-run' in sys.argv:
+    assert not os.environ.get('LEANSTACK_MAINTENANCE_FD')
+    (Path(os.environ['FIXTURE'])/'child').write_text('dry-run')
+else:
+    with MaintenanceLock(test_root=os.environ['FIXTURE']) as lock:
+        assert lock.inherited
+        (Path(os.environ['FIXTURE'])/'child').write_text('inherited')
+raise SystemExit(int(os.environ.get('TEST_CHILD_EXIT','23')))
 '''
-            for name, body in [('dpkg', ordinary), ('apt-get', ordinary), ('git', ordinary), ('curl', ordinary), ('python3', child)]:
-                target = root / 'bin' / name
-                target.write_text(f'#!{sys.executable}\n' + body)
-                target.chmod(0o755)
-            env = dict(os.environ, FIXTURE=str(root), PATH=f'{root}/bin:/usr/bin:/bin')
-            env.pop('LEANSTACK_ROOT', None)
-            env.pop(maintenance.FD_ENV, None)
-            with maintenance.MaintenanceLock(test_root=root):
-                result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env,
-                                        text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 75, result.stderr)
-                self.assertFalse((root / 'commands').exists())
+    for name, body in [('dpkg', ordinary), ('dpkg-query', ordinary), ('apt-get', ordinary), ('git', ordinary), ('curl', ordinary), ('sqlite3', ordinary), ('python3', child)]:
+        target = root / 'bin' / name
+        target.write_text(f'#!{sys.executable}\n' + body)
+        target.chmod(0o755)
+    env = dict(os.environ, FIXTURE=str(root), PATH=f'{root}/bin:/usr/bin:/bin')
+    env.pop('LEANSTACK_ROOT', None)
+    env.pop(maintenance.FD_ENV, None)
+    return root, script, env
+
+
+class BootstrapMaintenanceTests(unittest.TestCase):
+    def test_bootstrap_busy_precedes_mutation_and_handoff_keeps_real_owner(self):
+        root, script, env = bootstrap_fixture(self)
+        with maintenance.MaintenanceLock(test_root=root):
             result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env,
                                     text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertFalse((root / 'commands').exists())
+        result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual((root / 'child').read_text(), 'inherited')
+        calls = [json.loads(line) for line in (root / 'commands').read_text().splitlines()]
+        self.assertTrue(calls)
+        self.assertFalse(any(call['inherited'] for call in calls))
+        with maintenance.MaintenanceLock(test_root=root) as owner:
+            inherited_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(owner.fd))
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=inherited_env,
+                                    pass_fds=(owner.fd,), text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 23, result.stderr)
-            self.assertEqual((root / 'child').read_text(), 'inherited')
-            calls = [json.loads(line) for line in (root / 'commands').read_text().splitlines()]
-            self.assertTrue(calls)
-            self.assertFalse(any(call['inherited'] for call in calls))
-            with maintenance.MaintenanceLock(test_root=root) as owner:
-                inherited_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(owner.fd))
-                result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=inherited_env,
-                                        pass_fds=(owner.fd,), text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 23, result.stderr)
-                with self.assertRaises(maintenance.MaintenanceBusy):
-                    with maintenance.MaintenanceLock(test_root=root):
-                        pass
-            before = (root / 'commands').read_bytes()
-            descriptor = os.open(root / 'run/ls-maintenance.lock', os.O_RDWR)
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_SH)
-                invalid_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(descriptor))
-                result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=invalid_env,
-                                        pass_fds=(descriptor,), text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual((root / 'commands').read_bytes(), before)
-            finally:
-                os.close(descriptor)
-            with maintenance.MaintenanceLock(test_root=root):
-                pass
+            with self.assertRaises(maintenance.MaintenanceBusy):
+                with maintenance.MaintenanceLock(test_root=root):
+                    pass
+        before = (root / 'commands').read_bytes()
+        descriptor = os.open(root / 'run/ls-maintenance.lock', os.O_RDWR)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            invalid_env = dict(env, LEANSTACK_MAINTENANCE_FD=str(descriptor))
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=invalid_env,
+                                    pass_fds=(descriptor,), text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual((root / 'commands').read_bytes(), before)
+        finally:
+            os.close(descriptor)
+        with maintenance.MaintenanceLock(test_root=root):
+            pass
 
 
 if __name__ == '__main__':

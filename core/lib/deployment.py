@@ -8,6 +8,8 @@ import tempfile
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py", "recovery.py")
+COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
+            "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
                     "ls-watcher.timer", "ls-autoupdate.timer")
 
@@ -61,9 +63,19 @@ def install_helpers(source, destination):
         install_file(source / name, Path(destination) / name)
 
 
+def validate_source(core):
+    core = Path(core)
+    required = [*(core / "lib" / name for name in HELPERS),
+                *(core / "bin" / name for name in COMMANDS)]
+    for path in required:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"Required payload is not a regular file: {path.name}")
+
+
 def verify_payload(core, binary_target, helper_target):
     """Check the finished command/helper set against the same source payload."""
     core = Path(core)
+    validate_source(core)
     pairs = [(core / "lib" / name, Path(helper_target) / name) for name in HELPERS]
     for entry in (core / "bin").iterdir():
         if entry.is_file() and not entry.is_symlink() and not entry.name.startswith((".", "cp-")) and entry.name != "cpctl":

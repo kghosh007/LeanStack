@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.4 and P3.1–P3.3b code verified; P2.5/P2.6 next; integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.5 and P3.1–P3.3b code verified; P2.6 next; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -24,7 +24,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 |---|---|---|---|
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
-| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.4 CODE VERIFIED; P2.5/P2.6 TODO; live validation pending |
+| [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.5 CODE VERIFIED; P2.6 TODO; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3b CODE VERIFIED; P3.3c–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
@@ -261,3 +261,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0058 source boundary verified. #0062 records corrected red fixtures after unprivileged permission-denied attempts; final fixtures fully stub/remap host mutations. No privileged host operation occurred. R14 stays open for native installed-path/systemd/termination checks.
 - Newly discovered #0061 requires separate bootstrap preservation/failure handling (P2.5); #0063 requires timer skip classification (P2.6). Both are planned before P3.3c/P3.3d integration. This commit does not mark destructive bootstrap behavior or whole-host recovery solved.
 - Next: P2.5, preserve host state and stop failed bootstrap stages; then P2.6 and P3.3c/P3.3d. Unrelated dirty paths remain preserved.
+
+### P2.5 — Bootstrap preservation and checked stages
+
+- Status: **CODE VERIFIED; LIVE PENDING**. Starting HEAD: `8dbc961`.
+- Existing APT sources/keys/package state and source checkout remain intact. Required package states/tools, strict APT stages, fresh clone and shared complete payload validation gate TUI launch. No auto-pull or duplicate Bash repository setup. Headless/noninteractive and no-fetch/no-package/no-lease dry-run paths verify correctly.
+- Verification: 384 Python tests/no skips, 13 strict bootstrap and ten strict ownership cases/no ResourceWarnings, 10/10 shell pillars, Bash syntax, Python 3.10 grammar, documentation/help/snippets and whitespace checks pass. Evidence: [P2.5 verification](docs/implementation/evidence/P2.5.md).
+- #0061/#0066 source verified. #0064/#0065 record shared fixture indentation/metadata-adapter corrections; final results are verified and the intermediate premature memory claim is corrected. One old source-string test now exercises missing-command payload rejection; offline Python repository tests remain intact.
+- R12 and native package/repository/TTY/reinstall checks remain P8.1. No host package/network/service mutation; unrelated dirty paths preserved.
+- Next: P2.6, classify maintenance-busy oneshot exit 75 as skipped timer work; then resume P3.3c/P3.3d.

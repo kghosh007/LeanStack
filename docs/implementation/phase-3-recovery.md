@@ -58,11 +58,15 @@ These are source changes first. A live major database upgrade remains blocked un
 
 ## P3.3 — Bound configuration rollback and state restoration honestly
 
+**Execution split:** P3.3a implements verified file transaction primitives; P3.3b implements lock-checked SQLite restoration and compatibility classification; P3.3c integrates staged managed configuration into upgrader writers; P3.3d replaces autoupdate recovery and records operation phases. Each substep has its own verification/commit. P3.4 depends on all four. This separates filesystem publication, database compatibility and caller integration instead of creating one broad recovery rewrite.
+
+**P3.3a status:** CODE VERIFIED; caller integration/native validation remain P3.3c/P3.3d/P8.2. See [evidence](evidence/P3.3a.md). The new shared helper is deployed but does not yet replace live rollback paths. R01/R16 remain open.
+
 **Effort:** High. **Depends on:** P3.2. **Addresses:** R01 and R16.
 
 **Read:** `ls-autoupdate.rollback_system`, post-upgrade checks; upgrader managed file writes/reload paths; backup manifest; migration runner; shared lock helper.
 
-**Allowed changes:** backup helper, upgrader/autoupdate recovery paths, DB restore helper if needed, upgrade/backup tests, recovery documentation.
+**Allowed changes:** shared `core/lib/recovery.py`, its explicit entry in `core/lib/deployment.py`, backup helper, upgrader/autoupdate recovery paths, DB restore helper if needed, `tests/test_reliability_recovery.py`, affected upgrade/backup tests, recovery documentation. The shared helper serves upgrader and autoupdate integration in P3.3c/P3.3d.
 
 **Implement:**
 1. Stage managed configuration candidates and validate before publication. Capture prior bytes, metadata and existence for each managed path changed in the operation; record newly created managed files.
@@ -76,7 +80,7 @@ These are source changes first. A live major database upgrade remains blocked un
 
 **If failure:** compare manifest existence/metadata and operation phase. Do not recursively replace broad config directories or downgrade live DB packages. Preserve both candidate and previous artifacts for diagnosis.
 
-**Finish:** evidence then C: `fix: make update recovery explicit and bounded`.
+**Finish:** verify and commit each substep. P3.3a: `feat: add verified configuration transaction primitives`. P3.3b: `feat: add guarded control database restoration`. P3.3c: `fix: stage and track managed upgrade configuration`. P3.3d: `fix: make update recovery explicit and bounded`.
 
 ## P3.4 — Restore only explicitly selected tenant artifacts
 

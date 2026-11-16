@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.3 and P3.1–P3.2b code verified; configurable recovery defaults confirmed; live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.3 and P3.1–P3.3a code verified; configurable recovery defaults confirmed; integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -25,14 +25,14 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [0 — Preparation](docs/implementation/phase-0-preparation.md) | P0.1–P0.3 | Baseline, operating decisions, disposable test hosts | P0.1–P0.3 CODE VERIFIED; live VM/runtime validation pending |
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.3 | Required failures, deploy consistency, truthful health | P2.1–P2.3 CODE VERIFIED; live validation pending |
-| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3–P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | P3.1/P3.2a/P3.2b CODE VERIFIED; P3.3–P3.4 TODO; live validation pending |
+| [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3a CODE VERIFIED; P3.3b–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 37 steps, 37 intended step commits.** P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 40 steps, 40 intended step commits.** P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -234,3 +234,12 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - #0052's missing-method integration and #0053's required-stage propagation are source verified. Additional blocking dry-run defects #0054/#0055 are fixed and tested. Existing reexecution/backup fixtures explicitly stub newly required gates; legacy wrapper exits/JSON and zero migration/tenant counts remain verified.
 - R01/R02 and broader #0006/#0010 remain open for remaining recovery work/native evidence. No host package/service/database mutation; unrelated dirty paths preserved. Major database deployment still requires P8.2 recovery proof.
 - Next: P3.3, bounded configuration rollback and honest state restoration.
+
+### P3.3a — Verified file transaction primitives
+
+- Status: **CODE VERIFIED; CALLER INTEGRATION AND LIVE VALIDATION PENDING**. Starting HEAD: `3b22c24`.
+- Split P3.3 into four verified commits: file primitives, guarded SQLite restoration, upgrader writer integration and autoupdate recovery. P3.4 depends on all four.
+- Shared deployed configuration helper stages private candidates, requires validation, persists publication intents and restores only recorded files. It preserves bytes/metadata/xattrs, detects operator conflicts and requires restored configuration/service checks. It never restores packages or DBs.
+- Verification: 352 Python tests/no skips, 10 strict recovery cases/no ResourceWarnings, 10/10 shell pillars, Python 3.10 grammar, links and whitespace checks pass. Evidence: [P3.3a verification](docs/implementation/evidence/P3.3a.md).
+- #0056 and R01/R16 remain open; live rollback paths are unchanged until P3.3c/P3.3d. Native validators/service checks and power-loss drills remain P8.2. No production mutation; unrelated dirty paths preserved.
+- Next: P3.3b, compatible lock-checked SQLite restoration and explicit recovery classification.

@@ -102,7 +102,7 @@
 
 ### P4.3b — Bootstrap administration without silent cache loss
 
-**Status:** BLOCKED ON DISPOSABLE VM INPUT. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
+**Status:** BLOCKED ON SSH SETUP; NATIVE VALIDATION PENDING. Source inspection invalidated the before-first-start assumption: APT can start cache before configuration publication, and `host_services` always restarts it. Verify the actual package/startup and unit-adoption boundary before integrating identity bootstrap. See [blocker and native acceptance sequence](evidence/P4.3b-blocker.md). **Effort:** High. **Depends on:** P4.3a.
 
 Integrate new-install credentials and hashed ACL identity before initial service start. Preserve existing tenant ACLs and credentials. Existing hosts without a usable administration channel must stop with a documented controlled initialization procedure; never silently restart a running shared cache to add management access. Persist configuration/recovery records and include the administration credential in private verified backups. Add guarded operator initialization only with explicit stopped-service/restart semantics. Verify first install, reinstall, missing/changed credentials, interrupted publication and no unattended restart, then V and commit: `fix: bootstrap persistent Valkey administration identity`.
 

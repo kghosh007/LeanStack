@@ -2871,17 +2871,15 @@ from           noreply@{domain}
         conn.close()
         if acl_enabled:
             self.reconcile_valkey_acls(acl_updates, acl_file=acl_file, socket=socket)
-        self.log(f"Reconciled {synced_count} registered tenant sites.", Colors.GREEN, prefix="  ✔")
-
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
-            try:
-                self.sync_binaries()
-                self.sync_templates_and_profiles()
-                self.reconcile_angie_tls()
-                self.reconcile_mariadb_tuning()
-                self.reconcile_php_opcache()
-            except Exception:
-                pass
+            for stage, reconcile in (("control payload", self.sync_binaries),
+                                     ("templates and profiles", self.sync_templates_and_profiles),
+                                     ("Angie TLS", self.reconcile_angie_tls),
+                                     ("MariaDB tuning", self.reconcile_mariadb_tuning),
+                                     ("PHP tuning", self.reconcile_php_opcache)):
+                self.record_recovery_stage("tenant follow-up: " + stage)
+                if reconcile() is False:
+                    raise RuntimeError("Required tenant follow-up failed: " + stage)
 
             # Reconcile APCu system configuration across installed PHP versions
             for p_ver in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
@@ -2927,6 +2925,7 @@ from           noreply@{domain}
                 self.log("PHP-FPM reloaded with updated socket permissions.", Colors.GREEN, prefix="  ✔")
             self.activate_background_units()
 
+        self.log(f"Reconciled {synced_count} registered tenant sites.", Colors.GREEN, prefix="  ✔")
         return synced_count
 
     def sanitize_cron_logs(self):

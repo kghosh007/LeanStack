@@ -284,3 +284,56 @@ class UpgradeMemoryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'], 'planned')
         self.base.unchanged_other()
+
+
+class TenantFollowupTests(unittest.TestCase):
+    def setUp(self):
+        self.base = UpgradeAclTests()
+        self.base.setUp()
+        self.addCleanup(self.base.doCleanups)
+        path = self.base.fixture.bin / 'ls-upgrade'
+        source = path.read_text()
+        start = source.index('        conn.close()\n        if acl_enabled:', source.index('    def sync_tenants('))
+        end = source.index('    def sanitize_cron_logs(', start)
+        gate = 'if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:'
+        tail = source[start:end]
+        self.assertIn(gate, tail)
+        # Exercise the root follow-up branch in a disposable remapped script,
+        # without changing process UID or the real ownership checks.
+        path.write_text(source[:start] + tail.replace(gate, 'if not self.dry_run:', 1) + source[end:])
+        self.names = ('sync_binaries', 'sync_templates_and_profiles', 'reconcile_angie_tls',
+                      'reconcile_mariadb_tuning', 'reconcile_php_opcache')
+
+    def inject(self, selected=None, raises=False, none=False):
+        code = 'for name in ' + repr(self.names) + ':\n'
+        code += '    setattr(LeanStackUpgrader, name, lambda self: ' + ('None' if none else 'True') + ')\n'
+        if selected:
+            code += 'def injected_failure(self):\n'
+            code += "    raise OSError('injected follow-up failure')\n" if raises else '    return False\n'
+            code += 'setattr(LeanStackUpgrader, ' + repr(selected) + ', injected_failure)\n'
+        self.base.fixture.inject_python('ls-upgrade', code)
+
+    def test_each_required_followup_false_and_exception_fail_actual_dispatch(self):
+        stages = ('control payload', 'templates and profiles', 'Angie TLS', 'MariaDB tuning', 'PHP tuning')
+        for selected, stage in zip(self.names, stages):
+            for raises in (False, True):
+                with self.subTest(selected=selected, raises=raises):
+                    self.inject(selected, raises=raises)
+                    result = self.base.cli()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    status = json.loads(result.stdout)
+                    self.assertEqual(status['status'], 'failed')
+                    self.assertEqual(status['failed_stage'], 'tenant follow-up: ' + stage)
+                    self.assertNotIn('tenants_synced', status)
+                    self.base.unchanged_other()
+
+    def test_legacy_none_success_and_dry_run_do_not_fail(self):
+        self.inject(none=True)
+        result = self.base.cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['tenants_synced'], 1)
+        self.inject('sync_binaries', raises=True)
+        result = self.base.cli('--dry-run')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'planned')
+        self.base.unchanged_other()

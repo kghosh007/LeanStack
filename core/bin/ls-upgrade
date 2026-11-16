@@ -568,7 +568,11 @@ class LeanStackUpgrader:
                 entry['create_attempted'] = True
                 transaction._write_record()
                 os.symlink(entry['target'], entry['path'])
-                entry['created'] = link_state(entry['path'])
+                created = link_state(entry['path'])
+                if (created is None or created.get('kind') != 'symlink' or created['target'] != entry['target']
+                        or created['uid'] != os.geteuid()):
+                    raise RuntimeError('Created compatibility link changed before identity capture')
+                entry['created'] = created
                 sync_directory(Path(entry['path']).parent)
                 transaction._write_record()
             require_lock(self.maintenance_lock)

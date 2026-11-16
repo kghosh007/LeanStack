@@ -578,6 +578,19 @@ class PayloadDeploymentTests(unittest.TestCase):
         records = list((self.root / 'backups').glob('payload-*/operation.json'))
         self.assertEqual(json.loads(records[0].read_text())['phase'], 'recovery_required')
 
+    def test_operator_replacement_after_link_creation_is_not_claimed_owned(self):
+        import recovery
+        original = recovery.os.symlink
+        def race(target, path, *args, **kwargs):
+            result = original(target, path, *args, **kwargs)
+            if Path(path).name == 'cp-upgrade':
+                Path(path).unlink(); Path(path).write_text('operator replaced created link')
+            return result
+        with mock.patch.object(recovery.os, 'symlink', side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.sync_binaries()
+        self.assertEqual((self.bin / 'cp-upgrade').read_text(), 'operator replaced created link')
+
     def test_operator_change_before_staging_is_never_overwritten(self):
         import recovery
         original = recovery.ConfigTransaction.stage

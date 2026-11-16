@@ -46,7 +46,7 @@
 
 ## P4.3 — Reload tenant ACLs without routine cache restarts
 
-**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2 integrates package/startup and controlled initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
+**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c integrates transactional ACL updates into all mutation callers. Verify and commit each independently. P3.3c3d depends on all substeps because live CONFIG operations require the same administration channel.
 
 **Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 only; tenant ACL security redesign remains deferred.
 
@@ -123,3 +123,15 @@ Implement file-only administration preparation under actual maintenance ownershi
 **Status:** TODO. **Effort:** High. **Depends on:** P4.3b1.
 
 Native Ubuntu packages auto-start cache and already supply `valkey.service` as an alias of `valkey-server.service`. Preserve one vendor identity; do not publish a competing generated service. Exclude existing running/unmanaged or unknown legacy service adoption before package/config mutation. Establish a reversible package-start boundary for a fresh install without erasing an operator policy. Prepare identity before managed activation; verify authentication afterward. Reapply a usable unchanged cache without restarting it. Existing unmanaged/legacy hosts need an explicit stopped-service initialization/migration procedure, never an unattended cache flush. Verify actual package startup, first initialization, repeat application, missing identity, failed activation and interruption on the marked VM, then V and commit: `fix: bootstrap Valkey through a controlled service handoff`.
+
+##### P4.3b2a — Package and service boundary primitives
+
+**Status:** CODE VERIFIED; native Ubuntu 24.04 x86_64 component checks pass. Installer integration remains P4.3b2b; release matrix/recovery remains Phase 8. See [evidence](evidence/P4.3b2a.md). **Effort:** High. **Depends on:** P4.3b1.
+
+Keep cache-specific inventory, preflight, temporary package-start suppression and checked start/reapply functions in the existing shared Valkey helper. Use actual maintenance ownership and exact recorded temporary-file cleanup. Refuse competing/non-vendor cache units and running unmanaged processes. Preserve existing operator package-start policies by refusing to replace them. Native validation must prove actual APT cannot auto-start cache during guarded installation, initial vendor activation authenticates, and repeat activation retains PID/sentinel. Use the already authorized seven-file source/test scope. Run V and commit: `fix: guard Valkey package and service startup boundaries`.
+
+##### P4.3b2b — Installer wiring and controlled initialization
+
+**Status:** TODO. **Effort:** High. **Depends on:** P4.3b2a.
+
+Wire these boundaries into live provisioning, remove competing generated Valkey units from new payloads, prepare identity before first start, and preserve active unchanged cache on reapply. Reject unsupported legacy unit adoption before mutation; document explicit stopped-service migration without automatically deleting operator units. Keep offline/dry-run free of host package/service actions. Verify real entry-point ordering and failure propagation with disposable fixtures, then native component/installer evidence where authorized. Run V and commit: `fix: bootstrap Valkey through a controlled service handoff`.

@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1 code/native component verified; P4.3b2 next (prerequisite for P3.3c3d); integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a code/native component verified; P4.3b2b next (prerequisite for P3.3c3d); integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -26,13 +26,13 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [1 — State and concurrency](docs/implementation/phase-1-state.md) | P1.1–P1.4 | Parameterized registration, SQLite backups, shared maintenance lock | P1.1–P1.4 CODE VERIFIED; deployment/live validation pending |
 | [2 — Installation and health](docs/implementation/phase-2-installation.md) | P2.1–P2.6 | Required failures, deploy consistency, truthful health, installer ownership and bootstrap preservation | P2.1–P2.6 CODE VERIFIED; live validation pending |
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3c CODE VERIFIED; P3.3c3d–P3.4 TODO; integration/live validation pending |
-| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1 CODE VERIFIED; P4.3b2/P4.3c needed before P3.3c3d; remaining steps TODO |
+| [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.3a CODE VERIFIED; P4.3b1/P4.3b2a CODE VERIFIED; P4.3b2b/P4.3c needed before P3.3c3d; remaining steps TODO |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | TODO |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 54 steps, 54 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 55 steps, 55 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -371,3 +371,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - Verification: 452 local Python tests/no skips (52.912s); 12 strict preparation tests and 14 strict backup tests; 10/10 shell pillars. Approved seven-file payload hashes match; guarded Ubuntu 24.04 x86_64/Valkey 7.2.13 native suite: 12 tests, OK, 1.296s, exit 0. [Evidence](docs/implementation/evidence/P4.3b1.md).
 - #0083 resolved by explicit scoped upload approval and successful execution. #0080/#0081 remain open for installer/mutation integration. Unrelated dirty paths preserved.
 - Next: P4.3b2, controlled package/startup and vendor service adoption.
+
+### P4.3b2a — Package and service boundary primitives
+- Status: **CODE VERIFIED; INSTALLER INTEGRATION/RELEASE VALIDATION PENDING**. Starting HEAD: `19243f6`.
+- Shared Valkey inventory/preflight refuses unmanaged or competing cache identities. Recorded temporary policy suppresses cache package startup, preserves operator policies and reports failed cleanup. Checked initial activation authenticates; active reapply never starts/restarts cache.
+- Verification: 465 Python tests/no skips (50.424s), 25 strict focused cases (0.327s), 10/10 shell pillars, Python 3.10 grammar and whitespace checks. Guarded Ubuntu 24.04 x86_64/Valkey 7.2.13: 25 native cases (1.690s), unmanaged-stock refusal without publication, actual APT purge/install with startup suppressed and policy removed, authenticated first activation, repeat PID/sentinel retained; exit 0. [Evidence](docs/implementation/evidence/P4.3b2a.md).
+- Native testing found Ubuntu's server executable resolves to `valkey-check-rdb`; regression and fix recorded as #0084. First attempt refused before host mutation. #0080/#0081 remain open for integration. Approved transfer stayed within seven source/test paths; no private runtime material committed.
+- Recovery: retain operation artifacts if policy cleanup/lease fails. Lab now runs only test cache data with private administration credentials. No controller services changed; unrelated dirty paths preserved.
+- Next: P4.3b2b installer wiring, then P4.3c.

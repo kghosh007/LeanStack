@@ -8,9 +8,11 @@ import secrets
 import shutil
 import stat
 import subprocess
+from contextlib import contextmanager
 
 
 ADMIN_CREDENTIAL = 'etc/leanstack/valkey-admin.json'
+ADMIN_USERNAME = 'leanstack-admin'
 
 
 class AdminUnavailable(RuntimeError):
@@ -28,7 +30,7 @@ def validate_admin(value):
 
 
 def new_admin():
-    return {'schema_version': 1, 'username': 'leanstack-admin', 'password': secrets.token_urlsafe(32)}
+    return {'schema_version': 1, 'username': ADMIN_USERNAME, 'password': secrets.token_urlsafe(32)}
 
 
 def load_admin(path):
@@ -81,6 +83,15 @@ def get_user(credentials, socket, username):
     return value
 
 
+def _admin_matches(content, username):
+    matches = []
+    for line in content.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) >= 2 and fields[0] == 'user' and fields[1].strip('\'"') == username:
+            matches.append(line)
+    return matches
+
+
 def prepare_admin(acl_path, credential_path, operation, lock):
     """Prepare files only; the caller owns the stopped-service/startup boundary."""
     from recovery import ConfigTransaction, require_lock
@@ -93,11 +104,7 @@ def prepare_admin(acl_path, credential_path, operation, lock):
     except (OSError, UnicodeError):
         raise AdminUnavailable('An owned, readable Valkey ACL file is required before administration preparation') from None
     rule = admin_acl_line(credentials)
-    matches = []
-    for line in original.splitlines():
-        fields = line.split(maxsplit=2)
-        if len(fields) >= 2 and fields[0] == 'user' and fields[1].strip('\'"') == credentials['username']:
-            matches.append(line)
+    matches = _admin_matches(original, credentials['username'])
     if matches:
         if existing and matches == [rule]:
             return {'status': 'already_prepared', 'requires_activation': True}
@@ -129,3 +136,148 @@ def prepare_admin(acl_path, credential_path, operation, lock):
             if not restored:
                 raise AdminUnavailable('Valkey bootstrap recovery required; retain operation artifacts') from None
         raise AdminUnavailable('Valkey administration preparation failed; retain operation artifacts') from None
+
+
+def verify_admin(credential_path, socket):
+    credentials = load_admin(credential_path)
+    user = get_user(credentials, socket, credentials['username'])
+    digest = hashlib.sha256(credentials['password'].encode('utf-8')).hexdigest()
+    if (command(credentials, socket, 'PING') != 'PONG' or not user
+            or 'on' not in user['flags'] or digest not in user.get('passwords', [])):
+        raise AdminUnavailable('Valkey administration identity could not be verified')
+    return True
+
+
+def _systemctl(*arguments):
+    try:
+        return subprocess.run(['systemctl', *arguments], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        raise AdminUnavailable('Cache service operation failed') from None
+
+
+def _cache_processes():
+    executables = {'valkey-server', 'redis-server'}
+    for name in tuple(executables):
+        installed = shutil.which(name)
+        if installed:
+            executables.add(Path(installed).resolve().name)
+    processes = set()
+    for path in Path('/proc').iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            name = Path(os.readlink(path / 'exe')).name.removesuffix(' (deleted)')
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            raise AdminUnavailable('Cache process inventory is unavailable') from None
+        if name in executables:
+            processes.add(int(path.name))
+    return processes
+
+
+def cache_inventory():
+    units = {}
+    for name in ('valkey.service', 'valkey-server.service', 'redis-server.service'):
+        override = Path('/etc/systemd/system') / name
+        if name.startswith('valkey') and (override.exists() or override.is_symlink()):
+            if not override.is_symlink() or not str(override.resolve()).startswith(('/usr/lib/systemd/system/', '/lib/systemd/system/')):
+                raise AdminUnavailable('A custom cache unit needs explicit stopped-service adoption')
+        result = _systemctl('show', name, '--property=Id,LoadState,ActiveState,FragmentPath,MainPID')
+        fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        if fields.get('LoadState') == 'not-found':
+            continue
+        if result.returncode or fields.get('LoadState') != 'loaded' or fields.get('ActiveState') not in ('active', 'inactive', 'failed'):
+            raise AdminUnavailable('Cache service identity is unavailable or transitioning')
+        if name == 'redis-server.service':
+            if fields['ActiveState'] == 'active':
+                raise AdminUnavailable('A running Redis service needs controlled adoption')
+            continue
+        fragment = fields.get('FragmentPath', '')
+        if (not fragment.startswith(('/usr/lib/systemd/system/', '/lib/systemd/system/'))
+                or fields.get('Id') not in ('valkey.service', 'valkey-server.service')):
+            raise AdminUnavailable('Cache service is not a recognized vendor unit')
+        try:
+            pid = int(fields['MainPID'])
+        except (ValueError, KeyError):
+            raise AdminUnavailable('Cache process identity is invalid') from None
+        active = fields['ActiveState'] == 'active'
+        if active and pid <= 0:
+            raise AdminUnavailable('Active cache process identity is missing')
+        units[fields['Id']] = {'service': fields['Id'], 'active': active, 'pid': pid}
+    if len(units) > 1:
+        raise AdminUnavailable('Competing cache service identities need controlled adoption')
+    state = next(iter(units.values()), {'service': None, 'active': False, 'pid': 0})
+    processes = _cache_processes()
+    if state['active'] and state['pid'] not in processes:
+        raise AdminUnavailable('Cache process identity changed during inventory')
+    if processes - ({state['pid']} if state['active'] else set()):
+        raise AdminUnavailable('An unmanaged cache process or background operation is running')
+    return state
+
+
+def cache_preflight(acl_path, credential_path, config_path, desired, socket, lock):
+    from recovery import require_lock
+    require_lock(lock)
+    state = cache_inventory()
+    credentials = load_admin(credential_path) if state['active'] or os.path.lexists(credential_path) else None
+    try:
+        content = Path(acl_path).read_bytes().decode('utf-8') if Path(acl_path).exists() else ''
+        username = credentials['username'] if credentials else ADMIN_USERNAME
+        matches = _admin_matches(content, username)
+        if matches and (not credentials or matches != [admin_acl_line(credentials)]):
+            raise AdminUnavailable('Cache administration files require controlled recovery')
+        if state['active']:
+            if not matches or Path(config_path).read_bytes() != desired.encode('utf-8'):
+                raise AdminUnavailable('Running cache configuration changes require an explicit stopped-service procedure')
+            verify_admin(credential_path, socket)
+    except (OSError, UnicodeError):
+        raise AdminUnavailable('Cache preflight files are unavailable') from None
+    return state
+
+
+@contextmanager
+def package_start_policy(policy_path, operation, lock):
+    from recovery import ConfigTransaction, require_lock
+    require_lock(lock)
+    if os.path.lexists(policy_path):
+        raise AdminUnavailable('Existing operator package-start policy is preserved; install cache packages under that policy before retrying')
+    policy = ('#!/bin/sh\ncase "$1" in\n'
+              'valkey|valkey.service|valkey-server|valkey-server.service|redis-server|redis-server.service) exit 101 ;;\n'
+              'esac\nexit 0\n')
+    transaction = ConfigTransaction(operation, lock)
+    transaction.record.update(role='temporary-cache-package-start-policy', runtime_scope='package-policy')
+    transaction.stage(policy_path, policy, mode=0o755)
+    transaction.validate(lambda candidates: True)
+    try:
+        transaction.publish()
+        yield
+    finally:
+        try:
+            restored = transaction.rollback(lambda paths: True, lambda paths: True)
+        except Exception:
+            restored = False
+        if not restored:
+            raise AdminUnavailable('Temporary package-start policy recovery required; retain operation artifacts')
+
+
+def activate_cache(before, credential_path, socket, lock):
+    from recovery import require_lock
+    require_lock(lock)
+    current = cache_inventory()
+    if not current['service'] or (before['service'] and before['service'] != current['service']):
+        raise AdminUnavailable('Cache service adoption changed unexpectedly')
+    if ((before['active'] and (not current['active'] or before['pid'] != current['pid']))
+            or (not before['active'] and current['active'])):
+        raise AdminUnavailable('Cache startup boundary changed; controlled recovery is required')
+    if _systemctl('enable', current['service']).returncode:
+        raise AdminUnavailable('Cache service enable failed')
+    if not before['active'] and _systemctl('start', current['service']).returncode:
+        raise AdminUnavailable('Cache service start failed')
+    after = cache_inventory()
+    if (not after['active'] or after['service'] != current['service']
+            or (before['active'] and after['pid'] != before['pid'])):
+        raise AdminUnavailable('Cache process readiness failed')
+    verify_admin(credential_path, socket)
+    return after

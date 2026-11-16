@@ -209,5 +209,169 @@ class AdministrationPreparationTests(unittest.TestCase):
             self.assertIsNone(process.poll())
 
 
+class CacheStartupBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-cache-boundary-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+
+    def test_temporary_policy_blocks_only_cache_and_is_removed(self):
+        policy = self.root / 'policy-rc.d'
+        with valkey.package_start_policy(policy, self.root / 'policy-operation', self.lock):
+            self.assertEqual(policy.stat().st_mode & 0o777, 0o755)
+            for service in ('valkey', 'valkey.service', 'valkey-server', 'valkey-server.service', 'redis-server', 'redis-server.service'):
+                result = subprocess.run(['/bin/sh', str(policy), service, 'start'], capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 101)
+            self.assertEqual(subprocess.run(['/bin/sh', str(policy), 'mariadb', 'start'], timeout=2).returncode, 0)
+        self.assertFalse(policy.exists())
+
+    def test_existing_policy_is_preserved_and_body_failure_cleans_ours(self):
+        policy = self.root / 'policy-rc.d'
+        policy.write_text('operator policy\n')
+        with self.assertRaises(valkey.AdminUnavailable):
+            with valkey.package_start_policy(policy, self.root / 'existing', self.lock):
+                self.fail('Existing operator policy must not be replaced')
+        self.assertEqual(policy.read_text(), 'operator policy\n')
+        policy.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'APT failed'):
+            with valkey.package_start_policy(policy, self.root / 'failed-body', self.lock):
+                raise RuntimeError('APT failed')
+        self.assertFalse(policy.exists())
+
+    def test_changed_policy_is_not_deleted_during_cleanup(self):
+        policy = self.root / 'policy-rc.d'
+        with self.assertRaises(valkey.AdminUnavailable):
+            with valkey.package_start_policy(policy, self.root / 'changed', self.lock):
+                policy.write_text('operator changed policy\n')
+        self.assertEqual(policy.read_text(), 'operator changed policy\n')
+
+    def test_running_unmanaged_cache_fails_before_any_publication(self):
+        state = {'service':'valkey-server.service', 'active':True, 'pid':123}
+        with mock.patch.object(valkey, 'cache_inventory', return_value=state):
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.cache_preflight(self.root / 'users.acl', self.root / 'admin.json',
+                                       self.root / 'valkey.conf', 'desired', self.root / 'socket', self.lock)
+        self.assertFalse((self.root / 'admin.json').exists())
+
+    def test_lost_lease_retains_policy_for_explicit_recovery(self):
+        policy = self.root / 'policy-rc.d'
+        operation = self.root / 'lost-lease'
+        with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+            with valkey.package_start_policy(policy, operation, self.lock):
+                self.lock.close()
+        self.assertTrue(policy.exists())
+        self.assertTrue((operation / 'operation.json').exists())
+
+    def test_repeat_activation_never_starts_or_restarts_cache(self):
+        state = {'service':'valkey-server.service', 'active':True, 'pid':123}
+        with mock.patch.object(valkey, 'cache_inventory', return_value=state), \
+             mock.patch.object(valkey, 'verify_admin', return_value=True), \
+             mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(valkey.activate_cache(state, self.root / 'admin.json', self.root / 'socket', self.lock)['pid'], 123)
+        self.assertFalse(any('start' in call.args[0] or 'restart' in call.args[0] for call in run.call_args_list))
+
+    def test_early_start_or_pid_change_is_refused(self):
+        actual = {'service':'valkey-server.service', 'active':True, 'pid':456}
+        for before in ({'service':None,'active':False,'pid':0}, {'service':'valkey-server.service','active':True,'pid':123}):
+            with mock.patch.object(valkey, 'cache_inventory', return_value=actual), \
+                 mock.patch.object(valkey.subprocess, 'run') as run:
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.activate_cache(before, self.root / 'admin.json', self.root / 'socket', self.lock)
+            run.assert_not_called()
+
+    def test_vendor_alias_inventory_deduplicates_and_rejects_competitors(self):
+        def query(*args):
+            name = args[1]
+            if name == 'redis-server.service':
+                return subprocess.CompletedProcess([], 0, 'LoadState=not-found\n', '')
+            return subprocess.CompletedProcess([], 0, 'Id=valkey-server.service\nLoadState=loaded\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/valkey-server.service\nMainPID=123\n', '')
+        with mock.patch.object(valkey, '_systemctl', side_effect=query), \
+             mock.patch.object(valkey, '_cache_processes', return_value={123}):
+            self.assertEqual(valkey.cache_inventory(), {'service':'valkey-server.service','active':True,'pid':123})
+        for processes in (set(), {123, 456}):
+            with mock.patch.object(valkey, '_systemctl', side_effect=query), \
+                 mock.patch.object(valkey, '_cache_processes', return_value=processes):
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.cache_inventory()
+        def competing(*args):
+            result = query(*args)
+            if args[1] == 'valkey.service':
+                result.stdout = result.stdout.replace('Id=valkey-server.service', 'Id=valkey.service')
+            return result
+        with mock.patch.object(valkey, '_systemctl', side_effect=competing), \
+             mock.patch.object(valkey, '_cache_processes', return_value={123}):
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.cache_inventory()
+
+    def test_custom_unit_is_refused_before_service_actions(self):
+        with mock.patch.object(valkey.Path, 'exists', return_value=True), \
+             mock.patch.object(valkey.Path, 'is_symlink', return_value=False), \
+             mock.patch.object(valkey, '_systemctl') as systemctl:
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.cache_inventory()
+        systemctl.assert_not_called()
+
+    def test_process_inventory_recognizes_vendor_multicall_executable(self):
+        executable = self.root / 'valkey-check-rdb'
+        executable.touch()
+        server = self.root / 'valkey-server'
+        server.symlink_to(executable)
+        with mock.patch.object(valkey.shutil, 'which', side_effect=lambda name: str(server) if name == 'valkey-server' else None), \
+             mock.patch.object(valkey.Path, 'iterdir', return_value=[self.root / '123']), \
+             mock.patch.object(valkey.os, 'readlink', return_value=str(executable)):
+            self.assertEqual(valkey._cache_processes(), {123})
+
+    def test_active_preflight_requires_unchanged_files_and_verified_identity(self):
+        identity = valkey.new_admin()
+        private = self.root / 'admin.json'
+        private.write_text(json.dumps(identity)); private.chmod(0o600)
+        acl = self.root / 'users.acl'; acl.write_text('user default off\n' + valkey.admin_acl_line(identity) + '\n')
+        config = self.root / 'valkey.conf'; config.write_text('desired')
+        state = {'service':'valkey-server.service','active':True,'pid':123}
+        with mock.patch.object(valkey, 'cache_inventory', return_value=state), \
+             mock.patch.object(valkey, 'verify_admin', return_value=True) as verify:
+            self.assertEqual(valkey.cache_preflight(acl, private, config, 'desired', self.root / 'socket', self.lock), state)
+            verify.assert_called_once()
+            verify.reset_mock()
+            with self.assertRaises(valkey.AdminUnavailable):
+                valkey.cache_preflight(acl, private, config, 'changed', self.root / 'socket', self.lock)
+            verify.assert_not_called()
+        self.assertEqual(config.read_text(), 'desired')
+
+    def test_initial_activation_uses_start_and_checks_failures(self):
+        before = {'service':None,'active':False,'pid':0}
+        ready = {'service':'valkey-server.service','active':True,'pid':123}
+        inactive = dict(ready, active=False, pid=0)
+        with mock.patch.object(valkey, 'cache_inventory', side_effect=[inactive, ready]), \
+             mock.patch.object(valkey, 'verify_admin', return_value=True), \
+             mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(valkey.activate_cache(before, self.root / 'admin.json', self.root / 'socket', self.lock), ready)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ['enable', 'start'])
+        for statuses in ([17], [0, 18]):
+            with mock.patch.object(valkey, 'cache_inventory', return_value=inactive), \
+                 mock.patch.object(valkey, '_systemctl', side_effect=[subprocess.CompletedProcess([], status) for status in statuses]), \
+                 mock.patch.object(valkey, 'verify_admin') as verify:
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.activate_cache(before, self.root / 'admin.json', self.root / 'socket', self.lock)
+            verify.assert_not_called()
+
+    def test_activation_requires_ready_process_and_authenticated_identity(self):
+        inactive = {'service':'valkey-server.service','active':False,'pid':0}
+        ready = dict(inactive, active=True, pid=123)
+        with mock.patch.object(valkey, 'cache_inventory', return_value=inactive), \
+             mock.patch.object(valkey, '_systemctl', return_value=subprocess.CompletedProcess([], 0)), \
+             mock.patch.object(valkey, 'verify_admin') as verify:
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'readiness failed'):
+                valkey.activate_cache(inactive, self.root / 'admin.json', self.root / 'socket', self.lock)
+        verify.assert_not_called()
+        with mock.patch.object(valkey, 'cache_inventory', side_effect=[inactive, ready]), \
+             mock.patch.object(valkey, '_systemctl', return_value=subprocess.CompletedProcess([], 0)), \
+             mock.patch.object(valkey, 'verify_admin', side_effect=valkey.AdminUnavailable('authentication failed')):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'authentication failed'):
+                valkey.activate_cache(inactive, self.root / 'admin.json', self.root / 'socket', self.lock)
+
+
 if __name__ == '__main__':
     unittest.main()

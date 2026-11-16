@@ -127,7 +127,15 @@ class LeanStackUpgrader:
                 return False
         return True
 
-    def _configuration_transaction(self, name, scope, services):
+    def _live_configuration_root(self, directory, paths, standard):
+        from pathlib import Path
+        root = Path(standard).resolve()
+        if (Path(directory).resolve().is_relative_to(root)
+                or any(Path(path).resolve().is_relative_to(root) for path in paths)):
+            return root
+        return None
+
+    def _configuration_transaction(self, name, scope, services, live):
         from pathlib import Path
         import uuid
         deployment_helper()
@@ -141,28 +149,27 @@ class LeanStackUpgrader:
         transaction = ConfigTransaction(parent / (name + '-' + uuid.uuid4().hex), self.maintenance_lock)
         transaction.record['validation_scope'] = scope
         transaction.record['services'] = services
+        transaction.record['runtime_scope'] = 'live' if live else 'offline'
         if self.recovery_operation is not None:
             self.recovery_operation.add_configuration(transaction.directory)
         return transaction
 
     def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None, metadata=None):
         """Publish only validated recorded paths; retain artifacts after failure."""
-        from pathlib import Path
         deployment_helper()
         from recovery import validate_angie_candidates
         if not changes:
             return True
         transaction = None
-        active_root = Path('/etc/angie').resolve()
-        live = (Path(directory).resolve().is_relative_to(active_root)
-                or any(Path(path).resolve().is_relative_to(active_root) for path in changes))
+        active_root = self._live_configuration_root(directory, changes, '/etc/angie')
+        live = active_root is not None
         if live:
             directory = str(active_root)
         native = check_syntax if check_syntax is not None else live
         try:
             if live and not native:
                 raise ValueError('Live Angie configuration requires native validation')
-            transaction = self._configuration_transaction('angie', 'native-angie' if native else 'offline-structure-only', ['angie'])
+            transaction = self._configuration_transaction('angie', 'native-angie' if native else 'offline-structure-only', ['angie'] if live else [], live)
             for path, content in changes.items():
                 transaction.stage(path, content, **(metadata or {}).get(path, {}))
             results = []
@@ -184,9 +191,9 @@ class LeanStackUpgrader:
                 self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
             transaction.publish_checked(
                 lambda: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
-                lambda: not native or self._verify_angie_service())
-            if not native:
-                self.log('Offline Angie files updated; native validation and service state unchecked.', Colors.YELLOW)
+                lambda: not live or self._verify_angie_service())
+            if not live:
+                self.log(f'Offline Angie files updated; native validation={"checked" if native else "unchecked"}; runtime=unchecked.', Colors.YELLOW)
             return True
         except Exception as error:
             phase = transaction.record['phase'] if transaction else None
@@ -1032,23 +1039,23 @@ class LeanStackUpgrader:
                 return False
         return result.stdout.strip() == '1'
 
-    def _apply_mariadb_configuration(self, directory, changes, native):
+    def _apply_mariadb_configuration(self, directory, changes, native, live):
         deployment_helper()
         from recovery import validate_mariadb_candidates
         transaction = None
         try:
-            service = self._mariadb_service_identity() if native else None
-            if native and not service:
+            service = self._mariadb_service_identity() if live else None
+            if live and not service:
                 raise RuntimeError('No active MariaDB service identity; active files unchanged')
-            transaction = self._configuration_transaction('mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [])
+            transaction = self._configuration_transaction('mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live)
             for path, content in changes.items():
                 transaction.stage(path, content)
             transaction.validate(lambda candidates: not native or validate_mariadb_candidates(directory, candidates, transaction.directory).returncode == 0)
             transaction.publish_checked(
                 lambda: not native or validate_mariadb_candidates(directory, {}, transaction.directory).returncode == 0,
-                lambda: not native or self._verify_mariadb_service(service))
-            if not native:
-                self.log('Offline MariaDB files updated; native validation and service state unchecked.', Colors.YELLOW)
+                lambda: not live or self._verify_mariadb_service(service))
+            if not live:
+                self.log(f'Offline MariaDB files updated; native validation={"checked" if native else "unchecked"}; runtime=unchecked.', Colors.YELLOW)
             return True
         except Exception as error:
             phase = transaction.record['phase'] if transaction else 'unchanged'
@@ -1284,8 +1291,8 @@ innodb_flush_neighbors         = {flush_neighbors}
                 from pathlib import Path
                 directory = Path(conf_dir).resolve()
                 root = directory.parent if directory.name in ('mariadb.conf.d', 'conf.d') else directory
-                active_root = Path('/etc/mysql').resolve()
-                live = directory.is_relative_to(active_root) or Path(conf_path).resolve().is_relative_to(active_root)
+                active_root = self._live_configuration_root(directory, [conf_path], '/etc/mysql')
+                live = active_root is not None
                 if live:
                     root = active_root
                 native = check_syntax if check_syntax is not None else live
@@ -1303,7 +1310,7 @@ innodb_flush_neighbors         = {flush_neighbors}
                 changes = {path: content for path, content in changes.items()
                            if self.force or not Path(path).exists() or Path(path).read_text().strip() != content.strip()}
                 if changes:
-                    if not self._apply_mariadb_configuration(root, changes, native):
+                    if not self._apply_mariadb_configuration(root, changes, native, live):
                         return False
                     self.log(f'Reconciled MariaDB configuration at {conf_path}', Colors.GREEN, prefix='  ✔')
 
@@ -1312,7 +1319,60 @@ innodb_flush_neighbors         = {flush_neighbors}
             self.log(f"Notice: MariaDB tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
             return False
 
-    def reconcile_php_opcache(self) -> bool:
+    def _php_service_active(self, version):
+        result = subprocess.run(['systemctl', 'is-active', '--quiet', f'php{version}-fpm'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        if result.returncode not in (0, 3):
+            raise RuntimeError('PHP-FPM service state cannot be determined')
+        return result.returncode == 0
+
+    def _verify_php_service(self, version, active):
+        if not active:
+            return True
+        service = f'php{version}-fpm'
+        for command in (['systemctl', '--no-ask-password', 'reload', service],
+                        ['systemctl', 'is-active', '--quiet', service]):
+            if subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode:
+                return False
+        return True
+
+    def _apply_php_configuration(self, root, version, changes, check_syntax):
+        from pathlib import Path
+        deployment_helper()
+        from recovery import validate_php_candidates
+        active_root = self._live_configuration_root(root, changes, '/etc/php')
+        live = active_root is not None
+        if live:
+            root = str(active_root)
+        native = check_syntax if check_syntax is not None else live
+        transaction = None
+        try:
+            if live and not native:
+                raise ValueError('Live PHP configuration requires native validation')
+            canonical = {}
+            for path, content in changes.items():
+                target = str(Path(path).resolve())
+                if target in canonical and canonical[target] != content:
+                    raise ValueError('Shared PHP configuration target has conflicting candidates')
+                canonical[target] = content
+            active = live and (Path(root) / version / 'fpm').is_dir() and self._php_service_active(version)
+            transaction = self._configuration_transaction('php-' + version,
+                'native-php:' + version if native else 'offline-structure-only', [f'php{version}-fpm'] if active else [], live)
+            for path, content in canonical.items():
+                transaction.stage(path, content)
+            transaction.validate(lambda candidates: not native or validate_php_candidates(root, version, candidates, transaction.directory).returncode == 0)
+            transaction.publish_checked(
+                lambda: not native or validate_php_candidates(root, version, {}, transaction.directory).returncode == 0,
+                lambda: not live or self._verify_php_service(version, active))
+            if not live:
+                self.log(f'Offline PHP files updated; native validation={"checked" if native else "unchecked"}; runtime=unchecked.', Colors.YELLOW)
+            return True
+        except Exception as error:
+            phase = transaction.record['phase'] if transaction else 'unchanged'
+            self.log(f'PHP configuration failed ({type(error).__name__}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
+            return False
+
+    def reconcile_php_opcache(self, php_root: str = '/etc/php', check_syntax: bool = None) -> bool:
         """
         Reconciles OPcache & JIT and global date.timezone across all installed PHP versions:
         - Drops /etc/php/{p_ver}/fpm/conf.d/99-leanstack-opcache.ini ensuring JIT is active.
@@ -1351,11 +1411,13 @@ opcache.jit_max_side_traces = 5000
 opcache.jit_hot_loop = 1
 """
         for p_ver in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
-            php_dir = f"/etc/php/{p_ver}"
+            php_dir = os.path.join(php_root, p_ver)
             if not os.path.isdir(php_dir):
                 continue
             try:
-                if hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run and shutil.which("apt-get"):
+                changes = {}
+                live = self._live_configuration_root(php_dir, [], '/etc/php') is not None
+                if live and hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run and shutil.which("apt-get"):
                     ext_probe = self.run_upgrade_command(f"PHP {p_ver} module discovery", [f"php{p_ver}", "-m"])
                     ext_stdout = ext_probe.stdout.lower().splitlines()
                     if any(ext not in ext_stdout for ext in ["redis", "apcu", "igbinary"]):
@@ -1390,9 +1452,7 @@ opcache.jit_hot_loop = 1
                                 if f.read().strip() == opcache_ini_content.strip():
                                     write_needed = False
                         if write_needed:
-                            with open(opc_path, "w", encoding="utf-8") as f:
-                                f.write(opcache_ini_content)
-                            reloaded = True
+                            changes[opc_path] = opcache_ini_content
 
                         rt_path = os.path.join(conf_d, "98-leanstack-runtime.ini")
                         if target_sub == "fpm":
@@ -1419,9 +1479,7 @@ opcache.jit_hot_loop = 1
                                 if f_rt.read().strip() == rt_content.strip():
                                     rt_needed = False
                         if rt_needed:
-                            with open(rt_path, "w", encoding="utf-8") as f_rt:
-                                f_rt.write(rt_content)
-                            reloaded = True
+                            changes[rt_path] = rt_content
 
                     ini_path = os.path.join(php_dir, target_sub, "php.ini")
                     if os.path.isfile(ini_path) and not self.dry_run:
@@ -1486,9 +1544,11 @@ opcache.jit_hot_loop = 1
                             ini_modified = True
 
                         if ini_modified:
-                            with open(ini_path, "w", encoding="utf-8") as f:
-                                f.write(ini_data)
-                            reloaded = True
+                            changes[ini_path] = ini_data
+                if changes:
+                    if not self._apply_php_configuration(php_root, p_ver, changes, check_syntax):
+                        return False
+                    reloaded = True
             except Exception as e:
                 self.log(f"PHP OPcache reconciliation failed for {p_ver} ({type(e).__name__}); inspect recorded partial state.", Colors.RED)
                 return False

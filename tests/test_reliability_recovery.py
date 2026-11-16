@@ -450,6 +450,9 @@ class AngieConfigurationTests(unittest.TestCase):
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         self.upgrader.maintenance_lock = self.lock
         self.upgrader.backup_dir = str(self.root / 'backups')
+        self.live_patch = mock.patch.object(self.upgrader, '_live_configuration_root', return_value=self.config)
+        self.live_patch.start()
+        self.addCleanup(self.live_patch.stop)
         self.native = mock.patch.object(recovery, 'validate_angie_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
         self.native.start()
         self.addCleanup(self.native.stop)
@@ -553,6 +556,12 @@ class AngieConfigurationTests(unittest.TestCase):
         self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
         self.assertEqual(key.stat().st_mode & 0o777, 0o640)
 
+    def test_native_custom_angie_root_does_not_activate_host_service(self):
+        self.live_patch.stop()
+        with mock.patch.object(self.module.subprocess, 'run', side_effect=AssertionError('host command')):
+            self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
+        self.check_service.assert_not_called()
+
     def test_transaction_is_registered_before_any_live_replace(self):
         backup = create_backup(self.root / 'backup', {}, {'angie': self.config}, ROOT, require_mariadb=False)
         operation = recovery.UpgradeOperation.create(self.root / 'upgrade', self.lock, backup, ROOT, [self.main])
@@ -587,6 +596,9 @@ class MariaDBConfigurationTests(unittest.TestCase):
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         self.upgrader.backup_dir = str(self.root / 'backups')
         self.upgrader.maintenance_lock = self.lock
+        self.live_patch = mock.patch.object(self.upgrader, '_live_configuration_root', return_value=self.config)
+        self.live_patch.start()
+        self.addCleanup(self.live_patch.stop)
         self.native = mock.patch.object(recovery, 'validate_mariadb_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
         self.validator = self.native.start()
         self.addCleanup(self.native.stop)
@@ -647,6 +659,13 @@ class MariaDBConfigurationTests(unittest.TestCase):
         self.assertTrue(self.apply())
         self.assertFalse((self.root / 'backups').exists())
 
+    def test_native_custom_mariadb_root_does_not_restart_host_service(self):
+        self.live_patch.stop()
+        with mock.patch.object(self.module.subprocess, 'run', side_effect=AssertionError('host command')):
+            self.assertTrue(self.apply())
+        self._mariadb_service_identity.assert_not_called()
+        self._verify_mariadb_service.assert_not_called()
+
     def test_service_check_requires_restart_process_and_exact_sql_response(self):
         for failing in (0, 1, 2, None):
             values = [subprocess.CompletedProcess([], int(index == failing), '1\n', '') for index in range(3)]
@@ -690,6 +709,152 @@ class MariaDBConfigurationTests(unittest.TestCase):
         self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
         record = next((self.root / 'backups').rglob('operation.json'))
         self.assertEqual(json.loads(record.read_text())['phase'], 'recovery_required')
+
+
+class PHPConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        from test_reliability_upgrade import UPGRADE
+        self.module = UPGRADE
+        temporary = tempfile.TemporaryDirectory(prefix='ls-php-config-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        self.php = self.root / 'php'
+        for kind in ('cli', 'fpm'):
+            directory = self.php / '8.5' / kind
+            (directory / 'conf.d').mkdir(parents=True)
+            (directory / 'php.ini').write_text('; original\nmax_execution_time=30\n')
+        self.main = self.php / '8.5/fpm/php.ini'
+        self.original = self.main.read_bytes()
+        self.main.chmod(0o640)
+        self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.upgrader.maintenance_lock = self.lock
+        self.live_patch = mock.patch.object(self.upgrader, '_live_configuration_root', return_value=self.php)
+        self.live_patch.start()
+        self.addCleanup(self.live_patch.stop)
+        for name, value in (('_php_service_active', True), ('_verify_php_service', True)):
+            patcher = mock.patch.object(self.upgrader, name, return_value=value)
+            setattr(self, name, patcher.start())
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(UPGRADE.shutil, 'which', return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.native = mock.patch.object(recovery, 'validate_php_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
+        self.validator = self.native.start()
+        self.addCleanup(self.native.stop)
+
+    def apply(self):
+        return self.upgrader.reconcile_php_opcache(str(self.php), check_syntax=True)
+
+    def test_rejected_ini_never_publishes_or_reloads(self):
+        def reject(directory, version, candidates, operation):
+            self.assertEqual(self.main.read_bytes(), self.original)
+            self.assertGreaterEqual(len(candidates), 6)
+            return subprocess.CompletedProcess([], 1, '', 'invalid INI')
+        self.validator.side_effect = reject
+        self.assertFalse(self.apply())
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self._verify_php_service.assert_not_called()
+        self.assertFalse((self.php / '8.5/fpm/conf.d/99-leanstack-opcache.ini').exists())
+
+    def test_failed_activation_restores_bytes_metadata_and_new_files(self):
+        self._verify_php_service.side_effect = [False, True]
+        unrelated = self.php / '8.5/fpm/conf.d/operator.ini'
+        unrelated.write_text('; preserve\n')
+        self.assertFalse(self.apply())
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertEqual(self.main.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(unrelated.read_text(), '; preserve\n')
+        self.assertFalse((self.php / '8.5/fpm/conf.d/99-leanstack-opcache.ini').exists())
+        record = next((self.root / 'backups').rglob('operation.json'))
+        self.assertEqual(json.loads(record.read_text())['phase'], 'configuration_restored')
+
+    def test_valid_configuration_is_idempotent_and_dry_run_is_read_only(self):
+        self.upgrader.dry_run = True
+        self.assertTrue(self.apply())
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertFalse((self.root / 'backups').exists())
+        self.upgrader.dry_run = False
+        self.assertTrue(self.apply())
+        self.assertIn('date.timezone = UTC', self.main.read_text())
+        self.validator.reset_mock()
+        self._verify_php_service.reset_mock()
+        self.assertTrue(self.apply())
+        self.validator.assert_not_called()
+        self._verify_php_service.assert_not_called()
+
+    def test_failed_recovery_keeps_explicit_status(self):
+        self._verify_php_service.return_value = False
+        self.assertFalse(self.apply())
+        record = next((self.root / 'backups').rglob('operation.json'))
+        self.assertEqual(json.loads(record.read_text())['phase'], 'recovery_required')
+
+    def test_conflicting_shared_ini_target_is_preserved(self):
+        cli = self.php / '8.5/cli/php.ini'
+        cli.unlink()
+        cli.symlink_to(self.main)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.main.read_bytes(), self.original)
+        self.assertTrue(cli.is_symlink())
+        self.validator.assert_not_called()
+
+    def test_native_custom_root_does_not_install_or_activate_host(self):
+        self.live_patch.stop()
+        from types import SimpleNamespace
+        root_os = SimpleNamespace(**vars(self.module.os))
+        root_os.geteuid = lambda: 0
+        with mock.patch.object(self.module, 'os', root_os), \
+             mock.patch.object(self.module.shutil, 'which', side_effect=lambda name: name), \
+             mock.patch.object(self.module.subprocess, 'run', side_effect=AssertionError('host command')):
+            self.assertTrue(self.apply())
+        self._php_service_active.assert_not_called()
+        self._verify_php_service.assert_not_called()
+        record = json.loads(next((self.root / 'backups').rglob('operation.json')).read_text())
+        self.assertEqual(record['runtime_scope'], 'offline')
+        self.assertEqual(record['services'], [])
+
+    def test_native_parser_startup_and_fpm_commands_and_diagnostics(self):
+        self.native.stop()
+        def checked(directory, candidates, operation, command):
+            return subprocess.CompletedProcess(command, 0, 'leanstack-php-ready\n' if '-r' in command else '',
+                                               'NOTICE: configuration test is successful' if '-t' in command else '')
+        with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: name), \
+             mock.patch.object(recovery, 'validate_native_candidates', side_effect=checked) as native:
+            result = recovery.validate_php_candidates(self.php, '8.5', {str(self.main): 'candidate'}, self.root)
+            self.assertEqual(result.returncode, 0)
+            commands = [call.args[3] for call in native.call_args_list]
+            self.assertIn('-n', commands[0])
+            self.assertIn(str(self.main), commands[0])
+            self.assertIn('PHP_INI_SCAN_DIR=' + str(self.php / '8.5/cli/conf.d'), commands[1])
+            self.assertIn('php-fpm8.5', commands[2])
+            self.assertIn('-t', commands[2])
+        for output in (subprocess.CompletedProcess([], 0, 'leanstack-php-ready\n', 'PHP Warning: startup error'),
+                       subprocess.CompletedProcess([], 0, 'unexpected', '')):
+            with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: name), \
+                 mock.patch.object(recovery, 'validate_native_candidates', return_value=output):
+                with self.assertRaises(RuntimeError):
+                    recovery.validate_php_candidates(self.php, '8.5', {}, self.root)
+
+    def test_native_failure_stops_later_checks_and_missing_runtime_is_fatal(self):
+        self.native.stop()
+        with mock.patch.object(recovery.shutil, 'which', side_effect=lambda name: name), \
+             mock.patch.object(recovery, 'validate_native_candidates', return_value=subprocess.CompletedProcess([], 78, '', 'invalid')) as native:
+            self.assertEqual(recovery.validate_php_candidates(self.php, '8.5', {}, self.root).returncode, 78)
+        self.assertEqual(native.call_count, 1)
+        with mock.patch.object(recovery.shutil, 'which', return_value=None):
+            with self.assertRaises(RuntimeError):
+                recovery.validate_php_candidates(self.php, '8.5', {}, self.root)
+
+    def test_inactive_fpm_is_not_started_and_active_reload_is_checked(self):
+        with mock.patch.object(self.module.subprocess, 'run') as run:
+            self.assertTrue(self.module.LeanStackUpgrader._verify_php_service(self.upgrader, '8.5', False))
+        run.assert_not_called()
+        for values in ([1], [0, 1], [0, 0]):
+            with mock.patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], value) for value in values]) as run:
+                self.assertEqual(self.module.LeanStackUpgrader._verify_php_service(self.upgrader, '8.5', True), values == [0, 0])
+                self.assertEqual(run.call_args.kwargs['timeout'], 30)
 
 
 class AngieCandidateViewTests(unittest.TestCase):

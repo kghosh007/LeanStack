@@ -159,9 +159,9 @@ Read the entire MariaDB tuning method, its duplicate include/config paths, TLS p
 
 #### P3.3c3c — Stage PHP tuning
 
-**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3b.
+**Status:** CODE VERIFIED; actual PHP/FPM versions, INI parsing and activation remain Phase 8. See [evidence](evidence/P3.3c3c.md). **Effort:** High. **Depends on:** P3.3c3b.
 
-Read all PHP INI writers and package/module side effects. Stage each installed version's FPM/CLI candidates, preserve metadata and symlinks, validate with its actual native interpreter/FPM, and treat startup diagnostics appropriately rather than trusting exit zero alone. Check reload and previously active service state. Retain checked package boundary from c3a. Verify no-op, invalid INI, missing modules, partial publication, failed activation/recovery; run V and commit: `fix: stage and verify PHP tuning configuration`.
+Read all PHP INI writers and package/module side effects. Stage each installed version's FPM/CLI candidates, preserve metadata and symlinks, validate with its actual native interpreter/FPM, and treat startup diagnostics appropriately rather than trusting exit zero alone. Check reload and previously active service state. Retain checked package boundary from c3a. Custom configuration roots may request native parsing but must never install host packages or activate host services; record runtime scope separately. Verify no-op, invalid INI, missing modules, partial publication, failed activation/recovery; run V and commit: `fix: stage and verify PHP tuning configuration`.
 
 #### P3.3c3d — Stage Valkey tuning
 

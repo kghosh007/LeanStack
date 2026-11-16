@@ -212,6 +212,38 @@ def validate_mariadb_candidates(directory, candidates, operation):
     return result
 
 
+def validate_php_candidates(directory, version, candidates, operation):
+    root = Path(directory).resolve()
+    binary = shutil.which('php' + version)
+    if not binary:
+        raise RuntimeError('PHP candidate validation requires the selected CLI runtime')
+    parse = ('foreach (array_slice($argv, 1) as $path) { '
+             'if (parse_ini_file($path, false, INI_SCANNER_RAW) === false) { exit(1); } } '
+             'echo "leanstack-php-ready\\n";')
+    commands = [[binary, '-n', '-r', parse, *candidates]]
+    for kind in ('cli', 'fpm'):
+        config = root / version / kind
+        if not config.is_dir():
+            continue
+        environment = ['/usr/bin/env', 'PHP_INI_SCAN_DIR=' + str(config / 'conf.d')]
+        if kind == 'cli':
+            commands.append([*environment, binary, '-c', str(config / 'php.ini'), '-r', 'echo "leanstack-php-ready\\n";'])
+        else:
+            fpm = shutil.which('php-fpm' + version)
+            if not fpm:
+                raise RuntimeError('PHP candidate validation requires the selected FPM runtime')
+            commands.append([*environment, fpm, '-t', '-y', str(config / 'php-fpm.conf'), '-c', str(config / 'php.ini')])
+    for command in commands:
+        result = validate_native_candidates(directory, candidates, operation, command)
+        if result.returncode:
+            return result
+        if re.search(r'\b(?:warning|fatal|parse error|syntax error|deprecated)\b|\bERROR\b', result.stderr, re.I):
+            raise RuntimeError('PHP reported startup or configuration diagnostics')
+        if '-r' in command and result.stdout != 'leanstack-php-ready\n':
+            raise RuntimeError('PHP configuration readiness response is invalid')
+    return result
+
+
 def validate_native_candidates(directory, candidates, operation, command, timeout=30):
     """Test an unchanged include namespace in a private, read-only mount view."""
     directory = Path(directory).resolve()

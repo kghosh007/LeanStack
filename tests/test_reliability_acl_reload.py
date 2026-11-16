@@ -787,5 +787,173 @@ class TuningAdministrationTests(unittest.TestCase):
                 valkey.check_acl(acl, self.private, socket, self.lock)
 
 
+class ValkeyCandidateValidationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-valkey-validation-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.operation = self.root / 'operation'; self.operation.mkdir(mode=0o700)
+        self.candidate = self.root / 'candidate.conf'
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        if not (shutil.which('valkey-server') or shutil.which('redis-server')):
+            self.skipTest('Valkey/Redis server unavailable')
+
+    def validate(self, content, **options):
+        self.candidate.write_text(content)
+        return valkey.validate_maxmemory_candidate(self.candidate, self.operation, self.lock, **options)
+
+    def test_native_candidate_never_touches_original_io_paths_and_reaps_child(self):
+        live = self.root / 'untouched'; live.mkdir()
+        for name in ('dump.rdb', 'stored.aof', 'socket', 'pid'):
+            (live / name).write_bytes(b'preserve-invalid-test-data')
+        before = {path:path.read_bytes() for path in live.iterdir()}
+        content = ('port 0\ndaemonize no\nsupervised systemd\nmaxmemory 128mb\n'
+                   'unixsocket '+str(live/'socket')+'\npidfile '+str(live/'pid')+'\n'
+                   'logfile '+str(live/'never-open.log')+'\ndir '+str(live)+'\n'
+                   'dbfilename dump.rdb\nappendfilename stored.aof\nappendonly yes\nsave 1 1\n')
+        processes = []; bounds = []
+        original = valkey.subprocess.Popen
+        def record(*args, **kwargs):
+            process = original(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                processes.append(process)
+                bounds.append(Path('/proc').joinpath(str(process.pid), 'limits').read_text())
+            return process
+        with mock.patch.object(valkey.subprocess, 'Popen', side_effect=record):
+            self.assertTrue(self.validate(content))
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+        self.assertRegex(bounds[0], r'Max address space\s+268435456\s+268435456')
+        self.assertRegex(bounds[0], r'Max cpu time\s+5\s+5')
+        self.assertRegex(bounds[0], r'Max core file size\s+0\s+0')
+        self.assertRegex(bounds[0], r'Max open files\s+128\s+128')
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertFalse((live / 'never-open.log').exists())
+        self.assertEqual(self.candidate.read_text(), content)
+        diagnostics = list(self.operation.glob('valkey-validation-*.log'))
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(diagnostics[0].stat().st_mode & 0o777, 0o600)
+        self.assertLessEqual(diagnostics[0].stat().st_size, 16384)
+
+    def test_native_rejects_invalid_value_and_keeps_private_diagnostics(self):
+        with self.assertRaisesRegex(valkey.AdminUnavailable, 'validation failed'):
+            self.validate('maxmemory not-a-size\n')
+        self.assertTrue(list(self.operation.glob('valkey-validation-*.log')))
+        self.assertEqual(self.candidate.read_text(), 'maxmemory not-a-size\n')
+
+    def test_external_modes_ambiguous_memory_and_quoted_directives_are_gated(self):
+        examples = ('include /etc/valkey/extra.conf', 'loadmodule /tmp/module.so', 'replicaof 127.0.0.1 1234',
+                    'slaveof host.example.test 6379', 'sentinel monitor site 127.0.0.1 6379 1',
+                    'masterauth hidden', 'cluster-enabled yes', 'tls-port 6380', 'tls-cert-file /tmp/cert',
+                    'port 6379', 'daemonize yes', 'syslog-enabled yes', '"loadmodule" /tmp/module.so',
+                    'maxmemory 1mb', 'maxmemory 1mb extra')
+        for extra in examples:
+            with self.subTest(directive=extra.split()[0]), \
+                 mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'Server v=7.2.13', '')), \
+                 mock.patch.object(valkey.subprocess, 'Popen') as process:
+                with self.assertRaises(valkey.AdminUnavailable):
+                    self.validate('maxmemory 128mb\n' + extra + '\n')
+                process.assert_not_called()
+        with self.assertRaises(valkey.AdminUnavailable):
+            self.validate('# maxmemory missing\n')
+
+    def test_missing_or_unsupported_runtime_and_unowned_operation_are_refused(self):
+        with mock.patch.object(valkey.shutil, 'which', return_value=None):
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.validate('maxmemory 128mb\n')
+        with mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'Server v=8.0.0', '')):
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.validate('maxmemory 128mb\n')
+        self.operation.chmod(0o755)
+        with self.assertRaises(valkey.AdminUnavailable):
+            self.validate('maxmemory 128mb\n')
+        self.assertEqual(list(self.operation.iterdir()), [])
+
+    def test_startup_timeout_is_bounded_and_process_is_reaped(self):
+        processes = []; original = valkey.subprocess.Popen
+        def record(*args, **kwargs):
+            process = original(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                processes.append(process)
+            return process
+        with mock.patch.object(valkey.subprocess, 'Popen', side_effect=record), \
+             mock.patch.object(valkey, 'command', side_effect=valkey.AdminUnavailable('not ready')):
+            with self.assertRaises(valkey.AdminUnavailable):
+                self.validate('maxmemory 128mb\n', startup_seconds=0.05)
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
+    def test_lost_lease_still_reaps_private_process_without_success(self):
+        processes = []; original = valkey.subprocess.Popen
+        def record(*args, **kwargs):
+            process = original(*args, **kwargs)
+            if kwargs.get('start_new_session'):
+                processes.append(process)
+                self.lock.close()
+            return process
+        with mock.patch.object(valkey.subprocess, 'Popen', side_effect=record):
+            with self.assertRaises(ValueError):
+                self.validate('maxmemory 128mb\n')
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
+
+    def test_controller_death_kills_private_server_with_negative_control(self):
+        import selectors
+        import signal
+        import time
+        self.candidate.write_text('maxmemory 128mb\n')
+        for guarded in (True, False):
+            info = self.root / ('child-' + str(guarded) + '.json')
+            code = ("import ctypes,json,sys\nfrom pathlib import Path\n"
+                    + "sys.path.insert(0, " + repr(str(ROOT / 'core/lib')) + ")\n"
+                    + "import valkey\nfrom maintenance import MaintenanceLock\n"
+                    + ("" if guarded else "ctypes.CDLL=lambda *a,**k:type('NoGuard',(),{'prctl':lambda *a:0})()\n")
+                    + "original=valkey.subprocess.Popen\n"
+                    + "def record(*args,**kwargs):\n"
+                    + " process=original(*args,**kwargs)\n"
+                    + " if kwargs.get('start_new_session'):\n"
+                    + "  Path(" + repr(str(info)) + ").write_text(json.dumps({'pid':process.pid,'scratch':str(kwargs['cwd'])}))\n"
+                    + " return process\n"
+                    + "def not_ready(*args): raise valkey.AdminUnavailable('not ready')\n"
+                    + "valkey.subprocess.Popen=record\nvalkey.command=not_ready\n"
+                    + "with MaintenanceLock() as owner:\n"
+                    + " valkey.validate_maxmemory_candidate(" + repr(str(self.candidate)) + ","
+                    + repr(str(self.operation)) + ",owner,startup_seconds=30)\n")
+            worker = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, start_new_session=True, **self.lock.child_options())
+            descriptor = None
+            scratch = None
+            try:
+                deadline = time.monotonic() + 5
+                while not info.exists() and worker.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(info.exists(), 'Private server did not start')
+                details = json.loads(info.read_text())
+                scratch = Path(details['scratch']).resolve()
+                self.assertEqual(scratch.parent, Path(tempfile.gettempdir()).resolve())
+                self.assertTrue(scratch.name.startswith('ls-vk-'))
+                descriptor = os.pidfd_open(details['pid'])
+                with selectors.DefaultSelector() as selector:
+                    selector.register(descriptor, selectors.EVENT_READ)
+                    self.assertFalse(selector.select(0), 'Server exited before controller interruption')
+                    worker.kill(); worker.communicate(timeout=3)
+                    self.assertEqual(bool(selector.select(1)), guarded,
+                                     'Parent-death cleanup did not distinguish the unguarded control')
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.communicate(timeout=3)
+                if descriptor is not None:
+                    try:
+                        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.close(descriptor)
+                if scratch is not None and scratch.parent == Path(tempfile.gettempdir()).resolve() and scratch.name.startswith('ls-vk-'):
+                    shutil.rmtree(scratch, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main()

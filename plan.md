@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1 code/native component verified; P3.3c3d2 next (prerequisite for P3.3c3d); integration/live validation pending**.
+Status: **P0.1–P0.3, P1.1–P1.4, P2.1–P2.6 and P3.1–P3.3c3c code verified; P4.3a code verified; P4.3b1/P4.3b2a/P4.3b2b code/native component verified; P4.3c1 code/native component verified; P4.3c2 code/native component verified; P4.3c3 code/native component verified; P3.3c3d1 and P3.3c3d2a code/native component verified; P3.3c3d2b next (prerequisite for P3.3c3d); integration/live validation pending**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -32,7 +32,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
-**Total: 9 phases, 60 steps, 60 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
+**Total: 9 phases, 61 steps, 61 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
@@ -423,3 +423,11 @@ The commit containing the entry is the step commit. Obtain its hash after commit
 - P3.3c3d split d1 capability transition and d2 tuning transaction; total intended step commits now 60. #0080 remains open until the actual tuning caller uses this channel. No shared host services/packages or unrelated dirty paths changed.
 - Recovery: retain exact private ACL/configuration artifacts on uncertainty; do not let ordinary tenant changes complete a disk-only capability transition. ACL-only recovery needs authenticated live verification.
 - Next: P3.3c3d2 safe native candidate validation and runtime/file tuning recovery.
+
+### P3.3c3d2a — Isolated native maxmemory validation
+- Status: **CODE VERIFIED; NATIVE COMPONENT VERIFIED; TUNING CALLER/RELEASE VALIDATION PENDING**. Starting HEAD: `5d73dc5`.
+- Added native candidate parsing with private remapped I/O, external-mode gates, resource/time/log bounds, child reaping and Linux parent-death termination. Original candidate bytes and live marker files remain unchanged. This certifies isolated parsing only.
+- Verification: 519 Python tests/no skips (64.498s), seven strict validator cases (1.740s), 10/10 shell pillars, Python 3.10 grammar and whitespace. Existing approved seven-file native iteration: 58 tests/no skips, OK, 12.331s, exit 0, guarded Ubuntu 24.04/Valkey 7.2.13. [Evidence](docs/implementation/evidence/P3.3c3d2a.md).
+- #0096 is fixed, including guarded controller-death proof with an unguarded negative control. #0080 remains open for actual tuner integration. The user's latest eviction choice supersedes the earlier answer in the same batch: safe default, explicit operator opt-in. d2 now has two bounded steps; total intended step commits is 61.
+- Recovery: child cleanup and private diagnostics precede success; retain operation artifacts on failure. Shared host services/packages remain unchanged. Unrelated dirty paths remain unstaged.
+- Next: P3.3c3d2b file/runtime integration and configurable eviction policy. No PR or push.

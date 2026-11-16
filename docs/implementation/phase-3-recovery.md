@@ -177,9 +177,21 @@ Reuse the schema-1 private identity and existing ACL LOAD channel. Recognize onl
 
 ##### P3.3c3d2 — Transactional maxmemory publication and runtime recovery
 
-**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3d1, P3.3c3c.
+**Status:** Split into d2a isolated native validation and d2b publication/runtime recovery. Latest confirmed policy: safe default; explicit operator opt-in permits cache eviction. **Effort:** High. **Depends on:** P3.3c3d1, P3.3c3c.
 
 Read the existing tuning caller and shared CONFIG channel. Use a native validation path that cannot touch live logs/persistence, load modules/includes, expose sockets/TCP, or contact peers; command-line overrides alone must not be assumed to eliminate config parse-time effects. Gate unsupported configurations explicitly and label validation scope. Record current maxmemory and checked CONFIG acknowledgement/readback before reporting success. Stage exact managed file bytes/metadata and recover both file/runtime on failure without restart. Do not claim rollback can recover evicted cache data; gate unsafe automatic reductions/restrictions unless the operation has an explicitly supported no-loss boundary. Preserve dry-run/offline host exclusion. Verify invalid config/value, unavailable credentials, publication/set/readback/recovery failure, operator-file changes, no-op and other-tenant PID/sentinel. Run V and native scoped tests. Commit: `fix: stage and verify Valkey tuning configuration`.
+
+###### P3.3c3d2a — Isolated native maxmemory candidate validation
+
+**Status:** CODE VERIFIED; NATIVE COMPONENT VERIFIED; TUNING CALLER/RELEASE VALIDATION PENDING. [Evidence](evidence/P3.3c3d2a.md). **Effort:** High. **Depends on:** P3.3c3d1.
+
+Add only a bounded validator to the existing Valkey module. Parse a private copy with the actual installed supported server, remapping all persistence/log/socket/PID paths before parsing and forcing TCP/TLS, persistence, daemonization and supervision off. Reject includes/modules/replication/active cluster/TLS, ambiguous managed directives and unsupported directive spellings/runtime versions explicitly. Limit child resources/time; retain private bounded diagnostics and always reap the process. Do not read/write live persistence, use live sockets or contact peers. Label validation scope as isolated maxmemory with remapped I/O, not restart/path-permission certification. Verify valid/invalid native values, hostile/unmapped directives, marker-file preservation, resource bounds, cleanup and inherited ownership. Run V and approved native component tests. Commit: `feat: validate Valkey memory candidates in isolated processes`.
+
+###### P3.3c3d2b — File/runtime tuning integration
+
+**Status:** TODO. **Effort:** High. **Depends on:** P3.3c3d2a. Confirmed eviction policy: safe default plus explicit operator opt-in.
+
+Wire the recorded capability transition and isolated validator into the actual tuner. Preserve maxmemory policy calculations, exact file metadata, dry-run/offline host exclusion and current runtime readback. Record every runtime attempt before CONFIG SET and require acknowledgement/effective value. Detect external drift and never overwrite operator changes. Implement the chosen configurable eviction default explicitly; restoring settings cannot restore evicted cache entries. Verify failure before/after publication/set/readback, exact or explicitly refused recovery, no-op, reductions and another tenant's PID/sentinel. Run V and native actual-caller tests. Commit: `fix: stage and verify Valkey tuning configuration`.
 
 #### P3.3c3e — Stage kernel and limits tuning
 

@@ -517,6 +517,137 @@ def ensure_tuning_admin(acl_path, credential_path, socket, operation, lock, *, o
         raise AdminUnavailable('Administration capability upgrade failed before publication; retain operation artifacts') from None
 
 
+def validate_maxmemory_candidate(candidate, operation, lock, *, startup_seconds=5):
+    """Parse a standalone candidate with private I/O; never start its live paths."""
+    import resource
+    import ctypes
+    import math
+    import shlex
+    import signal
+    import tempfile
+    import time
+    from recovery import require_lock
+    require_lock(lock)
+    if not math.isfinite(startup_seconds) or startup_seconds <= 0:
+        raise AdminUnavailable('Native validation startup budget must be positive and finite')
+    operation = Path(operation)
+    metadata = operation.stat()
+    if metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) & 0o077 or not operation.is_dir():
+        raise AdminUnavailable('Native validation requires a private owned operation directory')
+    candidate = Path(candidate)
+    if candidate.stat().st_size > 1024 * 1024:
+        raise AdminUnavailable('Valkey candidate exceeds the supported validation size')
+    content = candidate.read_text()
+    binary = shutil.which('valkey-server') or shutil.which('redis-server')
+    if not binary:
+        raise AdminUnavailable('Native Valkey candidate validation requires a server binary')
+    version = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=5)
+    supported = (re.search(r'\bv=7\.\d+\.\d+\b', version.stdout)
+                 or re.search(r'^Redis server v=8\.0\.\d+\b', version.stdout))
+    if version.returncode or not supported:
+        raise AdminUnavailable('Native Valkey validation requires 7.x or the Redis 8.0 compatibility runtime')
+
+    parent_pid = os.getpid()
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def limits():
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            raise OSError('Cannot establish native validator parent-death cleanup')
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
+        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+    with tempfile.TemporaryDirectory(prefix='ls-vk-') as temporary:
+        root = Path(temporary)
+        overrides = {'port':'0', 'tls-port':'0', 'bind':'127.0.0.1', 'unixsocket':json.dumps(str(root / 's')),
+                     'unixsocketperm':'700', 'daemonize':'no', 'supervised':'no', 'pidfile':json.dumps(str(root / 'pid')),
+                     'logfile':json.dumps(str(root / 'server.log')), 'syslog-enabled':'no', 'dir':json.dumps(str(root)),
+                     'dbfilename':'"empty.rdb"', 'save':'""', 'appendonly':'no', 'appendfilename':'"empty.aof"',
+                     'appenddirname':'"aof"', 'aclfile':json.dumps(str(root / 'users.acl')), 'cluster-enabled':'no',
+                     'cluster-config-file':json.dumps(str(root / 'nodes.conf'))}
+        lines = []
+        memory_lines = 0
+        for line in content.splitlines(keepends=True):
+            text = line.lstrip()
+            if not text.strip() or text.startswith('#'):
+                lines.append(line)
+                continue
+            match = re.match(r'([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]|$)', text.rstrip('\r\n'))
+            if not match:
+                raise AdminUnavailable('Unsupported Valkey directive spelling for isolated validation')
+            try:
+                fields = shlex.split(text, comments=False)
+            except ValueError:
+                raise AdminUnavailable('Invalid Valkey candidate quoting') from None
+            name = match[1].lower()
+            if (name in ('include', 'loadmodule', 'replicaof', 'slaveof', 'sentinel', 'masterauth', 'masteruser')
+                    or (name.startswith('cluster-') and (name != 'cluster-enabled' or fields[1:] != ['no']))
+                    or (name.startswith('tls-') and (name != 'tls-port' or fields[1:] != ['0']))
+                    or (name in ('port', 'daemonize', 'syslog-enabled')
+                        and fields[1:] != ['0' if name == 'port' else 'no'])):
+                raise AdminUnavailable('Valkey candidate requires an unsupported external/runtime validation mode')
+            if name == 'maxmemory':
+                memory_lines += 1
+                if len(fields) != 2:
+                    raise AdminUnavailable('Valkey maxmemory candidate is ambiguous')
+            if name not in overrides:
+                lines.append(line)
+        if memory_lines != 1:
+            raise AdminUnavailable('Valkey candidate must contain exactly one maxmemory directive')
+        credentials = new_admin()
+        (root / 'users.acl').write_text('user default off\n' + admin_acl_line(credentials) + '\n')
+        (root / 'candidate.conf').write_text(''.join(lines) + '\n' + ''.join(key + ' ' + value + '\n' for key, value in overrides.items()))
+        environment = dict(os.environ)
+        environment.pop('NOTIFY_SOCKET', None)
+        process = None
+        ready = False
+        try:
+            with (root / 'process.log').open('w') as output:
+                process = subprocess.Popen([binary, str(root / 'candidate.conf')], cwd=root, env=environment,
+                                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                           start_new_session=True, preexec_fn=limits)
+                deadline = time.monotonic() + startup_seconds
+                while process.poll() is None and time.monotonic() < deadline:
+                    if (root / 's').exists():
+                        try:
+                            if command(credentials, root / 's', 'PING') == 'PONG':
+                                ready = True
+                                break
+                        except AdminUnavailable:
+                            pass
+                    time.sleep(0.02)
+        finally:
+            if process is not None:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=2)
+            require_lock(lock)
+            with tempfile.NamedTemporaryFile(prefix='valkey-validation-', suffix='.log', dir=operation, delete=False) as diagnostic:
+                for name in ('process.log', 'server.log'):
+                    if (root / name).exists():
+                        with (root / name).open('rb') as stream:
+                            stream.seek(max(0, (root / name).stat().st_size - 8192))
+                            diagnostic.write(stream.read(8192))
+        if not ready:
+            raise AdminUnavailable('Valkey candidate validation failed; inspect private validation diagnostics')
+    require_lock(lock)
+    return True
+
+
 def main(argv=None):
     import argparse
     import sys

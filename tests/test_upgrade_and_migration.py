@@ -345,42 +345,6 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertTrue(os.path.islink(os.path.join(fake_bin_dir, "cpctl")))
         self.assertEqual(os.readlink(os.path.join(fake_bin_dir, "cpctl")), "lsctl")
 
-    def test_valkey_acl_info_permission_reconciliation(self):
-        """Verify sync_tenants guarantees +info permission for Redis Object Cache compatibility."""
-        fake_valkey_dir = os.path.join(self.test_dir, "valkey")
-        os.makedirs(fake_valkey_dir, exist_ok=True)
-        fake_acl = os.path.join(fake_valkey_dir, "users.acl")
-
-        # Pre-seed users.acl with user missing +info (simulating user's issue) and user with misplaced +info
-        with open(fake_acl, "w") as f:
-            f.write("user default on nopass ~* &* +@all\nuser staging_mfeasy_4809 on >s3cretPass ~* +@all -@admin -@dangerous -flushall -shutdown -config -debug -monitor +select +flushdb\nuser test_misplaced on >p2 ~* +info +@all -@admin -@dangerous +select\n")
-
-        # Test global audit logic
-        with open(fake_acl, "r") as f:
-            acl_content = f.read()
-        new_lines = []
-        for line in acl_content.splitlines():
-            if line.startswith("user ") and not line.startswith("user default "):
-                if "-@admin" in line and (line.rfind("+info") < line.rfind("-@admin")):
-                    line = line.replace(" +info", "").strip() + " +info"
-            new_lines.append(line)
-        with open(fake_acl, "w") as f:
-            f.write("\n".join(new_lines) + "\n")
-
-        with open(fake_acl, "r") as f:
-            updated_acl = f.read()
-        upgrade = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
-        with open(upgrade, "r", encoding="utf-8") as handle:
-            source = handle.read()
-        self.assertIn("user default off", source)
-        self.assertNotIn("user default on nopass", source)
-        self.assertIn("+eval +evalsha +select -flushdb -flushall", source)
-        self.assertNotIn("-select -flushdb", source)
-        self.assertNotIn("+flushdb", source)
-        self.assertNotIn("+flushall", source)
-        self.assertIn("define( 'WP_REDIS_SELECTIVE_FLUSH', true );", source)
-        self.assertIn("lua-time-limit", source)
-        self.assertNotIn("~* +@all -@admin", source)
 
     def test_cpctl_circular_delegation_guard(self):
         """Verify cpctl wrapper aborts cleanly if circular delegation is detected."""

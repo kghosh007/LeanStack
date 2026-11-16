@@ -548,6 +548,37 @@ class TransactionalAclTests(unittest.TestCase):
             self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
             self.assertEqual(acl.read_text(), self.original)
 
+    def test_tenant_set_preserves_default_off_normalization(self):
+        original = self.original.replace('user default off', 'user default on nopass ~* +@all')
+        with acl_server(self.server, original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            valkey.update_tenant_acl(acl, self.private, socket, 'selected', self.root / 'default-off', self.lock,
+                                     password='Selected123', prefix='selected_')
+            self.assertIn('off', valkey.get_user(self.credentials, socket, 'default')['flags'])
+            self.assertIn('user default off\n', acl.read_text())
+
+    def test_command_token_verification_recovers_rejected_postcondition(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                self.update(acl, socket, self.original + 'user selected on >pass +ping\n',
+                            {'selected':{'command_tokens':['+info']}})
+            self.assertEqual(acl.read_text(), self.original)
+            self.assertIsNone(valkey.get_user(self.credentials, socket, 'selected'))
+
+    def test_prepared_registration_precedes_publication_and_failure_stops_it(self):
+        with acl_server(self.server, self.original) as (process, socket, work):
+            acl = Path(work) / 'users.acl'
+            def register(directory):
+                self.assertTrue((Path(directory) / 'operation.json').exists())
+                self.assertEqual(acl.read_text(), self.original)
+                raise OSError('registration failed')
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'before publication'):
+                valkey.reload_acl(acl, self.private, socket, self.original + 'user selected on >pass +ping\n',
+                                  {'selected':{'enabled':True}}, self.root / 'register', self.lock,
+                                  on_prepared=register)
+            self.assertEqual(acl.read_text(), self.original)
+
 
 if __name__ == '__main__':
     unittest.main()

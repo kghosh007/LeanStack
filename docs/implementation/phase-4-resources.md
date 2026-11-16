@@ -108,7 +108,7 @@ Integrate new-install credentials and hashed ACL identity before initial service
 
 ### P4.3c — Integrate transactional ACL reloads
 
-**Status:** IN PROGRESS; c1/c2 code and native component verified; c3 upgrader integration remains pending. **Effort:** High. **Depends on:** P4.3b.
+**Status:** IN PROGRESS; c1–c3 code and native component verified; full-host/release validation pending. **Effort:** High. **Depends on:** P4.3b.
 
 Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated reload path with recorded prior file bytes, stable administration rule, expected-user verification and bounded failure recovery. Replace ignored errors and automatic restart fallbacks. Preserve tenant rules and socket-group behavior. Verify every real entry point, invalid ACL, missing identity, recovery failure, retained sentinel/PID, inherited ownership and credential redaction. Run V and commit: `fix: apply tenant ACL updates through authenticated reload`. Resume P3.3c3d afterward.
 
@@ -150,7 +150,7 @@ Read create/delete/error cleanup and their fixture entry points. Replace in-plac
 
 #### P4.3c3 — Upgrader ACL integration
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2.
+**Status:** CODE VERIFIED; native shared/upgrader component verified; full-host/release validation pending. See [evidence](evidence/P4.3c3.md) and [two-file scope](evidence/P4.3c3-upload.md). **Effort:** High. **Depends on:** P4.3c2.
 
 Replace per-site/global direct ACL publication and restart fallbacks in the upgrader. Preserve administration identity and tenant command rules, verify affected users and propagate failures through existing upgrade stages. Keep unrelated live CONFIG tuning in P3.3c3d; do not claim success from ignored unauthenticated CONFIG calls. Verify reconciliation/default-off/invalid ACL/recovery behavior, idempotence, inherited ownership and retained other-tenant PID/sentinel. Run V and scoped native checks. Commit: `fix: reconcile tenant ACLs through authenticated reload`.
 

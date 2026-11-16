@@ -1,0 +1,186 @@
+"""Upgrader ACL transactions against remapped paths and private cache servers."""
+from contextlib import closing
+import importlib.util
+from importlib.machinery import SourceFileLoader
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'core/lib'))
+import valkey
+from maintenance import MaintenanceLock
+from test_redis_acl import acl_server
+import test_reliability_locking as locking
+
+
+class UpgradeAclTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = locking.ControlMutationTests()
+        self.fixture.binaries = ('ls-upgrade',)
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.root, self.host = self.fixture.root, self.fixture.host
+        # Isolate unrelated deployment/tuning work in the real dispatch path.
+        names = ('sync_binaries', 'sync_templates_and_profiles', 'reconcile_angie_tls',
+                 'reconcile_mariadb_tuning', 'reconcile_php_opcache', 'reconcile_database_permissions',
+                 'activate_background_units', 'reconcile_valkey_socket')
+        self.fixture.inject_python('ls-upgrade', 'for name in ' + repr(names) + ':\n'
+                                   '    setattr(LeanStackUpgrader, name, lambda self, *args, **kwargs: True)\n')
+        script = str(self.fixture.bin / 'ls-upgrade')
+        loader = SourceFileLoader('acl_upgrade_fixture', script)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.module = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.module)
+        self.upgrader = self.module.LeanStackUpgrader(repo_dir=str(self.fixture.payload),
+                                                      db_file=self.fixture.env['LEANSTACK_DB'], quiet=True)
+        self.upgrader.backup_dir = str(self.root / 'backups')
+        self.lock = MaintenanceLock(test_root=self.host)
+        self.addCleanup(self.lock.close)
+        self.upgrader.maintenance_lock = self.lock
+        self.credentials = valkey.new_admin()
+        self.original = ('user default off\n' + valkey.admin_acl_line(self.credentials) + '\n'
+                         'user other on >Other123 ~other:* -@all +ping +get +set\n'
+                         'user legacy on >Legacy123 ~legacy:* +@all -@admin -@dangerous\n'
+                         'user misplaced on >Legacy456 ~misplaced:* +info +@all -@admin -@dangerous\n')
+        server = shutil.which('valkey-server') or shutil.which('redis-server')
+        if not server:
+            self.skipTest('Valkey/Redis server unavailable')
+        context = acl_server(server, self.original)
+        self.process, self.socket, work = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        self.acl = Path(work) / 'users.acl'
+        for target, source in [(self.host / 'etc/valkey/users.acl', self.acl),
+                               (self.host / 'run/valkey/valkey.sock', Path(self.socket))]:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source)
+        self.private = self.host / 'etc/leanstack/valkey-admin.json'
+        self.private.parent.mkdir(parents=True)
+        self.private.write_text(json.dumps(self.credentials)); self.private.chmod(0o600)
+        self.updates = {'first': ('First123', 'first_'), 'second': ('Second123', 'second_')}
+        other = {'schema_version':1, 'username':'other', 'password':'Other123'}
+        self.other = other
+        self.assertEqual(valkey.command(other, self.socket, 'SET', 'other:sentinel', 'preserved'), 'OK')
+        self.site = self.host / 'home/first/htdocs'
+        (self.site / 'wp-content').mkdir(parents=True)
+        self.wp_config = self.site / 'wp-config.php'
+        self.wp_config.write_text("<?php\ndefine('WP_REDIS_PASSWORD', 'First123');\ndefine('WP_REDIS_PREFIX', 'first_');\n")
+        database = Path(self.upgrader.db_file)
+        database.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute('CREATE TABLE sites(domain,user,site_path,php_version,db_name,db_user,db_pass,cache_prefix)')
+            connection.execute('INSERT INTO sites VALUES(?,?,?,?,?,?,?,?)',
+                               ('first.example.test','first',str(self.site),'8.5','fixture','fixture','fixture',''))
+            connection.commit()
+
+    def unchanged_other(self):
+        self.assertEqual(valkey.command(self.other, self.socket, 'GET', 'other:sentinel'), 'preserved')
+        self.assertIsNone(self.process.poll())
+
+    def cli(self, *arguments):
+        return subprocess.run([str(self.fixture.bin / 'ls-upgrade'), '--sync-tenants-only', '--json',
+                               '--repo-dir', str(self.fixture.payload), '--db-file', self.upgrader.db_file, *arguments],
+                              capture_output=True, text=True, timeout=15,
+                              **self.lock.child_options(self.fixture.env))
+
+    def test_valkey_acl_info_permission_reconciliation(self):
+        calls = []
+        original = valkey.command
+        def command(credentials, socket, *args):
+            if args == ('ACL', 'LOAD'):
+                calls.append(args)
+            return original(credentials, socket, *args)
+        with mock.patch.object(valkey, 'command', side_effect=command), \
+             mock.patch.object(valkey, '_systemctl', side_effect=AssertionError('No cache service operations')):
+            self.assertTrue(self.upgrader.reconcile_valkey_acls(self.updates))
+            self.assertTrue(self.upgrader.reconcile_valkey_acls(self.updates))
+        self.assertEqual(len(calls), 1)
+        for user in self.updates:
+            self.assertEqual(valkey.get_user(self.credentials, self.socket, user)['keys'], '~' + user + '_*')
+        for user in ('legacy', 'misplaced'):
+            self.assertIn('+info', valkey.get_user(self.credentials, self.socket, user)['commands'].split())
+        self.assertIn(valkey.admin_acl_line(self.credentials), self.acl.read_text())
+        self.unchanged_other()
+
+    def test_upgrade_record_registers_acl_before_publication(self):
+        parent = self.root / 'recovery'; parent.mkdir(mode=0o700)
+        registered = []
+        def register(directory):
+            record = json.loads((Path(directory) / 'operation.json').read_text())
+            self.assertEqual(record['runtime_scope'], 'acl-only')
+            self.assertEqual(self.acl.read_text(), self.original)
+            registered.append(directory)
+        self.upgrader.recovery_operation = SimpleNamespace(directory=parent, add_configuration=register)
+        self.assertTrue(self.upgrader.reconcile_valkey_acls(self.updates))
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(json.loads((registered[0] / 'operation.json').read_text())['phase'], 'acl_active')
+
+    def test_failed_acl_load_propagates_and_restores_exact_file(self):
+        original = valkey.tenant_acl_update
+        def invalid(*args, **kwargs):
+            content, expected = original(*args, **kwargs)
+            return content + 'invalid ACL statement\n', expected
+        with mock.patch.object(valkey, 'tenant_acl_update', side_effect=invalid):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'restored'):
+                self.upgrader.reconcile_valkey_acls(self.updates)
+        self.assertEqual(self.acl.read_text(), self.original)
+        self.assertIsNone(valkey.get_user(self.credentials, self.socket, 'first'))
+        self.unchanged_other()
+
+    def test_missing_identity_preflight_stops_sync_before_site_publication(self):
+        self.private.unlink()
+        before = self.wp_config.read_bytes()
+        result = self.cli()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'failed')
+        self.assertEqual(json.loads(result.stdout)['failed_stage'], 'tenant ACL preflight')
+        self.assertEqual(self.wp_config.read_bytes(), before)
+        self.assertEqual(self.acl.read_text(), self.original)
+        self.unchanged_other()
+
+    def test_real_sync_dispatch_checks_acl_and_reports_count(self):
+        result = self.cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'status':'ok', 'tenants_synced':1})
+        user = valkey.get_user(self.credentials, self.socket, 'first')
+        self.assertEqual(user['keys'], '~first_*')
+        for user in ('legacy', 'misplaced'):
+            self.assertIn('+info', valkey.get_user(self.credentials, self.socket, user)['commands'].split())
+        self.unchanged_other()
+
+    def test_real_sync_dispatch_reports_failed_load_and_recovery_state(self):
+        self.fixture.inject_python('ls-upgrade', '''deployment_helper()
+import valkey
+original_acl_command = valkey.command
+def failed_acl_command(credentials, socket, *arguments):
+    if arguments == ('ACL', 'LOAD'):
+        raise valkey.AdminUnavailable('injected ACL load failure')
+    return original_acl_command(credentials, socket, *arguments)
+valkey.command = failed_acl_command
+''')
+        result = self.cli()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status['status'], 'failed')
+        self.assertEqual(status['failed_stage'], 'tenant ACL reconciliation')
+        records = list((self.host / 'var/backups/lsctl').glob('valkey-acl-*/operation.json'))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(records[0].read_text())['phase'], 'recovery_required')
+        self.assertEqual(self.acl.read_text(), self.original)
+        self.unchanged_other()
+
+    def test_dry_run_avoids_admin_files_and_reports_planned(self):
+        self.private.unlink()
+        before = self.wp_config.read_bytes()
+        self.upgrader.dry_run = True
+        self.assertTrue(self.upgrader.reconcile_valkey_acls(self.updates))
+        result = self.cli('--dry-run')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['status'], 'planned')
+        self.assertEqual(self.wp_config.read_bytes(), before)
+        self.assertEqual(self.acl.read_text(), self.original)

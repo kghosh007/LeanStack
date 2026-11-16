@@ -295,17 +295,21 @@ def activate_cache(before, credential_path, socket, lock):
     return after
 
 
-def reload_acl(acl_path, credential_path, socket, content, expected_users, operation, lock):
+def reload_acl(acl_path, credential_path, socket, content, expected_users, operation, lock, *, on_prepared=None):
     """Publish an ACL and verify affected users, or recover disk and live state."""
     from recovery import ConfigTransaction, require_lock
     require_lock(lock)
     credentials = load_admin(credential_path)
     if (not isinstance(content, str) or not isinstance(expected_users, dict) or not expected_users
-            or any(not isinstance(name, str) or name in ('default', credentials['username'])
+            or any(not isinstance(name, str) or name == credentials['username']
+                   or (name == 'default' and state != {'enabled': False})
                    or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}', name)
                    or (state is not None and (not isinstance(state, dict) or not state
-                       or set(state) - {'enabled', 'flags', 'passwords', 'keys', 'commands', 'channels', 'selectors'}
-                       or ('enabled' in state and type(state['enabled']) is not bool)))
+                       or set(state) - {'enabled', 'flags', 'passwords', 'keys', 'commands', 'command_tokens', 'channels', 'selectors'}
+                       or ('enabled' in state and type(state['enabled']) is not bool)
+                       or ('command_tokens' in state and (not isinstance(state['command_tokens'], list)
+                           or not state['command_tokens'] or any(not isinstance(token, str)
+                               or not re.fullmatch(r'[+-][a-z][a-z0-9_|-]*', token) for token in state['command_tokens'])))))
                    for name, state in expected_users.items())):
         raise AdminUnavailable('Invalid ACL update verification request')
     try:
@@ -319,10 +323,24 @@ def reload_acl(acl_path, credential_path, socket, content, expected_users, opera
     before = {name: get_user(credentials, socket, name) for name in expected_users}
 
     def matches(actual, expected):
-        return all(actual[name] is None if state is None else actual[name] is not None
-                   and all((('on' in actual[name]['flags']) == value if key == 'enabled'
-                            else actual[name].get(key) == value) for key, value in state.items())
-                   for name, state in expected.items())
+        for name, state in expected.items():
+            user = actual[name]
+            if state is None:
+                if user is not None:
+                    return False
+                continue
+            if user is None:
+                return False
+            for key, value in state.items():
+                if key == 'enabled':
+                    valid = ('on' in user['flags']) == value
+                elif key == 'command_tokens':
+                    valid = all(token in user.get('commands', '').split() for token in value)
+                else:
+                    valid = user.get(key) == value
+                if not valid:
+                    return False
+        return True
 
     def live_matches(expected):
         return matches({name: get_user(credentials, socket, name) for name in expected}, expected)
@@ -332,6 +350,9 @@ def reload_acl(acl_path, credential_path, socket, content, expected_users, opera
     transaction = ConfigTransaction(operation, lock)
     transaction.record.update(role='valkey-acl-reload', runtime_scope='acl-only', live_users_before=before)
     try:
+        transaction._write_record()
+        if on_prepared is not None:
+            on_prepared(transaction.directory)
         transaction.stage(acl_path, content)
         transaction.validate(lambda candidates: load_admin(credential_path) == credentials
                              and _admin_matches(Path(candidates[str(Path(acl_path).resolve())]).read_text(),
@@ -370,18 +391,42 @@ def tenant_acl_line(user, password, prefix):
     return f'user {user} on >{password} resetkeys ~{prefix}* {TENANT_ACL_COMMANDS}'
 
 
+def default_off_acl(content):
+    if re.search(r'^user\s+default\s+', content, re.MULTILINE):
+        return re.sub(r'^user\s+default\s+.*$', 'user default off', content, flags=re.MULTILINE)
+    return 'user default off\n' + content
+
+
+def tenant_acl_update(original, user, *, password=None, prefix=None):
+    if user in ('default', ADMIN_USERNAME):
+        raise AdminUnavailable('Reserved tenant ACL username')
+    removed = set(_admin_matches(original, user))
+    content = ''.join(line for line in original.splitlines(keepends=True) if line.rstrip('\r\n') not in removed)
+    expected = {user: None}
+    if password is not None:
+        rule = tenant_acl_line(user, password, prefix)
+        content = default_off_acl(content)
+        content += ('\n' if content and not content.endswith('\n') else '') + rule + '\n'
+        expected[user] = {'enabled': True, 'passwords': [hashlib.sha256(password.encode()).hexdigest()], 'keys': f'~{prefix}*'}
+        expected['default'] = {'enabled': False}
+    return content, expected
+
+
 def update_tenant_acl(acl_path, credential_path, socket, user, operation, lock, *, password=None, prefix=None):
     from recovery import require_lock
     require_lock(lock)
-    original = Path(acl_path).read_bytes().decode('utf-8')
-    removed = set(_admin_matches(original, user))
-    content = ''.join(line for line in original.splitlines(keepends=True) if line.rstrip('\r\n') not in removed)
-    expected = None
-    if password is not None:
-        rule = tenant_acl_line(user, password, prefix)
-        content += ('\n' if content and not content.endswith('\n') else '') + rule + '\n'
-        expected = {'enabled': True, 'passwords': [hashlib.sha256(password.encode()).hexdigest()], 'keys': f'~{prefix}*'}
-    return reload_acl(acl_path, credential_path, socket, content, {user: expected}, operation, lock)
+    content, expected = tenant_acl_update(Path(acl_path).read_bytes().decode('utf-8'), user, password=password, prefix=prefix)
+    return reload_acl(acl_path, credential_path, socket, content, expected, operation, lock)
+
+
+def check_acl(acl_path, credential_path, socket, lock):
+    from recovery import require_lock
+    require_lock(lock)
+    credentials = load_admin(credential_path)
+    if _admin_matches(Path(acl_path).read_text(), credentials['username']) != [admin_acl_line(credentials)]:
+        raise AdminUnavailable('Administration ACL requires controlled initialization or recovery')
+    verify_admin(credential_path, socket)
+    return credentials
 
 
 def main(argv=None):
@@ -400,10 +445,7 @@ def main(argv=None):
     try:
         with MaintenanceLock() as lock:
             if args.action == 'check':
-                credentials = load_admin(args.credentials)
-                if _admin_matches(Path(args.acl).read_text(), credentials['username']) != [admin_acl_line(credentials)]:
-                    raise AdminUnavailable('Administration ACL requires controlled initialization or recovery')
-                verify_admin(args.credentials, args.socket)
+                check_acl(args.acl, args.credentials, args.socket, lock)
             else:
                 raw = sys.stdin.read(4097)
                 fields = raw.splitlines()

@@ -3252,6 +3252,7 @@ from           noreply@{domain}
             expected = entry['before'] if entry['before'] is not None else entry['created']
             if expected is None or link_signature(entry['path']) != expected:
                 raise RuntimeError('Published systemd alias changed before activation')
+        return transaction
 
     def activate_background_units(self):
         if (self.dry_run or os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/'
@@ -3270,6 +3271,8 @@ from           noreply@{domain}
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
             if not shutil.which("inotifywait"):
                 raise FileNotFoundError("Required gatekeeper dependency inotifywait is missing")
+        transaction = self._verify_background_publication()
+        deployment_helper().snapshot_background_units(transaction)
         self._verify_background_publication()
         deployment_helper().activate_units(self.run_background_command)
 

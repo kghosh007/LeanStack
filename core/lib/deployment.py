@@ -564,6 +564,82 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         raise RuntimeError('Systemd publication failed; prior selected files and owned aliases restored') from None
 
 
+def snapshot_background_units(transaction):
+    """Record read-only manager identities; this does not provide runtime recovery."""
+    import subprocess
+    from recovery import require_lock
+    require_lock(transaction.lock)
+    record = transaction.record
+    if record.get('phase') != 'unit_files_active':
+        raise RuntimeError('Manager observation requires successful native file publication')
+    verify_unit_record(record)
+    if not isinstance(record.get('manager_observations', []), list):
+        raise RuntimeError('Invalid prior manager observations')
+    properties = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'DropInPaths',
+                  'UnitFileState', 'Job', 'NeedDaemonReload', 'InvocationID')
+    observed = {}
+    for name in (*REQUIRED_UNITS, *UNIT_ALIASES):
+        require_lock(transaction.lock)
+        selected = (*properties, 'MainPID') if name.endswith('.service') else properties
+        command = ['systemctl', '--system', '--no-pager', 'show', name, '--property=' + ','.join(selected)]
+        try:
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=10,
+                                        env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
+                if result.returncode or output.tell() > 65536 or errors.tell():
+                    raise ValueError('Manager query failed or output exceeded its bound')
+                output.seek(0)
+                fields = {}
+                for line in output.read(65536).decode('utf-8').splitlines():
+                    key, separator, value = line.partition('=')
+                    if not separator or key in fields or key not in selected:
+                        raise ValueError('Invalid manager property output')
+                    fields[key] = value
+                if set(fields) != set(selected):
+                    raise ValueError('Incomplete manager properties')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise RuntimeError(f'Background manager query failed for {name}; activation refused') from None
+        target = UNIT_ALIASES.get(name, name)
+        aliases = {alias for alias,value in UNIT_ALIASES.items() if value == target}
+        names = fields['Names'].split()
+        absent = fields['LoadState'] == 'not-found'
+        valid_names = {name} if absent else {target, *aliases}
+        pid = fields.get('MainPID', '0')
+        if (fields['LoadState'] not in ('loaded', 'not-found')
+                or fields['Id'] != (name if absent else target) or name not in names
+                or (not absent and target not in names)
+                or not set(names).issubset(valid_names) or len(names) != len(set(names))
+                or fields['Job'] or fields['NeedDaemonReload'] not in ('yes', 'no')
+                or fields['ActiveState'] not in ('active', 'inactive')
+                or not re.fullmatch(r'0|[1-9][0-9]{0,9}', pid) or int(pid) > 2**31 - 1
+                or (fields['InvocationID'] and not re.fullmatch('[0-9a-f]{32}', fields['InvocationID']))):
+            raise RuntimeError(f'Background manager identity or state requires operator review: {name}')
+        if fields['ActiveState'] == 'inactive':
+            stable = fields['SubState'] == 'dead' and pid == '0'
+        else:
+            stable = (fields['SubState'] in (('waiting', 'running', 'elapsed') if name.endswith('.timer')
+                                             else ('running', 'exited')) and bool(fields['InvocationID'])
+                      and (name.endswith('.timer') or pid != '0' or fields['SubState'] == 'exited'))
+        families = unit_dropin_names({target, *aliases})
+        allowed_dropins = {path for path in record['native_inputs']['dropins'] if Path(path).parent.name in families}
+        allowed_dropins.update(str(Path(record['unit_directory']) / value) for value in record['unit_owned_names']
+                               if '/' in value and Path(value).parent.name in families)
+        dropins = fields['DropInPaths'].split()
+        if (not stable or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
+                or (absent and (fields['ActiveState'] != 'inactive' or fields['FragmentPath']
+                                or fields['UnitFileState'] or dropins or fields['InvocationID']))
+                or (not absent and (fields['FragmentPath'] != str(Path(record['unit_directory']) / target)
+                                    or fields['UnitFileState'] not in ('enabled', 'disabled', 'static')))):
+            raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
+        observed[name] = fields
+    require_lock(transaction.lock)
+    verify_unit_record(record)
+    observation = {'schema_version':1, 'scope':'background-manager-observation-only', 'units':observed}
+    record.setdefault('manager_observations', []).append(observation)
+    transaction._write_record()
+    return observation
+
+
 def install_units(source, destination, run):
     source, destination = Path(source), Path(destination)
     files = unit_payload(source)

@@ -225,6 +225,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
         self.commands = []
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name: name),
+                        mock.patch.object(deployment, 'snapshot_background_units', create=True),
                         mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
             patcher.start(); self.addCleanup(patcher.stop)
 
@@ -387,6 +388,150 @@ class SystemdActivationScopeTests(unittest.TestCase):
                 self.assertIsNone(self.upgrader._systemd_publication)
                 self.upgrader._systemd_publication = object()
         self.assertIsNone(self.upgrader._systemd_publication)
+
+
+class SystemdManagerSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        SystemdNativePublicationTests.setUp(self)
+        self.apply()
+        self.transaction = self.upgrader._systemd_publication
+        self.commands = []
+        self.changes = {}
+        self.failure = None
+        self.query = mock.patch('subprocess.run', side_effect=self.command)
+        self.query.start()
+        self.addCleanup(self.query.stop)
+
+    def apply(self):
+        return SystemdNativePublicationTests.apply(self)
+
+    def command(self, args, **options):
+        self.commands.append(args)
+        self.assertEqual(args[:4], ['systemctl', '--system', '--no-pager', 'show'])
+        self.assertEqual(options['timeout'], 10)
+        self.assertEqual(options['env']['LC_ALL'], 'C')
+        name = args[4]
+        target = deployment.UNIT_ALIASES.get(name, name)
+        names = [target, *[alias for alias,value in deployment.UNIT_ALIASES.items() if value == target]]
+        fields = dict(Id=target, Names=' '.join(names), LoadState='loaded', ActiveState='inactive',
+                      SubState='dead', FragmentPath=str(self.target / target), DropInPaths='',
+                      UnitFileState='disabled', Job='', NeedDaemonReload='yes', InvocationID='')
+        if name.endswith('.service'): fields['MainPID'] = '0'
+        fields.update(self.changes.get(name, {}))
+        data = '\n'.join(key + '=' + value for key,value in fields.items() if value is not None) + '\n'
+        if self.failure == 'timeout': raise subprocess.TimeoutExpired(args, 10)
+        if self.failure == 'missing': data = data.replace('Job=\n', '')
+        if self.failure == 'duplicate': data += 'Id=' + target + '\n'
+        if self.failure == 'malformed': data += 'not a property\n'
+        if self.failure == 'oversized': data += 'x' * 65537
+        options['stdout'].write(data.encode() if self.failure != 'encoding' else b'\xff')
+        if self.failure == 'stderr': options['stderr'].write(b'injected diagnostic')
+        return subprocess.CompletedProcess(args, 1 if self.failure == 'exit' else 0)
+
+    def capture(self):
+        return deployment.snapshot_background_units(self.transaction)
+
+    def test_canonical_and_alias_states_are_durable_and_repeated_observations_preserve_first(self):
+        first = self.capture()
+        self.assertEqual(set(first['units']), set(deployment.REQUIRED_UNITS) | set(deployment.UNIT_ALIASES))
+        self.assertEqual(first['scope'], 'background-manager-observation-only')
+        self.assertNotIn('MainPID', first['units']['cp-cron.timer'])
+        self.changes['cp-cron.timer'] = dict(ActiveState='active', SubState='waiting', InvocationID='a' * 32)
+        second = self.capture()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertEqual(loaded.record['manager_observations'], [first, second])
+        self.assertEqual(loaded.record['phase'], 'unit_files_active')
+        self.assertEqual(loaded.record['runtime_scope'], 'files-only')
+        self.assertEqual(len(self.commands), 24)
+
+    def test_absent_units_are_explicit_and_not_health_success(self):
+        for name in (*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES):
+            self.changes[name] = dict(Id=name, Names=name, LoadState='not-found', FragmentPath='',
+                                     DropInPaths='', UnitFileState='', NeedDaemonReload='no')
+        observed = self.capture()
+        self.assertTrue(all(fields['LoadState'] == 'not-found' for fields in observed['units'].values()))
+
+    def test_unknown_identity_mask_job_transition_and_invalid_properties_refuse(self):
+        name = 'cp-cron.service'
+        invalid = [('Id','operator.service'), ('Names','cp-cron.service operator.service'),
+                   ('FragmentPath',str(self.vendor / name)), ('UnitFileState','masked'),
+                   ('UnitFileState','enabled-runtime'), ('LoadState','masked'), ('Job','42'),
+                   ('ActiveState','activating'), ('ActiveState','failed'), ('SubState','start'),
+                   ('NeedDaemonReload','maybe'), ('MainPID','-1'), ('MainPID','01'),
+                   ('InvocationID','invalid'), ('DropInPaths',str(self.root / 'unknown.conf'))]
+        for key,value in invalid:
+            with self.subTest(key=key, value=value):
+                self.changes = {name:{key:value}}
+                with self.assertRaises(RuntimeError): self.capture()
+                self.assertNotIn('manager_observations', json.loads((self.transaction.directory / 'operation.json').read_text()))
+
+    def test_independent_loaded_legacy_alias_is_not_adopted(self):
+        self.changes['ls-cron.timer'] = dict(Id='ls-cron.timer', Names='ls-cron.timer',
+                                            FragmentPath=str(self.target / 'ls-cron.timer'))
+        with self.assertRaises(RuntimeError): self.capture()
+        self.changes['ls-cron.timer'] = dict(Names='ls-cron.timer')
+        with self.assertRaises(RuntimeError): self.capture()
+
+    def test_nonzero_diagnostics_timeout_missing_duplicate_and_oversized_output_refuse(self):
+        for failure in ('exit','stderr','timeout','missing','duplicate','malformed','oversized','encoding'):
+            with self.subTest(failure=failure):
+                self.failure = failure
+                with self.assertRaises(RuntimeError): self.capture()
+                self.assertNotIn('manager_observations', self.transaction.record)
+
+    def test_phase_lease_and_observation_persistence_fail_before_manager_mutation(self):
+        self.transaction.record['phase'] = 'validated'
+        with self.assertRaises(RuntimeError): self.capture()
+        self.assertEqual(self.commands, [])
+        self.transaction.record['phase'] = 'unit_files_active'
+        with mock.patch.object(self.transaction, '_write_record', side_effect=OSError('snapshot write failed')):
+            with self.assertRaises(OSError): self.capture()
+        self.lock.close()
+        before = len(self.commands)
+        with self.assertRaisesRegex(ValueError, 'Maintenance lock is closed'): self.capture()
+        self.assertEqual(len(self.commands), before)
+
+    def test_recorded_operator_dropin_is_accepted_but_unknown_cached_path_is_not(self):
+        self.query.stop()
+        dropin = self.target / 'cp-cron.service.d/operator.conf'
+        dropin.parent.mkdir(); dropin.write_text('[Service]\nEnvironment=KNOWN=yes\n')
+        self.apply()
+        self.transaction = self.upgrader._systemd_publication
+        with mock.patch('subprocess.run', side_effect=self.command):
+            self.changes['cp-cron.service'] = dict(DropInPaths=str(dropin))
+            self.capture()
+
+    def test_actual_activation_records_snapshot_and_rechecks_owned_files_before_manager_commands(self):
+        self.query.stop()
+        parent = recovery.UpgradeOperation()
+        parent.directory = self.root / 'parent'; parent.directory.mkdir(mode=0o700)
+        parent.lock = self.lock
+        parent.record = {'schema_version':1, 'kind':'upgrade', 'context':{}}
+        parent.mark('prepared')
+        self.upgrader.recovery_operation = parent
+        self.apply()
+        publication = self.upgrader._systemd_publication
+        actions = []
+        def mutate(args):
+            durable = json.loads((publication.directory / 'operation.json').read_text())
+            self.assertEqual(len(durable['manager_observations']), 1)
+            self.assertTrue(json.loads((parent.directory / 'upgrade.json').read_text())['context']['untracked_mutations_started'])
+            actions.append(args)
+        def race(args, **options):
+            result = self.command(args, **options)
+            if args[4] == 'ls-cron.timer':
+                (self.target / 'cp-cron.service').write_text('operator changed during snapshot')
+            return result
+        with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}), \
+             mock.patch('shutil.which', side_effect=lambda name: name), \
+             mock.patch.object(self.upgrader, 'run_background_command', side_effect=mutate):
+            with mock.patch('subprocess.run', side_effect=self.command):
+                self.upgrader.activate_background_units()
+            self.assertEqual(len(actions), 3)
+            with mock.patch('subprocess.run', side_effect=race):
+                with self.assertRaisesRegex(RuntimeError, 'file changed before activation'):
+                    self.upgrader.activate_background_units()
+            self.assertEqual(len(actions), 3)
 
 
 class SystemdNativePublicationTests(unittest.TestCase):

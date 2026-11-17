@@ -149,13 +149,18 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     units = sorted(set(units))
     selected = set(units) | {UNIT_ALIASES.get(name, name) for name in units}
     selected.update(name for name,target in UNIT_ALIASES.items() if target in selected)
-    selected_dropins = {name + '.d' for name in selected}
-    for name in selected:
-        stem, kind = name.rsplit('.', 1)
-        selected_dropins.add(kind + '.d')
-        selected_dropins.update('-'.join(stem.split('-')[:index]) + '-.' + kind + '.d'
-                                for index in range(1, len(stem.split('-'))))
+    def dropin_names(names):
+        result = {name + '.d' for name in names}
+        for name in names:
+            stem, kind = name.rsplit('.', 1)
+            result.add(kind + '.d')
+            result.update('-'.join(stem.split('-')[:index]) + '-.' + kind + '.d'
+                          for index in range(1, len(stem.split('-'))))
+        return result
+    scope_complete = False
     def unrelated_diagnostic(line):
+        if not scope_complete:
+            return False
         match = re.fullmatch(r'(/[^:\n]+):[0-9]+: .+', line)
         if not match:
             return False
@@ -189,7 +194,7 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
         for target,candidate in candidates.items():
             relative = Path(target).absolute().relative_to(directory)
             unit_file = len(relative.parts) == 1 and relative.name in selected
-            dropin_file = (len(relative.parts) == 2 and relative.parent.name in selected_dropins
+            dropin_file = (len(relative.parts) == 2 and relative.parent.name in dropin_names(selected)
                            and relative.suffix == '.conf')
             if '..' in relative.parts or not (unit_file or dropin_file):
                 raise ValueError('Systemd candidate target is outside the selected unit files')
@@ -214,6 +219,18 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                 path.symlink_to(target)
             elif target in selected:
                 path.symlink_to(target)
+        scope_complete = True
+        for name in units:
+            try:
+                fragment = (view / name).resolve(strict=True)
+                if not fragment.is_file():
+                    scope_complete = False
+                else:
+                    selected.add(fragment.name)
+            except (OSError, RuntimeError):
+                # Vendor/default-path fragments are not captured in this view.
+                scope_complete = False
+        selected_dropins = dropin_names(selected)
         # The trailing empty component retains the installed vendor/dependency paths.
         environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_UNIT_PATH':str(view) + ':',
                        'SYSTEMD_LOG_LEVEL':'warning', 'SYSTEMD_LOG_COLOR':'0', 'SYSTEMD_PAGER':'cat'}

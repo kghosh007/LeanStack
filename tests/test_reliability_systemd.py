@@ -284,6 +284,23 @@ class SystemdValidatorTests(unittest.TestCase):
             self.validate({str(timer):str(candidate)}, units=('cp-cron.timer',))
         with self.assertRaises(ValueError): self.validate({str(timer):str(candidate)})
 
+    def test_selected_custom_alias_target_diagnostics_are_not_unrelated(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        target = self.directory / 'foreign-canonical.service'
+        target.write_text(self.content + 'UnknownAliasSetting=yes\n')
+        alias = self.directory / 'selected-alias.service'; alias.symlink_to(target.name)
+        before = recovery.link_signature(alias)
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'):
+            self.validate(units=(alias.name,))
+        self.assertEqual(recovery.link_signature(alias), before)
+        target.write_text(self.content)
+        self.assertTrue(self.validate(units=(alias.name,)))
+
+    def test_unresolved_vendor_fragment_does_not_allow_unknown_alias_warnings(self):
+        self.fake_binary('import sys\nsys.stderr.write("/vendor/actual-canonical.service:4: Unknown key.\\n")')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'):
+            self.validate(units=('ls-vendor-alias-fixture.service',))
+
     def test_no_generators_man_or_inherited_systemd_environment(self):
         snapshot = self.root / 'snapshot.json'
         self.fake_binary('import json,os,sys\nfrom pathlib import Path\n'

@@ -272,8 +272,11 @@ def verify_unit_record(record):
     return True
 
 
-def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30):
-    """Parse a private unit search view; never invoke generators, man or services."""
+def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30, *, restore=False):
+    """Parse a private unit search view; never invoke generators, man or services.
+
+    Restoration accepts None for absence and replaces the exact native lookup rank.
+    """
     import ctypes
     import math
     import resource
@@ -281,6 +284,8 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     import subprocess
     from recovery import require_lock
     require_lock(lock)
+    if type(restore) is not bool:
+        raise ValueError('Systemd restoration mode must be boolean')
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('Systemd validation timeout must be positive and finite')
     directory, operation = Path(directory).absolute(), Path(operation).absolute()
@@ -290,6 +295,9 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
         raise ValueError('Systemd validation requires a private owned operation directory')
     if directory.is_symlink() or operation.resolve().is_relative_to(directory.resolve()):
         raise ValueError('Systemd validation operation overlaps or redirects the unit directory')
+    lookup = unit_search_paths() if restore else None
+    if restore and (directory.resolve() != directory or directory not in lookup):
+        raise ValueError('Systemd restoration requires the original native lookup directory')
     units = list(units)
     if not units or any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name)
                         for name in units):
@@ -341,6 +349,13 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
             destination = view / relative
             if any(parent.is_symlink() for parent in destination.parents if parent.is_relative_to(view)):
                 raise ValueError('Systemd candidate parent is a symlink')
+            if candidate is None:
+                if not restore:
+                    raise ValueError('Systemd removal requires restoration mode')
+                destination.unlink(missing_ok=True)
+                continue
+            if restore and relative.name in UNIT_ALIASES:
+                raise ValueError('Compatibility aliases require recorded links, not file candidates')
             candidate = Path(candidate)
             info = candidate.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_size > 1024**2:
@@ -357,8 +372,28 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                     raise ValueError('Systemd candidate contains an unknown compatibility alias')
                 path.unlink()
                 path.symlink_to(target)
-            elif target in selected:
+            elif target in selected and not restore:
                 path.symlink_to(target)
+        paths = [view if path == directory else path for path in lookup] if restore else None
+        if restore:
+            present = []
+            restored_units = set(units) | {name for name in UNIT_ALIASES
+                                          if name in selected and os.path.lexists(view / name)}
+            for name in sorted(restored_units):
+                fragment = next((path / name for path in paths if os.path.lexists(path / name)), None)
+                if fragment is None:
+                    continue
+                try:
+                    resolved = fragment.resolve(strict=True)
+                    if resolved == Path('/dev/null') or not resolved.is_file():
+                        raise ValueError('Selected restored unit is masked or not a regular file')
+                except (OSError, RuntimeError):
+                    raise ValueError('Selected restored unit has an unresolved identity') from None
+                present.append(name)
+            units = present
+            require_lock(lock)
+            if not units:
+                return True
         scope_complete = True
         for name in units:
             try:
@@ -371,8 +406,9 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                 # Vendor/default-path fragments are not captured in this view.
                 scope_complete = False
         selected_dropins = unit_dropin_names(selected)
-        # The trailing empty component retains the installed vendor/dependency paths.
-        environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_UNIT_PATH':str(view) + ':',
+        # Publication retains defaults; restoration replaces the original lookup rank exactly.
+        environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C',
+                       'SYSTEMD_UNIT_PATH':':'.join(map(str, paths)) if restore else str(view) + ':',
                        'SYSTEMD_LOG_LEVEL':'warning', 'SYSTEMD_LOG_COLOR':'0', 'SYSTEMD_PAGER':'cat'}
         command = [binary, '--system', '--generators=no', '--man=no', 'verify', *units]
         require_lock(lock)
@@ -406,6 +442,37 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                            for line in data.decode('utf-8', errors='replace').splitlines() if line.strip())
             if process.returncode or truncated or relevant:
                 raise RuntimeError('Systemd candidate validation failed; inspect private diagnostics')
+    return True
+
+
+def validate_unit_restoration(transaction, timeout=30):
+    """Validate original unit files in private; does not authorize runtime recovery."""
+    from recovery import require_lock
+    require_lock(transaction.lock)
+    verify_unit_record(transaction.record)
+    originals = transaction.rollback_candidates()
+    provenance = transaction.record['unit_provenance']
+    candidates = {path:original for path,original in originals.items() if path != provenance}
+    candidates.update({entry['path']:None for entry in transaction.record['links']
+                       if entry['before'] is None and entry['create_attempted']})
+    directory = Path(transaction.record['unit_directory'])
+    absent = {Path(path).name for path,original in candidates.items()
+              if original is None and Path(path).parent == directory}
+    def check_fallbacks():
+        require_lock(transaction.lock)
+        # Older records did not fingerprint lower units hidden by the managed file.
+        if any(os.path.lexists(Path(root) / name) for root in transaction.record['native_search_paths']
+               if Path(root) != directory for name in absent):
+            raise RuntimeError('Unrecorded restored unit fallback requires operator review')
+    check_fallbacks()
+    if validate_unit_candidates(transaction.record['unit_directory'], candidates, transaction.directory,
+                                transaction.record['validated_units'], transaction.lock,
+                                timeout=timeout, restore=True) is not True:
+        raise RuntimeError('Original systemd configuration validation failed')
+    if transaction.rollback_candidates() != originals:
+        raise RuntimeError('Original systemd configuration inputs changed during validation')
+    check_fallbacks()
+    require_lock(transaction.lock)
     return True
 
 

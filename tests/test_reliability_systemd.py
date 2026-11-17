@@ -1425,6 +1425,102 @@ class SystemdNativePublicationTests(unittest.TestCase):
                 self.assertTrue(alias.is_symlink())
 
 
+class SystemdRestorationTests(unittest.TestCase):
+    records = SystemdFileTests.records
+    apply = SystemdNativePublicationTests.apply
+
+    def setUp(self):
+        native_paths = deployment.unit_search_paths()
+        SystemdNativePublicationTests.setUp(self)
+        self.paths.extend(path for path in native_paths if path not in self.paths)
+
+    def updated_transaction(self, *, invalid_original=False, absolute_alias=False):
+        original = self.source.read_text()
+        if invalid_original:
+            self.source.write_text(original + 'UnknownOriginalSetting=yes\n')
+            # Simulate an earlier parser accepting a setting the current parser rejects.
+            with mock.patch.object(deployment, 'validate_unit_candidates', return_value=True): self.apply()
+        else:
+            self.apply()
+        if absolute_alias:
+            alias = self.target / 'ls-cron.service'
+            alias.unlink(); alias.symlink_to(self.target / 'cp-cron.service')
+        previous = set(self.records())
+        self.source.write_text(original + 'RestartSec=2s\n')
+        self.apply()
+        return recovery.ConfigTransaction.load((set(self.records()) - previous).pop().parent, self.lock)
+
+    def test_independent_original_absence_validation_preserves_live_inputs_and_journal(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        before = {entry['path']:recovery.signature(entry['path']) for entry in transaction.record['files']}
+        links = {entry['path']:recovery.link_signature(entry['path']) for entry in transaction.record['links']}
+        journal = (transaction.directory / 'operation.json').read_bytes()
+        self.assertTrue(deployment.validate_unit_restoration(transaction))
+        self.assertEqual({path:recovery.signature(path) for path in before}, before)
+        self.assertEqual({path:recovery.link_signature(path) for path in links}, links)
+        self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+        self.assertEqual(list(transaction.directory.glob('systemd-view-*')), [])
+
+    def test_valid_captured_original_and_absolute_alias_remain_untouched(self):
+        transaction = self.updated_transaction(absolute_alias=True)
+        alias = self.target / 'ls-cron.service'; before = recovery.link_signature(alias)
+        unit = self.target / 'cp-cron.service'; installed = recovery.signature(unit)
+        journal = (transaction.directory / 'operation.json').read_bytes()
+        self.assertTrue(deployment.validate_unit_restoration(transaction))
+        self.assertEqual(recovery.signature(unit), installed)
+        self.assertEqual(recovery.link_signature(alias), before)
+        self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+
+    def test_invalid_original_refuses_before_replacing_valid_current_files(self):
+        transaction = self.updated_transaction(invalid_original=True)
+        unit = self.target / 'cp-cron.service'; installed = recovery.signature(unit)
+        journal = (transaction.directory / 'operation.json').read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'):
+            deployment.validate_unit_restoration(transaction)
+        self.assertEqual(recovery.signature(unit), installed)
+        self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+
+    def test_post_parser_drift_and_lost_lease_refuse_without_journal_rewrite(self):
+        transaction = self.updated_transaction()
+        unit = self.target / 'cp-cron.service'
+        journal = (transaction.directory / 'operation.json').read_bytes()
+        def drift(*args, **kwargs):
+            self.assertTrue(kwargs['restore'])
+            self.assertNotIn(str(self.state), args[1])
+            unit.write_text('operator bytes\n')
+            return True
+        with mock.patch.object(deployment, 'validate_unit_candidates', side_effect=drift):
+            with self.assertRaises(RuntimeError): deployment.validate_unit_restoration(transaction)
+        self.assertEqual(unit.read_text(), 'operator bytes\n')
+        self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+        self.lock.close()
+        with self.assertRaises(ValueError): deployment.validate_unit_restoration(transaction)
+
+    def test_unrecorded_fallback_before_or_during_validation_refuses(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        fallback = self.vendor / 'cp-cron.service'
+        journal = (transaction.directory / 'operation.json').read_bytes()
+        content = '[Service]\nExecStart=/usr/bin/true\n'
+        fallback.write_text(content)
+        # Existing publication metadata does not record shadowed lower units.
+        self.assertTrue(deployment.verify_unit_record(transaction.record))
+        with mock.patch.object(deployment, 'validate_unit_candidates', return_value=True) as parser:
+            with self.assertRaisesRegex(RuntimeError, 'fallback'):
+                deployment.validate_unit_restoration(transaction)
+            parser.assert_not_called()
+        fallback.unlink()
+        def appear(*args, **kwargs):
+            fallback.write_text(content)
+            return True
+        with mock.patch.object(deployment, 'validate_unit_candidates', side_effect=appear):
+            with self.assertRaisesRegex(RuntimeError, 'fallback'):
+                deployment.validate_unit_restoration(transaction)
+        self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+        self.assertTrue((self.target / self.source.name).exists())
+
+
 class SystemdValidatorTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='ls-systemd-parser-')
@@ -1460,6 +1556,66 @@ class SystemdValidatorTests(unittest.TestCase):
         self.assertEqual(self.unit.read_text(), 'invalid prior unit')
         self.assertFalse(marker.exists())
         self.assertEqual(list(self.operation.glob('systemd-view-*')), [])
+
+    def test_restored_absence_does_not_recreate_alias_or_fall_back_to_live_files(self):
+        alias = self.directory / 'ls-cron.service'; alias.symlink_to(self.unit.name)
+        before = recovery.link_signature(alias)
+        with mock.patch.object(deployment, 'unit_search_paths', return_value=[self.directory]), \
+             mock.patch('subprocess.Popen', side_effect=AssertionError('All selected units must be absent')):
+            self.assertTrue(self.validate({str(self.unit):None, str(alias):None},
+                                          units=(self.unit.name, alias.name), restore=True))
+        self.assertEqual(self.unit.read_text(), self.content)
+        self.assertEqual(recovery.link_signature(alias), before)
+        self.assertEqual(list(self.operation.glob('systemd-view-*')), [])
+
+    def test_restored_lookup_replaces_managed_directory_at_original_rank(self):
+        higher = self.root / 'higher'; higher.mkdir()
+        vendor = self.root / 'vendor'; vendor.mkdir()
+        (vendor / self.unit.name).write_text(self.content)
+        snapshot = self.root / 'restore-view.json'
+        self.fake_binary('import json,os,sys\nfrom pathlib import Path\n'
+            'paths=os.environ["SYSTEMD_UNIT_PATH"].split(":")\n'
+            'view=Path(paths[1])\n'
+            'Path(' + repr(str(snapshot)) + ').write_text(json.dumps([paths,sys.argv, '
+            '(view/"cp-cron.service").exists(),(view/"ls-cron.service").is_symlink()]))')
+        with mock.patch.object(deployment, 'unit_search_paths', return_value=[higher,self.directory,vendor]):
+            self.assertTrue(self.validate({str(self.unit):None}, restore=True))
+        paths, args, retained, alias = json.loads(snapshot.read_text())
+        self.assertEqual([paths[0], paths[2]], [str(higher),str(vendor)])
+        self.assertEqual(len(paths), 3)
+        self.assertTrue(Path(paths[1]).is_relative_to(self.operation))
+        self.assertNotIn(str(self.directory), paths)
+        self.assertNotIn('', paths)
+        self.assertEqual(args[-1], self.unit.name)
+        self.assertFalse(retained); self.assertFalse(alias)
+
+    def test_restore_removes_selected_dropin_but_keeps_existing_alias(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        dropin = self.directory / (self.unit.name + '.d'); dropin.mkdir()
+        bad = dropin / 'old.conf'; bad.write_text('[Service]\nUnknownRestoredSetting=yes\n')
+        alias = self.directory / 'ls-cron.service'; alias.symlink_to(self.unit)
+        before = recovery.link_signature(alias)
+        paths = [self.directory, *deployment.unit_search_paths()]
+        with mock.patch.object(deployment, 'unit_search_paths', return_value=paths):
+            self.assertTrue(self.validate({str(bad):None}, units=(alias.name,), restore=True))
+        self.assertEqual(recovery.link_signature(alias), before)
+        self.assertIn('UnknownRestoredSetting', bad.read_text())
+
+    def test_restore_scope_masks_dangling_links_and_default_removals_refuse(self):
+        with self.assertRaises(ValueError): self.validate({str(self.unit):None})
+        for invalid in ('yes', 1, None):
+            with self.assertRaises(ValueError): self.validate(restore=invalid)
+        with mock.patch.object(deployment, 'unit_search_paths', return_value=[self.root / 'unrelated']):
+            with self.assertRaises(ValueError): self.validate(restore=True)
+        for target in ('/dev/null', str(self.root / 'absent')):
+            self.unit.unlink(); self.unit.symlink_to(target)
+            with mock.patch.object(deployment, 'unit_search_paths', return_value=[self.directory]):
+                with self.assertRaises((ValueError, RuntimeError)): self.validate(restore=True)
+        self.unit.unlink(); self.unit.write_text(self.content)
+        (self.directory / 'ls-cron.service').symlink_to(self.unit.name)
+        with mock.patch.object(deployment, 'unit_search_paths', return_value=[self.directory]):
+            with self.assertRaises((ValueError, RuntimeError)):
+                self.validate({str(self.unit):None}, restore=True)
 
     def test_real_parser_merges_unchanged_dropins_and_rejects_unknown_keys(self):
         if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')

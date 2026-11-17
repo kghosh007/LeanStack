@@ -202,3 +202,7 @@ Read sysctl/limits writers and runtime effects. Stage exact managed files, valid
 Independent restoration b2b2b2b2 first requires shared complete rollback input preflight b2a (#0136), followed by native restored-view validation and independent runtime restoration b2b. Follow the [bounded preflight instructions](MANAGED_WRITER_INVENTORY.md#independent-restoration-prerequisite-complete-rollback-input-preflight). Preflight does not certify service recovery.
 
 The shared complete rollback preflight prerequisite b2a is code/native component verified (708 local/142 native tests). It prevents pre-existing input defects from causing partial selected restoration; it does not certify native restored syntax or manager recovery.
+
+Remaining independent restoration b2b splits into faithful private restored-unit validation b2b1 (#0139) and actual manager restoration b2b2. Follow [native restored-view instructions](MANAGED_WRITER_INVENTORY.md#native-restored-view-validation-prerequisite). Neither file preflight nor native parsing alone authorizes manager replay.
+
+Faithful original-unit validation b2b1 is code/native component verified (717 local/151 native tests). It validates configuration only. Independent manager recovery still requires fresh ownership/job checks, checked quiescence and old control-payload ordering.

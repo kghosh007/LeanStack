@@ -476,13 +476,16 @@ class TuningPackageBoundaryTests(unittest.TestCase):
         self.operation.mark.assert_not_called()
 
     def test_background_dependency_install_is_marked_before_invocation(self):
+        self.upgrader._systemd_publication = object()
         def command(args, **options):
             self.commands.append(args)
             if args[:2] == ['apt-get', 'install']:
                 self.operation.mark.assert_any_call('background dependencies', package_changes_started=True)
                 raise subprocess.CalledProcessError(23, args)
             return subprocess.CompletedProcess(args, 0)
-        with mock.patch.object(UPGRADE.shutil, 'which', return_value=None), \
+        with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}), \
+             mock.patch.object(self.upgrader, '_verify_background_publication'), \
+             mock.patch.object(UPGRADE.shutil, 'which', return_value=None), \
              mock.patch.object(UPGRADE.subprocess, 'run', side_effect=command):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.upgrader.activate_background_units()

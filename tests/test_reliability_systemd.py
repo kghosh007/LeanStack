@@ -212,6 +212,183 @@ class SystemdFileTests(unittest.TestCase):
                     self.upgrader.sync_templates_and_profiles()
 
 
+class SystemdActivationScopeTests(unittest.TestCase):
+    def setUp(self):
+        SystemdNativePublicationTests.setUp(self)
+        self.parent = recovery.UpgradeOperation()
+        self.parent.directory = self.root / 'operation'
+        self.parent.directory.mkdir(mode=0o700)
+        self.parent.lock = self.lock
+        self.parent.record = {'schema_version':1, 'kind':'upgrade', 'context':{}}
+        self.parent.mark('prepared')
+        self.upgrader.recovery_operation = self.parent
+        self.commands = []
+        for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
+                        mock.patch('shutil.which', side_effect=lambda name: name),
+                        mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
+            patcher.start(); self.addCleanup(patcher.stop)
+
+    def command(self, args):
+        durable = json.loads((self.parent.directory / 'upgrade.json').read_text())
+        self.assertTrue(durable['context']['untracked_mutations_started'])
+        self.commands.append(args)
+
+    def apply(self):
+        return self.upgrader._sync_systemd_files()
+
+    def transaction(self):
+        return recovery.ConfigTransaction.load(self.upgrader._systemd_publication.directory, self.lock)
+
+    def assert_refused(self):
+        with mock.patch('subprocess.run', side_effect=AssertionError('No external commands')):
+            with self.assertRaises((RuntimeError, ValueError, OSError)):
+                self.upgrader.activate_background_units()
+        self.assertEqual(self.commands, [])
+        self.assertNotIn('untracked_mutations_started', self.parent.record['context'])
+
+    def test_no_publication_dry_run_and_offline_skip_all_background_effects(self):
+        with mock.patch('subprocess.run', side_effect=AssertionError('No external commands')):
+            self.upgrader.activate_background_units()
+            self.upgrader._systemd_publication = object()
+            self.upgrader.dry_run = True
+            self.upgrader.activate_background_units()
+            self.upgrader.dry_run = False
+            with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':str(self.host)}):
+                self.upgrader.activate_background_units()
+        self.assertEqual(self.commands, [])
+
+    def test_success_and_native_noop_use_current_registered_publication(self):
+        for attempt in range(2):
+            self.apply()
+            self.upgrader.activate_background_units()
+            self.assertEqual(self.commands[-1], ['systemctl', 'restart', 'ls-gatekeeper.service'])
+            self.assertEqual(self.transaction().record['phase'], 'unit_files_active')
+        self.assertEqual(len(self.parent.record['configurations']), 2)
+
+    def test_failed_publication_clears_previous_reference(self):
+        self.apply()
+        self.source.write_text(self.source.read_text() + 'UnknownScopeSetting=yes\n')
+        with self.assertRaises(RuntimeError): self.apply()
+        self.assertIsNone(self.upgrader._systemd_publication)
+        self.upgrader.activate_background_units()
+        self.assertEqual(self.commands, [])
+
+    def test_phase_native_scope_and_namespace_are_required(self):
+        self.apply()
+        transaction = self.transaction()
+        original = (transaction.directory / 'operation.json').read_bytes()
+        for field,value in [('phase','validated'), ('phase','configuration_restored'),
+                            ('native_validation','pending'), ('schema_version',2),
+                            ('unit_directory',str(self.root / 'other/etc/systemd/system'))]:
+            with self.subTest(field=field, value=value):
+                transaction.record = json.loads(original)
+                transaction.record[field] = value
+                transaction._write_record()
+                self.assert_refused()
+
+    def test_owned_candidate_and_unchanged_drift_refuse_before_commands(self):
+        self.apply()
+        path = self.target / self.source.name
+        original = path.read_bytes()
+        path.write_bytes(original + b'# operator\n')
+        self.assert_refused()
+        path.write_bytes(original)
+        self.apply()  # Record every installed file as unchanged.
+        path.chmod(0o600)
+        self.assert_refused()
+
+    def test_alias_and_external_dropin_drift_refuse_before_commands(self):
+        self.apply()
+        alias = self.target / 'ls-cron.timer'
+        alias.unlink(); alias.symlink_to('cp-cron.timer')
+        self.assert_refused()
+        self.apply()
+        dropin = self.target / 'cp-cron.service.d/operator.conf'
+        dropin.parent.mkdir(); dropin.write_text('[Service]\nEnvironment=OPERATOR=yes\n')
+        self.assert_refused()
+
+    def test_wrong_parent_unregistered_transaction_and_lost_lease_refuse(self):
+        self.apply()
+        directory = self.parent.directory
+        self.parent.directory = self.root
+        self.assert_refused()
+        self.parent.directory = directory
+        inventory = self.parent.record.pop('configurations')
+        self.assert_refused()
+        self.parent.record['configurations'] = inventory
+        self.lock.close()
+        self.assert_refused()
+
+    def test_failed_boundary_write_prevents_dependency_and_manager_commands(self):
+        self.apply()
+        with mock.patch.object(self.parent, 'mark', side_effect=OSError('record write failed')):
+            self.assert_refused()
+
+    def test_dependency_install_drift_stops_before_manager_actions(self):
+        self.apply()
+        calls = []
+        installed = False
+        def command(args, **options):
+            nonlocal installed
+            calls.append(args)
+            durable = json.loads((self.parent.directory / 'upgrade.json').read_text())
+            self.assertTrue(durable['context']['untracked_mutations_started'])
+            if args[:2] == ['apt-get', 'install']:
+                self.assertTrue(durable['context']['package_changes_started'])
+                installed = True
+                (self.target / self.source.name).write_text('operator changed during install')
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch('shutil.which', side_effect=lambda name: name if installed else None), \
+             mock.patch('subprocess.run', side_effect=command):
+            with self.assertRaisesRegex(RuntimeError, 'file changed before activation'):
+                self.upgrader.activate_background_units()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.commands, [])
+
+    def test_reload_without_publication_excludes_background_and_reports_guard_failure(self):
+        with mock.patch.object(self.upgrader, 'sanitize_cron_logs'), \
+             mock.patch.object(self.upgrader, 'reconcile_valkey_socket'), \
+             mock.patch('os.geteuid', return_value=0), \
+             mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            self.assertTrue(self.upgrader.reload_services())
+            self.assertFalse(any('apt-get' in call.args[0] or 'enable' in call.args[0]
+                                 or 'restart' in call.args[0] for call in run.call_args_list))
+            with mock.patch.object(self.upgrader, 'activate_background_units', side_effect=RuntimeError('guard refused')):
+                self.assertFalse(self.upgrader.reload_services())
+        self.assertEqual(self.commands, [])
+
+    def test_command_boundaries_clear_prior_publication_including_dry_run(self):
+        for name in ('run_upgrade', 'stack_upgrade'):
+            self.upgrader._systemd_publication = object()
+            self.upgrader.dry_run = True
+            self.assertTrue(getattr(self.upgrader, name)())
+            self.assertIsNone(self.upgrader._systemd_publication)
+        self.upgrader._systemd_publication = object()
+        with self.upgrader.specialized_operation('test'):
+            self.assertIsNone(self.upgrader._systemd_publication)
+            self.upgrader._systemd_publication = object()
+        self.assertIsNone(self.upgrader._systemd_publication)
+
+    def test_live_command_completion_and_failure_clear_publication(self):
+        def fail():
+            self.assertIsNone(self.upgrader._systemd_publication)
+            self.upgrader._systemd_publication = object()
+            raise RuntimeError('workflow failed')
+        for method in ('run_upgrade', 'stack_upgrade'):
+            self.upgrader._systemd_publication = object()
+            patcher = (mock.patch.object(self.upgrader, '_run_upgrade', side_effect=fail)
+                       if method == 'run_upgrade' else mock.patch.object(self.upgrader, 'preflight_check', side_effect=fail))
+            with patcher, mock.patch('os.geteuid', return_value=0):
+                self.assertFalse(getattr(self.upgrader, method)())
+            self.assertIsNone(self.upgrader._systemd_publication)
+        self.parent.record['backup'] = str(self.root / 'backup')
+        with mock.patch('backup.verify_backup'):
+            with self.upgrader.specialized_operation('test'):
+                self.assertIsNone(self.upgrader._systemd_publication)
+                self.upgrader._systemd_publication = object()
+        self.assertIsNone(self.upgrader._systemd_publication)
+
+
 class SystemdNativePublicationTests(unittest.TestCase):
     records = SystemdFileTests.records
 

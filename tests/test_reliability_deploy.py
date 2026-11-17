@@ -95,13 +95,16 @@ class DeploymentTests(unittest.TestCase):
     def test_upgrade_missing_dependency_stops_activation_and_attempts_required_install(self):
         module = self.load_remapped("core/bin/ls-upgrade", "deploy_dependency")
         upgrader = module.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        upgrader._systemd_publication = object()
         calls = []
         def command(argv, **kwargs):
             calls.append(argv)
             if "inotify-tools" in argv:
                 raise subprocess.CalledProcessError(23, argv, stderr="injected dependency failure")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        with mock.patch.object(module.shutil, "which", return_value=None), \
+        with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}), \
+             mock.patch.object(upgrader, '_verify_background_publication'), \
+             mock.patch.object(module.shutil, "which", return_value=None), \
              mock.patch.object(module.subprocess, "run", side_effect=command):
             with self.assertRaises(subprocess.CalledProcessError):
                 upgrader.activate_background_units()

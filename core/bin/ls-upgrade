@@ -90,6 +90,7 @@ class LeanStackUpgrader:
         self.upgrade_stage = None
         self.package_changes_started = False
         self.recovery_operation = None
+        self._systemd_publication = None
 
     def log(self, msg: str, color: str = Colors.RESET, prefix: str = ">>>"):
         if self.quiet:
@@ -123,8 +124,12 @@ class LeanStackUpgrader:
     @contextmanager
     def specialized_operation(self, command, *, require_mariadb=False, untracked=False):
         """Record a verified recovery boundary before specialized mutations."""
+        self._systemd_publication = None
         if self.dry_run:
-            yield
+            try:
+                yield
+            finally:
+                self._systemd_publication = None
             return
         deployment_helper()
         from recovery import require_lock
@@ -148,6 +153,8 @@ class LeanStackUpgrader:
             self.failed_stage = self.upgrade_stage
             self.record_recovery_failure()
             raise
+        finally:
+            self._systemd_publication = None
 
     def _verify_angie_service(self):
         for command in (["systemctl", "--no-ask-password", "reload", "angie"],
@@ -705,6 +712,7 @@ class LeanStackUpgrader:
 
     def _sync_systemd_files(self):
         """Publish recorded unit bytes and aliases without manager actions."""
+        self._systemd_publication = None
         if self.dry_run:
             self.log('[Dry-Run] Would verify systemd provenance and publish selected files; nothing written.', Colors.YELLOW)
             return True
@@ -713,9 +721,16 @@ class LeanStackUpgrader:
         def rooted(value):
             path = Path(value)
             return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
-        return deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
-            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, self._configuration_transaction,
-            native=root == Path('/'))
+        publication = None
+        def factory(*args):
+            nonlocal publication
+            publication = self._configuration_transaction(*args)
+            return publication
+        result = deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
+            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, factory, native=root == Path('/'))
+        if result is True and root == Path('/'):
+            self._systemd_publication = publication
+        return result
 
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""
@@ -3209,7 +3224,42 @@ from           noreply@{domain}
     def run_background_command(self, command):
         return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
 
+    def _verify_background_publication(self):
+        """Require this workflow's still-installed native publication before host effects."""
+        from pathlib import Path
+        from recovery import ConfigTransaction, content_metadata, link_signature, require_lock, signature
+        publication, parent = self._systemd_publication, self.recovery_operation
+        require_lock(self.maintenance_lock)
+        if (publication.lock is not self.maintenance_lock or parent is None
+                or parent.lock is not self.maintenance_lock or publication.directory.parent != parent.directory
+                or str(publication.directory) not in parent.record.get('configurations', [])):
+            raise RuntimeError('Background activation requires the current registered unit publication')
+        transaction = ConfigTransaction.load(publication.directory, self.maintenance_lock)
+        record = transaction.record
+        if (record.get('phase') != 'unit_files_active'
+                or record.get('unit_directory') != str(Path('/etc/systemd/system').resolve())
+                or record.get('unit_provenance') != str(Path('/etc/lsctl/systemd-state.json').resolve())):
+            raise RuntimeError('Background activation requires a successful publication in this namespace')
+        deployment_helper().verify_unit_record(record)
+        for entry in record['files']:
+            current = signature(entry['path'])
+            expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+            if not entry['publish_attempted'] or current is None or content_metadata(current) != content_metadata(expected):
+                raise RuntimeError('Published systemd file changed before activation')
+        if any(signature(path) != before for path,before in record['unchanged_files'].items()):
+            raise RuntimeError('Unchanged systemd file changed before activation')
+        for entry in record['links']:
+            expected = entry['before'] if entry['before'] is not None else entry['created']
+            if expected is None or link_signature(entry['path']) != expected:
+                raise RuntimeError('Published systemd alias changed before activation')
+
     def activate_background_units(self):
+        if (self.dry_run or os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/'
+                or self._systemd_publication is None):
+            return
+        self._verify_background_publication()
+        # Manager recovery is not yet recorded. Preserve honest recovery classification.
+        self.record_recovery_stage('background activation', untracked_mutations_started=True)
         if not shutil.which("inotifywait"):
             env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
             subprocess.run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"],
@@ -3220,6 +3270,7 @@ from           noreply@{domain}
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
             if not shutil.which("inotifywait"):
                 raise FileNotFoundError("Required gatekeeper dependency inotifywait is missing")
+        self._verify_background_publication()
         deployment_helper().activate_units(self.run_background_command)
 
     def reload_services(self) -> bool:
@@ -3250,7 +3301,7 @@ from           noreply@{domain}
             self.log("PHP-FPM pools reloaded.", Colors.GREEN, prefix="  ✔")
             try:
                 self.activate_background_units()
-            except (OSError, subprocess.CalledProcessError) as error:
+            except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
                 self.log(f"Required background activation failed: {error}", Colors.RED, prefix="❌")
                 return False
 
@@ -3439,6 +3490,7 @@ from           noreply@{domain}
 
     def stack_upgrade(self, component: str = "mariadb", version: Optional[str] = None) -> bool:
         """Check each required stage; a backup is not a zero-loss guarantee."""
+        self._systemd_publication = None
         self.failed_stage = None
         self.upgrade_stage = "component validation"
         self.package_changes_started = False
@@ -3612,8 +3664,11 @@ from           noreply@{domain}
             detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
             print(f"ERROR: Stack upgrade failed at {self.failed_stage}: {detail}. {state}", file=sys.stderr)
             return False
+        finally:
+            self._systemd_publication = None
 
     def run_upgrade(self) -> bool:
+        self._systemd_publication = None
         self.failed_stage = None
         if self.dry_run:
             self.log("[Dry-Run] Would validate, back up, update source, migrate, deploy, tune and activate services; nothing applied.", Colors.YELLOW)
@@ -3629,6 +3684,8 @@ from           noreply@{domain}
             self.record_recovery_failure()
             print(f"ERROR: Upgrade failed at {self.failed_stage} ({type(error).__name__}); preserve the backup and review partial state before retry.", file=sys.stderr)
             return False
+        finally:
+            self._systemd_publication = None
 
     def _run_upgrade(self) -> bool:
         """Master orchestrator for the complete autonomous upgrade process."""

@@ -468,7 +468,9 @@ class ConfigTransaction:
             raise ValueError('Operation record must be a private regular file owned by the recovery user')
         transaction.record = json.loads(record_path.read_text())
         if (type(transaction.record.get('schema_version')) is not int
-                or transaction.record['schema_version'] not in (1, 2) or transaction.record.get('kind') != 'configuration'):
+                or transaction.record['schema_version'] not in (1, 2, 3)
+                or (transaction.record['schema_version'] == 3 and transaction.record.get('role') != 'systemd-files')
+                or transaction.record.get('kind') != 'configuration'):
             raise ValueError('Unsupported configuration operation record')
         for index, entry in enumerate(transaction.record['files']):
             path = Path(entry['path'])
@@ -481,7 +483,7 @@ class ConfigTransaction:
             transaction.record['links'] += [dict(path=path, target=Path(before['target']).name,
                 before=before, create_attempted=False, created=None)
                 for path,before in transaction.record.get('known_links', {}).items()]
-        if transaction.record['schema_version'] == 2 and 'links' not in transaction.record:
+        if transaction.record['schema_version'] in (2, 3) and 'links' not in transaction.record:
             raise ValueError('Linked operation is missing its inventory')
         transaction.record.setdefault('links', [])
         transaction._validate_links()
@@ -489,7 +491,8 @@ class ConfigTransaction:
 
     def _validate_links(self):
         links = self.record.get('links', [])
-        if not isinstance(links, list) or (links and self.record['schema_version'] != 2):
+        if (not isinstance(links, list) or (links and self.record['schema_version'] not in (2, 3))
+                or (self.record['schema_version'] == 3 and self.record.get('role') != 'systemd-files')):
             raise ValueError('Invalid recorded link inventory')
         paths = set(entry['path'] for entry in self.record['files'])
         for entry in links:
@@ -538,7 +541,8 @@ class ConfigTransaction:
         if current != before or (current is not None and (current.get('kind') != 'symlink'
                 or os.path.normpath(path.parent / current['target']) != os.path.normpath(path.parent / target))):
             raise ValueError('Unknown or changed link requires operator reconciliation')
-        self.record['schema_version'] = 2
+        if self.record['schema_version'] != 3:
+            self.record['schema_version'] = 2
         self.record.setdefault('links', []).append(dict(path=str(path), target=target, before=before,
                                                        create_attempted=False, created=None))
         self._validate_links()
@@ -630,6 +634,7 @@ class ConfigTransaction:
             raise RuntimeError('Configuration candidates must validate before publication')
         try:
             self._validate_links()
+            self._verify_native_scope()
             for entry in self.record.get('links', []):
                 if link_signature(entry['path']) != entry['before']:
                     raise RuntimeError('Managed link changed after validation')
@@ -689,6 +694,13 @@ class ConfigTransaction:
                     raise RecoveryRequired('Recorded configuration recovery failed') from error
             raise
 
+    def _verify_native_scope(self):
+        if (self.record.get('schema_version') == 3 or self.record.get('native_validation') == 'selected-verified'
+                or any(key in self.record for key in ('native_inputs', 'native_search_paths', 'unit_directory',
+                                                      'unit_provenance', 'unit_source_names', 'unit_owned_names'))):
+            from deployment import verify_unit_record
+            verify_unit_record(self.record)
+
     def rollback(self, validate_restored, check_services):
         require_lock(self.lock)
         paths = ([entry['path'] for entry in self.record['files'] if entry['publish_attempted']]
@@ -697,6 +709,7 @@ class ConfigTransaction:
             self.record['phase'] = 'restoring_configuration'
             self._write_record()
             self._validate_links()
+            self._verify_native_scope()
             if any(signature(path) != before for path,before in self.record.get('unchanged_files', {}).items()):
                 raise RuntimeError('Unchanged managed file changed; recovery refused')
             for entry in reversed(self.record.get('links', [])):

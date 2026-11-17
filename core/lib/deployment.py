@@ -14,6 +14,8 @@ COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
                     "ls-watcher.timer", "ls-autoupdate.timer")
+REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
+                  "ls-watcher.service", "ls-autoupdate.service")
 UNIT_ALIASES = {"cp-gatekeeper.service": "ls-gatekeeper.service",
                 "ls-cron.service": "cp-cron.service", "ls-cron.timer": "cp-cron.timer"}
 
@@ -107,9 +109,7 @@ def verify_payload(core, binary_target, helper_target):
 def unit_payload(source):
     """Inventory canonical units and drop-ins before any publication."""
     source = Path(source)
-    required = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
-                "ls-watcher.service", "ls-autoupdate.service")
-    for name in required:
+    for name in REQUIRED_UNITS:
         if not stat.S_ISREG((source / name).lstat().st_mode):
             raise ValueError(f"Required unit is not a regular file: {name}")
     files = {entry.name: entry for entry in sorted(source.iterdir())
@@ -204,6 +204,72 @@ def native_unit_plan(files, destination):
                     dropins[str(entry)] = node(entry)
     return {'files':selected, 'units':sorted(units), 'deferred':deferred,
             'inputs':{'bases':bases, 'dropins':dropins}, 'search_paths':[str(path) for path in paths]}
+
+
+def verify_unit_record(record):
+    """Bind native recovery to the recorded namespace and unchanged external inputs."""
+    if (record.get('role') != 'systemd-files' or record.get('kind') != 'configuration'
+            or type(record.get('schema_version')) is not int or record['schema_version'] != 3
+            or record.get('native_validation') != 'selected-verified'
+            or record.get('runtime_scope') != 'files-only'):
+        raise ValueError('Native unit record is not a verified file transaction')
+    def bound_path(value):
+        if not isinstance(value, str) or not value or '\0' in value:
+            raise ValueError('Invalid recorded native path')
+        path = Path(value)
+        if not path.is_absolute() or str(path) != value or path.resolve() != path:
+            raise ValueError('Recorded native path is not canonical')
+        return path
+    directory = bound_path(record['unit_directory'])
+    provenance = bound_path(record['unit_provenance'])
+    anchor = directory.parent.parent
+    if (directory.parts[-3:] != ('etc', 'systemd', 'system')
+            or provenance != anchor / 'lsctl/systemd-state.json'):
+        raise ValueError('Native unit record has an unexpected root or provenance path')
+    def source_name(name):
+        if not isinstance(name, str) or not name or '\0' in name or str(Path(name)) != name:
+            return False
+        parts = name.split('/')
+        if len(parts) == 1:
+            return bool(re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name) and name not in UNIT_ALIASES)
+        return (len(parts) == 2 and parts[0].endswith('.service.d')
+                and re.fullmatch(r'[A-Za-z0-9_.-]+\.service', parts[0][:-2]) is not None
+                and parts[1] not in ('.', '..') and parts[1].endswith('.conf'))
+    def names(field):
+        values = record[field]
+        if (not isinstance(values, list) or not values or any(not source_name(name) for name in values)
+                or len(values) != len(set(values))):
+            raise ValueError('Invalid recorded native source inventory')
+        return set(values)
+    payload, owned = names('unit_source_names'), names('unit_owned_names')
+    if not set(REQUIRED_UNITS).issubset(owned) or not owned.issubset(payload):
+        raise ValueError('Native unit inventory is incomplete')
+    allowed = {str(directory / name) for name in owned} | {str(provenance)}
+    changed = [str(bound_path(entry['path'])) for entry in record['files']]
+    unchanged = {str(bound_path(path)) for path in record.get('unchanged_files', {})}
+    if (len(changed) != len(set(changed)) or set(changed) & unchanged
+            or set(changed) | unchanged != allowed):
+        raise ValueError('Native record contains unbound file paths')
+    aliases = {str(directory / name):target for name,target in UNIT_ALIASES.items()}
+    links = record.get('links', [])
+    if len(links) != len(aliases) or {entry['path']:entry['target'] for entry in links} != aliases:
+        raise ValueError('Native record contains unbound compatibility links')
+    parents = {parent for path in allowed | set(aliases) for parent in Path(path).parents
+               if parent == anchor or parent.is_relative_to(anchor)}
+    created = record.get('new_directories', [])
+    directories = [bound_path(entry['path']) for entry in created]
+    if (len(directories) != len(set(directories)) or not set(directories).issubset(parents)
+            or any(type(entry.get(key)) is not int for entry in created for key in ('device', 'inode'))):
+        raise ValueError('Native record contains unbound created directories')
+    current = native_unit_plan(dict.fromkeys(payload), directory)
+    observed = dict(names=sorted(current['files']), units=current['units'], deferred=current['deferred'],
+                    inputs=current['inputs'], search_paths=current['search_paths'])
+    expected = dict(names=sorted(owned), units=record['validated_units'], deferred=record['deferred_units'],
+                    inputs=record['native_inputs'], search_paths=record['native_search_paths'])
+    # JSON comparison preserves bool/int distinctions in captured signatures.
+    if json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise RuntimeError('Recorded native unit inputs changed; recovery review required')
+    return True
 
 
 def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30):
@@ -441,7 +507,9 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
                                   unchanged_files={str(path):value for path,value in unchanged.items()})
         if native:
             transaction.record.update(validated_units=native_plan['units'], deferred_units=native_plan['deferred'],
-                                      native_inputs=native_plan['inputs'], native_search_paths=native_plan['search_paths'])
+                                      native_inputs=native_plan['inputs'], native_search_paths=native_plan['search_paths'],
+                                      unit_directory=str(destination), unit_provenance=str(state),
+                                      unit_source_names=sorted(payload), unit_owned_names=sorted(files))
         transaction._write_record()
         for path,content in planned.items():
             transaction.stage(path, content, mode=modes[path])
@@ -450,6 +518,9 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
                 raise RuntimeError('Systemd destination changed before staging')
         for path,before in links.items():
             transaction.stage_link(path, UNIT_ALIASES[path.name], before=before)
+        if native:
+            transaction.record['schema_version'] = 3
+            transaction._write_record()
         def validate(candidates):
             verify_inputs()
             if not all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items()):
@@ -461,6 +532,7 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
                     return False
                 verify_inputs()
                 transaction.record['native_validation'] = 'selected-verified'
+                verify_unit_record(transaction.record)
                 transaction._write_record()
             return True
         transaction.validate(validate)

@@ -354,6 +354,98 @@ class SystemdNativePublicationTests(unittest.TestCase):
         self.assertTrue(self.apply())
         self.assertFalse(self.state.exists())
 
+    def test_independent_native_replay_rechecks_operator_membership(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        path = self.target / 'cp-cron.service.d/operator.conf'
+        path.parent.mkdir(exist_ok=True); path.write_text('[Service]\nRestartSec=3s\n')
+        self.assertFalse(transaction.rollback(lambda paths: True, lambda paths: True))
+        self.assertTrue((self.target / self.source.name).exists())
+        self.assertEqual(path.read_text(), '[Service]\nRestartSec=3s\n')
+        self.assertEqual(transaction.record['phase'], 'recovery_required')
+
+    def test_independent_native_replay_recovers_exact_owned_scope_and_repeats(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        self.assertEqual(transaction.record['unit_directory'], str(self.target))
+        self.assertEqual(transaction.record['unit_provenance'], str(self.state))
+        self.assertTrue(transaction.rollback(lambda paths: True, lambda paths: True))
+        self.assertFalse((self.target / self.source.name).exists())
+        self.assertFalse(self.state.exists())
+        self.assertTrue(self.base.exists())
+        self.assertTrue(transaction.rollback(lambda paths: True, lambda paths: True))
+
+    def test_legacy_native_record_without_root_binding_refuses_independent_recovery(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        transaction.record.pop('unit_directory', None); transaction._write_record()
+        loaded = recovery.ConfigTransaction.load(transaction.directory, self.lock)
+        self.assertFalse(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertTrue((self.target / self.source.name).exists())
+
+    def test_native_records_use_a_version_older_readers_refuse(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        self.assertEqual(transaction.record['schema_version'], 3)
+        original = json.loads(json.dumps(transaction.record))
+        transaction.record['schema_version'] = 2; transaction._write_record()
+        loaded = recovery.ConfigTransaction.load(transaction.directory, self.lock)
+        self.assertFalse(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertTrue((self.target / self.source.name).exists())
+        transaction.record = original; transaction.record['role'] = 'other'; transaction._write_record()
+        with self.assertRaises(ValueError): recovery.ConfigTransaction.load(transaction.directory, self.lock)
+
+    def test_generic_native_publication_rechecks_bound_scope(self):
+        original = recovery.ConfigTransaction.publish
+        def tamper(transaction):
+            transaction.record['unit_owned_names'] = []
+            return original(transaction)
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', tamper):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertFalse((self.target / self.source.name).exists())
+        self.assertFalse(self.state.exists())
+
+    def test_tampered_native_scope_cannot_restore_other_paths(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        original = json.loads(json.dumps(transaction.record))
+        cases = [('unit_directory', '/tmp/outside'), ('unit_source_names', ['../outside.service']),
+                 ('unit_owned_names', []), ('native_validation', 'pending'), ('native_inputs', None)]
+        for field,value in cases:
+            with self.subTest(field=field):
+                transaction.record = json.loads(json.dumps(original))
+                if value is None: transaction.record.pop(field, None)
+                else: transaction.record[field] = value
+                transaction._write_record()
+                loaded = recovery.ConfigTransaction.load(transaction.directory, self.lock)
+                self.assertFalse(loaded.rollback(lambda paths: True, lambda paths: True))
+                self.assertTrue((self.target / self.source.name).exists())
+
+    def test_changed_unchanged_link_and_directory_bindings_refuse_outside_scope(self):
+        self.apply()
+        transaction = recovery.ConfigTransaction.load(self.records()[0].parent, self.lock)
+        original = json.loads(json.dumps(transaction.record))
+        outside = self.root / 'outside'; outside.mkdir()
+        file = outside / 'operator'; file.write_text('preserve')
+        alias = outside / 'operator-alias'; alias.symlink_to(original['links'][0]['target'])
+        for kind in ('changed', 'unchanged', 'link', 'directory', 'signature_boolean'):
+            with self.subTest(kind=kind):
+                transaction.record = json.loads(json.dumps(original))
+                if kind == 'changed': transaction.record['files'][0]['path'] = str(file)
+                elif kind == 'unchanged': transaction.record['unchanged_files'][str(file)] = recovery.signature(file)
+                elif kind == 'link':
+                    transaction.record['links'][0].update(path=str(alias), created=recovery.link_signature(alias))
+                elif kind == 'directory':
+                    metadata = outside.stat()
+                    transaction.record['new_directories'].append(dict(path=str(outside), device=metadata.st_dev, inode=metadata.st_ino))
+                else: transaction.record['native_inputs']['bases']['angie.service']['node']['file']['uid'] = False
+                transaction._write_record()
+                loaded = recovery.ConfigTransaction.load(transaction.directory, self.lock)
+                self.assertFalse(loaded.rollback(lambda paths: True, lambda paths: True))
+                self.assertTrue((self.target / self.source.name).exists())
+                self.assertEqual(file.read_text(), 'preserve')
+                self.assertTrue(alias.is_symlink())
+
 
 class SystemdValidatorTests(unittest.TestCase):
     def setUp(self):

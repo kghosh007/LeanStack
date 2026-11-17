@@ -3254,6 +3254,41 @@ from           noreply@{domain}
                 raise RuntimeError('Published systemd alias changed before activation')
         return transaction
 
+    def _publish_background_enablement(self):
+        """Publish only recorded wants links; no manager actions run in this phase."""
+        from recovery import link_signature
+        current = self._verify_background_publication()
+        links = deployment_helper().plan_background_enablement(current)
+        transaction = None
+        try:
+            transaction = self._configuration_transaction('systemd-enablement', 'bounded-background-wants', [], False)
+            transaction.record.update(role='systemd-enablement-links', runtime_scope='files-only',
+                                      source_publication=str(current.directory))
+            transaction._write_record()
+            for path,target in links.items():
+                transaction.stage_link(path, target, before=link_signature(path))
+            def validate(candidates):
+                self._verify_background_publication()
+                return not candidates
+            transaction.validate(validate)
+            transaction.publish()
+            self._verify_background_publication()
+            for entry in transaction.record['links']:
+                if link_signature(entry['path']) != (entry['before'] if entry['before'] is not None else entry['created']):
+                    raise RuntimeError('Background enable link changed after publication')
+            transaction.record['phase'] = 'enablement_links_published'
+            transaction._write_record()
+        except Exception:
+            if transaction is None or not transaction.publication_attempted():
+                raise RuntimeError('Background enablement failed before publication; retain operation artifacts') from None
+            try:
+                restored = transaction.rollback(lambda paths: True, lambda paths: True)
+            except Exception:
+                restored = False
+            if not restored:
+                raise RuntimeError('Background enablement recovery required; retain operation artifacts') from None
+            raise RuntimeError('Background enablement publication failed; prior links restored') from None
+
     def activate_background_units(self):
         if (self.dry_run or os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/'
                 or self._systemd_publication is None):
@@ -3274,7 +3309,10 @@ from           noreply@{domain}
         transaction = self._verify_background_publication()
         deployment_helper().snapshot_background_units(transaction)
         self._verify_background_publication()
-        deployment_helper().activate_units(self.run_background_command)
+        self._publish_background_enablement()
+        for command in (['systemctl', 'daemon-reload'], ['systemctl', 'start', *deployment_helper().BACKGROUND_UNITS],
+                        ['systemctl', 'restart', 'ls-gatekeeper.service']):
+            self.run_background_command(command)
 
     def reload_services(self) -> bool:
         """Validates configuration syntax and reloads services gracefully."""

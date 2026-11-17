@@ -226,6 +226,9 @@ class SystemdActivationScopeTests(unittest.TestCase):
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name: name),
                         mock.patch.object(deployment, 'snapshot_background_units', create=True),
+                        mock.patch.object(deployment, 'plan_background_enablement', side_effect=lambda transaction:
+                            {self.target / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
+                             '../' + name for name in deployment.BACKGROUND_UNITS}, create=True),
                         mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
             patcher.start(); self.addCleanup(patcher.stop)
 
@@ -264,7 +267,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
             self.upgrader.activate_background_units()
             self.assertEqual(self.commands[-1], ['systemctl', 'restart', 'ls-gatekeeper.service'])
             self.assertEqual(self.transaction().record['phase'], 'unit_files_active')
-        self.assertEqual(len(self.parent.record['configurations']), 2)
+        self.assertEqual(len(self.parent.record['configurations']), 4)
 
     def test_failed_publication_clears_previous_reference(self):
         self.apply()
@@ -524,6 +527,7 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             return result
         with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}), \
              mock.patch('shutil.which', side_effect=lambda name: name), \
+             mock.patch.object(deployment, 'plan_background_enablement', return_value={}), \
              mock.patch.object(self.upgrader, 'run_background_command', side_effect=mutate):
             with mock.patch('subprocess.run', side_effect=self.command):
                 self.upgrader.activate_background_units()
@@ -532,6 +536,186 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'file changed before activation'):
                     self.upgrader.activate_background_units()
             self.assertEqual(len(actions), 3)
+
+
+class SystemdEnablementTests(unittest.TestCase):
+    def setUp(self):
+        SystemdNativePublicationTests.setUp(self)
+        self.vendor = self.host / 'usr/lib/systemd/system'; self.vendor.mkdir(parents=True)
+        self.paths = [self.target, self.vendor]
+        for name in deployment.BACKGROUND_UNITS:
+            path = self.fixture.payload / 'systemd' / name
+            target = 'timers.target' if name.endswith('.timer') else 'multi-user.target'
+            alias = 'Alias=cp-gatekeeper.service\n' if name == 'ls-gatekeeper.service' else ''
+            path.write_text(path.read_text() + '\n[Install]\nWantedBy=' + target + '\n' + alias)
+        self.parent = recovery.UpgradeOperation()
+        self.parent.directory = self.root / 'parent'; self.parent.directory.mkdir(mode=0o700)
+        self.parent.lock = self.lock
+        self.parent.record = {'schema_version':1, 'kind':'upgrade', 'context':{}}
+        self.parent.mark('prepared')
+        self.upgrader.recovery_operation = self.parent
+        self.apply()
+        self.actions = []
+        for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
+                        mock.patch('shutil.which', side_effect=lambda name, **options: name),
+                        mock.patch.object(deployment, 'snapshot_background_units'),
+                        mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
+            patcher.start(); self.addCleanup(patcher.stop)
+
+    def apply(self):
+        return SystemdNativePublicationTests.apply(self)
+
+    def records(self):
+        return [recovery.ConfigTransaction.load(path, self.lock) for path in self.parent.record['configurations']
+                if json.loads((Path(path) / 'operation.json').read_text()).get('role') == 'systemd-enablement-links']
+
+    def command(self, args):
+        self.assertNotIn('enable', args)
+        self.assertNotIn('--force', args)
+        self.assertEqual(self.records()[-1].record['phase'], 'enablement_links_published')
+        self.actions.append(args)
+
+    def expected(self):
+        return {'timers.target.wants/cp-cron.timer', 'timers.target.wants/cp-cf-sync.timer',
+                'timers.target.wants/ls-watcher.timer', 'timers.target.wants/ls-autoupdate.timer',
+                'multi-user.target.wants/ls-gatekeeper.service'}
+
+    def test_native_plan_and_actual_activation_publish_only_five_recorded_links_without_force(self):
+        self.upgrader.activate_background_units()
+        first = self.records()[0]
+        self.assertEqual(first.record['schema_version'], 2)
+        self.assertEqual(first.record['runtime_scope'], 'files-only')
+        self.assertEqual({str(Path(item['path']).relative_to(self.target)) for item in first.record['links']}, self.expected())
+        before = {item['path']:recovery.link_signature(item['path']) for item in first.record['links']}
+        self.upgrader.activate_background_units()
+        self.assertEqual({path:recovery.link_signature(path) for path in before}, before)
+        self.assertTrue(all(item['before'] is not None and not item['create_attempted'] for item in self.records()[1].record['links']))
+        self.assertEqual(self.actions[1], ['systemctl', 'start', *deployment.BACKGROUND_UNITS])
+
+    def test_existing_absolute_link_is_preserved_and_unknown_links_refuse_without_clobber(self):
+        path = self.target / 'timers.target.wants/cp-cron.timer'
+        path.parent.mkdir(); path.symlink_to(self.target / 'cp-cron.timer')
+        before = recovery.link_signature(path)
+        self.upgrader.activate_background_units()
+        self.assertEqual(recovery.link_signature(path), before)
+        self.assertTrue(self.records()[0].rollback(lambda paths: True, lambda paths: True))
+        self.assertEqual(recovery.link_signature(path), before)
+        self.actions.clear()
+        path.unlink(); path.write_text('operator file')
+        with self.assertRaisesRegex(RuntimeError, 'before publication'):
+            self.upgrader.activate_background_units()
+        self.assertEqual(path.read_text(), 'operator file')
+        self.assertEqual(self.actions, [])
+
+    def test_operator_install_rules_with_extra_wants_refuse_before_live_links(self):
+        dropin = self.target / 'cp-cron.timer.d/extra.conf'
+        dropin.parent.mkdir()
+        for rules in ('WantedBy=unexpected.target', 'WantedBy=', 'Alias=unexpected.timer'):
+            with self.subTest(rules=rules):
+                dropin.write_text('[Install]\n' + rules + '\n')
+                self.apply()
+                with self.assertRaisesRegex(RuntimeError, 'enablement'):
+                    self.upgrader.activate_background_units()
+                self.assertEqual(self.actions, [])
+                self.assertFalse((self.target / 'timers.target.wants').exists())
+
+    def test_native_enablement_timeout_and_diagnostic_bound_stop_before_live_publication(self):
+        def oversized(args, **options):
+            options['stderr'].write(b'x' * 8193)
+            return subprocess.CompletedProcess(args, 0)
+        for failure in (subprocess.TimeoutExpired('systemctl', 30), oversized):
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch('subprocess.run', side_effect=failure):
+                    with self.assertRaisesRegex(RuntimeError, 'enablement'):
+                        self.upgrader.activate_background_units()
+                self.assertEqual(self.actions, [])
+                self.assertEqual(self.records(), [])
+
+    def test_partial_link_publication_restores_owned_links_and_no_manager_command_runs(self):
+        original = recovery.os.symlink
+        calls = []
+        def fail(target, path, *args, **options):
+            if Path(path).is_relative_to(self.target) and Path(path).parent.name.endswith('.wants'):
+                calls.append(path)
+                if len(calls) == 2: raise OSError('injected enable-link failure')
+            return original(target, path, *args, **options)
+        with mock.patch.object(recovery.os, 'symlink', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'restored'):
+                self.upgrader.activate_background_units()
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.records()[-1].record['phase'], 'configuration_restored')
+        self.assertFalse(any((self.target / name).exists() for name in self.expected()))
+
+    def test_uncertain_operator_replacement_is_preserved_and_recovery_required(self):
+        original = recovery.os.symlink
+        calls = []
+        def race(target, path, *args, **options):
+            if Path(path).is_relative_to(self.target) and Path(path).parent.name.endswith('.wants'):
+                calls.append(Path(path))
+                if len(calls) == 2:
+                    calls[0].unlink(); original('../operator.timer', calls[0])
+                    raise OSError('operator raced')
+            return original(target, path, *args, **options)
+        with mock.patch.object(recovery.os, 'symlink', side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.activate_background_units()
+        self.assertEqual(calls[0].readlink(), Path('../operator.timer'))
+        self.assertEqual(self.records()[-1].record['phase'], 'recovery_required')
+        self.assertEqual(self.actions, [])
+
+    def test_registration_failure_and_redirected_wants_parent_stop_before_manager_actions(self):
+        with mock.patch.object(self.parent, 'add_configuration', side_effect=OSError('registration failed')):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'):
+                self.upgrader.activate_background_units()
+        outside = self.root / 'outside'; outside.mkdir()
+        (self.target / 'timers.target.wants').symlink_to(outside)
+        with self.assertRaisesRegex(RuntimeError, 'before publication'):
+            self.upgrader.activate_background_units()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.actions, [])
+
+    def test_manager_failure_retains_link_journal_and_sticky_external_recovery(self):
+        def fail(args):
+            self.actions.append(args)
+            if 'start' in args: raise subprocess.CalledProcessError(23, args)
+        with mock.patch.object(self.upgrader, 'run_background_command', side_effect=fail):
+            with self.assertRaises(subprocess.CalledProcessError): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 2)
+        record = self.records()[-1]
+        self.assertEqual(record.record['phase'], 'enablement_links_published')
+        self.assertTrue(self.parent.record['context']['untracked_mutations_started'])
+        self.assertTrue(record.rollback(lambda paths: True, lambda paths: True))
+        self.assertFalse(any((self.target / name).exists() for name in self.expected()))
+        self.assertTrue((self.target / 'cp-cron.timer').exists())
+
+    def test_lease_loss_after_link_publication_reports_recovery_required(self):
+        original = recovery.ConfigTransaction.publish
+        records = []
+        def lose(transaction):
+            original(transaction)
+            if transaction.record.get('role') == 'systemd-enablement-links':
+                records.append(transaction.directory / 'operation.json')
+                self.lock.close()
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', lose):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'):
+                self.upgrader.activate_background_units()
+        self.assertEqual(self.actions, [])
+        self.assertEqual(json.loads(records[0].read_text())['phase'], 'published')
+
+    def test_owned_file_drift_after_link_publication_restores_only_links(self):
+        original = recovery.ConfigTransaction.publish
+        path = self.target / 'cp-cron.service'
+        def race(transaction):
+            original(transaction)
+            if transaction.record.get('role') == 'systemd-enablement-links':
+                path.write_text('operator changed during link publication')
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', race):
+            with self.assertRaisesRegex(RuntimeError, 'prior links restored'):
+                self.upgrader.activate_background_units()
+        self.assertEqual(path.read_text(), 'operator changed during link publication')
+        self.assertEqual(self.actions, [])
+        self.assertEqual(self.records()[-1].record['phase'], 'configuration_restored')
+        self.assertFalse(any((self.target / name).exists() for name in self.expected()))
 
 
 class SystemdNativePublicationTests(unittest.TestCase):

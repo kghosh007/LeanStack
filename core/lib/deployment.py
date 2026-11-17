@@ -640,6 +640,69 @@ def snapshot_background_units(transaction):
     return observation
 
 
+def plan_background_enablement(transaction):
+    """Check actual install rules in a private root before bounded live link creation."""
+    import subprocess
+    from recovery import link_signature, require_lock, signature
+    require_lock(transaction.lock)
+    record = transaction.record
+    if record.get('phase') != 'unit_files_active':
+        raise RuntimeError('Background enablement requires successful native file publication')
+    verify_unit_record(record)
+    directory = Path(record['unit_directory'])
+    anchor = directory.parents[2]
+    expected = {directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
+                '../' + name for name in BACKGROUND_UNITS}
+    with tempfile.TemporaryDirectory(prefix='enablement-view-', dir=transaction.directory) as temporary:
+        view = Path(temporary)
+        for path in [*(directory / name for name in record['unit_owned_names']),
+                     *(Path(name) for name in record['native_inputs']['dropins'])]:
+            if not path.is_relative_to(anchor):
+                raise RuntimeError('Background enablement cannot project external unit lookup paths')
+            target = view / path.relative_to(anchor)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+        private_units = view / directory.relative_to(anchor)
+        for entry in record['links']:
+            (private_units / Path(entry['path']).name).symlink_to(entry['target'])
+        for name in ('timers.target', 'multi-user.target'):
+            (private_units / name).write_text('[Unit]\nDescription=Private install-rule target\n')
+        def inventory():
+            return {str(path.relative_to(view)):link_signature(path) if path.is_symlink() else signature(path)
+                    for path in view.rglob('*') if path.is_symlink() or not path.is_dir()}
+        before = inventory()
+        try:
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+                result = subprocess.run(['systemctl', '--root=' + str(view), '--no-reload', 'enable', *BACKGROUND_UNITS],
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=30,
+                    env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
+                diagnostics = []
+                oversized = False
+                for stream in (output, errors):
+                    oversized = oversized or stream.tell() > 8192
+                    stream.seek(0); diagnostics.append(stream.read(8192))
+                with tempfile.NamedTemporaryFile(prefix='enablement-', suffix='.log',
+                                                 dir=transaction.directory, delete=False) as log:
+                    log.write(b''.join(diagnostics))
+                if result.returncode or oversized:
+                    raise RuntimeError('Native background enablement failed; inspect private diagnostics')
+        except (OSError, subprocess.SubprocessError):
+            raise RuntimeError('Native background enablement unavailable or timed out') from None
+        after = inventory()
+        wanted = {str(path.relative_to(anchor)):path for path in expected}
+        if any(after.get(path) != value for path,value in before.items()) or set(after) - set(before) != set(wanted):
+            raise RuntimeError('Native background enablement differs from the bounded link plan; operator review required')
+        for relative,path in wanted.items():
+            node = after[relative]
+            if (node is None or node.get('kind') != 'symlink'
+                    or os.path.normpath(Path('/') / Path(relative).parent / node['target'])
+                    != str(Path('/') / directory.relative_to(anchor) / path.name)):
+                raise RuntimeError('Native background enablement produced an unexpected target')
+        require_lock(transaction.lock)
+        verify_unit_record(record)
+    return expected
+
+
 def install_units(source, destination, run):
     source, destination = Path(source), Path(destination)
     files = unit_payload(source)

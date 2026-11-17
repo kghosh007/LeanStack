@@ -3317,6 +3317,19 @@ from           noreply@{domain}
         from pathlib import Path
         from recovery import ConfigTransaction, link_signature, write_operation
         deployment = deployment_helper()
+        durable_expected = None
+        journal_writable = True
+        def check_history():
+            nonlocal journal_writable
+            if durable_expected is None:
+                return
+            try:
+                durable = deployment.read_background_runtime(enablement.directory, self.maintenance_lock)
+                if json.dumps(durable, sort_keys=True) != durable_expected:
+                    raise RuntimeError('Background runtime history changed')
+            except Exception:
+                journal_writable = False
+                raise RuntimeError('Background runtime history is inconsistent; preserve it for review') from None
         def verify():
             current = self._verify_background_publication()
             parent = self.recovery_operation
@@ -3338,16 +3351,22 @@ from           noreply@{domain}
                 wanted = entry['before'] if entry['before'] is not None else entry['created']
                 if wanted is None or link_signature(entry['path']) != wanted:
                     raise RuntimeError('Background enable link changed before runtime action')
+            check_history()
             return current
         current = verify()
         if os.path.lexists(enablement.directory / 'background-runtime.json'):
             raise RuntimeError('Background runtime journal already exists; review recorded attempts')
-        record = {'schema_version':1, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
+        record = {'schema_version':2, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
                   'phase':'prepared', 'parent':str(self.recovery_operation.directory),
                   'source_publication':str(current.directory), 'enablement':str(enablement.directory),
-                  'units':list(deployment.BACKGROUND_UNITS), 'before':before, 'attempts':[]}
+                  'boot_id':deployment.manager_boot_id(), 'units':list(deployment.BACKGROUND_UNITS), 'before':before, 'attempts':[]}
         def persist():
+            nonlocal durable_expected
+            if not journal_writable:
+                raise RuntimeError('Refusing to overwrite inconsistent background history')
+            check_history()
             write_operation(enablement.directory, 'background-runtime.json', record, self.maintenance_lock)
+            durable_expected = json.dumps(record, sort_keys=True)
         try:
             persist()
         except Exception:
@@ -3370,25 +3389,18 @@ from           noreply@{domain}
                     raise RuntimeError('Background manager client did not acknowledge its command')
                 if code:
                     raise subprocess.CalledProcessError(code, command)
+                verify()
                 attempt.update(outcome='acknowledged', exit_code=0)
+                record['phase'] = 'acknowledged'
                 persist()
             current = verify()
             self.record_recovery_stage('background selected state verification')
             after = deployment.snapshot_background_units(current, background_only=True)
-            if set(after['units']) != set(deployment.BACKGROUND_UNITS):
-                raise RuntimeError('Background selected unit inventory is incomplete')
-            for name,fields in after['units'].items():
-                if (fields['ActiveState'] != 'active' or fields['UnitFileState'] != 'enabled'
-                        or fields['NeedDaemonReload'] != 'no'
-                        or (name.endswith('.timer') and fields['SubState'] not in ('waiting', 'running'))
-                        or (name == 'ls-gatekeeper.service' and (fields['SubState'] != 'running' or int(fields['MainPID']) <= 0))):
-                    raise RuntimeError('Background selected active state verification failed: ' + name)
-            prior_invocation = before.get('units', {}).get('ls-gatekeeper.service', {}).get('InvocationID')
-            if prior_invocation and after['units']['ls-gatekeeper.service']['InvocationID'] == prior_invocation:
-                raise RuntimeError('Gatekeeper invocation did not change after restart')
+            deployment.verify_selected_background_state(before, after)
             verify()
             record.update(phase='selected_active_verified', after=after)
             persist()
+            check_history()
         except Exception as error:
             record.update(phase='manager_uncertain', error_type=type(error).__name__)
             if record['attempts'] and record['attempts'][-1]['outcome'] == 'attempting':

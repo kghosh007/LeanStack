@@ -20,12 +20,19 @@ from maintenance import MaintenanceLock
 import test_reliability_locking as locking
 
 
-def active_background_observation(*, restarted=False):
-    return {'schema_version':1, 'scope':'background-manager-observation-only', 'units':
-            {name:{'ActiveState':'active', 'SubState':'waiting' if name.endswith('.timer') else 'running',
-                   'MainPID':'123', 'NeedDaemonReload':'no', 'UnitFileState':'enabled',
-                   'InvocationID':('b' if restarted else 'a') * 32}
-             for name in deployment.BACKGROUND_UNITS}}
+def active_background_observation(directory, *, background_only=False, restarted=False):
+    units = {}
+    for name in (deployment.BACKGROUND_UNITS if background_only else (*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES)):
+        target = deployment.UNIT_ALIASES.get(name, name)
+        active = target in deployment.BACKGROUND_UNITS
+        names = [target, *[alias for alias,value in deployment.UNIT_ALIASES.items() if value == target]]
+        fields = dict(Id=target, Names=' '.join(names), LoadState='loaded', ActiveState='active' if active else 'inactive',
+                      SubState=('waiting' if name.endswith('.timer') else 'running') if active else 'dead',
+                      FragmentPath=str(Path(directory) / target), DropInPaths='', UnitFileState='enabled' if active else 'disabled',
+                      Job='', NeedDaemonReload='no', InvocationID=(('b' if restarted and target == 'ls-gatekeeper.service' else 'a') * 32) if active else '')
+        if name.endswith('.service'): fields['MainPID'] = '123' if active else '0'
+        units[name] = fields
+    return {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':deployment.manager_boot_id(), 'units':units}
 
 
 class SystemdFileTests(unittest.TestCase):
@@ -233,7 +240,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
         self.commands = []
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name: name),
-                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False)), create=True),
+                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda transaction, **options: active_background_observation(transaction.record['unit_directory'], background_only=options.get('background_only', False), restarted=options.get('background_only', False)), create=True),
                         mock.patch.object(deployment, 'plan_background_enablement', side_effect=lambda transaction:
                             {self.target / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
                              '../' + name for name in deployment.BACKGROUND_UNITS}, create=True),
@@ -581,7 +588,7 @@ class SystemdEnablementTests(unittest.TestCase):
         self.actions = []
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name, **options: name),
-                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False))),
+                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda transaction, **options: active_background_observation(transaction.record['unit_directory'], background_only=options.get('background_only', False), restarted=options.get('background_only', False))),
                         mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
             patcher.start(); self.addCleanup(patcher.stop)
 
@@ -755,7 +762,7 @@ class SystemdRuntimeTests(unittest.TestCase):
         self.after_action = None
         self._runtime_path = None
         SystemdEnablementTests.setUp(self)
-        patcher = mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False)))
+        patcher = mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda transaction, **options: active_background_observation(transaction.record['unit_directory'], background_only=options.get('background_only', False), restarted=options.get('background_only', False)))
         patcher.start(); self.addCleanup(patcher.stop)
 
     def runtime_path(self):
@@ -783,7 +790,7 @@ class SystemdRuntimeTests(unittest.TestCase):
     def test_success_persists_attempts_before_dispatch_and_verifies_selected_active_state(self):
         self.upgrader.activate_background_units()
         record = self.runtime_record()
-        self.assertEqual(record['schema_version'], 1)
+        self.assertEqual(record['schema_version'], 2)
         self.assertEqual(record['kind'], 'background-runtime')
         self.assertEqual(record['scope'], 'attempts-and-selected-state-only')
         self.assertEqual(record['phase'], 'selected_active_verified')
@@ -848,7 +855,7 @@ class SystemdRuntimeTests(unittest.TestCase):
 
     def test_post_state_inactive_gatekeeper_cannot_report_success(self):
         def observe(*args, background_only=False):
-            value = active_background_observation(restarted=background_only)
+            value = active_background_observation(args[0].record['unit_directory'], background_only=background_only, restarted=background_only)
             if background_only: value['units']['ls-gatekeeper.service'].update(ActiveState='inactive', MainPID='0')
             return value
         with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
@@ -858,7 +865,7 @@ class SystemdRuntimeTests(unittest.TestCase):
 
     def test_elapsed_timer_cannot_be_reported_as_scheduled(self):
         def observe(*args, background_only=False):
-            value = active_background_observation(restarted=background_only)
+            value = active_background_observation(args[0].record['unit_directory'], background_only=background_only, restarted=background_only)
             if background_only: value['units']['cp-cron.timer']['SubState'] = 'elapsed'
             return value
         with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
@@ -880,7 +887,7 @@ class SystemdRuntimeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError): method(self.upgrader, ['systemctl','daemon-reload'])
 
     def test_unchanged_gatekeeper_invocation_cannot_report_restart_success(self):
-        with mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation()):
+        with mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda transaction, **options: active_background_observation(transaction.record['unit_directory'], background_only=options.get('background_only', False))):
             with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
         self.assertEqual(len(self.actions), 3)
         self.assertEqual(self.runtime_record()['phase'], 'manager_uncertain')
@@ -895,6 +902,153 @@ class SystemdRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
         self.assertEqual(len(self.actions), 1)
         self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
+
+    def test_changed_valid_history_during_dispatch_is_preserved_without_acknowledgment(self):
+        changed = []
+        def alter(verb):
+            value = self.runtime_record()
+            value['before']['units']['cp-cron.service']['InvocationID'] = 'c' * 32
+            self.runtime_path().write_text(json.dumps(value))
+            changed.append(self.runtime_path().read_bytes())
+        self.after_action = alter
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.runtime_path().read_bytes(), changed[0])
+        self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
+
+    def test_corrupt_history_during_failed_dispatch_is_not_overwritten(self):
+        def alter(verb):
+            self.runtime_path().write_text('{operator partial write')
+            raise subprocess.CalledProcessError(23, ['systemctl'])
+        self.after_action = alter
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.runtime_path().read_text(), '{operator partial write')
+
+    def test_changed_boot_during_dispatch_stops_before_acknowledgment(self):
+        def alter(verb):
+            patcher = mock.patch.object(deployment, 'manager_boot_id', return_value='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')
+            patcher.start(); self.addCleanup(patcher.stop)
+        self.after_action = alter
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
+
+
+class SystemdRuntimeHistoryTests(unittest.TestCase):
+    apply = SystemdRuntimeTests.apply
+    records = SystemdRuntimeTests.records
+    expected = SystemdRuntimeTests.expected
+    command = SystemdRuntimeTests.command
+    runtime_path = SystemdRuntimeTests.runtime_path
+    runtime_record = SystemdRuntimeTests.runtime_record
+
+    def setUp(self):
+        self.boot = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+        patcher = mock.patch.object(deployment, 'manager_boot_id', return_value=self.boot, create=True)
+        patcher.start(); self.addCleanup(patcher.stop)
+        SystemdRuntimeTests.setUp(self)
+        self.upgrader.activate_background_units()
+        self.path = self.runtime_path()
+        self.saved = self.path.read_bytes()
+
+    def read(self):
+        return deployment.read_background_runtime(self.path.parent, self.lock)
+
+    def write(self, value):
+        self.path.write_text(json.dumps(value))
+
+    def test_independent_reader_validates_version_boot_and_context_without_actions(self):
+        count = len(self.actions)
+        record = self.read()
+        self.assertEqual(record['schema_version'], 2)
+        self.assertEqual(record['boot_id'], self.boot)
+        self.assertEqual(record['enablement'], str(self.path.parent))
+        self.assertEqual(len(self.actions), count)
+        self.assertEqual(self.path.read_bytes(), self.saved)
+
+    def test_protocol_one_unknown_versions_paths_and_headers_refuse(self):
+        invalid = [('schema_version',1), ('schema_version',True), ('schema_version',2.0),
+                   ('kind','configuration'), ('scope','runtime-restored'), ('phase','complete'),
+                   ('boot_id','bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'),
+                   ('parent',str(self.root)), ('enablement',str(self.root)),
+                   ('source_publication',str(self.root / 'foreign')),
+                   ('units',list(deployment.BACKGROUND_UNITS) * 2), ('unexpected',True)]
+        for field,value in invalid:
+            with self.subTest(field=field, value=value):
+                record = json.loads(self.saved); record[field] = value; self.write(record)
+                before = self.path.read_bytes()
+                with self.assertRaises((ValueError, RuntimeError)): self.read()
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_fixed_commands_deadlines_outcomes_and_typed_acknowledgments_are_required(self):
+        for field,value in [('command',['systemctl','stop','operator.service']), ('deadline_seconds',30.0),
+                            ('deadline_seconds',31), ('outcome','attempting'), ('exit_code',False),
+                            ('exit_code',23), ('cancel_allowed',True)]:
+            with self.subTest(field=field, value=value):
+                record = json.loads(self.saved); record['attempts'][0][field] = value; self.write(record)
+                with self.assertRaises((ValueError, RuntimeError)): self.read()
+        record = json.loads(self.saved); record['attempts'].append(dict(record['attempts'][-1])); self.write(record)
+        with self.assertRaises((ValueError, RuntimeError)): self.read()
+
+    def test_well_formed_prepared_pending_acknowledged_and_uncertain_states_remain_readable(self):
+        for phase in ('prepared','attempting','acknowledged','manager_uncertain'):
+            with self.subTest(phase=phase):
+                record = json.loads(self.saved); record.pop('after'); record['phase'] = phase
+                record['attempts'] = [] if phase == 'prepared' else [dict(record['attempts'][0])]
+                if phase == 'attempting':
+                    record['attempts'][0].update(outcome='attempting'); record['attempts'][0].pop('exit_code')
+                if phase == 'manager_uncertain':
+                    record['error_type'] = 'TimeoutExpired'
+                    record['attempts'][0].update(outcome='uncertain', error_type='TimeoutExpired')
+                    record['attempts'][0].pop('exit_code')
+                self.write(record)
+                self.assertEqual(self.read()['phase'], phase)
+        self.assertEqual(len(self.actions), 3)
+
+    def test_observations_require_complete_typed_prior_and_selected_state(self):
+        for section,field,value in [('before','schema_version',True), ('before','boot_id','wrong'),
+                                    ('after','scope','restored'), ('after','units',{})]:
+            with self.subTest(section=section, field=field):
+                record = json.loads(self.saved); record[section][field] = value; self.write(record)
+                with self.assertRaises((ValueError, RuntimeError)): self.read()
+        record = json.loads(self.saved)
+        record['after']['units']['ls-gatekeeper.service']['ActiveState'] = 'inactive'; self.write(record)
+        with self.assertRaises((ValueError, RuntimeError)): self.read()
+
+    def test_missing_prior_facts_and_parent_registration_refuse(self):
+        record = json.loads(self.saved)
+        source = Path(record['source_publication']) / 'operation.json'
+        prior = source.read_bytes()
+        value = json.loads(prior); value.pop('manager_before_publication'); source.write_text(json.dumps(value))
+        with self.assertRaises((ValueError, RuntimeError)): self.read()
+        source.write_bytes(prior)
+        parent_path = self.parent.directory / 'upgrade.json'
+        parent = json.loads(parent_path.read_text())
+        parent['context']['untracked_mutations_started'] = False
+        parent_path.write_text(json.dumps(parent))
+        with self.assertRaises((ValueError, RuntimeError)): self.read()
+        parent['context']['untracked_mutations_started'] = True
+        parent['configurations'].remove(record['source_publication'])
+        parent_path.write_text(json.dumps(parent))
+        with self.assertRaises((ValueError, RuntimeError)): self.read()
+
+    def test_public_symlink_hardlink_and_oversized_history_refuse(self):
+        self.path.chmod(0o644)
+        with self.assertRaises((OSError, ValueError, RuntimeError)): self.read()
+        self.path.chmod(0o600)
+        other = self.root / 'history-copy.json'; other.write_bytes(self.saved); other.chmod(0o600)
+        self.path.unlink(); self.path.symlink_to(other)
+        with self.assertRaises((OSError, ValueError, RuntimeError)): self.read()
+        self.path.unlink(); os.link(other, self.path)
+        with self.assertRaises((OSError, ValueError, RuntimeError)): self.read()
+        self.path.unlink(); self.path.write_bytes(b'x' * (2 * 1024**2 + 1)); self.path.chmod(0o600)
+        with self.assertRaises((OSError, ValueError, RuntimeError)): self.read()
+
+    def test_boot_change_refuses_without_touching_history_or_units(self):
+        with mock.patch.object(deployment, 'manager_boot_id', return_value='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'):
+            with self.assertRaises((ValueError, RuntimeError)): self.read()
+        self.assertEqual(self.path.read_bytes(), self.saved)
 
 
 class SystemdPrepublicationTests(unittest.TestCase):
@@ -1050,7 +1204,7 @@ class SystemdNativePublicationTests(unittest.TestCase):
                               InvocationID='', **({'MainPID':'0'} if name.endswith('.service') else {}))
                      for name in (*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES)}
             transaction.record['manager_before_publication'] = dict(schema_version=1,
-                scope='background-manager-observation-only', units=units)
+                scope='background-manager-observation-only', boot_id=deployment.manager_boot_id(), units=units)
             transaction._write_record()
             return True
         self.prepublication_patch = mock.patch.object(self.upgrader, '_observe_before_unit_publication', side_effect=observe, create=True)

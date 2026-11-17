@@ -572,6 +572,205 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         raise RuntimeError('Systemd publication failed; prior selected files and owned aliases restored') from None
 
 
+MANAGER_PROPERTIES = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'DropInPaths',
+                      'UnitFileState', 'Job', 'NeedDaemonReload', 'InvocationID')
+
+
+def manager_boot_id():
+    value = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
+        raise RuntimeError('Manager boot identity is unavailable')
+    return value
+
+
+def _validate_manager_unit(record, name, fields):
+    required = set(MANAGER_PROPERTIES) | ({'MainPID'} if name.endswith('.service') else set())
+    if (not isinstance(fields, dict) or set(fields) != required
+            or any(not isinstance(value, str) or any(char in value for char in ('\0','\r','\n')) for value in fields.values())):
+        raise ValueError('Invalid typed manager properties')
+    target = UNIT_ALIASES.get(name, name)
+    aliases = {alias for alias,value in UNIT_ALIASES.items() if value == target}
+    names = fields['Names'].split()
+    absent = fields['LoadState'] == 'not-found'
+    valid_names = {name} if absent else {target, *aliases}
+    pid = fields.get('MainPID', '0')
+    if (fields['LoadState'] not in ('loaded', 'not-found')
+            or fields['Id'] != (name if absent else target) or name not in names
+            or (not absent and target not in names)
+            or not set(names).issubset(valid_names) or len(names) != len(set(names))
+            or fields['Job'] or fields['NeedDaemonReload'] not in ('yes', 'no')
+            or fields['ActiveState'] not in ('active', 'inactive')
+            or not re.fullmatch(r'0|[1-9][0-9]{0,9}', pid) or int(pid) > 2**31 - 1
+            or (fields['InvocationID'] and not re.fullmatch('[0-9a-f]{32}', fields['InvocationID']))):
+        raise RuntimeError(f'Background manager identity or state requires operator review: {name}')
+    if fields['ActiveState'] == 'inactive':
+        stable = fields['SubState'] == 'dead' and pid == '0'
+    else:
+        stable = (fields['SubState'] in (('waiting', 'running', 'elapsed') if name.endswith('.timer')
+                                         else ('running', 'exited')) and bool(fields['InvocationID'])
+                  and (name.endswith('.timer') or pid != '0' or fields['SubState'] == 'exited'))
+    families = unit_dropin_names({target, *aliases})
+    allowed_dropins = {path for path in record['native_inputs']['dropins'] if Path(path).parent.name in families}
+    allowed_dropins.update(str(Path(record['unit_directory']) / value) for value in record['unit_owned_names']
+                           if '/' in value and Path(value).parent.name in families)
+    dropins = fields['DropInPaths'].split()
+    if (not stable or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
+            or (absent and (fields['ActiveState'] != 'inactive' or fields['FragmentPath']
+                            or fields['UnitFileState'] or dropins or fields['InvocationID']))
+            or (not absent and (fields['FragmentPath'] != str(Path(record['unit_directory']) / target)
+                                or fields['UnitFileState'] not in ('enabled', 'disabled', 'static')))):
+        raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
+
+
+def _validate_manager_observation(record, observation, names, boot):
+    if (not isinstance(observation, dict) or set(observation) != {'schema_version','scope','boot_id','units'}
+            or type(observation.get('schema_version')) is not int
+            or observation['schema_version'] != 1 or observation.get('scope') != 'background-manager-observation-only'
+            or observation.get('boot_id') != boot or not isinstance(observation.get('units'), dict)
+            or set(observation['units']) != set(names)):
+        raise ValueError('Invalid bound manager observation')
+    for name,fields in observation['units'].items():
+        _validate_manager_unit(record, name, fields)
+
+
+def verify_selected_background_state(before, after):
+    if set(after['units']) != set(BACKGROUND_UNITS):
+        raise RuntimeError('Background selected unit inventory is incomplete')
+    for name,fields in after['units'].items():
+        if (fields['ActiveState'] != 'active' or fields['UnitFileState'] != 'enabled'
+                or fields['NeedDaemonReload'] != 'no'
+                or (name.endswith('.timer') and fields['SubState'] not in ('waiting', 'running'))
+                or (name == 'ls-gatekeeper.service' and (fields['SubState'] != 'running' or int(fields['MainPID']) <= 0))):
+            raise RuntimeError('Background selected active state verification failed: ' + name)
+    prior = before.get('units', {}).get('ls-gatekeeper.service', {}).get('InvocationID')
+    if prior and after['units']['ls-gatekeeper.service']['InvocationID'] == prior:
+        raise RuntimeError('Gatekeeper invocation did not change after restart')
+    return True
+
+
+def read_background_runtime(directory, lock):
+    """Validate bound history without dispatching or authorizing recovery commands."""
+    from recovery import ConfigTransaction, require_lock
+    require_lock(lock)
+    def bound(value):
+        if not isinstance(value, str) or not value or '\0' in value:
+            raise ValueError('Invalid runtime context path')
+        path = Path(value)
+        if not path.is_absolute() or str(path) != value or path.resolve() != path:
+            raise ValueError('Runtime context path is not canonical')
+        return path
+    directory = bound(str(directory))
+    def private_json(path):
+        metadata = path.parent.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise ValueError('Runtime context directory must be private and owned')
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or before.st_mode & 0o077
+                    or before.st_nlink != 1 or before.st_size > 2 * 1024**2):
+                raise ValueError('Runtime context must be a bounded private owned regular file')
+            data = stream.read(2 * 1024**2 + 1)
+            after = path.lstat()
+            keys = ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')
+            if len(data) > 2 * 1024**2 or any(getattr(before,key) != getattr(after,key) for key in keys):
+                raise RuntimeError('Runtime context changed while reading')
+        def unique(pairs):
+            result = {}
+            for key,value in pairs:
+                if key in result: raise ValueError('Duplicate runtime context key')
+                result[key] = value
+            return result
+        return json.loads(data, object_pairs_hook=unique)
+    record = private_json(directory / 'background-runtime.json')
+    required = {'schema_version','kind','scope','phase','parent','source_publication','enablement',
+                'boot_id','units','before','attempts'}
+    if (not isinstance(record, dict) or not required.issubset(record)
+            or set(record) - required - {'after','error_type'}
+            or type(record['schema_version']) is not int or record['schema_version'] != 2
+            or record['kind'] != 'background-runtime' or record['scope'] != 'attempts-and-selected-state-only'
+            or record['units'] != list(BACKGROUND_UNITS)):
+        raise ValueError('Unsupported or incomplete background runtime record')
+    if record['boot_id'] != manager_boot_id():
+        raise RuntimeError('Background runtime boot changed; external recovery review required')
+    parent = bound(record['parent'])
+    source = bound(record['source_publication'])
+    if bound(record['enablement']) != directory or directory.parent != parent or source.parent != parent or source == directory:
+        raise ValueError('Runtime context is outside its parent operation')
+    operation = private_json(parent / 'upgrade.json')
+    if not isinstance(operation, dict):
+        raise ValueError('Invalid runtime parent record')
+    configurations = operation.get('configurations', [])
+    if (type(operation.get('schema_version')) is not int or operation['schema_version'] != 1
+            or operation.get('kind') != 'upgrade' or not isinstance(configurations, list)
+            or not isinstance(operation.get('context'), dict)
+            or operation['context'].get('untracked_mutations_started') is not True
+            or any(not isinstance(value, str) for value in configurations)
+            or len(configurations) != len(set(configurations))
+            or not {str(source),str(directory)}.issubset(configurations)):
+        raise ValueError('Runtime context is not registered with its parent')
+    unit = ConfigTransaction.load(source, lock)
+    verify_unit_record(unit.record)
+    if unit.record.get('phase') != 'unit_files_active' or 'manager_before_publication' not in unit.record:
+        raise ValueError('Runtime context lacks prior validated publication facts')
+    prior = unit.record['manager_before_publication']
+    _validate_manager_observation(unit.record, prior, (*REQUIRED_UNITS, *UNIT_ALIASES), record['boot_id'])
+    if any(value['NeedDaemonReload'] != 'no' for value in prior['units'].values()):
+        raise ValueError('Runtime prior manager configuration was stale')
+    linked = ConfigTransaction.load(directory, lock)
+    expected = {str(Path(unit.record['unit_directory']) / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name):
+                '../' + name for name in BACKGROUND_UNITS}
+    if (linked.record.get('role') != 'systemd-enablement-links' or linked.record.get('phase') != 'enablement_links_published'
+            or linked.record.get('runtime_scope') != 'files-only' or linked.record['files']
+            or linked.record.get('source_publication') != str(source)
+            or len(linked.record['links']) != len(expected)
+            or {entry['path']:entry['target'] for entry in linked.record['links']} != expected):
+        raise ValueError('Runtime enablement scope is invalid')
+    _validate_manager_observation(unit.record, record['before'], (*REQUIRED_UNITS, *UNIT_ALIASES), record['boot_id'])
+    commands = [['systemctl','--system','--no-ask-password','daemon-reload'],
+                ['systemctl','--system','--no-ask-password','start', *[name for name in BACKGROUND_UNITS if name.endswith('.timer')]],
+                ['systemctl','--system','--no-ask-password','restart','ls-gatekeeper.service']]
+    attempts = record['attempts']
+    if not isinstance(attempts, list) or len(attempts) > 3:
+        raise ValueError('Invalid runtime attempt inventory')
+    for index,attempt in enumerate(attempts):
+        base = {'command','deadline_seconds','outcome'}
+        if (not isinstance(attempt, dict) or not base.issubset(attempt) or attempt['command'] != commands[index]
+                or type(attempt['deadline_seconds']) is not int or attempt['deadline_seconds'] != 30):
+            raise ValueError('Invalid runtime command or deadline')
+        outcome = attempt['outcome']
+        if outcome == 'attempting':
+            valid = set(attempt) == base
+        elif outcome == 'acknowledged':
+            valid = set(attempt) == base | {'exit_code'} and type(attempt['exit_code']) is int and attempt['exit_code'] == 0
+        elif outcome == 'uncertain':
+            valid = (base | {'error_type'}).issubset(attempt) and not set(attempt) - base - {'error_type','exit_code'}
+            valid = valid and isinstance(attempt['error_type'], str) and bool(attempt['error_type'])
+            if 'exit_code' in attempt:
+                valid = valid and type(attempt['exit_code']) is int and attempt['exit_code'] != 0
+        else:
+            valid = False
+        if not valid or (index < len(attempts) - 1 and outcome != 'acknowledged'):
+            raise ValueError('Invalid runtime attempt outcome')
+    outcomes = [entry['outcome'] for entry in attempts]
+    phase = record['phase']
+    if (phase not in ('prepared','attempting','acknowledged','manager_uncertain','selected_active_verified')
+            or (phase == 'prepared' and attempts)
+            or (phase == 'attempting' and (not outcomes or outcomes[-1] != 'attempting'))
+            or (phase == 'acknowledged' and (not outcomes or any(value != 'acknowledged' for value in outcomes)))
+            or (phase == 'manager_uncertain' and (not isinstance(record.get('error_type'), str)
+                or not record['error_type'] or (outcomes and outcomes[-1] == 'attempting')))
+            or (phase != 'manager_uncertain' and 'error_type' in record)
+            or (phase == 'selected_active_verified' and (outcomes != ['acknowledged'] * 3 or 'after' not in record))
+            or ('after' in record and phase not in ('selected_active_verified','manager_uncertain'))):
+        raise ValueError('Runtime phase contradicts its durable attempts')
+    if 'after' in record:
+        _validate_manager_observation(unit.record, record['after'], BACKGROUND_UNITS, record['boot_id'])
+        verify_selected_background_state(record['before'], record['after'])
+    require_lock(lock)
+    return record
+
+
 def snapshot_background_units(transaction, *, background_only=False, before_publication=False):
     """Record read-only manager identities; this does not provide runtime recovery."""
     import subprocess
@@ -585,8 +784,8 @@ def snapshot_background_units(transaction, *, background_only=False, before_publ
     verify_unit_record(record)
     if not isinstance(record.get('manager_observations', []), list):
         raise RuntimeError('Invalid prior manager observations')
-    properties = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'DropInPaths',
-                  'UnitFileState', 'Job', 'NeedDaemonReload', 'InvocationID')
+    properties = MANAGER_PROPERTIES
+    boot = manager_boot_id()
     observed = {}
     for name in (BACKGROUND_UNITS if background_only else (*REQUIRED_UNITS, *UNIT_ALIASES)):
         require_lock(transaction.lock)
@@ -609,42 +808,13 @@ def snapshot_background_units(transaction, *, background_only=False, before_publ
                     raise ValueError('Incomplete manager properties')
         except (OSError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f'Background manager query failed for {name}; activation refused') from None
-        target = UNIT_ALIASES.get(name, name)
-        aliases = {alias for alias,value in UNIT_ALIASES.items() if value == target}
-        names = fields['Names'].split()
-        absent = fields['LoadState'] == 'not-found'
-        valid_names = {name} if absent else {target, *aliases}
-        pid = fields.get('MainPID', '0')
-        if (fields['LoadState'] not in ('loaded', 'not-found')
-                or fields['Id'] != (name if absent else target) or name not in names
-                or (not absent and target not in names)
-                or not set(names).issubset(valid_names) or len(names) != len(set(names))
-                or fields['Job'] or fields['NeedDaemonReload'] not in ('yes', 'no')
-                or fields['ActiveState'] not in ('active', 'inactive')
-                or not re.fullmatch(r'0|[1-9][0-9]{0,9}', pid) or int(pid) > 2**31 - 1
-                or (fields['InvocationID'] and not re.fullmatch('[0-9a-f]{32}', fields['InvocationID']))):
-            raise RuntimeError(f'Background manager identity or state requires operator review: {name}')
-        if fields['ActiveState'] == 'inactive':
-            stable = fields['SubState'] == 'dead' and pid == '0'
-        else:
-            stable = (fields['SubState'] in (('waiting', 'running', 'elapsed') if name.endswith('.timer')
-                                             else ('running', 'exited')) and bool(fields['InvocationID'])
-                      and (name.endswith('.timer') or pid != '0' or fields['SubState'] == 'exited'))
-        families = unit_dropin_names({target, *aliases})
-        allowed_dropins = {path for path in record['native_inputs']['dropins'] if Path(path).parent.name in families}
-        allowed_dropins.update(str(Path(record['unit_directory']) / value) for value in record['unit_owned_names']
-                               if '/' in value and Path(value).parent.name in families)
-        dropins = fields['DropInPaths'].split()
-        if (not stable or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
-                or (absent and (fields['ActiveState'] != 'inactive' or fields['FragmentPath']
-                                or fields['UnitFileState'] or dropins or fields['InvocationID']))
-                or (not absent and (fields['FragmentPath'] != str(Path(record['unit_directory']) / target)
-                                    or fields['UnitFileState'] not in ('enabled', 'disabled', 'static')))):
-            raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
+        _validate_manager_unit(record, name, fields)
         observed[name] = fields
     require_lock(transaction.lock)
     verify_unit_record(record)
-    observation = {'schema_version':1, 'scope':'background-manager-observation-only', 'units':observed}
+    if manager_boot_id() != boot:
+        raise RuntimeError('Manager boot changed during observation')
+    observation = {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':boot, 'units':observed}
     record.setdefault('manager_observations', []).append(observation)
     transaction._write_record()
     return observation

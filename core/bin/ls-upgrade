@@ -3222,7 +3222,17 @@ from           noreply@{domain}
         self.log("Granted group tenants access to the Valkey socket.", Colors.GREEN, prefix="  ✔")
 
     def run_background_command(self, command):
-        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        import tempfile
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=30,
+                                    env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
+            if output.tell() > 8192 or errors.tell() > 8192:
+                raise RuntimeError('Background manager client output exceeded its bound')
+            output.seek(0); errors.seek(0)
+            stdout, stderr = output.read(8192).decode(errors='replace'), errors.read(8192).decode(errors='replace')
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, command, stdout, stderr)
+            return subprocess.CompletedProcess(command, result.returncode, stdout, stderr)
 
     def _verify_background_publication(self):
         """Require this workflow's still-installed native publication before host effects."""
@@ -3278,6 +3288,7 @@ from           noreply@{domain}
                     raise RuntimeError('Background enable link changed after publication')
             transaction.record['phase'] = 'enablement_links_published'
             transaction._write_record()
+            return transaction
         except Exception:
             if transaction is None or not transaction.publication_attempted():
                 raise RuntimeError('Background enablement failed before publication; retain operation artifacts') from None
@@ -3288,6 +3299,95 @@ from           noreply@{domain}
             if not restored:
                 raise RuntimeError('Background enablement recovery required; retain operation artifacts') from None
             raise RuntimeError('Background enablement publication failed; prior links restored') from None
+
+    def _run_background_runtime(self, enablement, before):
+        """Record attempts and observed active states; uncertain jobs require recovery review."""
+        from pathlib import Path
+        from recovery import ConfigTransaction, link_signature, write_operation
+        deployment = deployment_helper()
+        def verify():
+            current = self._verify_background_publication()
+            parent = self.recovery_operation
+            if (enablement.lock is not self.maintenance_lock or enablement.directory.parent != parent.directory
+                    or str(enablement.directory) not in parent.record.get('configurations', [])):
+                raise RuntimeError('Background runtime requires current registered enablement')
+            linked = ConfigTransaction.load(enablement.directory, self.maintenance_lock)
+            record = linked.record
+            directory = Path(current.record['unit_directory'])
+            expected = {str(directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name):
+                        '../' + name for name in deployment.BACKGROUND_UNITS}
+            if (record.get('role') != 'systemd-enablement-links' or record.get('phase') != 'enablement_links_published'
+                    or record.get('runtime_scope') != 'files-only' or record.get('files')
+                    or record.get('source_publication') != str(current.directory)
+                    or len(record['links']) != len(expected)
+                    or {entry['path']:entry['target'] for entry in record['links']} != expected):
+                raise RuntimeError('Background runtime enablement scope changed')
+            for entry in record['links']:
+                wanted = entry['before'] if entry['before'] is not None else entry['created']
+                if wanted is None or link_signature(entry['path']) != wanted:
+                    raise RuntimeError('Background enable link changed before runtime action')
+            return current
+        current = verify()
+        if os.path.lexists(enablement.directory / 'background-runtime.json'):
+            raise RuntimeError('Background runtime journal already exists; review recorded attempts')
+        record = {'schema_version':1, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
+                  'phase':'prepared', 'parent':str(self.recovery_operation.directory),
+                  'source_publication':str(current.directory), 'enablement':str(enablement.directory),
+                  'units':list(deployment.BACKGROUND_UNITS), 'before':before, 'attempts':[]}
+        def persist():
+            write_operation(enablement.directory, 'background-runtime.json', record, self.maintenance_lock)
+        try:
+            persist()
+        except Exception:
+            raise RuntimeError('Background runtime journal unavailable; no manager commands dispatched') from None
+        prefix = ['systemctl', '--system', '--no-ask-password']
+        commands = [('daemon-reload', [*prefix, 'daemon-reload']),
+                    ('start', [*prefix, 'start', *[name for name in deployment.BACKGROUND_UNITS if name.endswith('.timer')]]),
+                    ('restart', [*prefix, 'restart', 'ls-gatekeeper.service'])]
+        try:
+            for verb,command in commands:
+                verify()
+                self.record_recovery_stage('background ' + verb, untracked_mutations_started=True)
+                attempt = {'command':command, 'deadline_seconds':30, 'outcome':'attempting'}
+                record['attempts'].append(attempt)
+                record['phase'] = 'attempting'
+                persist()
+                result = self.run_background_command(command)
+                code = getattr(result, 'returncode', None)
+                if code is None:
+                    raise RuntimeError('Background manager client did not acknowledge its command')
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
+                attempt.update(outcome='acknowledged', exit_code=0)
+                persist()
+            current = verify()
+            self.record_recovery_stage('background selected state verification')
+            after = deployment.snapshot_background_units(current, background_only=True)
+            if set(after['units']) != set(deployment.BACKGROUND_UNITS):
+                raise RuntimeError('Background selected unit inventory is incomplete')
+            for name,fields in after['units'].items():
+                if (fields['ActiveState'] != 'active' or fields['UnitFileState'] != 'enabled'
+                        or fields['NeedDaemonReload'] != 'no'
+                        or (name.endswith('.timer') and fields['SubState'] not in ('waiting', 'running'))
+                        or (name == 'ls-gatekeeper.service' and (fields['SubState'] != 'running' or int(fields['MainPID']) <= 0))):
+                    raise RuntimeError('Background selected active state verification failed: ' + name)
+            prior_invocation = before.get('units', {}).get('ls-gatekeeper.service', {}).get('InvocationID')
+            if prior_invocation and after['units']['ls-gatekeeper.service']['InvocationID'] == prior_invocation:
+                raise RuntimeError('Gatekeeper invocation did not change after restart')
+            verify()
+            record.update(phase='selected_active_verified', after=after)
+            persist()
+        except Exception as error:
+            record.update(phase='manager_uncertain', error_type=type(error).__name__)
+            if record['attempts'] and record['attempts'][-1]['outcome'] == 'attempting':
+                record['attempts'][-1].update(outcome='uncertain', error_type=type(error).__name__)
+                if isinstance(error, subprocess.CalledProcessError):
+                    record['attempts'][-1]['exit_code'] = error.returncode
+            try:
+                persist()
+            except Exception:
+                pass
+            raise RuntimeError('Background manager state is uncertain; retain journals and review pending jobs before retry') from None
 
     def activate_background_units(self):
         if (self.dry_run or os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/'
@@ -3307,12 +3407,10 @@ from           noreply@{domain}
             if not shutil.which("inotifywait"):
                 raise FileNotFoundError("Required gatekeeper dependency inotifywait is missing")
         transaction = self._verify_background_publication()
-        deployment_helper().snapshot_background_units(transaction)
+        before = deployment_helper().snapshot_background_units(transaction)
         self._verify_background_publication()
-        self._publish_background_enablement()
-        for command in (['systemctl', 'daemon-reload'], ['systemctl', 'start', *deployment_helper().BACKGROUND_UNITS],
-                        ['systemctl', 'restart', 'ls-gatekeeper.service']):
-            self.run_background_command(command)
+        enablement = self._publish_background_enablement()
+        self._run_background_runtime(enablement, before)
 
     def reload_services(self) -> bool:
         """Validates configuration syntax and reloads services gracefully."""

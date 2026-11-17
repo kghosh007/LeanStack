@@ -564,7 +564,7 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         raise RuntimeError('Systemd publication failed; prior selected files and owned aliases restored') from None
 
 
-def snapshot_background_units(transaction):
+def snapshot_background_units(transaction, *, background_only=False):
     """Record read-only manager identities; this does not provide runtime recovery."""
     import subprocess
     from recovery import require_lock
@@ -578,7 +578,7 @@ def snapshot_background_units(transaction):
     properties = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState', 'FragmentPath', 'DropInPaths',
                   'UnitFileState', 'Job', 'NeedDaemonReload', 'InvocationID')
     observed = {}
-    for name in (*REQUIRED_UNITS, *UNIT_ALIASES):
+    for name in (BACKGROUND_UNITS if background_only else (*REQUIRED_UNITS, *UNIT_ALIASES)):
         require_lock(transaction.lock)
         selected = (*properties, 'MainPID') if name.endswith('.service') else properties
         command = ['systemctl', '--system', '--no-pager', 'show', name, '--property=' + ','.join(selected)]

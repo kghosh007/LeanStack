@@ -20,6 +20,14 @@ from maintenance import MaintenanceLock
 import test_reliability_locking as locking
 
 
+def active_background_observation(*, restarted=False):
+    return {'schema_version':1, 'scope':'background-manager-observation-only', 'units':
+            {name:{'ActiveState':'active', 'SubState':'waiting' if name.endswith('.timer') else 'running',
+                   'MainPID':'123', 'NeedDaemonReload':'no', 'UnitFileState':'enabled',
+                   'InvocationID':('b' if restarted else 'a') * 32}
+             for name in deployment.BACKGROUND_UNITS}}
+
+
 class SystemdFileTests(unittest.TestCase):
     def setUp(self):
         self.fixture = locking.ControlMutationTests()
@@ -225,7 +233,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
         self.commands = []
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name: name),
-                        mock.patch.object(deployment, 'snapshot_background_units', create=True),
+                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False)), create=True),
                         mock.patch.object(deployment, 'plan_background_enablement', side_effect=lambda transaction:
                             {self.target / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
                              '../' + name for name in deployment.BACKGROUND_UNITS}, create=True),
@@ -236,6 +244,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
         durable = json.loads((self.parent.directory / 'upgrade.json').read_text())
         self.assertTrue(durable['context']['untracked_mutations_started'])
         self.commands.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
 
     def apply(self):
         return self.upgrader._sync_systemd_files()
@@ -265,7 +274,7 @@ class SystemdActivationScopeTests(unittest.TestCase):
         for attempt in range(2):
             self.apply()
             self.upgrader.activate_background_units()
-            self.assertEqual(self.commands[-1], ['systemctl', 'restart', 'ls-gatekeeper.service'])
+            self.assertEqual(self.commands[-1], ['systemctl', '--system', '--no-ask-password', 'restart', 'ls-gatekeeper.service'])
             self.assertEqual(self.transaction().record['phase'], 'unit_files_active')
         self.assertEqual(len(self.parent.record['configurations']), 4)
 
@@ -504,6 +513,12 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             self.changes['cp-cron.service'] = dict(DropInPaths=str(dropin))
             self.capture()
 
+    def test_background_only_observation_skips_unrelated_running_cron_jobs(self):
+        self.changes['cp-cron.service'] = dict(Job='42')
+        observation = deployment.snapshot_background_units(self.transaction, background_only=True)
+        self.assertEqual(set(observation['units']), set(deployment.BACKGROUND_UNITS))
+        self.assertEqual({args[4] for args in self.commands}, set(deployment.BACKGROUND_UNITS))
+
     def test_actual_activation_records_snapshot_and_rechecks_owned_files_before_manager_commands(self):
         self.query.stop()
         parent = recovery.UpgradeOperation()
@@ -520,6 +535,12 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             self.assertEqual(len(durable['manager_observations']), 1)
             self.assertTrue(json.loads((parent.directory / 'upgrade.json').read_text())['context']['untracked_mutations_started'])
             actions.append(args)
+            if len(actions) == 3:
+                for name in deployment.BACKGROUND_UNITS:
+                    self.changes[name] = dict(ActiveState='active', SubState='waiting' if name.endswith('.timer') else 'running',
+                                             MainPID='123' if name.endswith('.service') else None,
+                                             InvocationID='a' * 32, UnitFileState='enabled', NeedDaemonReload='no')
+            return subprocess.CompletedProcess(args, 0, '', '')
         def race(args, **options):
             result = self.command(args, **options)
             if args[4] == 'ls-cron.timer':
@@ -527,7 +548,9 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             return result
         with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}), \
              mock.patch('shutil.which', side_effect=lambda name: name), \
-             mock.patch.object(deployment, 'plan_background_enablement', return_value={}), \
+             mock.patch.object(deployment, 'plan_background_enablement', side_effect=lambda transaction:
+                 {self.target / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
+                  '../' + name for name in deployment.BACKGROUND_UNITS}), \
              mock.patch.object(self.upgrader, 'run_background_command', side_effect=mutate):
             with mock.patch('subprocess.run', side_effect=self.command):
                 self.upgrader.activate_background_units()
@@ -558,7 +581,7 @@ class SystemdEnablementTests(unittest.TestCase):
         self.actions = []
         for patcher in (mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}),
                         mock.patch('shutil.which', side_effect=lambda name, **options: name),
-                        mock.patch.object(deployment, 'snapshot_background_units'),
+                        mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False))),
                         mock.patch.object(self.upgrader, 'run_background_command', side_effect=self.command)):
             patcher.start(); self.addCleanup(patcher.stop)
 
@@ -574,6 +597,7 @@ class SystemdEnablementTests(unittest.TestCase):
         self.assertNotIn('--force', args)
         self.assertEqual(self.records()[-1].record['phase'], 'enablement_links_published')
         self.actions.append(args)
+        return subprocess.CompletedProcess(args, 0, '', '')
 
     def expected(self):
         return {'timers.target.wants/cp-cron.timer', 'timers.target.wants/cp-cf-sync.timer',
@@ -590,7 +614,8 @@ class SystemdEnablementTests(unittest.TestCase):
         self.upgrader.activate_background_units()
         self.assertEqual({path:recovery.link_signature(path) for path in before}, before)
         self.assertTrue(all(item['before'] is not None and not item['create_attempted'] for item in self.records()[1].record['links']))
-        self.assertEqual(self.actions[1], ['systemctl', 'start', *deployment.BACKGROUND_UNITS])
+        self.assertEqual(self.actions[1], ['systemctl', '--system', '--no-ask-password', 'start',
+                                         *[name for name in deployment.BACKGROUND_UNITS if name.endswith('.timer')]])
 
     def test_existing_absolute_link_is_preserved_and_unknown_links_refuse_without_clobber(self):
         path = self.target / 'timers.target.wants/cp-cron.timer'
@@ -678,8 +703,9 @@ class SystemdEnablementTests(unittest.TestCase):
         def fail(args):
             self.actions.append(args)
             if 'start' in args: raise subprocess.CalledProcessError(23, args)
+            return subprocess.CompletedProcess(args, 0, '', '')
         with mock.patch.object(self.upgrader, 'run_background_command', side_effect=fail):
-            with self.assertRaises(subprocess.CalledProcessError): self.upgrader.activate_background_units()
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
         self.assertEqual(len(self.actions), 2)
         record = self.records()[-1]
         self.assertEqual(record.record['phase'], 'enablement_links_published')
@@ -716,6 +742,159 @@ class SystemdEnablementTests(unittest.TestCase):
         self.assertEqual(self.actions, [])
         self.assertEqual(self.records()[-1].record['phase'], 'configuration_restored')
         self.assertFalse(any((self.target / name).exists() for name in self.expected()))
+
+
+class SystemdRuntimeTests(unittest.TestCase):
+    apply = SystemdEnablementTests.apply
+    records = SystemdEnablementTests.records
+    expected = SystemdEnablementTests.expected
+
+    def setUp(self):
+        self.fail_on = None
+        self.timeout_on = None
+        self.after_action = None
+        self._runtime_path = None
+        SystemdEnablementTests.setUp(self)
+        patcher = mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation(restarted=options.get('background_only', False)))
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def runtime_path(self):
+        if self._runtime_path is None:
+            self._runtime_path = self.records()[-1].directory / 'background-runtime.json'
+        return self._runtime_path
+
+    def runtime_record(self):
+        return json.loads(self.runtime_path().read_text())
+
+    def command(self, args):
+        record = self.runtime_record()
+        attempt = record['attempts'][-1]
+        self.assertEqual(attempt['command'], args)
+        self.assertEqual(attempt['outcome'], 'attempting')
+        self.assertEqual(attempt['deadline_seconds'], 30)
+        verb = next(value for value in args if value in ('daemon-reload','start','restart'))
+        self.assertEqual(json.loads((self.parent.directory / 'upgrade.json').read_text())['phase'], 'background ' + verb)
+        SystemdEnablementTests.command(self, args)
+        if verb == self.fail_on: raise subprocess.CalledProcessError(23, args)
+        if verb == self.timeout_on: raise subprocess.TimeoutExpired(args, 30)
+        if self.after_action: self.after_action(verb)
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    def test_success_persists_attempts_before_dispatch_and_verifies_selected_active_state(self):
+        self.upgrader.activate_background_units()
+        record = self.runtime_record()
+        self.assertEqual(record['schema_version'], 1)
+        self.assertEqual(record['kind'], 'background-runtime')
+        self.assertEqual(record['scope'], 'attempts-and-selected-state-only')
+        self.assertEqual(record['phase'], 'selected_active_verified')
+        self.assertEqual([item['outcome'] for item in record['attempts']], ['acknowledged'] * 3)
+        self.assertEqual(set(record['after']['units']), set(deployment.BACKGROUND_UNITS))
+        self.assertNotIn('ls-gatekeeper.service', self.actions[1])
+        self.assertEqual(self.actions[-1][-2:], ['restart','ls-gatekeeper.service'])
+        self.assertEqual(self.runtime_path().stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.parent.record['context']['untracked_mutations_started'])
+
+    def test_start_failure_stops_restart_and_retains_links(self):
+        self.fail_on = 'start'
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 2)
+        record = self.runtime_record()
+        self.assertEqual(record['phase'], 'manager_uncertain')
+        self.assertEqual(record['attempts'][-1]['outcome'], 'uncertain')
+        self.assertEqual(record['attempts'][-1]['exit_code'], 23)
+        self.assertTrue(all((self.target / name).is_symlink() for name in self.expected()))
+
+    def test_timeout_records_uncertainty_without_canceling_or_retrying_manager_jobs(self):
+        self.timeout_on = 'restart'
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 3)
+        self.assertEqual(self.runtime_record()['attempts'][-1]['error_type'], 'TimeoutExpired')
+        self.assertFalse(any('cancel' in args or 'stop' in args for args in self.actions))
+
+    def test_failed_daemon_reload_skips_all_service_commands(self):
+        self.fail_on = 'daemon-reload'
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+
+    def test_failed_initial_runtime_journal_write_dispatches_no_manager_command(self):
+        original = recovery.write_operation
+        def fail(directory, name, record, lock):
+            if name == 'background-runtime.json': raise OSError('journal unavailable')
+            return original(directory, name, record, lock)
+        with mock.patch.object(recovery, 'write_operation', side_effect=fail):
+            with self.assertRaises(RuntimeError): self.upgrader.activate_background_units()
+        self.assertEqual(self.actions, [])
+        self.assertFalse(self.runtime_path().exists())
+
+    def test_failed_acknowledgment_write_preserves_durable_pending_attempt(self):
+        original = recovery.write_operation
+        def fail(directory, name, record, lock):
+            if name == 'background-runtime.json' and any(item['outcome'] == 'acknowledged' for item in record['attempts']):
+                raise OSError('acknowledgment write failed')
+            return original(directory, name, record, lock)
+        with mock.patch.object(recovery, 'write_operation', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
+
+    def test_operator_enable_link_drift_after_reload_stops_further_commands(self):
+        path = self.target / 'timers.target.wants/cp-cron.timer'
+        def race(verb):
+            path.unlink(); path.symlink_to('../operator.timer')
+        self.after_action = race
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(path.readlink(), Path('../operator.timer'))
+
+    def test_post_state_inactive_gatekeeper_cannot_report_success(self):
+        def observe(*args, background_only=False):
+            value = active_background_observation(restarted=background_only)
+            if background_only: value['units']['ls-gatekeeper.service'].update(ActiveState='inactive', MainPID='0')
+            return value
+        with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 3)
+        self.assertEqual(self.runtime_record()['phase'], 'manager_uncertain')
+
+    def test_elapsed_timer_cannot_be_reported_as_scheduled(self):
+        def observe(*args, background_only=False):
+            value = active_background_observation(restarted=background_only)
+            if background_only: value['units']['cp-cron.timer']['SubState'] = 'elapsed'
+            return value
+        with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+
+    def test_client_uses_minimal_environment_timeout_and_bounded_output(self):
+        method = type(self.upgrader).run_background_command
+        def run(args, **options):
+            self.assertEqual(options['timeout'], 30)
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
+            self.assertEqual(options['env'], {'PATH':'/usr/bin:/bin','LC_ALL':'C','SYSTEMD_PAGER':'cat'})
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch('subprocess.run', side_effect=run):
+            self.assertEqual(method(self.upgrader, ['systemctl','daemon-reload']).returncode, 0)
+        def oversized(args, **options):
+            options['stdout'].write(b'x' * 8193)
+            return subprocess.CompletedProcess(args, 0)
+        with mock.patch('subprocess.run', side_effect=oversized):
+            with self.assertRaises(RuntimeError): method(self.upgrader, ['systemctl','daemon-reload'])
+
+    def test_unchanged_gatekeeper_invocation_cannot_report_restart_success(self):
+        with mock.patch.object(deployment, 'snapshot_background_units', side_effect=lambda *args, **options: active_background_observation()):
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 3)
+        self.assertEqual(self.runtime_record()['phase'], 'manager_uncertain')
+
+    def test_returned_nonzero_status_is_not_an_acknowledgment(self):
+        with mock.patch.object(self.upgrader, 'run_background_command', return_value=subprocess.CompletedProcess([], 23)):
+            with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(self.runtime_record()['attempts'][0]['outcome'], 'uncertain')
+
+    def test_lease_loss_after_dispatch_preserves_pending_attempt(self):
+        self.after_action = lambda verb: self.lock.close()
+        with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
 
 
 class SystemdNativePublicationTests(unittest.TestCase):

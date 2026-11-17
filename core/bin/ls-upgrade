@@ -714,7 +714,8 @@ class LeanStackUpgrader:
             path = Path(value)
             return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
         return deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
-            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, self._configuration_transaction)
+            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, self._configuration_transaction,
+            native=root == Path('/'))
 
     def sync_templates_and_profiles(self):
         """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""

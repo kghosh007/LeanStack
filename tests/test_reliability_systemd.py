@@ -212,6 +212,149 @@ class SystemdFileTests(unittest.TestCase):
                     self.upgrader.sync_templates_and_profiles()
 
 
+class SystemdNativePublicationTests(unittest.TestCase):
+    records = SystemdFileTests.records
+
+    def setUp(self):
+        SystemdFileTests.setUp(self)
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        # Only parser fixtures: no source service command may run in these tests.
+        for name,path in deployment.unit_payload(self.fixture.payload / 'systemd').items():
+            if '/' not in name:
+                content = ('[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' if name.endswith('.service')
+                           else '[Timer]\nOnBootSec=1min\nUnit=' + name.replace('.timer', '.service') + '\n')
+                path.write_text(content)
+        self.target.mkdir(parents=True)
+        self.base = self.target / 'angie.service'
+        self.base.write_text('[Service]\nExecStart=/usr/bin/true\n')
+        self.vendor = self.root / 'vendor'; self.vendor.mkdir()
+        self.paths = [self.target, self.vendor]
+        patcher = mock.patch.object(deployment, 'unit_search_paths', side_effect=lambda: self.paths, create=True)
+        self.lookup = patcher.start(); self.addCleanup(patcher.stop)
+
+    def apply(self):
+        # All literal destinations in this actual upgrader were already remapped.
+        with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}):
+            return self.upgrader._sync_systemd_files()
+
+    def test_invalid_native_candidate_and_operator_dropin_stop_before_publication(self):
+        self.source.write_text(self.source.read_text() + 'UnknownCandidateSetting=yes\n')
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertFalse((self.target / self.source.name).exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'validation_failed')
+
+    def test_native_success_records_scope_and_defers_absent_or_masked_bases(self):
+        (self.vendor / 'valkey.service').symlink_to('/dev/null')
+        self.assertTrue(self.apply())
+        record = json.loads(self.records()[0].read_text())
+        self.assertEqual(record['native_validation'], 'selected-verified')
+        self.assertEqual(record['manager_activation'], 'pending')
+        self.assertEqual(record['deferred_units']['valkey.service'], 'masked')
+        self.assertEqual(record['deferred_units']['php8.2-fpm.service'], 'absent')
+        self.assertTrue((self.target / 'angie.service.d/override.conf').exists())
+        self.assertFalse((self.target / 'php8.2-fpm.service.d').exists())
+        self.assertNotIn('php8.2-fpm.service.d/override.conf', json.loads(self.state.read_text())['files'])
+
+    def test_deferred_operator_file_is_preserved_then_checked_when_base_appears(self):
+        path = self.target / 'php8.2-fpm.service.d/override.conf'
+        path.parent.mkdir(); path.write_text('operator content')
+        self.assertTrue(self.apply())
+        self.assertEqual(path.read_text(), 'operator content')
+        (self.target / 'php8.2-fpm.service').write_text('[Service]\nExecStart=/usr/bin/true\n')
+        with self.assertRaisesRegex(RuntimeError, 'operator review'): self.apply()
+        self.assertEqual(path.read_text(), 'operator content')
+
+    def test_shadowed_and_external_core_identity_require_review(self):
+        upper = self.root / 'control'; upper.mkdir()
+        self.paths.insert(0, upper)
+        for path in (upper / 'cp-cron.service', self.vendor / 'cp-cron.service',
+                     upper / 'angie.service.d/override.conf'):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('[Service]\nExecStart=/usr/bin/true\n')
+            with self.assertRaisesRegex(RuntimeError, 'operator review'): self.apply()
+            self.assertFalse(self.state.exists())
+            self.assertFalse(self.records())
+            path.unlink()
+
+    def test_vendor_alias_identity_and_base_drift_are_checked(self):
+        canonical = self.vendor / 'actual-php.service'
+        canonical.write_text('[Service]\nExecStart=/usr/bin/true\n')
+        alias = self.vendor / 'php8.2-fpm.service'; alias.symlink_to(canonical.name)
+        identity = recovery.link_signature(alias)
+        with mock.patch.object(deployment, 'validate_unit_candidates', return_value=True):
+            self.apply()
+            record = json.loads(self.records()[0].read_text())
+            self.assertEqual(record['native_inputs']['bases']['php8.2-fpm.service']['node']['target'], str(canonical))
+            self.source.write_text(self.source.read_text() + '\n# changed payload\n')
+            original = recovery.ConfigTransaction.publish
+            def race(transaction):
+                original(transaction)
+                canonical.write_text('[Service]\nExecStart=/usr/bin/false\n')
+            with mock.patch.object(recovery.ConfigTransaction, 'publish', race):
+                with self.assertRaisesRegex(RuntimeError, 'recovery required'): self.apply()
+        self.assertEqual(recovery.link_signature(alias), identity)
+        self.assertIn('/usr/bin/false', canonical.read_text())
+
+    def test_unchanged_operator_dropin_is_part_of_native_validation(self):
+        path = self.target / 'cp-cron.service.d/operator.conf'
+        path.parent.mkdir(); path.write_text('[Service]\nUnknownOperatorSetting=yes\n')
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertFalse(self.state.exists())
+        self.assertIn('UnknownOperatorSetting', path.read_text())
+
+    def test_new_operator_dropin_after_validation_stops_publication(self):
+        path = self.target / 'cp-cron.service.d/operator.conf'
+        def race(*args, **kwargs):
+            path.parent.mkdir(); path.write_text('[Service]\nRestartSec=3s\n')
+            return True
+        with mock.patch.object(deployment, 'validate_unit_candidates', side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertFalse((self.target / self.source.name).exists())
+        self.assertTrue(path.exists())
+
+    def test_operator_context_change_after_publication_requires_recovery(self):
+        path = self.target / 'cp-cron.service.d/operator.conf'
+        original = recovery.ConfigTransaction.publish
+        def race(transaction):
+            original(transaction)
+            path.parent.mkdir(exist_ok=True); path.write_text('[Service]\nRestartSec=3s\n')
+        with mock.patch.object(recovery.ConfigTransaction, 'publish', race):
+            with self.assertRaisesRegex(RuntimeError, 'recovery required'): self.apply()
+        self.assertTrue((self.target / self.source.name).exists())
+        self.assertEqual(json.loads(self.records()[0].read_text())['phase'], 'recovery_required')
+        self.assertTrue(path.exists())
+
+    def test_partial_publication_restores_selected_files_with_stable_context(self):
+        original = recovery.replace_file; calls = []
+        def fail(*args):
+            original(*args); calls.append(args)
+            if len(calls) == 2: raise OSError('partial native publication')
+        with mock.patch.object(recovery, 'replace_file', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'restored'): self.apply()
+        self.assertFalse((self.target / self.source.name).exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.base.read_text(), '[Service]\nExecStart=/usr/bin/true\n')
+
+    def test_native_noop_revalidates_without_changing_installed_metadata(self):
+        self.apply()
+        path = self.target / self.source.name; before = path.stat()
+        self.apply()
+        self.assertEqual(path.stat(), before)
+        self.assertEqual(len(self.records()), 2)
+        with mock.patch.object(deployment, 'validate_unit_candidates', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(path.stat(), before)
+
+    def test_lookup_failure_and_dry_run_do_not_publish(self):
+        self.lookup.side_effect = RuntimeError('native lookup unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'lookup unavailable'): self.apply()
+        self.assertFalse(self.state.exists())
+        self.upgrader.dry_run = True
+        self.assertTrue(self.apply())
+        self.assertFalse(self.state.exists())
+
+
 class SystemdValidatorTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='ls-systemd-parser-')
@@ -351,6 +494,20 @@ class SystemdValidatorTests(unittest.TestCase):
             self.validate({str(self.directory / 'cp-cron.service.d/override.conf'):str(candidate)})
         self.operation.chmod(0o755)
         with self.assertRaisesRegex(ValueError, 'private'): self.validate()
+
+    def test_native_unit_path_discovery_and_failure_gates(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        self.assertTrue(all(path.is_absolute() for path in deployment.unit_search_paths()))
+        with mock.patch.object(deployment.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'requires systemd-analyze'): deployment.unit_search_paths()
+        for output, errors, code in [('', '', 0), ('relative\n', '', 0), ('/valid\n', 'unsupported', 1)]:
+            with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], code, output, errors)):
+                with self.assertRaisesRegex(RuntimeError, 'lookup failed'): deployment.unit_search_paths()
+        with mock.patch.dict('os.environ', {'SYSTEMD_UNIT_PATH':'/wrong'}), \
+             mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '/valid\n', '')) as run:
+            self.assertEqual(deployment.unit_search_paths(), [Path('/valid')])
+        self.assertNotIn('SYSTEMD_UNIT_PATH', run.call_args.kwargs['env'])
+        self.assertEqual(run.call_args.kwargs['timeout'], 5)
 
 
 if __name__ == '__main__':

@@ -124,6 +124,88 @@ def unit_payload(source):
     return files
 
 
+def unit_dropin_names(names):
+    result = {name + '.d' for name in names}
+    for name in names:
+        stem, kind = name.rsplit('.', 1)
+        result.add(kind + '.d')
+        result.update('-'.join(stem.split('-')[:index]) + '-.' + kind + '.d'
+                      for index in range(1, len(stem.split('-'))))
+    return result
+
+
+def unit_search_paths():
+    """Ask the installed system loader for its ordered system-unit paths."""
+    import subprocess
+    binary = shutil.which('systemd-analyze')
+    if not binary:
+        raise RuntimeError('Native unit lookup requires systemd-analyze')
+    result = subprocess.run([binary, '--system', 'unit-paths'], capture_output=True, text=True, timeout=5,
+                            env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_LOG_LEVEL':'warning'})
+    values = result.stdout.splitlines()
+    if (result.returncode or result.stderr or not values or len(result.stdout) > 16384
+            or any(not value or '\0' in value or not Path(value).is_absolute() for value in values)):
+        raise RuntimeError('Native unit lookup failed; check systemd-analyze unit-paths')
+    return list(dict.fromkeys(Path(value) for value in values))
+
+
+def native_unit_plan(files, destination):
+    """Select available drop-ins and fingerprint unowned inputs without changing them."""
+    from recovery import link_signature, signature
+    paths = unit_search_paths()
+    if destination not in paths:
+        raise RuntimeError('Systemd destination is outside native lookup; operator review required')
+    rank = paths.index(destination)
+    canonical = {name for name in files if '/' not in name}
+    provided = canonical | {name for name,target in UNIT_ALIASES.items() if target in canonical}
+    selected, units, deferred, bases = dict(files), set(canonical), {}, {}
+    def node(path):
+        try:
+            if path.is_symlink():
+                identity = link_signature(path)
+                target = path.resolve(strict=True)
+                if target == Path('/dev/null'):
+                    return {'kind':'masked', 'link':identity}
+                return {'kind':'link', 'link':identity, 'target':str(target), 'file':signature(target)}
+            return {'kind':'file', 'target':str(path.resolve()), 'file':signature(path)}
+        except (OSError, RuntimeError, ValueError):
+            raise RuntimeError('Systemd input requires operator review: ' + str(path)) from None
+    for name in canonical:
+        if (not os.path.lexists(destination / name)
+                and any(os.path.lexists(path / name) for path in paths[rank + 1:])):
+            raise RuntimeError('External systemd unit requires operator review: ' + name)
+    for name in files:
+        if '/' not in name:
+            continue
+        base = name.split('/')[0][:-2]
+        if base not in provided:
+            if base not in bases:
+                entry = next((path / base for path in paths if os.path.lexists(path / base)), None)
+                bases[base] = {'path':str(entry), 'node':node(entry)} if entry is not None else None
+            current = bases[base]
+            reason = 'absent' if current is None else 'masked' if current['node']['kind'] == 'masked' else None
+            if reason:
+                deferred[base] = reason
+                del selected[name]
+                continue
+        units.add(base)
+    for name in (*selected, *units, *UNIT_ALIASES):
+        if any(os.path.lexists(path / name) for path in paths[:rank]):
+            raise RuntimeError('Shadowed systemd path requires operator review: ' + name)
+    families = units | {name for name,target in UNIT_ALIASES.items() if target in units}
+    families.update(Path(value['node']['target']).name for value in bases.values()
+                    if value is not None and value['node']['kind'] != 'masked')
+    owned = {destination / name for name in selected}
+    dropins = {}
+    for path in paths:
+        for family in sorted(unit_dropin_names(families)):
+            for entry in sorted((path / family).glob('*.conf')):
+                if entry not in owned:
+                    dropins[str(entry)] = node(entry)
+    return {'files':selected, 'units':sorted(units), 'deferred':deferred,
+            'inputs':{'bases':bases, 'dropins':dropins}, 'search_paths':[str(path) for path in paths]}
+
+
 def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30):
     """Parse a private unit search view; never invoke generators, man or services."""
     import ctypes
@@ -149,14 +231,6 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     units = sorted(set(units))
     selected = set(units) | {UNIT_ALIASES.get(name, name) for name in units}
     selected.update(name for name,target in UNIT_ALIASES.items() if target in selected)
-    def dropin_names(names):
-        result = {name + '.d' for name in names}
-        for name in names:
-            stem, kind = name.rsplit('.', 1)
-            result.add(kind + '.d')
-            result.update('-'.join(stem.split('-')[:index]) + '-.' + kind + '.d'
-                          for index in range(1, len(stem.split('-'))))
-        return result
     scope_complete = False
     def unrelated_diagnostic(line):
         if not scope_complete:
@@ -194,7 +268,7 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
         for target,candidate in candidates.items():
             relative = Path(target).absolute().relative_to(directory)
             unit_file = len(relative.parts) == 1 and relative.name in selected
-            dropin_file = (len(relative.parts) == 2 and relative.parent.name in dropin_names(selected)
+            dropin_file = (len(relative.parts) == 2 and relative.parent.name in unit_dropin_names(selected)
                            and relative.suffix == '.conf')
             if '..' in relative.parts or not (unit_file or dropin_file):
                 raise ValueError('Systemd candidate target is outside the selected unit files')
@@ -230,7 +304,7 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
             except (OSError, RuntimeError):
                 # Vendor/default-path fragments are not captured in this view.
                 scope_complete = False
-        selected_dropins = dropin_names(selected)
+        selected_dropins = unit_dropin_names(selected)
         # The trailing empty component retains the installed vendor/dependency paths.
         environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_UNIT_PATH':str(view) + ':',
                        'SYSTEMD_LOG_LEVEL':'warning', 'SYSTEMD_LOG_COLOR':'0', 'SYSTEMD_PAGER':'cat'}
@@ -269,14 +343,15 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     return True
 
 
-def publish_unit_files(source, destination, state, lock, transaction_factory):
+def publish_unit_files(source, destination, state, lock, transaction_factory, *, native=False):
     """Record selected file/link changes; manager activation is a separate boundary."""
     from recovery import link_signature, require_lock, signature
     require_lock(lock)
     destination, state = Path(destination).absolute(), Path(state).absolute()
-    files = unit_payload(source)
+    payload = unit_payload(source)
+    files = payload
     def check_parents():
-        for path in (destination / '_unit', state, *(destination / name for name in files)):
+        for path in (destination / '_unit', state, *(destination / name for name in payload)):
             if any(parent.is_symlink() for parent in path.parents):
                 raise RuntimeError('Systemd parent symlink requires operator review')
     check_parents()
@@ -304,6 +379,12 @@ def publish_unit_files(source, destination, state, lock, transaction_factory):
                 raise ValueError('Invalid provenance')
         except (ValueError, KeyError, TypeError):
             raise RuntimeError('Systemd provenance requires operator review') from None
+    native_plan = native_unit_plan(payload, destination) if native else None
+    if native:
+        files = native_plan['files']
+    def verify_native_inputs():
+        if native and native_unit_plan(payload, destination) != native_plan:
+            raise RuntimeError('Systemd native inputs changed during publication')
     # Old enable links may represent a second active timer. Do not disable by name.
     if os.path.lexists(destination / 'timers.target.wants/ls-cron.timer'):
         raise RuntimeError('Legacy timer enablement requires operator review before unit publication')
@@ -340,22 +421,27 @@ def publish_unit_files(source, destination, state, lock, transaction_factory):
     def verify_inputs():
         require_lock(lock)
         check_parents()
-        if unit_payload(source) != files or any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest
+        verify_native_inputs()
+        if unit_payload(source) != payload or any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest
                                                for path,digest in sources.items()):
             raise RuntimeError('Systemd source changed during publication')
         if any(signature(path) != value for path,value in unchanged.items()):
             raise RuntimeError('Unchanged systemd file/provenance changed externally')
         if any(link_signature(path) != value for path,value in links.items() if value is not None):
             raise RuntimeError('Existing systemd alias changed externally')
-    if not planned and all(value is not None for value in links.values()):
+    if not native and not planned and all(value is not None for value in links.values()):
         verify_inputs()
         return True
     transaction = None
     try:
-        transaction = transaction_factory('systemd', 'source-byte-integrity-and-unit-provenance', [], False)
+        scope = 'native-selected-unit-configuration-and-provenance' if native else 'source-byte-integrity-and-unit-provenance'
+        transaction = transaction_factory('systemd', scope, [], False)
         transaction.record.update(role='systemd-files', runtime_scope='files-only', source_hashes=sources,
                                   native_validation='pending', manager_activation='pending',
                                   unchanged_files={str(path):value for path,value in unchanged.items()})
+        if native:
+            transaction.record.update(validated_units=native_plan['units'], deferred_units=native_plan['deferred'],
+                                      native_inputs=native_plan['inputs'], native_search_paths=native_plan['search_paths'])
         transaction._write_record()
         for path,content in planned.items():
             transaction.stage(path, content, mode=modes[path])
@@ -366,7 +452,17 @@ def publish_unit_files(source, destination, state, lock, transaction_factory):
             transaction.stage_link(path, UNIT_ALIASES[path.name], before=before)
         def validate(candidates):
             verify_inputs()
-            return all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items())
+            if not all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items()):
+                return False
+            if native:
+                unit_candidates = {path:candidate for path,candidate in candidates.items() if Path(path) != state}
+                if validate_unit_candidates(destination, unit_candidates, transaction.directory,
+                                            native_plan['units'], lock) is not True:
+                    return False
+                verify_inputs()
+                transaction.record['native_validation'] = 'selected-verified'
+                transaction._write_record()
+            return True
         transaction.validate(validate)
         transaction.publish()
         verify_inputs()
@@ -382,10 +478,16 @@ def publish_unit_files(source, destination, state, lock, transaction_factory):
         if transaction is None or not transaction.publication_attempted():
             raise RuntimeError('Systemd files failed before publication; retain operation artifacts') from None
         try:
+            verify_native_inputs()
             restored = transaction.rollback(lambda paths: True, lambda paths: True)
         except Exception:
             restored = False
         if not restored:
+            try:
+                transaction.record['phase'] = 'recovery_required'
+                transaction._write_record()
+            except Exception:
+                pass
             raise RuntimeError('Systemd file recovery required; retain operation artifacts') from None
         raise RuntimeError('Systemd publication failed; prior selected files and owned aliases restored') from None
 

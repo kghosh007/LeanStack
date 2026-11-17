@@ -2,9 +2,12 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -12,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core/lib'))
 import recovery
+import deployment
 from maintenance import MaintenanceLock
 import test_reliability_locking as locking
 
@@ -206,6 +210,130 @@ class SystemdFileTests(unittest.TestCase):
             with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}):
                 with self.assertRaisesRegex(RuntimeError, 'unit boundary'):
                     self.upgrader.sync_templates_and_profiles()
+
+
+class SystemdValidatorTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='ls-systemd-parser-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.directory = self.root / 'units'; self.directory.mkdir()
+        self.operation = self.root / 'operation'; self.operation.mkdir(mode=0o700)
+        (self.root / 'host/run').mkdir(parents=True)
+        self.lock = MaintenanceLock(test_root=self.root / 'host')
+        self.addCleanup(self.lock.close)
+        self.unit = self.directory / 'cp-cron.service'
+        self.content = '[Unit]\nDescription=Private parser fixture\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n'
+        self.unit.write_text(self.content)
+
+    def validate(self, candidates=None, units=('cp-cron.service',), **kwargs):
+        return deployment.validate_unit_candidates(self.directory, candidates or {}, self.operation,
+                                                   units, self.lock, **kwargs)
+
+    def fake_binary(self, body):
+        binary = self.root / 'systemd-analyze'
+        binary.write_text('#!/usr/bin/python3\n' + body + '\n')
+        binary.chmod(0o700)
+        patcher = mock.patch.object(deployment.shutil, 'which', return_value=str(binary))
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def test_real_parser_uses_candidate_basename_and_does_not_execute_service(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        self.unit.write_text('invalid prior unit')
+        candidate = self.operation / '0.candidate'
+        marker = self.root / 'must-not-run'
+        candidate.write_text(self.content.replace('/usr/bin/true', "/bin/sh -c 'touch " + str(marker) + "'"))
+        self.assertTrue(self.validate({str(self.unit):str(candidate)}))
+        self.assertEqual(self.unit.read_text(), 'invalid prior unit')
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(self.operation.glob('systemd-view-*')), [])
+
+    def test_real_parser_merges_unchanged_dropins_and_rejects_unknown_keys(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        dropin = self.directory / 'cp-cron.service.d'; dropin.mkdir()
+        (dropin / 'operator.conf').write_text('[Service]\nUnknownLeanStackSetting=yes\n')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate()
+        logs = list(self.operation.glob('systemd-validation-*.log'))
+        self.assertIn('UnknownLeanStackSetting', logs[0].read_text())
+        self.assertEqual(logs[0].stat().st_mode & 0o777, 0o600)
+
+    def test_real_parser_overlays_dropin_and_normalizes_existing_absolute_alias(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        dropin = self.directory / 'cp-cron.service.d'; dropin.mkdir()
+        target = dropin / 'override.conf'; target.write_text('[Service]\nUnknownLeanStackSetting=yes\n')
+        candidate = self.operation / '1.candidate'; candidate.write_text('[Service]\nRestartSec=2s\n')
+        alias = self.directory / 'ls-cron.service'; alias.symlink_to(self.unit)
+        before = recovery.link_signature(alias)
+        self.assertTrue(self.validate({str(target):str(candidate)}, units=('ls-cron.service',)))
+        self.assertEqual(recovery.link_signature(alias), before)
+        self.assertIn('UnknownLeanStackSetting', target.read_text())
+
+    def test_real_parser_missing_unit_or_executable_refuses(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate(units=('ls-missing-base-fixture.service',))
+        self.unit.write_text(self.content.replace('/usr/bin/true', str(self.root / 'absent-executable')))
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate()
+
+    def test_real_timer_candidate_and_unselected_candidate_gate(self):
+        if not shutil.which('systemd-analyze'): self.skipTest('systemd-analyze unavailable')
+        timer = self.directory / 'cp-cron.timer'
+        timer.write_text('[Timer]\nOnBootSec=1min\nUnit=cp-cron.service\n')
+        self.assertTrue(self.validate(units=('cp-cron.timer',)))
+        candidate = self.operation / 'candidate'; candidate.write_text('[Timer]\nOnBootSec=invalid\n')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'):
+            self.validate({str(timer):str(candidate)}, units=('cp-cron.timer',))
+        with self.assertRaises(ValueError): self.validate({str(timer):str(candidate)})
+
+    def test_no_generators_man_or_inherited_systemd_environment(self):
+        snapshot = self.root / 'snapshot.json'
+        self.fake_binary('import json,os,sys\nfrom pathlib import Path\n'
+                         'Path(' + repr(str(snapshot)) + ').write_text(json.dumps([sys.argv,dict(os.environ)]))')
+        with mock.patch.dict('os.environ', {'SYSTEMD_UNIT_PATH':'/wrong', 'SYSTEMD_LOG_LEVEL':'debug',
+                                          'SYSTEMD_GENERATOR_PATH':'/must-not-run'}):
+            self.assertTrue(self.validate())
+        args, environment = json.loads(snapshot.read_text())
+        self.assertIn('--generators=no', args); self.assertIn('--man=no', args)
+        self.assertNotIn('--recursive-errors=no', args)
+        self.assertEqual(args[-1], 'cp-cron.service')
+        self.assertTrue(environment['SYSTEMD_UNIT_PATH'].endswith(':'))
+        self.assertNotIn('SYSTEMD_GENERATOR_PATH', environment)
+        self.assertEqual(environment['SYSTEMD_LOG_LEVEL'], 'warning')
+
+    def test_zero_exit_diagnostics_refuse_and_are_bounded(self):
+        self.fake_binary('import sys\nsys.stderr.write("warning "*10000)')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate()
+        log = next(self.operation.glob('systemd-validation-*.log'))
+        self.assertLessEqual(log.stat().st_size, 16384)
+
+    def test_unrelated_unit_warnings_do_not_hide_selected_or_truncated_diagnostics(self):
+        unrelated = '/vendor/unrelated.timer:5: Unknown setting, ignoring.\n'
+        self.fake_binary('import sys\nsys.stderr.write(' + repr(unrelated) + ')')
+        self.assertTrue(self.validate())
+        self.fake_binary('import sys\nsys.stderr.write(' + repr('/vendor/cp-cron.service:4: Unknown key.\n') + ')')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate()
+        self.fake_binary('import sys\nsys.stderr.write(' + repr('/vendor/cp-cron.service:4: Unknown key.\n' + unrelated * 1000) + ')')
+        with self.assertRaisesRegex(RuntimeError, 'diagnostics'): self.validate()
+
+    def test_timeout_reaps_process_and_cleans_private_view(self):
+        marker = self.root / 'process.pid'
+        self.fake_binary('import os,time\nfrom pathlib import Path\n'
+                         'Path(' + repr(str(marker)) + ').write_text(str(os.getpid()))\ntime.sleep(30)')
+        with self.assertRaises(subprocess.TimeoutExpired): self.validate(timeout=1)
+        self.assertTrue(marker.exists())
+        with self.assertRaises(ProcessLookupError): os.kill(int(marker.read_text()), 0)
+        self.assertEqual(list(self.operation.glob('systemd-view-*')), [])
+
+    def test_missing_binary_external_target_symlink_parent_and_private_operation(self):
+        with mock.patch.object(deployment.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'requires systemd-analyze'): self.validate()
+        candidate = self.operation / 'candidate'; candidate.write_text(self.content)
+        with self.assertRaises(ValueError): self.validate({str(self.root / 'external.service'):str(candidate)})
+        redirect = self.root / 'redirect'; redirect.mkdir()
+        (self.directory / 'cp-cron.service.d').symlink_to(redirect, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.validate({str(self.directory / 'cp-cron.service.d/override.conf'):str(candidate)})
+        self.operation.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, 'private'): self.validate()
 
 
 if __name__ == '__main__':

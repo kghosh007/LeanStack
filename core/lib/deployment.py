@@ -124,6 +124,134 @@ def unit_payload(source):
     return files
 
 
+def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30):
+    """Parse a private unit search view; never invoke generators, man or services."""
+    import ctypes
+    import math
+    import resource
+    import signal
+    import subprocess
+    from recovery import require_lock
+    require_lock(lock)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Systemd validation timeout must be positive and finite')
+    directory, operation = Path(directory).absolute(), Path(operation).absolute()
+    metadata = operation.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) & 0o077):
+        raise ValueError('Systemd validation requires a private owned operation directory')
+    if directory.is_symlink() or operation.resolve().is_relative_to(directory.resolve()):
+        raise ValueError('Systemd validation operation overlaps or redirects the unit directory')
+    units = list(units)
+    if not units or any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name)
+                        for name in units):
+        raise ValueError('Systemd validation requires canonical service/timer basenames')
+    units = sorted(set(units))
+    selected = set(units) | {UNIT_ALIASES.get(name, name) for name in units}
+    selected.update(name for name,target in UNIT_ALIASES.items() if target in selected)
+    selected_dropins = {name + '.d' for name in selected}
+    for name in selected:
+        stem, kind = name.rsplit('.', 1)
+        selected_dropins.add(kind + '.d')
+        selected_dropins.update('-'.join(stem.split('-')[:index]) + '-.' + kind + '.d'
+                                for index in range(1, len(stem.split('-'))))
+    def unrelated_diagnostic(line):
+        match = re.fullmatch(r'(/[^:\n]+):[0-9]+: .+', line)
+        if not match:
+            return False
+        path = Path(match[1])
+        if path.name in selected or any(part in selected_dropins for part in path.parts):
+            return False
+        # Only a file/line diagnostic for another unit is demonstrably unrelated.
+        return path.suffix in ('.service', '.timer', '.socket', '.target', '.path', '.device',
+                               '.mount', '.automount', '.swap', '.slice', '.scope')
+    binary = shutil.which('systemd-analyze')
+    if not binary:
+        raise RuntimeError('Native unit validation requires systemd-analyze')
+    parent_pid = os.getpid()
+    libc = ctypes.CDLL(None, use_errno=True)
+    def limits():
+        if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+            raise OSError('Cannot establish systemd validator parent-death cleanup')
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
+        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024**2, 512 * 1024**2))
+        resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(timeout) + 1, math.ceil(timeout) + 1))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024**2, 1024**2))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with tempfile.TemporaryDirectory(prefix='systemd-view-', dir=operation) as temporary:
+        view = Path(temporary) / 'units'
+        if directory.exists():
+            shutil.copytree(directory, view, symlinks=True)
+        else:
+            view.mkdir()
+        for target,candidate in candidates.items():
+            relative = Path(target).absolute().relative_to(directory)
+            unit_file = len(relative.parts) == 1 and relative.name in selected
+            dropin_file = (len(relative.parts) == 2 and relative.parent.name in selected_dropins
+                           and relative.suffix == '.conf')
+            if '..' in relative.parts or not (unit_file or dropin_file):
+                raise ValueError('Systemd candidate target is outside the selected unit files')
+            destination = view / relative
+            if any(parent.is_symlink() for parent in destination.parents if parent.is_relative_to(view)):
+                raise ValueError('Systemd candidate parent is a symlink')
+            candidate = Path(candidate)
+            info = candidate.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024**2:
+                raise ValueError('Systemd candidate must be a bounded regular file')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.unlink(missing_ok=True)
+            shutil.copy2(candidate, destination)
+        for name,target in UNIT_ALIASES.items():
+            path = view / name
+            if os.path.lexists(path):
+                original = directory / name
+                if (not path.is_symlink()
+                        or os.path.normpath(original.parent / os.readlink(path)) != os.path.normpath(directory / target)):
+                    raise ValueError('Systemd candidate contains an unknown compatibility alias')
+                path.unlink()
+                path.symlink_to(target)
+            elif target in selected:
+                path.symlink_to(target)
+        # The trailing empty component retains the installed vendor/dependency paths.
+        environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_UNIT_PATH':str(view) + ':',
+                       'SYSTEMD_LOG_LEVEL':'warning', 'SYSTEMD_LOG_COLOR':'0', 'SYSTEMD_PAGER':'cat'}
+        command = [binary, '--system', '--generators=no', '--man=no', 'verify', *units]
+        require_lock(lock)
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
+            diagnostics = []
+            truncated = False
+            try:
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
+                                      env=environment, start_new_session=True, preexec_fn=limits) as process:
+                    try:
+                        process.wait(timeout=timeout)
+                    except BaseException:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                        raise
+            finally:
+                for stream in (output, errors):
+                    stream.seek(0, os.SEEK_END)
+                    truncated = truncated or stream.tell() > 8192
+                    stream.seek(max(0, stream.tell() - 8192))
+                    diagnostics.append(stream.read(8192))
+                with tempfile.NamedTemporaryFile(prefix='systemd-validation-', suffix='.log',
+                                                 dir=operation, delete=False) as log:
+                    log.write(b''.join(diagnostics))
+            require_lock(lock)
+            # Older systemd returns zero for unknown settings. Do not trust that exit alone.
+            relevant = any(not unrelated_diagnostic(line) for data in diagnostics
+                           for line in data.decode('utf-8', errors='replace').splitlines() if line.strip())
+            if process.returncode or truncated or relevant:
+                raise RuntimeError('Systemd candidate validation failed; inspect private diagnostics')
+    return True
+
+
 def publish_unit_files(source, destination, state, lock, transaction_factory):
     """Record selected file/link changes; manager activation is a separate boundary."""
     from recovery import link_signature, require_lock, signature

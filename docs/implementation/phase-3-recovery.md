@@ -206,3 +206,7 @@ The shared complete rollback preflight prerequisite b2a is code/native component
 Remaining independent restoration b2b splits into faithful private restored-unit validation b2b1 (#0139) and actual manager restoration b2b2. Follow [native restored-view instructions](MANAGED_WRITER_INVENTORY.md#native-restored-view-validation-prerequisite). Neither file preflight nor native parsing alone authorizes manager replay.
 
 Faithful original-unit validation b2b1 is code/native component verified (717 local/151 native tests). It validates configuration only. Independent manager recovery still requires fresh ownership/job checks, checked quiescence and old control-payload ordering.
+
+Remaining manager restoration b2b2 splits into read-only fresh ownership/idle-child preflight b2b2a (#0142) and journaled quiescence/restoration b2b2b. Follow [fresh ownership instructions](MANAGED_WRITER_INVENTORY.md#fresh-runtime-ownership-prerequisite). Historical success alone cannot authorize stops.
+
+Fresh ownership preflight b2b2a is code/native component verified (728 local/162 native tests). Complete physical signatures remain stable across fresh observations; identical-byte replacement refuses. Owned alias/lifecycle and journaled quiescence/restoration remain open.

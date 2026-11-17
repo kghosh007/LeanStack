@@ -1051,6 +1051,167 @@ class SystemdRuntimeHistoryTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.saved)
 
 
+class SystemdRecoveryPreflightTests(unittest.TestCase):
+    apply = SystemdRuntimeTests.apply
+    records = SystemdRuntimeTests.records
+    expected = SystemdRuntimeTests.expected
+    command = SystemdRuntimeTests.command
+    runtime_path = SystemdRuntimeTests.runtime_path
+    runtime_record = SystemdRuntimeTests.runtime_record
+
+    def setUp(self):
+        SystemdRuntimeHistoryTests.setUp(self)
+        self.mutations = len(self.actions)
+        self.current = active_background_observation(self.target, restarted=True)['units']
+        self.queries = []
+        self.on_query = None
+        self.unit = recovery.ConfigTransaction.load(self.runtime_record()['source_publication'], self.lock)
+        self.linked = recovery.ConfigTransaction.load(self.path.parent, self.lock)
+        self.files = [entry['path'] for entry in self.unit.record['files']]
+        self.links = [entry['path'] for transaction in (self.unit,self.linked) for entry in transaction.record['links']]
+        self.journals = [self.path,self.unit.directory / 'operation.json',self.linked.directory / 'operation.json',
+                         self.parent.directory / 'upgrade.json']
+        native = mock.patch.object(deployment, 'validate_unit_restoration', return_value=True)
+        self.native = native.start(); self.addCleanup(native.stop)
+        query = mock.patch('subprocess.run', side_effect=self.query)
+        query.start(); self.addCleanup(query.stop)
+
+    def protected(self):
+        return ([recovery.signature(path) for path in self.files],
+                [recovery.link_signature(path) for path in self.links],
+                [path.read_bytes() for path in self.journals])
+
+    def query(self, args, **options):
+        self.assertEqual(args[:4], ['systemctl','--system','--no-pager','show'])
+        self.assertEqual(options['timeout'], 10)
+        self.queries.append(args)
+        if self.on_query: self.on_query(len(self.queries))
+        fields = self.current[args[4]]
+        options['stdout'].write(('\n'.join(key + '=' + value for key,value in fields.items()) + '\n').encode())
+        return subprocess.CompletedProcess(args, 0)
+
+    def inspect(self):
+        return deployment.inspect_background_recovery(self.path.parent, self.lock)
+
+    def test_fresh_stable_owned_state_is_read_only_and_does_not_grant_replay(self):
+        before = self.protected()
+        observed = self.inspect()
+        self.assertEqual(observed['units'], self.current)
+        self.assertEqual(len(self.queries), 2 * (len(deployment.REQUIRED_UNITS) + len(deployment.UNIT_ALIASES)))
+        self.assertEqual(self.protected(), before)
+        self.assertEqual(len(self.actions), self.mutations)
+        self.native.assert_called_once()
+
+    def test_pending_and_uncertain_history_refuse_before_manager_queries(self):
+        saved = json.loads(self.saved)
+        for phase in ('prepared','attempting','acknowledged','manager_uncertain'):
+            with self.subTest(phase=phase):
+                value = json.loads(self.saved); value.pop('after'); value['phase'] = phase
+                value['attempts'] = [] if phase == 'prepared' else [dict(saved['attempts'][0])]
+                if phase == 'attempting':
+                    value['attempts'][0].update(outcome='attempting'); value['attempts'][0].pop('exit_code')
+                if phase == 'manager_uncertain': value['error_type'] = 'RuntimeError'
+                self.path.write_text(json.dumps(value))
+                before = self.protected()
+                with self.assertRaises(RuntimeError): self.inspect()
+                self.assertEqual(self.protected(), before)
+        self.assertFalse(self.queries)
+
+    def test_unknown_selected_identity_busy_children_stale_cache_and_alias_drift_refuse(self):
+        cases = [('ls-gatekeeper.service', {'InvocationID':'c' * 32}),
+                 ('ls-gatekeeper.service', {'MainPID':'456'}),
+                 ('cp-cron.timer', {'InvocationID':'c' * 32}),
+                 ('cp-cron.timer', {'UnitFileState':'disabled'}),
+                 ('cp-cron.service', {'NeedDaemonReload':'yes'}),
+                 ('cp-cron.service', {'Job':'42'}),
+                 ('cp-cron.service', {'ActiveState':'active','SubState':'running','MainPID':'456','InvocationID':'c' * 32}),
+                 ('cp-gatekeeper.service', {'MainPID':'456'})]
+        for name,changes in cases:
+            with self.subTest(name=name,changes=changes):
+                self.current = active_background_observation(self.target, restarted=True)['units']
+                self.current[name].update(changes)
+                before = self.protected()
+                with self.assertRaises(RuntimeError): self.inspect()
+                self.assertEqual(self.protected(), before)
+                self.assertEqual(len(self.actions), self.mutations)
+
+    def test_child_state_change_between_full_reads_refuses(self):
+        boundary = len(deployment.REQUIRED_UNITS) + len(deployment.UNIT_ALIASES)
+        def change(count):
+            if count == boundary + 1: self.current['cp-cron.service']['InvocationID'] = 'c' * 32
+        self.on_query = change
+        before = self.protected()
+        with self.assertRaisesRegex(RuntimeError, 'changed'): self.inspect()
+        self.assertEqual(self.protected(), before)
+
+    def test_same_content_file_replacement_during_observation_refuses(self):
+        path = self.target / 'cp-cron.service'
+        before = recovery.signature(path); replaced = []
+        def change(count):
+            if count != 1: return
+            temporary = self.target / '.operator-copy'
+            shutil.copy2(path, temporary); os.replace(temporary, path)
+            replaced.append(recovery.signature(path))
+        self.on_query = change
+        with self.assertRaisesRegex(RuntimeError, 'changed'): self.inspect()
+        self.assertNotEqual(replaced[0]['inode'], before['inode'])
+        self.assertEqual(recovery.content_metadata(replaced[0]), recovery.content_metadata(before))
+        self.assertEqual(recovery.signature(path), replaced[0])
+        self.assertEqual(self.path.read_bytes(), self.saved)
+
+    def test_operator_file_change_refuses_before_queries(self):
+        path = self.target / 'cp-cron.service'; path.write_text('operator bytes\n')
+        before = self.protected()
+        with self.assertRaises(RuntimeError): self.inspect()
+        self.assertFalse(self.queries)
+        self.assertEqual(self.protected(), before)
+
+    def test_unowned_enable_link_refuses_before_queries(self):
+        path = Path(self.linked.record['links'][0]['path'])
+        path.unlink(); path.write_text('operator link replacement\n')
+        before = self.protected()
+        with self.assertRaises(RuntimeError): self.inspect()
+        self.assertFalse(self.queries)
+        self.assertEqual(self.protected(), before)
+
+    def test_invalid_original_native_configuration_refuses_before_queries(self):
+        self.native.return_value = False
+        before = self.protected()
+        with self.assertRaises(RuntimeError): self.inspect()
+        self.assertFalse(self.queries)
+        self.assertEqual(self.protected(), before)
+
+    def test_coherent_source_or_runtime_history_change_during_query_is_preserved(self):
+        for path in (self.unit.directory / 'operation.json', self.path):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes(); changed = []
+                def edit(count):
+                    if count != 1: return
+                    value = json.loads(saved)
+                    if path == self.path:
+                        value.pop('after'); value['phase'] = 'acknowledged'
+                    else: value['operator_note'] = 'preserve changed history'
+                    changed.append(json.dumps(value).encode()); path.write_bytes(changed[0])
+                self.queries.clear(); self.on_query = edit
+                with self.assertRaises(RuntimeError): self.inspect()
+                self.assertEqual(path.read_bytes(), changed[0])
+                path.write_bytes(saved)
+
+    def test_boot_change_during_observation_refuses_without_writes(self):
+        changed = [False]
+        self.on_query = lambda count: changed.__setitem__(0, True)
+        before = self.protected()
+        with mock.patch.object(deployment, 'manager_boot_id', side_effect=lambda: 'b' * 8 + '-bbbb-4bbb-8bbb-bbbbbbbbbbbb' if changed[0] else self.boot):
+            with self.assertRaises(RuntimeError): self.inspect()
+        self.assertEqual(self.protected(), before)
+
+    def test_lease_loss_during_observation_refuses_without_writes(self):
+        before = self.protected()
+        self.on_query = lambda count: self.lock.close()
+        with self.assertRaises(ValueError): self.inspect()
+        self.assertEqual(self.protected(), before)
+
+
 class SystemdPrepublicationTests(unittest.TestCase):
     records = SystemdFileTests.records
 

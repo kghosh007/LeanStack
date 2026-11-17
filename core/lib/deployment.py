@@ -838,19 +838,13 @@ def read_background_runtime(directory, lock):
     return record
 
 
-def snapshot_background_units(transaction, *, background_only=False, before_publication=False):
-    """Record read-only manager identities; this does not provide runtime recovery."""
+def _read_background_units(transaction, *, background_only=False):
+    """Read bounded current manager facts without writing an operation journal."""
     import subprocess
     from recovery import require_lock
     require_lock(transaction.lock)
     record = transaction.record
-    if before_publication and background_only:
-        raise ValueError('Prior publication observation requires the full canonical/alias inventory')
-    if record.get('phase') != ('validated' if before_publication else 'unit_files_active'):
-        raise RuntimeError('Manager observation requires the expected validated publication phase')
     verify_unit_record(record)
-    if not isinstance(record.get('manager_observations', []), list):
-        raise RuntimeError('Invalid prior manager observations')
     properties = MANAGER_PROPERTIES
     boot = manager_boot_id()
     observed = {}
@@ -881,10 +875,86 @@ def snapshot_background_units(transaction, *, background_only=False, before_publ
     verify_unit_record(record)
     if manager_boot_id() != boot:
         raise RuntimeError('Manager boot changed during observation')
-    observation = {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':boot, 'units':observed}
+    return {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':boot, 'units':observed}
+
+
+def snapshot_background_units(transaction, *, background_only=False, before_publication=False):
+    """Record read-only manager identities; this does not provide runtime recovery."""
+    from recovery import require_lock
+    require_lock(transaction.lock)
+    record = transaction.record
+    if before_publication and background_only:
+        raise ValueError('Prior publication observation requires the full canonical/alias inventory')
+    if record.get('phase') != ('validated' if before_publication else 'unit_files_active'):
+        raise RuntimeError('Manager observation requires the expected validated publication phase')
+    if not isinstance(record.get('manager_observations', []), list):
+        raise RuntimeError('Invalid prior manager observations')
+    observation = _read_background_units(transaction, background_only=background_only)
     record.setdefault('manager_observations', []).append(observation)
     transaction._write_record()
     return observation
+
+
+def inspect_background_recovery(directory, lock):
+    """Check current ownership prerequisites only; never authorize or dispatch replay."""
+    from recovery import ConfigTransaction, content_metadata, link_signature, require_lock, signature
+    runtime = read_background_runtime(directory, lock)
+    if runtime['phase'] != 'selected_active_verified':
+        raise RuntimeError('Incomplete or uncertain activation cannot establish current recovery ownership')
+    unit = ConfigTransaction.load(runtime['source_publication'], lock)
+    linked = ConfigTransaction.load(runtime['enablement'], lock)
+    expected = [json.dumps(transaction.record, sort_keys=True) for transaction in (unit,linked)]
+    def check_inputs():
+        require_lock(lock)
+        physical = {}
+        for transaction,saved in zip((unit,linked), expected):
+            loaded = ConfigTransaction.load(transaction.directory, lock)
+            if json.dumps(loaded.record, sort_keys=True) != saved:
+                raise RuntimeError('Background recovery configuration journal changed')
+            loaded.rollback_candidates()
+            for entry in loaded.record['files']:
+                current = signature(entry['path'])
+                candidate = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+                if (not entry['publish_attempted'] or current is None
+                        or content_metadata(current) != content_metadata(candidate)):
+                    raise RuntimeError('Background recovery candidate changed; ownership unknown')
+                physical[entry['path']] = current
+            for entry in loaded.record['links']:
+                owned = entry['before'] if entry['before'] is not None else entry['created']
+                current = link_signature(entry['path'])
+                if owned is None or current != owned:
+                    raise RuntimeError('Background recovery link ownership changed')
+                physical[entry['path']] = current
+        return physical
+    def check_current(observation):
+        _validate_manager_observation(unit.record, observation, (*REQUIRED_UNITS,*UNIT_ALIASES), runtime['boot_id'])
+        values = observation['units']
+        if any(fields['LoadState'] != 'loaded' or fields['NeedDaemonReload'] != 'no' for fields in values.values()):
+            raise RuntimeError('Background recovery requires current loaded manager configuration')
+        for name in BACKGROUND_UNITS:
+            if values[name] != runtime['after']['units'][name]:
+                raise RuntimeError('Background recovery selected ownership changed: ' + name)
+        for name in set(REQUIRED_UNITS) - set(BACKGROUND_UNITS):
+            if values[name]['ActiveState'] != 'inactive' or values[name]['MainPID'] != '0':
+                raise RuntimeError('Background child service is busy; recovery refused: ' + name)
+        for alias,target in UNIT_ALIASES.items():
+            if any(values[alias][key] != value for key,value in values[target].items() if key != 'Names'):
+                raise RuntimeError('Background recovery alias ownership changed: ' + alias)
+    physical = check_inputs()
+    if validate_unit_restoration(unit) is not True:
+        raise RuntimeError('Original background configuration is not verified')
+    before = _read_background_units(unit)
+    check_current(before)
+    after = _read_background_units(unit)
+    check_current(after)
+    if before != after:
+        raise RuntimeError('Background recovery manager state changed during observation')
+    if check_inputs() != physical:
+        raise RuntimeError('Background recovery physical inputs changed during observation')
+    if read_background_runtime(directory, lock) != runtime:
+        raise RuntimeError('Background recovery runtime history changed')
+    require_lock(lock)
+    return after
 
 
 def plan_background_enablement(transaction):

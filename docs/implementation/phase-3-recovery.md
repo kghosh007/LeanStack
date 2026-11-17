@@ -198,3 +198,7 @@ Wire the recorded capability transition and isolated validator into the actual t
 **Status:** CODE VERIFIED; LIVE KERNEL/RELEASE VALIDATION PENDING. [Evidence](evidence/P3.3c3e.md). **Effort:** High. **Depends on:** P3.3c3d.
 
 Read sysctl/limits writers and runtime effects. Stage exact managed files, validate supported keys and generated syntax, record current runtime values, and apply only this operation's keys with checked results. Avoid global `sysctl --system` affecting operator files. On partial failure, restore exact recorded files/runtime values, check results and report recovery required when restoration fails. Limits for future sessions must remain explicitly pending. Verify unsupported keys/value failure, partial application, failed recovery and unrelated-key preservation; run V and commit: `fix: track kernel tuning publication and runtime recovery`.
+
+Independent restoration b2b2b2b2 first requires shared complete rollback input preflight b2a (#0136), followed by native restored-view validation and independent runtime restoration b2b. Follow the [bounded preflight instructions](MANAGED_WRITER_INVENTORY.md#independent-restoration-prerequisite-complete-rollback-input-preflight). Preflight does not certify service recovery.
+
+The shared complete rollback preflight prerequisite b2a is code/native component verified (708 local/142 native tests). It prevents pre-existing input defects from causing partial selected restoration; it does not certify native restored syntax or manager recovery.

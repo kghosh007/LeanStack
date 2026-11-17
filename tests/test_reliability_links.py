@@ -47,6 +47,116 @@ class RecordedLinkTests(unittest.TestCase):
         self.assertEqual(self.file.stat().st_mtime_ns, self.before.st_mtime_ns)
         self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
 
+    def test_rollback_candidates_are_read_only_and_include_original_absence(self):
+        created = self.folder / 'new-file'
+        self.transaction.stage(self.file, b'new bytes')
+        self.transaction.stage(created, b'created bytes')
+        self.stage(); self.publish()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        journal = (loaded.directory / 'operation.json').read_bytes()
+        before = [recovery.signature(path) for path in (self.file, created)]
+        link = recovery.link_signature(self.link)
+        self.assertEqual(loaded.rollback_candidates(), {
+            str(self.file): str(loaded.directory / '0.before'), str(created): None})
+        self.assertEqual((loaded.directory / 'operation.json').read_bytes(), journal)
+        self.assertEqual([recovery.signature(path) for path in (self.file, created)], before)
+        self.assertEqual(recovery.link_signature(self.link), link)
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertFalse(created.exists())
+        self.assertEqual(self.file.read_bytes(), b'old bytes\x00')
+
+    def test_invalid_original_refuses_before_any_file_or_link_restore(self):
+        for defect in ('corrupt', 'missing', 'mode', 'symlink'):
+            with self.subTest(defect=defect):
+                folder = self.folder / defect; folder.mkdir()
+                first, second, link = (folder / name for name in ('first', 'second', 'alias'))
+                first.write_bytes(b'first old'); second.write_bytes(b'second old')
+                transaction = recovery.ConfigTransaction(self.root / ('operation-' + defect), self.lock)
+                transaction.stage(first, b'first new'); transaction.stage(second, b'second new')
+                transaction.stage_link(link, 'first', before=None)
+                transaction.validate(lambda paths: True); transaction.publish()
+                original = transaction.directory / '0.before'
+                if defect == 'corrupt': original.write_bytes(b'corrupt')
+                elif defect == 'missing': original.unlink()
+                elif defect == 'mode': original.chmod(0o600)
+                else:
+                    original.unlink(); original.symlink_to(first)
+                before = [recovery.signature(path) for path in (first, second)]
+                link_before = recovery.link_signature(link)
+                callbacks = mock.Mock(return_value=True)
+                self.assertFalse(transaction.rollback(callbacks, callbacks))
+                self.assertEqual([recovery.signature(path) for path in (first, second)], before)
+                self.assertEqual(recovery.link_signature(link), link_before)
+                callbacks.assert_not_called()
+                self.assertEqual(transaction.record['phase'], 'recovery_required')
+
+    def test_late_operator_drift_refuses_before_other_managed_changes(self):
+        for defect in ('file', 'link'):
+            with self.subTest(defect=defect):
+                folder = self.folder / defect; folder.mkdir()
+                first, second = (folder / name for name in ('first', 'second'))
+                first.write_bytes(b'old'); second.write_bytes(b'old')
+                links = [folder / name for name in ('first-alias', 'second-alias')]
+                transaction = recovery.ConfigTransaction(self.root / ('operation-' + defect), self.lock)
+                transaction.stage(first, b'new'); transaction.stage(second, b'new')
+                for link in links: transaction.stage_link(link, 'first', before=None)
+                transaction.validate(lambda paths: True); transaction.publish()
+                if defect == 'file': first.write_bytes(b'operator bytes')
+                else:
+                    links[0].unlink(); links[0].symlink_to('operator-service')
+                before = [recovery.signature(path) for path in (first, second)]
+                link_before = [recovery.link_signature(link) for link in links]
+                journal = (transaction.directory / 'operation.json').read_bytes()
+                with self.assertRaises(RuntimeError): transaction.rollback_candidates()
+                self.assertEqual((transaction.directory / 'operation.json').read_bytes(), journal)
+                self.assertFalse(transaction.rollback(lambda paths: True, lambda paths: True))
+                self.assertEqual([recovery.signature(path) for path in (first, second)], before)
+                self.assertEqual([recovery.link_signature(link) for link in links], link_before)
+
+    def test_rollback_preflight_requires_current_lease_and_rechecks_before_use(self):
+        self.transaction.stage(self.file, b'new'); self.stage(); self.publish()
+        file_before, link_before = recovery.signature(self.file), recovery.link_signature(self.link)
+        journal = (self.transaction.directory / 'operation.json').read_bytes()
+        candidates = self.transaction.rollback_candidates
+        def lose_lease():
+            result = candidates(); self.lock.close(); return result
+        with mock.patch.object(self.transaction, 'rollback_candidates', side_effect=lose_lease):
+            with self.assertRaises(ValueError):
+                self.transaction.rollback(lambda paths: True, lambda paths: True)
+        self.assertEqual(recovery.signature(self.file), file_before)
+        self.assertEqual(recovery.link_signature(self.link), link_before)
+        self.assertEqual((self.transaction.directory / 'operation.json').read_bytes(), journal)
+        with self.assertRaises(ValueError): candidates()
+
+    def test_partial_publication_preflight_skips_unattempted_files(self):
+        later = self.folder / 'later'; later.write_bytes(b'later old')
+        self.transaction.stage(self.file, b'new'); self.transaction.stage(later, b'later new')
+        self.transaction.validate(lambda paths: True)
+        replace = recovery.replace_file
+        def interrupted(*args):
+            replace(*args)
+            raise OSError('injected interruption')
+        with mock.patch.object(recovery, 'replace_file', side_effect=interrupted):
+            with self.assertRaises(OSError): self.transaction.publish()
+        (self.transaction.directory / '1.before').unlink()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertFalse(loaded.record['files'][1]['publish_attempted'])
+        self.assertEqual(loaded.rollback_candidates(), {
+            str(self.file): str(loaded.directory / '0.before')})
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertEqual(later.read_bytes(), b'later old')
+
+    def test_post_preflight_file_drift_is_rechecked_before_replacement(self):
+        self.transaction.stage(self.file, b'new'); self.transaction.validate(lambda paths: True)
+        self.transaction.publish()
+        candidates = self.transaction.rollback_candidates
+        def drift():
+            result = candidates(); self.file.write_bytes(b'operator bytes'); return result
+        with mock.patch.object(self.transaction, 'rollback_candidates', side_effect=drift):
+            self.assertFalse(self.transaction.rollback(lambda paths: True, lambda paths: True))
+        self.assertEqual(self.file.read_bytes(), b'operator bytes')
+
     def test_file_only_records_remain_schema_one_and_future_versions_refuse(self):
         self.transaction.stage(self.file, b'new')
         self.assertEqual(self.transaction.record['schema_version'], 1)

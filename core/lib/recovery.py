@@ -701,11 +701,67 @@ class ConfigTransaction:
             from deployment import verify_unit_record
             verify_unit_record(self.record)
 
+    def _rollback_link_owned(self, entry):
+        require_lock(self.lock)
+        current = link_signature(entry['path'])
+        if entry['before'] is not None:
+            if current != entry['before']:
+                raise RuntimeError('Operator managed link changed; recovery refused')
+        elif entry['create_attempted'] and current is not None:
+            if entry['created'] is None or current != entry['created']:
+                raise RuntimeError('Unowned managed link; recovery refused')
+            return True
+        return False
+
+    def _rollback_original(self, entry):
+        require_lock(self.lock)
+        target = Path(entry['path'])
+        if target.resolve() != target:
+            raise RuntimeError('Managed configuration path redirected; recovery refused')
+        current = signature(target)
+        if current is not None:
+            expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
+            known = [content_metadata(expected)]
+            if entry['before'] is not None:
+                known.append(content_metadata(entry['before']))
+            if content_metadata(current) not in known:
+                raise RuntimeError('Operator configuration changed; automatic recovery refused')
+        elif entry['before'] is not None:
+            raise RuntimeError('Managed configuration disappeared; automatic recovery refused')
+        if entry['before'] is None:
+            return None
+        original = self.directory / f'{entry["index"]}.before'
+        captured = signature(original)
+        if captured is None or any(captured[key] != entry['before'][key]
+                                   for key in ('sha256', 'xattrs_sha256', 'mode', 'mtime_ns')):
+            raise RuntimeError('Prior configuration artifact checksum mismatch')
+        return str(original)
+
+    def rollback_candidates(self):
+        """Check all inputs without writes; original absence maps to None.
+
+        This is not native syntax validation or permission to recover services.
+        Callers must retain the lease and recheck inputs before using this view.
+        """
+        require_lock(self.lock)
+        self._validate_links()
+        self._verify_native_scope()
+        if any(signature(path) != before for path,before in self.record.get('unchanged_files', {}).items()):
+            raise RuntimeError('Unchanged managed file changed; recovery refused')
+        for entry in self.record.get('links', []):
+            self._rollback_link_owned(entry)
+        candidates = {entry['path']: self._rollback_original(entry)
+                      for entry in self.record['files'] if entry['publish_attempted']}
+        require_lock(self.lock)
+        return candidates
+
     def rollback(self, validate_restored, check_services):
         require_lock(self.lock)
         paths = ([entry['path'] for entry in self.record['files'] if entry['publish_attempted']]
                  + [entry['path'] for entry in self.record.get('links', []) if entry['create_attempted']])
         try:
+            self.rollback_candidates()
+            require_lock(self.lock)
             self.record['phase'] = 'restoring_configuration'
             self._write_record()
             self._validate_links()
@@ -713,39 +769,19 @@ class ConfigTransaction:
             if any(signature(path) != before for path,before in self.record.get('unchanged_files', {}).items()):
                 raise RuntimeError('Unchanged managed file changed; recovery refused')
             for entry in reversed(self.record.get('links', [])):
-                current = link_signature(entry['path'])
-                if entry['before'] is not None:
-                    if current != entry['before']:
-                        raise RuntimeError('Operator managed link changed; recovery refused')
-                elif entry['create_attempted'] and current is not None:
-                    if entry['created'] is None or current != entry['created']:
-                        raise RuntimeError('Unowned managed link; recovery refused')
+                if self._rollback_link_owned(entry):
                     os.unlink(entry['path'])
                     sync_directory(Path(entry['path']).parent)
             for entry in reversed(self.record['files']):
                 if not entry['publish_attempted']:
                     continue
                 target = Path(entry['path'])
-                current = signature(target)
-                if current is not None:
-                    expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
-                    known = [content_metadata(expected)]
-                    if entry['before'] is not None:
-                        known.append(content_metadata(entry['before']))
-                    if content_metadata(current) not in known:
-                        raise RuntimeError('Operator configuration changed; automatic recovery refused')
-                elif entry['before'] is not None:
-                    raise RuntimeError('Managed configuration disappeared; automatic recovery refused')
-                if entry['before'] is None:
+                original = self._rollback_original(entry)
+                if original is None:
                     target.unlink(missing_ok=True)
                     if target.parent.exists():
                         sync_directory(target.parent)
                 else:
-                    original = self.directory / f'{entry["index"]}.before'
-                    captured = signature(original)
-                    if captured is None or any(captured[key] != entry['before'][key]
-                                               for key in ('sha256', 'xattrs_sha256', 'mode', 'mtime_ns')):
-                        raise RuntimeError('Prior configuration artifact checksum mismatch')
                     replace_file(original, target, [entry['before']['uid'], entry['before']['gid']])
                     if content_metadata(signature(target)) != content_metadata(entry['before']):
                         raise RuntimeError('Restored configuration bytes/metadata mismatch')

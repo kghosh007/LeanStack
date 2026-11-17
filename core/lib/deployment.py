@@ -409,10 +409,12 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     return True
 
 
-def publish_unit_files(source, destination, state, lock, transaction_factory, *, native=False):
+def publish_unit_files(source, destination, state, lock, transaction_factory, *, native=False, observe_before_publish=None):
     """Record selected file/link changes; manager activation is a separate boundary."""
     from recovery import link_signature, require_lock, signature
     require_lock(lock)
+    if observe_before_publish is not None and not native:
+        raise ValueError('Manager observation requires native publication')
     destination, state = Path(destination).absolute(), Path(state).absolute()
     payload = unit_payload(source)
     files = payload
@@ -536,6 +538,12 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
                 transaction._write_record()
             return True
         transaction.validate(validate)
+        if observe_before_publish is not None:
+            if observe_before_publish(transaction) is not True:
+                raise RuntimeError('Prior manager observation failed')
+            verify_inputs()
+            if any(signature(path) != value for path,value in before_files.items()):
+                raise RuntimeError('Systemd files changed during prior manager observation')
         transaction.publish()
         verify_inputs()
         if any(path.read_bytes() != content for path,content in planned.items()):
@@ -564,14 +572,16 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         raise RuntimeError('Systemd publication failed; prior selected files and owned aliases restored') from None
 
 
-def snapshot_background_units(transaction, *, background_only=False):
+def snapshot_background_units(transaction, *, background_only=False, before_publication=False):
     """Record read-only manager identities; this does not provide runtime recovery."""
     import subprocess
     from recovery import require_lock
     require_lock(transaction.lock)
     record = transaction.record
-    if record.get('phase') != 'unit_files_active':
-        raise RuntimeError('Manager observation requires successful native file publication')
+    if before_publication and background_only:
+        raise ValueError('Prior publication observation requires the full canonical/alias inventory')
+    if record.get('phase') != ('validated' if before_publication else 'unit_files_active'):
+        raise RuntimeError('Manager observation requires the expected validated publication phase')
     verify_unit_record(record)
     if not isinstance(record.get('manager_observations', []), list):
         raise RuntimeError('Invalid prior manager observations')

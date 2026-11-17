@@ -897,6 +897,134 @@ class SystemdRuntimeTests(unittest.TestCase):
         self.assertEqual(self.runtime_record()['attempts'][-1]['outcome'], 'attempting')
 
 
+class SystemdPrepublicationTests(unittest.TestCase):
+    records = SystemdFileTests.records
+
+    def setUp(self):
+        SystemdNativePublicationTests.setUp(self)
+        self.prepublication_patch.stop()
+        self.commands = []
+        self.changes = {}
+        self.overrides = {}
+        self.failure = None
+        self.physical_before = self.physical()
+        patcher = mock.patch('subprocess.run', side_effect=self.command)
+        patcher.start(); self.addCleanup(patcher.stop)
+
+    def physical(self):
+        names = [*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES]
+        paths = [*(self.target / name for name in names), self.state]
+        return {str(path):recovery.link_signature(path) if path.is_symlink() else recovery.signature(path) for path in paths}
+
+    def command(self, args, **options):
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertTrue(any(json.loads(path.read_text())['phase'] == 'validated' for path in self.records()))
+        name = args[4]
+        target = deployment.UNIT_ALIASES.get(name, name)
+        fields = {'NeedDaemonReload':'no'}
+        if not (self.target / target).exists():
+            fields.update(Id=name, Names=name, LoadState='not-found', FragmentPath='', UnitFileState='', InvocationID='')
+        fields.update(self.overrides.get(name, {}))
+        self.changes = {name:fields}
+        return SystemdManagerSnapshotTests.command(self, args, **options)
+
+    def apply(self):
+        return SystemdNativePublicationTests.apply(self)
+
+    def test_actual_writer_observes_validated_prior_manager_state_before_any_unit_changes(self):
+        self.assertTrue(self.apply())
+        record = json.loads(self.records()[0].read_text())
+        observation = record['manager_before_publication']
+        self.assertEqual(set(observation['units']), set(deployment.REQUIRED_UNITS) | set(deployment.UNIT_ALIASES))
+        self.assertTrue(all(fields['NeedDaemonReload'] == 'no' for fields in observation['units'].values()))
+        self.assertEqual(len(self.commands), 12)
+        self.assertEqual(record['phase'], 'unit_files_active')
+
+    def test_stale_cached_unit_stops_before_first_unit_provenance_or_alias_write(self):
+        self.overrides['cp-cron.timer'] = {'NeedDaemonReload':'yes'}
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertIsNone(self.upgrader._systemd_publication)
+        record = json.loads(self.records()[0].read_text())
+        self.assertNotIn('manager_before_publication', record)
+        self.assertEqual(record['manager_observations'][-1]['units']['cp-cron.timer']['NeedDaemonReload'], 'yes')
+
+    def test_existing_units_remain_exact_when_prior_manager_state_is_stale(self):
+        self.apply()
+        self.physical_before = self.physical()
+        self.source.write_text(self.source.read_text() + '\n# next candidate\n')
+        self.overrides['cp-cron.service'] = {'NeedDaemonReload':'yes'}
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertIsNone(self.upgrader._systemd_publication)
+
+    def test_failed_manager_read_and_busy_job_preserve_prior_files(self):
+        self.failure = 'timeout'
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.failure = None
+        self.overrides['cp-cron.service'] = {'Job':'42'}
+        with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+
+    def test_prepublication_observation_persistence_failure_prevents_publication(self):
+        original = recovery.write_operation
+        def fail(directory, name, record, lock):
+            if record.get('manager_before_publication') is not None: raise OSError('observation write failed')
+            return original(directory, name, record, lock)
+        with mock.patch.object(recovery, 'write_operation', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertIsNone(self.upgrader._systemd_publication)
+
+    def test_native_noop_captures_fresh_prior_state_without_replacing_files(self):
+        self.apply()
+        self.physical_before = self.physical()
+        self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertEqual(len(self.records()), 2)
+        self.assertEqual(len(self.commands), 24)
+
+    def test_dry_run_and_offline_publication_never_query_host_manager(self):
+        self.upgrader.dry_run = True
+        self.assertTrue(self.apply())
+        self.assertEqual(self.commands, [])
+        self.upgrader.dry_run = False
+        with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':str(self.host)}):
+            self.assertTrue(self.upgrader._sync_systemd_files())
+        self.assertEqual(self.commands, [])
+
+    def test_false_observer_result_refuses_before_publication(self):
+        with mock.patch.object(self.upgrader, '_observe_before_unit_publication', return_value=False):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(self.physical(), self.physical_before)
+        self.assertEqual(self.commands, [])
+
+    def test_operator_file_drift_during_observation_refuses_before_any_selected_write(self):
+        original = self.command
+        path = self.target / 'cp-cron.service'
+        def race(args, **options):
+            result = original(args, **options)
+            if args[4] == 'ls-cron.timer': path.write_text('operator changed during observation')
+            return result
+        with mock.patch('subprocess.run', side_effect=race):
+            with self.assertRaisesRegex(RuntimeError, 'before publication'): self.apply()
+        self.assertEqual(path.read_text(), 'operator changed during observation')
+        expected = dict(self.physical_before, **{str(path):recovery.signature(path)})
+        self.assertEqual(self.physical(), expected)
+        self.assertIsNone(self.upgrader._systemd_publication)
+
+    def test_prepublication_profile_requires_validated_phase_and_full_inventory(self):
+        self.apply()
+        transaction = self.upgrader._systemd_publication
+        count = len(self.commands)
+        with self.assertRaisesRegex(RuntimeError, 'validated publication phase'):
+            deployment.snapshot_background_units(transaction, before_publication=True)
+        with self.assertRaisesRegex(ValueError, 'full canonical/alias inventory'):
+            deployment.snapshot_background_units(transaction, before_publication=True, background_only=True)
+        self.assertEqual(len(self.commands), count)
+
+
 class SystemdNativePublicationTests(unittest.TestCase):
     records = SystemdFileTests.records
 
@@ -916,6 +1044,17 @@ class SystemdNativePublicationTests(unittest.TestCase):
         self.paths = [self.target, self.vendor]
         patcher = mock.patch.object(deployment, 'unit_search_paths', side_effect=lambda: self.paths, create=True)
         self.lookup = patcher.start(); self.addCleanup(patcher.stop)
+        def observe(transaction):
+            units = {name:dict(Id=name, Names=name, LoadState='not-found', ActiveState='inactive', SubState='dead',
+                              FragmentPath='', DropInPaths='', UnitFileState='', Job='', NeedDaemonReload='no',
+                              InvocationID='', **({'MainPID':'0'} if name.endswith('.service') else {}))
+                     for name in (*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES)}
+            transaction.record['manager_before_publication'] = dict(schema_version=1,
+                scope='background-manager-observation-only', units=units)
+            transaction._write_record()
+            return True
+        self.prepublication_patch = mock.patch.object(self.upgrader, '_observe_before_unit_publication', side_effect=observe, create=True)
+        self.prepublication_patch.start(); self.addCleanup(self.prepublication_patch.stop)
 
     def apply(self):
         # All literal destinations in this actual upgrader were already remapped.

@@ -710,6 +710,17 @@ class LeanStackUpgrader:
                 raise RuntimeError('Template file recovery required; retain operation artifacts') from None
             raise RuntimeError('Template publication failed; prior selected files restored') from None
 
+    def _observe_before_unit_publication(self, transaction):
+        """Retain known prior manager state before replacing any unit files."""
+        deployment = deployment_helper()
+        observation = deployment.snapshot_background_units(transaction, before_publication=True)
+        if (set(observation['units']) != set((*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES))
+                or any(fields['NeedDaemonReload'] != 'no' for fields in observation['units'].values())):
+            raise RuntimeError('Prior manager configuration is stale; review before unit publication')
+        transaction.record['manager_before_publication'] = observation
+        transaction._write_record()
+        return True
+
     def _sync_systemd_files(self):
         """Publish recorded unit bytes and aliases without manager actions."""
         self._systemd_publication = None
@@ -727,7 +738,8 @@ class LeanStackUpgrader:
             publication = self._configuration_transaction(*args)
             return publication
         result = deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
-            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, factory, native=root == Path('/'))
+            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, factory, native=root == Path('/'),
+            observe_before_publish=self._observe_before_unit_publication if root == Path('/') else None)
         if result is True and root == Path('/'):
             self._systemd_publication = publication
         return result

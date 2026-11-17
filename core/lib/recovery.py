@@ -425,6 +425,18 @@ def restore_control_database(backup_directory, artifact, destination, operation_
         raise
 
 
+def _valid_link_target(path, target):
+    if not isinstance(target, str) or not target or '\0' in target:
+        return False
+    if Path(target).name == target and target not in ('.', '..'):
+        return True
+    if target != '../' + path.name:
+        return False
+    wanted = ((path.parent.name == 'timers.target.wants' and path.suffix == '.timer')
+              or (path.parent.name == 'multi-user.target.wants' and path.suffix == '.service'))
+    return bool(wanted and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*\.(service|timer)', path.name))
+
+
 class ConfigTransaction:
     """Stage files and no-clobber links privately, then publish only validated candidates.
 
@@ -485,8 +497,7 @@ class ConfigTransaction:
                 path, target = Path(entry['path']), entry['target']
                 if (not path.is_absolute() or path.parent.resolve() / path.name != path
                         or path.is_relative_to(self.directory) or str(path) in paths
-                        or not isinstance(target, str) or not target or '\0' in target
-                        or Path(target).name != target or target in ('.', '..')
+                        or not _valid_link_target(path, target)
                         or type(entry['create_attempted']) is not bool):
                     raise ValueError('Invalid managed link path or target')
                 paths.add(str(path))
@@ -516,10 +527,11 @@ class ConfigTransaction:
         require_lock(self.lock)
         if self.record['phase'] not in ('staging', 'validated', 'validation_failed'):
             raise RuntimeError('Cannot stage links after publication starts')
-        path = Path(path).absolute()
-        path = path.parent.resolve() / path.name
-        if (not isinstance(target, str) or not target or '\0' in target or Path(target).name != target
-                or target in ('.', '..') or path.is_relative_to(self.directory)
+        logical = Path(path).absolute()
+        path = logical.parent.resolve() / logical.name
+        if (not _valid_link_target(path, target)
+                or (isinstance(target, str) and target.startswith('../') and path != logical)
+                or path.is_relative_to(self.directory)
                 or any(entry['path'] == str(path) for entry in [*self.record['files'], *self.record.get('links', [])])):
             raise ValueError('Invalid or duplicate managed link')
         current = link_signature(path)

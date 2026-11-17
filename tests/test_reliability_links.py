@@ -168,6 +168,80 @@ class RecordedLinkTests(unittest.TestCase):
         self.assertEqual(known.readlink(), Path('service'))
         self.assertEqual(self.file.read_bytes(), b'old bytes\x00')
 
+    def test_wants_links_reload_and_restore_missing_state(self):
+        pairs = [('timers.target.wants', 'cp-cron.timer'), ('multi-user.target.wants', 'ls-gatekeeper.service')]
+        for directory, name in pairs:
+            (self.folder / name).write_text('unit fixture')
+            path = self.folder / directory / name
+            self.transaction.stage_link(path, '../' + name, before=None)
+        self.publish()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertEqual(loaded.record['schema_version'], 2)
+        for directory, name in pairs:
+            self.assertEqual((self.folder / directory / name).readlink(), Path('../' + name))
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        for directory, name in pairs:
+            self.assertFalse((self.folder / directory).exists())
+            self.assertEqual((self.folder / name).read_text(), 'unit fixture')
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+
+    def test_existing_absolute_wants_link_is_preserved(self):
+        unit = self.folder / 'cp-cron.timer'; unit.write_text('unit fixture')
+        path = self.folder / 'timers.target.wants/cp-cron.timer'
+        path.parent.mkdir(); path.symlink_to(unit)
+        before = recovery.link_signature(path)
+        self.transaction.stage_link(path, '../cp-cron.timer', before=before)
+        self.publish()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertEqual(recovery.link_signature(path), before)
+
+    def test_wants_target_scope_and_loaded_record_are_strict(self):
+        path = self.folder / 'timers.target.wants/cp-cron.timer'
+        for target in ('../../cp-cron.timer', '../other.timer', '.././cp-cron.timer',
+                       '../cp-cron.timer/', '/absolute/cp-cron.timer'):
+            with self.assertRaises(ValueError): self.transaction.stage_link(path, target, before=None)
+        for directory,name in [('other.target.wants', 'cp-cron.timer'),
+                               ('timers.target.wants', 'ls-gatekeeper.service'),
+                               ('multi-user.target.wants', 'cp-cron.timer')]:
+            with self.assertRaises(ValueError):
+                self.transaction.stage_link(self.folder / directory / name, '../' + name, before=None)
+        self.transaction.stage_link(path, '../cp-cron.timer', before=None)
+        self.transaction.record['links'][0]['target'] = '../other.timer'
+        self.transaction._write_record()
+        with self.assertRaises(ValueError): recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertFalse(path.parent.exists())
+
+    def test_wants_partial_failure_recovers_only_created_links_and_parents(self):
+        first = self.folder / 'timers.target.wants/cp-cron.timer'
+        second = self.folder / 'multi-user.target.wants/ls-gatekeeper.service'
+        for path in (first, second): self.transaction.stage_link(path, '../' + path.name, before=None)
+        original = recovery.os.symlink
+        def fail(target, path, *args, **kwargs):
+            if Path(path) == second: raise OSError('enable link failed')
+            return original(target, path, *args, **kwargs)
+        with mock.patch.object(recovery.os, 'symlink', side_effect=fail):
+            with self.assertRaises(OSError): self.publish()
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertTrue(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertFalse(first.parent.exists()); self.assertFalse(second.parent.exists())
+
+    def test_operator_replacement_of_wants_link_requires_recovery(self):
+        path = self.folder / 'timers.target.wants/cp-cron.timer'
+        self.transaction.stage_link(path, '../' + path.name, before=None); self.publish()
+        path.unlink(); path.write_text('operator replacement')
+        loaded = recovery.ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertFalse(loaded.rollback(lambda paths: True, lambda paths: True))
+        self.assertEqual(path.read_text(), 'operator replacement')
+        self.assertEqual(loaded.record['phase'], 'recovery_required')
+
+    def test_wants_parent_redirection_is_refused(self):
+        redirected = self.root / 'elsewhere/timers.target.wants'; redirected.mkdir(parents=True)
+        parent = self.folder / 'timers.target.wants'; parent.symlink_to(redirected, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.transaction.stage_link(parent / 'cp-cron.timer', '../cp-cron.timer', before=None)
+        self.assertEqual(list(redirected.iterdir()), [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -290,8 +290,8 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("cache-config.conf", c_content)
         self.assertIn("leanstack-holepunch.php", c_content)
         self.assertIn("leanstack-apcu.php", c_content)
-        self.assertIn("/var/cache/angie/sites", c_content)
-        self.assertIn("/etc/angie/cache-zones", c_content)
+        self.assertIn('SITE_CACHE_DIR="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"', c_content)
+        self.assertIn('ZONE_FILE="${ANGIE_CONF_DIR}/cache-zones/${DOMAIN}.conf"', c_content)
 
     def test_sqlite_db_lifecycle(self):
         """Verify SQLite database schema and operations."""
@@ -1480,7 +1480,7 @@ exit 0
         self.assertIn("mariadb.conf.d", "etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf")
         self.assertIn("/etc/mysql/conf.d/", "/etc/mysql/conf.d/99-leanstack-highqps.cnf")
         self.assertIn("[mariadb]", p3_content)
-        self.assertIn("innodb_flush_log_at_trx_commit = 2", p3_content)
+        self.assertNotIn("skip-log-bin", p3_content)
 
         up = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
         with open(up, "r") as f:
@@ -1492,7 +1492,7 @@ exit 0
         with open(db_tune, "r") as f:
             tuner = f.read()
         self.assertIn("[mariadb]", tuner)
-        self.assertIn("innodb_flush_log_at_trx_commit", tuner)
+        self.assertIn("db_policy.FLUSH", tuner)
 
     def test_asset_loading_exclusion_system(self):
         """Verify global and per-page asset loading exclusion system in leanstack-bridge.php.tpl."""
@@ -1604,7 +1604,8 @@ exit 0
                 cnf_text = f.read()
             self.assertIn("[mysqld]", cnf_text)
             self.assertIn("[mariadb]", cnf_text)
-            self.assertIn("innodb_flush_log_at_trx_commit = 2", cnf_text)
+            self.assertIn("innodb_flush_log_at_trx_commit = 1", cnf_text)
+            self.assertNotIn("skip-log-bin", cnf_text)
             self.assertIn("performance_schema             = OFF", cnf_text)
             self.assertIn("skip-name-resolve              = 1", cnf_text)
 
@@ -1676,9 +1677,8 @@ exit 0
         # LS-07: Stdin piping for MariaDB & WP-CLI admin password
         self.assertIn("--prompt=admin_password", lsctl_code)
         self.assertIn('<<< "${ADMIN_PASS}"', lsctl_code)
-        self.assertIn("mariadb <<EOF", lsctl_code)
-        self.assertNotIn('-e "CREATE DATABASE IF NOT EXISTS', lsctl_code)
-        self.assertNotIn('-e "DROP DATABASE IF EXISTS', lsctl_code)
+        self.assertRegex(lsctl_code, r"mariadb <<EOF\nCREATE USER [^\n]*IDENTIFIED BY '\$\{DB_PASS\}';\nEOF")
+        self.assertNotRegex(lsctl_code, r"\bmariadb\b[^\n]*\s-e\s[^\n]*DB_PASS")
 
         # LS-07: Backup permissions
         self.assertIn('chmod 700 "/var/backups/lsctl" "$BACKUP_DIR"', lsctl_code)
@@ -1789,14 +1789,12 @@ exit 0
             lsctl_code = f.read()
 
         # LS-10: Provisioning trap remains armed until AFTER database insertion
+        trap_arm_pos = lsctl_code.find('trap \'create_finish "$?"\' EXIT')
         db_insert_pos = lsctl_code.rfind("INSERT INTO sites")
-        trap_disarm_pos = lsctl_code.rfind("trap - ERR")
-        self.assertNotEqual(db_insert_pos, -1)
-        self.assertNotEqual(trap_disarm_pos, -1)
-        self.assertGreater(trap_disarm_pos, db_insert_pos, "trap - ERR must be disarmed AFTER INSERT INTO sites")
-
-        # LS-10: cleanup_on_error cleans up partial sites row
-        self.assertIn("DELETE FROM sites WHERE domain='$DOMAIN'", lsctl_code)
+        trap_disarm_pos = lsctl_code.find("trap leanstack_maintenance_release EXIT", db_insert_pos)
+        self.assertGreaterEqual(trap_arm_pos, 0)
+        self.assertGreater(db_insert_pos, trap_arm_pos)
+        self.assertGreater(trap_disarm_pos, db_insert_pos)
 
         # LS-11: Migration 0003 exists and adds cache_prefix
         mig_path = os.path.join(BASE_DIR, "core", "migrations", "0003_add_cache_prefix.py")
@@ -1807,14 +1805,12 @@ exit 0
 
         # LS-11: lsctl records and validates cache_prefix
         self.assertIn("cache_prefix", lsctl_code)
-        self.assertIn('CACHE_PREFIX="ls_${USER_NAME}_"', lsctl_code)
-        self.assertIn('valkey-cli -s /run/valkey/valkey.sock --scan --pattern "${CACHE_PREFIX}*"', lsctl_code)
-        self.assertNotIn('valkey-cli -s /run/valkey/valkey.sock --scan --pattern "${USER_NAME}_*"', lsctl_code)
+        self.assertIn('valkey_acl purge "$USER_NAME" "$CACHE_PREFIX"', lsctl_code)
+        self.assertNotIn('valkey-cli -s /run/valkey/valkey.sock --scan', lsctl_code)
 
-        # LS-12: warn_php_budget enforcement
-        self.assertIn('if [ "$force" -ne 1 ]; then', lsctl_code)
-        self.assertIn("Exceeding host PHP worker budget", lsctl_code)
-        self.assertIn('if ! warn_php_budget "$USED_CHILDREN" "$SITE_MAX_CHILDREN" "$HOST_BUDGET"', lsctl_code)
+        # LS-12: Admission uses the same byte budget for create, pool edits, and PHP switches.
+        for operation in ("create", "pool", "php"):
+            self.assertIn(f"$(admit_site_capacity {operation} ", lsctl_code)
 
         # LS-17: Domain validation and system user guardrails
         self.assertIn("validate_domain()", lsctl_code)

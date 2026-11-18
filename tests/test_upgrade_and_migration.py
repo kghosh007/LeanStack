@@ -830,7 +830,7 @@ server {
             self.assertEqual(f.read(), updated)
 
     def test_reconcile_angie_tuning(self):
-        """Verify Angie worker connections and FastCGI microcache max size reconciliation."""
+        """Reconcile Angie workers while preserving the operator's configured cache allocation."""
         angie_conf = os.path.join(self.test_dir, "angie.conf")
         with open(angie_conf, "w") as f:
             f.write("events {\n    worker_connections 1024;\n}\nhttp {\n    fastcgi_cache_path /var/cache/angie/fastcgi keys_zone=WORDPRESS:100m max_size=100m;\n}\n")
@@ -841,7 +841,7 @@ server {
         with open(angie_conf, "r") as f:
             updated = f.read()
         self.assertRegex(updated, r"worker_connections\s+(4096|8192|16384);")
-        self.assertRegex(updated, r"max_size=(256m|512m|1024m);")
+        self.assertIn("keys_zone=WORDPRESS:100m max_size=100m;", updated)
 
         # Idempotency check
         res2 = self.upgrader.reconcile_angie_tuning(angie_conf=angie_conf)

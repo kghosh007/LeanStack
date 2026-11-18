@@ -165,23 +165,26 @@ class InstallerFailureTests(unittest.TestCase):
                 provision.validate_host(["8.3"])
         self.assertEqual(calls, [["angie", "-t"]])
 
-    def test_failed_service_start_stops_later_services_optional_failure_warns(self):
+    def test_failed_database_activation_stops_later_services_and_optional_failure_warns(self):
         calls = []
         def command(argv, **kwargs):
             calls.append(argv)
-            failed = argv[0] == "sysctl" or argv[:3] == ["systemctl", "restart", "mariadb"]
+            failed = argv[0] == "sysctl"
             return subprocess.CompletedProcess(argv, 1 if failed else 0, "", "injected service failure")
         output = io.StringIO()
         with mock.patch.object(provision.subprocess, "run", side_effect=command), \
              mock.patch.object(provision.valkey, 'activate_cache', return_value={}) as cache, \
+             mock.patch.object(provision, '_install_database_policy', side_effect=provision.ProvisionError(
+                 'database activation', 'MariaDB', 'SQL readback failed')) as sql, \
              mock.patch.object(provision, "heal_grubenv"), redirect_stderr(output):
             with self.assertRaises(provision.ProvisionError) as result:
-                provision.host_services(["8.3"], {}, '/fixture/socket', None)
+                provision.host_services(["8.3"], {}, '/fixture/socket', None, self.profile)
         self.assertIn("optional kernel tuning", output.getvalue())
-        self.assertEqual(calls[-1], ["systemctl", "restart", "mariadb"])
         cache.assert_called_once()
+        sql.assert_called_once_with(self.profile, None)
         self.assertFalse(any('valkey.service' in call or 'valkey-server.service' in call for call in calls))
-        self.assertIn("service activation", str(result.exception))
+        self.assertFalse(any('angie' in call or 'php8.3-fpm' in call or 'restart' in call for call in calls))
+        self.assertIn('SQL readback failed', str(result.exception))
 
     def test_atomic_file_failure_preserves_original(self):
         with tempfile.TemporaryDirectory() as root:

@@ -27,6 +27,7 @@ class TestRegistrationState(unittest.TestCase):
         self.work = Path(temporary.name)
         self.source = CLI.read_text()
         self.env = os.environ.copy()
+        self.env.pop("LEANSTACK_MAINTENANCE_FD", None)
         self.env.update({
             "LIB_DIR": str(LIB), "DB_DIR": str(self.work / "control"),
             "DB_FILE": str(self.work / "control/sites.db"),
@@ -54,14 +55,14 @@ class TestRegistrationState(unittest.TestCase):
             )
         self.other = self.rows()
 
-    def function(self, name, indent=""):
-        pattern = rf"(?ms)^{indent}{name}\(\) \{{\n.*?^{indent}\}}$"
+    def function(self, name):
+        pattern = rf"(?ms)^{name}\(\) \{{\n.*?^\}}$"
         match = re.search(pattern, self.source)
         self.assertIsNotNone(match, name)
         return match.group() + "\n"
 
     def registration(self):
-        return self.source.split("# Register in SQLite\n", 1)[1].split("trap - ERR", 1)[0]
+        return self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
     def bash(self, script, env=None):
         return subprocess.run(
@@ -192,31 +193,42 @@ sudo() {
         with sqlite3.connect(self.env["DB_FILE"]) as conn:
             conn.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON sites "
                          "WHEN NEW.domain='new.example.test' BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
-        cleanup = self.function("cleanup_on_error", "        ")
-        for prefix in ["/etc/", "/var/", "/home/", "/run/"]:
-            cleanup = cleanup.replace(prefix, str(host) + prefix)
-        self.env["FIXTURE_HOST"] = str(host)
+        cleanup = "".join(self.function(name) for name in (
+            "create_cleanup_paths", "create_cleanup_databases", "create_cleanup_user", "create_finish",
+        )).replace("/etc/hosts", str(host / "etc/hosts"))
+        self.env.update(FIXTURE_HOST=str(host), LEANSTACK_ROOT=str(self.work))
         stubs = """
-mariadb() { cat > "$FIXTURE_HOST/database-cleanup.sql"; }
+mariadb() { printf '%s\\n' "$@" >> "$FIXTURE_HOST/database-cleanup.sql"; }
 valkey_acl() {
-    [ "$1" = delete ] && [ "$2" = new_site ] || return 1
+    [[ "$*" == 'unset-owned new_site fixture-valkey fixture_cache_' ]] || return 1
     sed -i '/^user new_site /d' "$FIXTURE_HOST/etc/valkey/users.acl"
 }
 systemctl() { :; }
 angie() { return 0; }
-grant_valkey_socket() { :; }
 userdel() {
     printf '%s\n' "$@" > "$FIXTURE_HOST/user-cleanup.args"
     command rm -rf "$FIXTURE_HOST/home/${@: -1}"
 }
 """
+        ownership = """
+leanstack_maintenance_acquire 0
+CREATE_OWNER="$BASHPID"
+CREATE_FILES=("$FIXTURE_HOST/etc/angie/http.d/$DOMAIN.conf"
+              "$FIXTURE_HOST/etc/angie/cache-zones/$DOMAIN.conf"
+              "$FIXTURE_HOST/etc/php/$PHP_VER/fpm/pool.d/$USER_NAME.conf")
+CREATE_DIRS=("$FIXTURE_HOST/var/cache/angie/sites/$DOMAIN" "$FIXTURE_HOST/etc/angie/tenant-custom/$DOMAIN")
+CREATE_HOSTS=1 CREATE_DB=1 CREATE_DB_USER=1 CREATE_USER=1 CREATE_HOME=1
+CREATE_FPM_RELOADED=1 CREATE_ANGIE_RELOADED=1
+CREATE_PENDING= CREATE_ACL=owned VALKEY_PASS=fixture-valkey
+trap 'create_finish "$?"' EXIT
+"""
         result = self.bash(
-            self.wrapper + self.function("is_system_user") + stubs + cleanup +
-            "\nUSER_CREATED=1\nACL_ATTEMPTED=1\ntrap cleanup_on_error ERR\n" + self.registration() +
-            '\ntrap - ERR\nprintf "unexpected-success\\n"\n'
+            self.wrapper + self.function("db_query") + stubs + cleanup + ownership + self.registration() +
+            '\ntrap leanstack_maintenance_release EXIT\nprintf "unexpected-success\\n"\n'
         )
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("injected registration failure", result.stderr)
+        self.assertEqual(result.stderr.count("Automatic rollback"), 1)
         self.assertNotIn("unexpected-success", result.stdout)
         self.assertEqual(self.rows(), self.other)
         for path, content in protected.items():
@@ -231,6 +243,7 @@ userdel() {
         self.assertIn("DROP USER IF EXISTS 'new_site_u'", sql)
         self.assertNotIn("other", sql)
         self.assertEqual((host / "user-cleanup.args").read_text(), "-r\nnew_site\n")
+        self.assertEqual(self.bash("leanstack_maintenance_acquire 0").returncode, 0)
 
 
 if __name__ == "__main__":

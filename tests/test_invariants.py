@@ -18,26 +18,22 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LSCTL = os.path.join(BASE_DIR, "core", "bin", "lsctl")
 
 
-def site_children(memory_limit, budget):
-    raw = memory_limit[:-1] if memory_limit[-1:] in "MmGg" else memory_limit
-    mb = int(raw)
-    if memory_limit[-1:] in "Gg":
-        mb *= 1024
-    if mb < 1:
-        mb = 256
-    return max(2, budget * 128 // mb)
-
 
 class TestHostBudget(unittest.TestCase):
-    def test_2048mb_two_cores_budget_at_least_two(self):
-        probe = HardwareProbe(sim_ram_mb=2048, sim_cores=2)
-        php = TuningCalculator(probe.probe_all()).to_document()["php"]
-        self.assertIsInstance(php["host_budget_children"], int)
-        self.assertGreaterEqual(php["host_budget_children"], 2)
-        self.assertEqual(php["host_budget_children"], php["pm_max_children"])
-        self.assertLessEqual(php["pm_start_servers"], php["pm_max_children"])
-        self.assertLessEqual(php["pm_min_spare_servers"], php["pm_start_servers"])
-        self.assertLessEqual(php["pm_max_spare_servers"], php["pm_max_children"])
+    def test_probe_reports_actual_reference_worker_fit(self):
+        for ram in (512, 2048):
+            with self.subTest(ram=ram):
+                probe = HardwareProbe(sim_ram_mb=ram, sim_cores=2)
+                php = TuningCalculator(probe.probe_all()).to_document()['php']
+                capacity = php['capacity']
+                expected = max(0, capacity['surplus_bytes'] // capacity['requested_worker_bytes'])
+                if ram == 512:
+                    self.assertEqual(expected, 0)
+                self.assertEqual(php['host_budget_children'], expected)
+                self.assertEqual(php['pm_max_children'], expected)
+                self.assertLessEqual(php['pm_min_spare_servers'], php['pm_start_servers'])
+                self.assertLessEqual(php['pm_start_servers'], php['pm_max_spare_servers'])
+                self.assertLessEqual(php['pm_max_spare_servers'], expected)
 
 
 class TestPoolBudgetFixture(unittest.TestCase):
@@ -46,14 +42,11 @@ class TestPoolBudgetFixture(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.update({
             "LEANSTACK_ROOT": self.root,
-            "LEANSTACK_SIMULATE_RAM": "2048",
+            "LEANSTACK_SIMULATE_RAM": "8192",
             "LEANSTACK_SIMULATE_CORES": "2",
             "_LEANSTACK_LSCTL_DELEGATED": "1",
         })
-        self.budget = TuningCalculator(
-            HardwareProbe(sim_ram_mb=2048, sim_cores=2).probe_all()
-        ).to_document()["php"]["host_budget_children"]
-        self.per_site = site_children("256M", self.budget)
+
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -76,40 +69,32 @@ class TestPoolBudgetFixture(unittest.TestCase):
                     found.append(os.path.join(dirpath, name))
         return found
 
-    def test_third_site_warns_and_keeps_requested_workers(self):
-        domains = ["one.example", "two.example", "three.example"]
-        outputs = []
-        for domain in domains[:2]:
-            res = self.create(domain)
-            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            outputs.append(res.stdout)
-        self.assertNotIn("host PHP budget exceeded", outputs[0])
-        self.assertNotIn("host PHP budget exceeded", outputs[1])
-
-        # Third site exceeds host PHP worker budget and must be blocked without --force (LS-12)
-        unforced = self.create(domains[2])
-        self.assertNotEqual(unforced.returncode, 0)
-        self.assertIn("host PHP budget exceeded", unforced.stdout + unforced.stderr)
-
-        # Overriding with --force allows creating the site and keeps requested workers
-        res = self.create(domains[2], "--force")
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        self.assertIn("host PHP budget exceeded", res.stdout)
-
-        files = self.pools()
-        self.assertEqual(len(files), 3)
-        total = 0
-        for path in files:
-            text = pathlib.Path(path).read_text(encoding="utf-8")
-            self.assertIn("pm = ondemand", text)
-            self.assertNotIn("pm.start_servers", text)
-            self.assertIn(f"pm.max_children = {self.per_site}", text)
-            disabled = text.split("disable_functions] = ", 1)[1].split("\n", 1)[0]
-            self.assertIn("opcache_reset", disabled)
-            self.assertIn("apcu_clear_cache", disabled)
-            self.assertNotIn("opcache_invalidate", disabled)
-            total += self.per_site
-        self.assertGreater(total, self.budget)
+    def test_worker_memory_weight_and_force_refusal(self):
+        first = self.create('one.example')
+        self.assertEqual(first.returncode, 0, first.stderr + first.stdout)
+        pools = {path: pathlib.Path(path).read_bytes() for path in self.pools()}
+        zones = pathlib.Path(self.root) / 'etc/angie/cache-zones'
+        first_zone = (zones / 'one.example.conf').read_bytes()
+        for force in ([], ['--force']):
+            refused = self.create('two.example', '--memory-limit=4G', '--max-children=1', *force)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('PHP memory budget', refused.stderr)
+            self.assertIn('Largest safe cap: 0', refused.stderr)
+            self.assertEqual({path: pathlib.Path(path).read_bytes() for path in self.pools()}, pools)
+            self.assertEqual((zones / 'one.example.conf').read_bytes(), first_zone)
+            self.assertFalse((zones / 'two.example.conf').exists())
+        second = self.create('two.example', '--memory-limit=256M', '--max-children=1')
+        self.assertEqual(second.returncode, 0, second.stderr + second.stdout)
+        self.assertEqual(len(self.pools()), 2)
+        for path in self.pools():
+            text = pathlib.Path(path).read_text(encoding='utf-8')
+            self.assertIn('pm = ondemand', text)
+            self.assertNotIn('pm.start_servers', text)
+            self.assertIn(f'pm.max_children = {2 if path in pools else 1}', text)
+            disabled = text.split('disable_functions] = ', 1)[1].split('\n', 1)[0]
+            self.assertIn('opcache_reset', disabled)
+            self.assertIn('apcu_clear_cache', disabled)
+            self.assertNotIn('opcache_invalidate', disabled)
 
     def test_dynamic_spares_and_invalid_mode(self):
         good = self.create("shop.example", "--pool-mode=dynamic")
@@ -152,12 +137,19 @@ class TestPoolBudgetFixture(unittest.TestCase):
         rows = json.loads(listed.stdout)
         self.assertEqual(rows[0]["domain"], "edit.example")
         self.assertEqual(rows[0]["pool_mode"], "static")
+        reduction = subprocess.run(
+            [LSCTL, 'site:pool', 'edit.example', '--max-children=1'],
+            env=self.env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(reduction.returncode, 0, reduction.stderr)
+        reduced = pathlib.Path(path).read_text(encoding='utf-8')
+        self.assertIn('pm.max_children = 1', reduced)
         refused = subprocess.run(
-            [LSCTL, "site:pool", "edit.example", "--max-children=1"],
+            [LSCTL, "site:pool", "edit.example", "--max-children=0"],
             env=self.env, text=True, capture_output=True, check=False,
         )
         self.assertNotEqual(refused.returncode, 0)
-        self.assertEqual(pathlib.Path(path).read_text(encoding="utf-8"), body)
+        self.assertEqual(pathlib.Path(path).read_text(encoding="utf-8"), reduced)
 
     def test_help_lists_site_pool(self):
         res = subprocess.run(
@@ -205,7 +197,7 @@ class TestTenantIsolation(unittest.TestCase):
 
     def test_create_uses_tenant_group_only(self):
         lsctl = pathlib.Path(LSCTL).read_text(encoding="utf-8")
-        self.assertIn('useradd -m -s /bin/false -U -G tenants -d', lsctl)
+        self.assertIn('useradd -M -s /bin/false -U -G tenants -d', lsctl)
         self.assertNotIn("-G tenants,valkey,www-data", lsctl)
         self.assertNotIn("usermod -a -G www-data", lsctl)
         self.assertIn("user default off", lsctl)

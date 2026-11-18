@@ -6,8 +6,12 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket as unix_socket
+import sqlite3
 import stat
 import subprocess
+import time
+import uuid
 from contextlib import contextmanager
 
 # Object-cache commands only. SELECT is allowed because the Redis Object Cache
@@ -446,6 +450,264 @@ def check_acl(acl_path, credential_path, socket, lock):
     return credentials
 
 
+_CLEANUP_COMMANDS = '-@all +scan +unlink'
+_LITERAL_PREFIX = r'[A-Za-z0-9_.:-]{3,64}'
+
+
+def _overlapping_prefix(left, right):
+    return left.startswith(right) or right.startswith(left)
+
+
+def _exclusive_tenant_prefix(content, credentials, user, prefix):
+    if user in ('default', credentials['username']) or not re.fullmatch(_LITERAL_PREFIX, prefix):
+        raise AdminUnavailable('Tenant ACL identity or literal cache prefix is invalid')
+    for line in content.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith('#'):
+            continue
+        if len(fields) < 3 or fields[0] != 'user':
+            raise AdminUnavailable('Cache ACL rules require reconciliation before a tenant change')
+        name, rules = fields[1], fields[2:]
+        if name in (user, credentials['username']) or (name == 'default' and rules == ['off']):
+            continue
+        if name == 'default' or any(rule == 'allkeys' or '(' in rule or ')' in rule for rule in rules):
+            raise AdminUnavailable(f'Cache prefix ownership is uncertain for ACL user {name}')
+        for rule in rules:
+            if '~' not in rule or rule.startswith(('>', '<')):
+                continue
+            match = re.fullmatch(r'~([A-Za-z0-9_.:-]+)\*', rule)
+            if not match or _overlapping_prefix(prefix, match[1]):
+                raise AdminUnavailable(f'Cache prefix overlaps or is ambiguous for ACL user {name}')
+
+
+def _require_absent_tenant(acl, credentials, socket, user, prefix):
+    tenant_acl_line(user, 'placeholder', prefix)
+    _exclusive_tenant_prefix(acl, credentials, user, prefix)
+    if _admin_matches(acl, user) or get_user(credentials, socket, user) is not None:
+        raise AdminUnavailable(f'Cache ACL user {user} already exists')
+
+
+def _read_tenant_config(path):
+    file = Path(path)
+    if not file.is_absolute() or '..' in file.parts:
+        raise AdminUnavailable('Tenant wp-config.php path is invalid')
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in file.parts[1:-1]:
+            next_directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = next_directory
+        descriptor = os.open(file.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(descriptor, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('Tenant config must be a regular file')
+            content = stream.read(256 * 1024 + 1)
+        if len(content) <= 256 * 1024:
+            return content.decode('utf-8')
+    except (OSError, ValueError):
+        pass
+    finally:
+        os.close(directory)
+    raise AdminUnavailable('Cannot read tenant wp-config.php safely; restore the tenant configuration and retry')
+
+
+def _tenant_cache_settings(path, user, registered_prefix):
+    content = _read_tenant_config(path)
+    matches = re.findall(r'''(?m)^\s*define\s*\(\s*['"](WP_REDIS_\w+|WP_CACHE_KEY_SALT)['"]\s*,\s*([^;\r\n]+)\)\s*;''', content)
+    names = {'WP_REDIS_USERNAME', 'WP_REDIS_USER', 'WP_REDIS_PASSWORD', 'WP_REDIS_DATABASE',
+             'WP_REDIS_PREFIX', 'WP_CACHE_KEY_SALT'}
+    values = {}
+    for name, value in matches:
+        if name in names:
+            if name in values:
+                raise AdminUnavailable('Duplicate tenant cache settings in wp-config.php')
+            values[name] = value.strip()
+    def literal(name, pattern):
+        match = re.fullmatch(r'''(['"])(%s)\1''' % pattern, values.get(name, ''))
+        return match[2] if match else None
+    users = [literal(name, r'[A-Za-z0-9_.-]+') for name in ('WP_REDIS_USERNAME', 'WP_REDIS_USER') if name in values]
+    prefixes = [literal(name, _LITERAL_PREFIX) for name in ('WP_REDIS_PREFIX', 'WP_CACHE_KEY_SALT') if name in values]
+    password = literal('WP_REDIS_PASSWORD', r'[A-Za-z0-9]{1,512}')
+    if (not users or any(value != user for value in users) or not prefixes or not prefixes[0]
+            or any(value != prefixes[0] for value in prefixes[1:]) or (registered_prefix and registered_prefix != prefixes[0])
+            or values.get('WP_REDIS_DATABASE', '0') != '0' or not password):
+        raise AdminUnavailable('Tenant cache settings do not match the registered identity; correct wp-config.php and retry')
+    return password, prefixes[0]
+
+
+def _resp_send(connection, *parts):
+    frames = [f'*{len(parts)}\r\n'.encode()]
+    for part in parts:
+        frames.extend((f'${len(part)}\r\n'.encode(), part, b'\r\n'))
+    connection.sendall(b''.join(frames))
+
+
+def _resp_line(stream, kind):
+    line = stream.readline(96)
+    if not line.startswith(kind) or not line.endswith(b'\r\n'):
+        raise ValueError('Cache command rejected or response incomplete')
+    return line[len(kind):-2]
+
+
+def _resp_bulk(stream, limit):
+    size = int(_resp_line(stream, b'$'))
+    if not 0 <= size <= limit:
+        raise ValueError('Cache data exceeds the cleanup response limit')
+    value = stream.read(size + 2)
+    if len(value) != size + 2 or not value.endswith(b'\r\n'):
+        raise ValueError('Incomplete cache response')
+    return value[:-2]
+
+
+@contextmanager
+def _tenant_connection(socket_path, user, password):
+    with unix_socket.socket(unix_socket.AF_UNIX, unix_socket.SOCK_STREAM) as connection:
+        connection.settimeout(3)
+        connection.connect(str(socket_path))
+        with connection.makefile('rb') as stream:
+            _resp_send(connection, b'AUTH', user.encode(), password.encode())
+            if _resp_line(stream, b'+') != b'OK':
+                raise ValueError('Cache authentication rejected')
+            yield connection, stream
+
+
+def _sweep_tenant(connection, stream, prefix, deadline, *, remove):
+    cursor = b'0'
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('Cache cursor did not complete within the cleanup deadline')
+        connection.settimeout(min(3, remaining))
+        _resp_send(connection, b'SCAN', cursor, b'MATCH', prefix + b'*', b'COUNT', b'256')
+        if _resp_line(stream, b'*') != b'2':
+            raise ValueError('Invalid cache scan response')
+        cursor = _resp_bulk(stream, 20)
+        count = int(_resp_line(stream, b'*'))
+        if not cursor.isdigit() or not 0 <= count <= 8192:
+            raise ValueError('Invalid cache scan cursor or batch')
+        if count and not remove:
+            raise AdminUnavailable('Tenant keys remain after the sweep; stop external writers and retry site deletion')
+        budget = 4 * 1024 * 1024
+        keys = []
+        for _ in range(count):
+            key = _resp_bulk(stream, min(budget, 1024 * 1024))
+            if not key.startswith(prefix):
+                raise ValueError('Cache scan returned a key outside the tenant prefix')
+            keys.append(key)
+            budget -= len(key)
+        for start in range(0, len(keys), 32):
+            if time.monotonic() >= deadline:
+                raise ValueError('Cache unlink did not complete within the cleanup deadline')
+            batch = keys[start:start + 32]
+            _resp_send(connection, b'UNLINK', *batch)
+            if not 0 <= int(_resp_line(stream, b':')) <= len(batch):
+                raise ValueError('Cache unlink did not acknowledge the batch')
+        if cursor == b'0':
+            return
+
+
+def _registered_cache(registry, domain, user, prefix):
+    from contextlib import closing
+    with closing(sqlite3.connect(f'{Path(registry).resolve().as_uri()}?mode=ro', uri=True)) as connection:
+        row = connection.execute('SELECT id,user,cache_prefix FROM sites WHERE domain=?', (domain,)).fetchone()
+        if not row or row[1] != user or row[2] and row[2] != prefix:
+            raise AdminUnavailable('Tenant cache cleanup does not match the registered identity')
+        overlapping = connection.execute(
+            "SELECT domain FROM sites WHERE domain<>? AND (user=? OR (cache_prefix<>'' AND "
+            '(substr(?,1,length(cache_prefix))=cache_prefix OR substr(cache_prefix,1,length(?))=?)))',
+            (domain, user, prefix, prefix, prefix)).fetchone()
+    if overlapping:
+        raise AdminUnavailable('Tenant cache prefix or identity overlaps another registered site')
+    return row[0]
+
+
+def _verify_cache_scope(acl, credentials, socket, user, prefix):
+    _exclusive_tenant_prefix(acl, credentials, user, prefix)
+    names = {fields[1] for fields in map(str.split, acl.splitlines()) if fields and fields[0] == 'user'}
+    default = get_user(credentials, socket, 'default')
+    if not default or 'on' in default['flags']:
+        raise AdminUnavailable('Default cache user must be disabled before tenant cleanup')
+    for name in names - {user, credentials['username'], 'default'}:
+        live = get_user(credentials, socket, name)
+        if live and 'on' in live['flags']:
+            if live.get('selectors') or not isinstance(live.get('keys'), str):
+                raise AdminUnavailable(f'Live cache access is ambiguous for ACL user {name}')
+            _exclusive_tenant_prefix(f'user {name} {live["keys"] or "resetkeys"}', credentials, user, prefix)
+
+
+def _cleanup_receipt(parent, registry, domain, user):
+    identity = hashlib.sha256(f'{Path(registry).resolve()}\n{domain}\n{user}'.encode()).hexdigest()
+    return parent / f'valkey-purge-{identity}.json'
+
+
+def _retry_revoked(receipt, registry, domain, user, prefix, socket_identity):
+    if not receipt.is_file() or receipt.is_symlink() or receipt.stat().st_size > 1024:
+        raise AdminUnavailable('Tenant ACL is absent without a verified cache cleanup; reconcile the tenant ACL and retry')
+    record = json.loads(receipt.read_text())
+    if (not isinstance(record, dict) or not isinstance(record.get('prefix'), str)
+            or not re.fullmatch(_LITERAL_PREFIX, record['prefix']) or (prefix and record['prefix'] != prefix)
+            or record.get('site_id') != _registered_cache(registry, domain, user, record['prefix'])
+            or record.get('socket') != socket_identity):
+        raise AdminUnavailable('Cache cleanup record does not match the registered site; controlled recovery required')
+    return record['prefix']
+
+
+def _fence_tenant(args, lock, credentials, acl, active, user, password, prefix, operation):
+    existing = _admin_matches(acl, user)
+    digest = hashlib.sha256(password.encode()).hexdigest()
+    if (len(existing) != 1 or not active or 'on' not in active['flags'] or 'nopass' in active['flags']
+            or active.get('passwords') != [digest] or active.get('keys') != f'~{prefix}*' or active.get('selectors')):
+        raise AdminUnavailable('Tenant credentials or ACL do not match the registered prefix; reconcile and retry')
+    with _tenant_connection(args.socket, user, password):
+        pass
+    fenced = f'user {user} reset on #{digest} resetkeys ~{prefix}* resetchannels {_CLEANUP_COMMANDS}'
+    candidate = ''.join(fenced + '\n' if line.rstrip('\r\n') == existing[0] else line
+                        for line in acl.splitlines(keepends=True))
+    expected = {user: {'enabled': True, 'passwords': [digest], 'keys': f'~{prefix}*',
+                       'commands': _CLEANUP_COMMANDS, 'channels': '', 'selectors': []},
+                'default': {'enabled': False}}
+    reload_acl(args.acl, args.credentials, args.socket, candidate, expected, operation, lock)
+    return candidate.encode(), expected[user]
+
+
+def _verify_fenced_tenant(args, credentials, user, expected_acl, expected_user):
+    actual = get_user(credentials, args.socket, user)
+    if (Path(args.acl).read_bytes() != expected_acl or not actual or 'on' not in actual['flags']
+            or 'nopass' in actual['flags'] or any(actual.get(field) != value
+             for field, value in expected_user.items() if field != 'enabled')):
+        raise AdminUnavailable('Tenant cache ACL changed during cleanup; stop external changes and retry site deletion')
+
+
+def purge_tenant(args, fields, operation, lock):
+    """Fence writes with the existing tenant secret, clean its prefix, and revoke its ACL."""
+    from recovery import write_operation
+    user, prefix, config, domain = fields
+    credentials = check_acl(args.acl, args.credentials, args.socket, lock)
+    acl = Path(args.acl).read_bytes().decode()
+    active = get_user(credentials, args.socket, user)
+    receipt = _cleanup_receipt(operation.parent, args.registry, domain, user)
+    socket_metadata = Path(args.socket).stat()
+    socket_identity = [socket_metadata.st_dev, socket_metadata.st_ino]
+    if active is None and not _admin_matches(acl, user):
+        prefix = _retry_revoked(receipt, args.registry, domain, user, prefix, socket_identity)
+        _verify_cache_scope(acl, credentials, args.socket, user, prefix)
+        return
+    password, prefix = _tenant_cache_settings(config, user, prefix)
+    site_id = _registered_cache(args.registry, domain, user, prefix)
+    _verify_cache_scope(acl, credentials, args.socket, user, prefix)
+    try:
+        fenced_acl, fenced_user = _fence_tenant(args, lock, credentials, acl, active, user, password, prefix, operation)
+        with _tenant_connection(args.socket, user, password) as (connection, stream):
+            deadline = time.monotonic() + 20
+            _sweep_tenant(connection, stream, prefix.encode(), deadline, remove=True)
+            _sweep_tenant(connection, stream, prefix.encode(), deadline, remove=False)
+        _verify_fenced_tenant(args, credentials, user, fenced_acl, fenced_user)
+    except (OSError, ValueError):
+        raise AdminUnavailable('Tenant cache authentication or sweep failed; restore cache access and retry site deletion') from None
+    write_operation(receipt.parent, receipt.name, {'site_id': site_id, 'prefix': prefix, 'socket': socket_identity}, lock)
+    update_tenant_acl(args.acl, args.credentials, args.socket, user, operation.with_name(operation.name + '-revoke'), lock)
+
+
 def get_maxmemory(credentials, socket):
     values = command(credentials, socket, 'CONFIG', 'GET', 'maxmemory')
     if isinstance(values, list) and len(values) % 2 == 0:
@@ -788,14 +1050,14 @@ def apply_maxmemory(config_path, acl_path, credential_path, socket, megabytes, o
 def main(argv=None):
     import argparse
     import sys
-    import uuid
     from maintenance import MaintenanceLock, MaintenanceBusy
     parser = argparse.ArgumentParser(description='Checked tenant ACL updates; tenant values arrive on stdin')
-    parser.add_argument('action', choices=('check', 'set', 'delete'))
+    parser.add_argument('action', choices=('check', 'absent', 'set', 'delete', 'unset-owned', 'purge'))
     parser.add_argument('--acl', default='/etc/valkey/users.acl')
     parser.add_argument('--credentials', default='/' + ADMIN_CREDENTIAL)
     parser.add_argument('--socket', default='/run/valkey/valkey.sock')
     parser.add_argument('--operations', default='/var/backups/lsctl/operations')
+    parser.add_argument('--registry')
     args = parser.parse_args(argv)
     operation = None
     try:
@@ -805,22 +1067,50 @@ def main(argv=None):
             else:
                 raw = sys.stdin.read(4097)
                 fields = raw.splitlines()
-                if len(raw) > 4096 or len(fields) != (3 if args.action == 'set' else 1):
+                field_count = {'absent': 2, 'set': 3, 'delete': 1, 'unset-owned': 3, 'purge': 4}
+                if len(raw) > 4096 or len(fields) != field_count[args.action]:
                     raise AdminUnavailable('Invalid tenant ACL input')
                 parent = Path(args.operations)
                 parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 operation = parent / ('valkey-acl-' + uuid.uuid4().hex)
-                options = {'password': fields[1], 'prefix': fields[2]} if args.action == 'set' else {}
-                update_tenant_acl(args.acl, args.credentials, args.socket, fields[0], operation, lock, **options)
+                if args.action == 'purge':
+                    if not args.registry:
+                        raise AdminUnavailable('Registered site data required for cache cleanup')
+                    purge_tenant(args, fields, operation, lock)
+                else:
+                    apply_tenant_action(args, fields, operation, lock)
         return 0
     except MaintenanceBusy:
         print('BUSY: maintenance ownership unavailable', file=sys.stderr)
         return 75
-    except (AdminUnavailable, OSError, ValueError) as error:
+    except (AdminUnavailable, OSError, ValueError, sqlite3.Error) as error:
         print('ERROR: ' + str(error), file=sys.stderr)
-        if operation is not None and operation.is_dir():
-            print('Recovery artifacts: ' + str(operation), file=sys.stderr)
+        if operation is not None:
+            for artifact in (operation, operation.with_name(operation.name + '-revoke')):
+                if artifact.is_dir():
+                    print('Recovery artifacts: ' + str(artifact), file=sys.stderr)
         return 1
+
+
+def apply_tenant_action(args, fields, operation, lock):
+    """Check create ownership before publishing or removing a tenant ACL."""
+    options = {}
+    if args.action in ('absent', 'set', 'unset-owned'):
+        credentials = check_acl(args.acl, args.credentials, args.socket, lock)
+        acl = Path(args.acl).read_text()
+        if args.action == 'unset-owned':
+            user, password, prefix = fields
+            rule = tenant_acl_line(user, password, prefix)
+            live = get_user(credentials, args.socket, user)
+            if (_admin_matches(acl, user) != [rule] or not live or live.get('keys') != f'~{prefix}*'
+                    or live.get('passwords') != [hashlib.sha256(password.encode()).hexdigest()]):
+                raise AdminUnavailable(f'Cache ACL ownership changed for {user}; controlled recovery required')
+        else:
+            _require_absent_tenant(acl, credentials, args.socket, fields[0], fields[-1])
+            if args.action == 'absent':
+                return
+            options = {'password': fields[1], 'prefix': fields[2]}
+    update_tenant_acl(args.acl, args.credentials, args.socket, fields[0], operation, lock, **options)
 
 
 if __name__ == '__main__':

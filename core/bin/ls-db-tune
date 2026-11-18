@@ -17,7 +17,15 @@ import shutil
 import argparse
 import subprocess
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
+
+for directory in (Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
+    if (directory / 'db_policy.py').is_file():
+        sys.path.insert(0, str(directory))
+        break
+import db_policy
+from maintenance import MaintenanceBusy, MaintenanceLock
 
 # ANSI Colors & Formatting
 class Colors:
@@ -205,7 +213,7 @@ class MariaDBLiveCollector:
     def query(self, sql: str) -> Optional[List[List[str]]]:
         if not self.cli_cmd:
             return None
-        cmd = [self.cli_cmd, "--batch", "--skip-column-names"]
+        cmd = [self.cli_cmd, "--protocol=socket", "--batch", "--skip-column-names"]
         if self.socket_path:
             cmd.extend(["-S", self.socket_path])
         cmd.extend(["-e", sql])
@@ -273,12 +281,13 @@ class DatabaseTuningAnalyzer:
     Performs deterministic and telemetry-based performance auditing,
     scoring, and actionable recommendation generation.
     """
-    def __init__(self, hardware: Dict[str, Any], is_live: bool, status: Dict[str, str], variables: Dict[str, str], fragmented_tables: List[Dict[str, Any]]):
+    def __init__(self, hardware: Dict[str, Any], is_live: bool, status: Dict[str, str], variables: Dict[str, str], fragmented_tables: List[Dict[str, Any]], policy=None):
         self.hw = hardware
         self.is_live = is_live
         self.status = status
         self.vars = variables
         self.frag_tables = fragmented_tables
+        self.policy = policy or db_policy.resolve_policy(os.environ.get("LEANSTACK_ROOT") or "/", live=variables)
         self.score = 100
         self.checks: List[Dict[str, Any]] = []
         self.recommendations: List[str] = []
@@ -295,6 +304,20 @@ class DatabaseTuningAnalyzer:
             return int(self.vars.get(key, default))
         except (ValueError, TypeError):
             return default
+
+    def _check_durability(self):
+        report = self.policy.summary()
+        target, observed = report['flush_target'], report['flush_live']
+        mismatch = observed is not None and str(observed) != str(target) and report['flush_can_apply']
+        self.checks.append({
+            'name': 'Transaction Commit Flushing',
+            'status': 'WARN' if mismatch else ('PASS' if observed == '1' else 'INFO'),
+            'value': f'{db_policy.FLUSH} = {observed if observed is not None else "unchecked"}',
+            'desc': report['relaxed_write_risk'] or f'Resolved commit policy {target} from {report["flush_source"]}.'
+        })
+        if mismatch:
+            self.recommendations.append(f'Apply the resolved commit policy {db_policy.FLUSH} = {target}.')
+            self.score -= 15
 
     def analyze(self) -> Dict[str, Any]:
         hw = self.hw
@@ -378,7 +401,7 @@ class DatabaseTuningAnalyzer:
             "innodb_read_io_threads": ideal_io_threads,
             "innodb_write_io_threads": ideal_io_threads,
             "innodb_flush_neighbors": ideal_flush_neigh,
-            "innodb_flush_log_at_trx_commit": 2
+            db_policy.FLUSH: self.policy.flush
         }
 
         # 1. Server Uptime & Engine Version
@@ -531,24 +554,7 @@ class DatabaseTuningAnalyzer:
             self.recommendations.append("Set transaction_isolation = READ-COMMITTED to eliminate InnoDB next-key gap locks.")
             self.score -= 15
 
-        # 4. Transaction Commit Flushing (innodb_flush_log_at_trx_commit)
-        flush_log = self.get_var_int("innodb_flush_log_at_trx_commit", 2)
-        if self.is_live and flush_log == 1:
-            self.checks.append({
-                "name": "Transaction Commit Flushing",
-                "status": "WARN",
-                "value": "flush_log_at_trx_commit = 1 (synchronous disk fsync)",
-                "desc": "CRITICAL BOTTLENECK: Synchronous disk fsync on every commit drops UPDATE and inventory check speed by 90-95%."
-            })
-            self.recommendations.append("Set innodb_flush_log_at_trx_commit = 2 to buffer transaction writes to RAM and accelerate UPDATEs.")
-            self.score -= 15
-        else:
-            self.checks.append({
-                "name": "Transaction Commit Flushing",
-                "status": "PASS",
-                "value": f"flush_log_at_trx_commit = {flush_log}",
-                "desc": "Transaction logs buffered to OS cache; high-throughput in-memory UPDATE execution active."
-            })
+        self._check_durability()
 
         # 5. In-Memory Sorting & Sort Merge Passes
         sort_merges = self.get_status_int("Sort_merge_passes", 0)
@@ -933,36 +939,10 @@ class DatabaseTuningAnalyzer:
         return "\n".join(lines)
 
 
-def apply_optimizations(
-    ideal: Dict[str, Any],
-    conf_dir: str = "/etc/mysql/mariadb.conf.d",
-    collector: Optional[MariaDBLiveCollector] = None,
-    current_vars: Optional[Dict[str, str]] = None,
-    show_log: bool = True
-) -> bool:
-    """
-    Applies the calculated high-QPS parameters directly to MariaDB configuration and live runtime.
-    Executes SET GLOBAL for dynamic variables, writes 99-leanstack-highqps.cnf persistently,
-    and restarts or reloads MariaDB if static variables like table_open_cache_instances require it.
-    Displays a dedicated execution log of all applied actions.
-    """
-    os.makedirs(conf_dir, exist_ok=True)
-    conf_path = os.path.join(conf_dir, "99-leanstack-highqps.cnf")
-
-    # 1. Dynamically apply runtime variables via socket (zero downtime)
-    applied_live: List[Tuple[str, str, str]] = []
-    failed_live: List[Tuple[str, str]] = []
-
-    if collector and getattr(collector, "cli_cmd", None):
-        if current_vars is None:
-            if hasattr(collector, "get_key_value_map"):
-                try:
-                    current_vars = collector.get_key_value_map("SHOW GLOBAL VARIABLES;")
-                except Exception:
-                    current_vars = {}
-            else:
-                current_vars = {}
-
+def _dynamic_tuning(ideal, collector):
+    applied_live = []
+    failed_live = []
+    if collector is not None:
         dynamic_specs = [
             ("innodb_buffer_pool_size", parse_size_to_bytes(ideal.get("innodb_buffer_pool_size", "512M")), f"{ideal.get('innodb_buffer_pool_size')} ({parse_size_to_bytes(ideal.get('innodb_buffer_pool_size', '512M'))} bytes)"),
             ("table_open_cache", ideal.get("table_open_cache", 4096), str(ideal.get("table_open_cache", 4096))),
@@ -979,10 +959,9 @@ def apply_optimizations(
             ("thread_cache_size", 128, "128"),
             ("tmp_table_size", parse_size_to_bytes(ideal.get("tmp_table_size", "64M")), f"64M ({parse_size_to_bytes('64M')} bytes)"),
             ("max_heap_table_size", parse_size_to_bytes(ideal.get("max_heap_table_size", "64M")), f"64M ({parse_size_to_bytes('64M')} bytes)"),
-            ("innodb_flush_log_at_trx_commit", 2, "2 (write once per sec to OS buffer, high-speed UPDATEs)")
         ]
 
-        tx_iso = ideal.get("transaction_isolation", "READ-COMMITTED")
+        tx_iso = "READ-COMMITTED"
         for tx_name in ["transaction_isolation", "tx_isolation"]:
             try:
                 res = collector.query(f"SET GLOBAL {tx_name} = '{tx_iso}';")
@@ -999,8 +978,11 @@ def apply_optimizations(
                     applied_live.append((var_name, str(var_val), human_str))
             except Exception as e:
                 failed_live.append((var_name, str(e)))
+    return applied_live, failed_live
 
-    cnf_content = f"""[mysqld]
+
+def _tuning_body(ideal):
+    return f"""[mysqld]
 # ==============================================================================
 # LeanStack MariaDB High-QPS Tuning Profile (Auto-Tuned by ls-db-tune)
 # ==============================================================================
@@ -1015,9 +997,8 @@ thread_cache_size              = 128
 max_connections                = {ideal['max_connections']}
 back_log                       = 512
 
-# --- Eliminate Profiling, Binary Log & Query Cache Mutex Contention ---
+# --- Eliminate Profiling & Query Cache Mutex Contention ---
 performance_schema             = OFF
-skip-log-bin
 skip-name-resolve              = 1
 query_cache_type               = 0
 query_cache_size               = 0
@@ -1033,7 +1014,6 @@ innodb_buffer_pool_load_at_startup  = ON
 # --- Redo Log & High-Throughput Transaction Writes ---
 innodb_log_file_size           = {ideal['innodb_log_file_size']}
 innodb_log_buffer_size         = 64M
-innodb_flush_log_at_trx_commit = 2
 # innodb_flush_method            = O_DIRECT
 innodb_autoinc_lock_mode       = 2
 innodb_adaptive_hash_index     = 1
@@ -1075,9 +1055,7 @@ innodb_buffer_pool_size        = {ideal['innodb_buffer_pool_size']}
 innodb_buffer_pool_dump_at_shutdown = ON
 innodb_buffer_pool_load_at_startup  = ON
 transaction_isolation          = {ideal['transaction_isolation']}
-innodb_flush_log_at_trx_commit = 2
 performance_schema             = OFF
-skip-log-bin
 skip-name-resolve              = 1
 query_cache_type               = 0
 query_cache_size               = 0
@@ -1100,36 +1078,9 @@ innodb_read_io_threads         = {ideal['innodb_read_io_threads']}
 innodb_write_io_threads        = {ideal['innodb_write_io_threads']}
 innodb_flush_neighbors         = {ideal['innodb_flush_neighbors']}
 """
-    try:
-        with open(conf_path, "w", encoding="utf-8") as f:
-            f.write(cnf_content)
-        cfg_written = True
 
-        # Ensure both /etc/mysql/mariadb.conf.d and /etc/mysql/conf.d are synchronized
-        if os.path.isdir("/etc/mysql"):
-            alt_dir = "/etc/mysql/conf.d" if conf_dir == "/etc/mysql/mariadb.conf.d" else "/etc/mysql/mariadb.conf.d"
-            if alt_dir != conf_dir:
-                try:
-                    os.makedirs(alt_dir, exist_ok=True)
-                    with open(os.path.join(alt_dir, "99-leanstack-highqps.cnf"), "w", encoding="utf-8") as f_alt:
-                        f_alt.write(cnf_content)
-                except Exception:
-                    pass
-            # Ensure /etc/mysql/my.cnf includes mariadb.conf.d if present
-            my_cnf = "/etc/mysql/my.cnf"
-            if os.path.isfile(my_cnf):
-                try:
-                    with open(my_cnf, "r", encoding="utf-8") as f_my:
-                        my_txt = f_my.read()
-                    if "mariadb.conf.d" not in my_txt:
-                        with open(my_cnf, "a", encoding="utf-8") as f_my:
-                            f_my.write("\n!includedir /etc/mysql/mariadb.conf.d/\n")
-                except Exception:
-                    pass
-    except Exception as e:
-        print(f"{Colors.RED}❌ Failed to write configuration to {conf_path}: {e}{Colors.RESET}")
-        return False
 
+def _static_tuning(ideal, current_vars):
     # Check whether static variables require a server restart
     static_reasons = []
     if current_vars:
@@ -1166,89 +1117,47 @@ innodb_flush_neighbors         = {ideal['innodb_flush_neighbors']}
         if str(current_vars.get("query_cache_type", "0")) != "0":
             static_reasons.append("query_cache_type: !=0 -> 0")
 
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    has_systemctl = bool(shutil.which("systemctl"))
-    active_svc = None
-    if has_systemctl:
-        for svc in ["mariadb", "mysql"]:
-            if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                active_svc = svc
-                break
+    return static_reasons
 
-    service_action_msg = ""
-    service_ok = True
 
-    if is_root and has_systemctl and active_svc:
-        if static_reasons:
-            reasons_summary = ", ".join(static_reasons[:2])
-            if len(static_reasons) > 2:
-                reasons_summary += f" (+{len(static_reasons)-2} more)"
-            res_ctl = subprocess.run(["systemctl", "--no-ask-password", "restart", active_svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if res_ctl.returncode == 0:
-                service_action_msg = f"Restarted {active_svc} to activate static parameters ({reasons_summary})"
-            else:
-                service_ok = False
-                service_action_msg = f"Failed to restart {active_svc} (exit code {res_ctl.returncode})"
-        else:
-            # Dynamic variables applied live with zero downtime; reload configuration
-            res_ctl = subprocess.run(["systemctl", "--no-ask-password", "reload", active_svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if res_ctl.returncode == 0:
-                service_action_msg = f"Reloaded {active_svc} configuration (zero downtime; dynamic parameters active)"
-            else:
-                service_action_msg = f"{active_svc} online with live dynamic parameters (no restart required)"
-    elif not is_root:
-        service_action_msg = "Service reload/restart skipped (requires root privileges)"
-    elif not active_svc:
-        service_action_msg = "Service reload/restart skipped (MariaDB/MySQL is not active)"
-    else:
-        service_action_msg = "Service reload/restart skipped (systemctl not detected)"
-
+def apply_optimizations(ideal, conf_dir='/etc/mysql/mariadb.conf.d', collector=None, current_vars=None,
+                        show_log=True, *, lock=None, policy=None):
+    """Validate tuning files, confirm live commit policy and leave static changes for maintenance."""
+    directory = Path(conf_dir).resolve()
+    path = directory / db_policy.PROFILE_NAME
+    mysql_dir = directory.parent if directory.name in db_policy.PROFILE_DIRS else directory
+    native = mysql_dir == Path('/etc/mysql')
+    root = Path(os.environ.get('LEANSTACK_ROOT') or ('/' if native else mysql_dir))
+    paths = ([mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS]
+             if directory.name in db_policy.PROFILE_DIRS else [path])
+    query = collector.query if collector and getattr(collector, 'cli_cmd', None) else None
+    if policy is None:
+        values, origins = db_policy.live_snapshot(query) if query else ({}, {})
+        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths,
+                                          live=values, origins=origins)
+    query = query if policy.live else None
+    body = _tuning_body(ideal)
+    with nullcontext(lock) if lock is not None else MaintenanceLock(test_root=None if native else root) as owner:
+        if policy.can_retune:
+            from capacity import guard_tuning
+            registry = Path(os.environ.get('LEANSTACK_DB') or root / 'var/lib/lsctl/sites.db')
+            if not registry.exists() and 'LEANSTACK_DB' not in os.environ:
+                registry = root / 'var/lib/cpctl/sites.db'
+            guard_tuning(root, registry, database=body)
+        report = db_policy.apply_policy(policy, dict.fromkeys(paths, body),
+                                        lambda: db_policy.open_transaction(root, owner), native=native, query=query)
+        # Preserve live tuning on a host with unowned configuration until the operator reconciles it.
+        if query and policy.can_retune:
+            applied, failed = _dynamic_tuning(ideal, collector)
+            report['tuning_applied_live'] = {name: value for name, value, _ in applied}
+            report['tuning_failed_live'] = [name for name, _ in failed]
+    pending = _static_tuning(ideal, current_vars or policy.live)
+    if pending and policy.can_retune:
+        report['pending_startup_settings'] = pending
+        report['restart_required'] = True
     if show_log:
-        box_w = 72
-        hbar = "─" * box_w
-        print(f"\n{Colors.BOLD}{Colors.CYAN}┌{hbar}┐{Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.CYAN}│{'AUTONOMOUS DATABASE TUNING EXECUTION REPORT':^{box_w}}│{Colors.RESET}")
-        print(f"{Colors.BOLD}{Colors.CYAN}├{hbar}┤{Colors.RESET}")
-        print(box_row(f"{Colors.BOLD} 1. DYNAMIC RUNTIME PARAMETERS APPLIED (SQL SET GLOBAL):{Colors.RESET}", box_w))
-        if applied_live:
-            for v_name, _, v_human in applied_live:
-                entry = f"   ✔ {v_name:<28} = {v_human}"
-                if len(entry) > box_w - 2:
-                    entry = entry[:box_w - 5] + "..."
-                print(box_row(f"{Colors.GREEN}{entry}{Colors.RESET}", box_w))
-        else:
-            msg = "   ℹ Skipped: Database engine offline or running in mock/test mode"
-            print(box_row(f"{Colors.CYAN}{msg}{Colors.RESET}", box_w))
-
-        print(f"{Colors.BOLD}{Colors.CYAN}├{hbar}┤{Colors.RESET}")
-        print(box_row(f"{Colors.BOLD} 2. PERSISTENT CONFIGURATION WRITTEN:{Colors.RESET}", box_w))
-        cfg_entry1 = f"   ✔ Target: {conf_path}"
-        if len(cfg_entry1) > box_w - 2:
-            cfg_entry1 = cfg_entry1[:box_w - 5] + "..."
-        print(box_row(f"{Colors.GREEN}{cfg_entry1}{Colors.RESET}", box_w))
-
-        cfg_entry2 = "   ✔ Profile: High-QPS autonomous hardware-aligned configuration"
-        print(box_row(f"{Colors.GREEN}{cfg_entry2}{Colors.RESET}", box_w))
-
-        print(f"{Colors.BOLD}{Colors.CYAN}├{hbar}┤{Colors.RESET}")
-        print(box_row(f"{Colors.BOLD} 3. SERVICE LIFECYCLE ACTION:{Colors.RESET}", box_w))
-        if service_ok:
-            is_active_action = "Restarted" in service_action_msg or "Reloaded" in service_action_msg
-            svc_prefix = "   ✔ " if is_active_action else "   ℹ "
-            full_msg = f"{svc_prefix}{service_action_msg}"
-            if len(full_msg) > box_w - 2:
-                full_msg = full_msg[:box_w - 5] + "..."
-            col = Colors.GREEN if is_active_action else Colors.CYAN
-            print(box_row(f"{col}{full_msg}{Colors.RESET}", box_w))
-        else:
-            full_msg = f"   ❌ {service_action_msg}"
-            if len(full_msg) > box_w - 2:
-                full_msg = full_msg[:box_w - 5] + "..."
-            print(box_row(f"{Colors.RED}{full_msg}{Colors.RESET}", box_w))
-
-        print(f"{Colors.BOLD}{Colors.CYAN}└{hbar}┘{Colors.RESET}\n")
-
-    return cfg_written
+        print('\n'.join(db_policy.status_lines(report)))
+    return report
 
 
 # Alias for backward compatibility
@@ -1516,12 +1425,6 @@ def main():
 
     lock = None
     if (args.apply or args.optimize) and not args.dry_run:
-        for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
-                          "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
-            if os.path.isfile(os.path.join(directory, "maintenance.py")):
-                sys.path.insert(0, directory)
-                break
-        from maintenance import MaintenanceLock, MaintenanceBusy
         try:
             lock = MaintenanceLock(wait_seconds=0)
         except MaintenanceBusy as error:
@@ -1537,75 +1440,66 @@ def main():
                 print(f"ERROR: Maintenance lock: {error}", file=sys.stderr)
             return 1
     with lock if lock is not None else nullcontext():
-        return run_analysis(args)
+        try:
+            return run_analysis(args, lock)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            if args.json:
+                print(json.dumps({'status': 'error', 'error': str(error)}))
+            else:
+                print(f'ERROR: MariaDB tuning failed ({error})', file=sys.stderr)
+            return 1
 
 
-def run_analysis(args):
+def run_analysis(args, lock=None):
     hw = HostProbe.get_hardware()
     if args.simulate_ram:
         hw["ram_mb"] = args.simulate_ram
     if args.simulate_cores:
         hw["cores"] = args.simulate_cores
 
-    collector = MariaDBLiveCollector()
-    is_live, status, variables, frag_tables = collector.collect()
-
-    # When --optimize is requested, defragment tenant tables
-    if args.optimize and is_live and not args.dry_run:
-        run_table_optimization(collector, frag_tables)
-        # Defragmented tables are now compacted; clear list for analyzer
-        frag_tables = []
+    root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+    collector = MariaDBLiveCollector() if root == Path('/') else None
+    is_live, status, variables, frag_tables = collector.collect() if collector else (False, {}, {}, [])
+    values, origins = db_policy.live_snapshot(collector.query, required=True) if is_live else ({}, {})
+    policy = db_policy.resolve_policy(root, live=values, origins=origins)
 
     analyzer = DatabaseTuningAnalyzer(
         hardware=hw,
         is_live=is_live,
         status=status,
         variables=variables,
-        fragmented_tables=frag_tables
+        fragmented_tables=frag_tables,
+        policy=policy
     )
     analysis = analyzer.analyze()
+    analysis["durability"] = policy.summary()
 
     if args.apply and not args.dry_run:
-        target_conf_dir = "/etc/mysql/mariadb.conf.d"
-        if hasattr(os, "geteuid") and os.geteuid() != 0 and (args.simulate_ram or args.simulate_cores):
-            import tempfile
-            target_conf_dir = os.path.join(tempfile.gettempdir(), "leanstack_mysql_conf_test")
+        target_conf_dir = root / 'etc/mysql/mariadb.conf.d'
+        analysis['durability'] = apply_optimizations(analysis['ideal_tuning'], conf_dir=target_conf_dir,
+                                                      collector=collector, current_vars=variables,
+                                                      show_log=False, lock=lock, policy=policy)
 
-        apply_optimizations(
-            ideal=analysis["ideal_tuning"],
-            conf_dir=target_conf_dir,
-            collector=collector,
-            current_vars=variables,
-            show_log=(not args.json)
-        )
+    if args.optimize and is_live and not args.dry_run:
+        run_table_optimization(collector, frag_tables)
 
-        # If live, allow socket a moment to stabilize and re-probe fresh state
-        if is_live:
-            import time
-            time.sleep(0.3)
-            for _ in range(15):
-                is_live2, status2, vars2, frag2 = collector.collect()
-                if is_live2:
-                    analyzer = DatabaseTuningAnalyzer(
-                        hardware=hw,
-                        is_live=is_live2,
-                        status=status2,
-                        variables=vars2,
-                        fragmented_tables=frag2
-                    )
-                    analysis = analyzer.analyze()
-                    break
-                time.sleep(0.5)
+    if is_live and not args.dry_run and (args.apply or args.optimize):
+        live, refreshed_status, refreshed_vars, tables = collector.collect()
+        if live:
+            policy.live = refreshed_vars
+            analyzer = DatabaseTuningAnalyzer(hw, live, refreshed_status, refreshed_vars, tables, policy=policy)
+            analysis = analyzer.analyze() | {'durability': analysis['durability']}
 
     if args.json:
         print(json.dumps(analysis, indent=2))
     else:
         print(analyzer.render_report(analysis))
+        print("\n".join(db_policy.status_lines(analysis["durability"])))
         if not args.apply:
             print(f"\n{Colors.CYAN}💡 To automatically apply these recommendations live and persist them to disk, run:{Colors.RESET}")
             print(f"   {Colors.BOLD}sudo lsctl db:optimize{Colors.RESET}   (or {Colors.BOLD}sudo lsctl db:tune --apply{Colors.RESET})\n")
 
-    sys.exit(0)
+    return 0
 
 if __name__ == "__main__":
     sys.exit(main())

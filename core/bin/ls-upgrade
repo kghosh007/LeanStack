@@ -934,7 +934,6 @@ class LeanStackUpgrader:
             "ssl_ciphers",
             "ssl_ecdh_curve",
             "ssl_prefer_server_ciphers",
-            "ssl_session_cache",
             "ssl_session_timeout",
             "ssl_session_tickets",
             "http2",
@@ -982,7 +981,6 @@ class LeanStackUpgrader:
         content, has_prefer = replace_or_dedup(content, "ssl_prefer_server_ciphers", "on")
         content, has_curve = replace_or_dedup(content, "ssl_ecdh_curve", curve)
         content, has_timeout = replace_or_dedup(content, "ssl_session_timeout", "1d")
-        content, has_cache = replace_or_dedup(content, "ssl_session_cache", "shared:SSL:50m")
         content, has_tickets = replace_or_dedup(content, "ssl_session_tickets", "off")
         content, has_http2 = replace_or_dedup(content, "http2", "on")
 
@@ -990,8 +988,6 @@ class LeanStackUpgrader:
         missing_lines = []
         if not has_timeout:
             missing_lines.append(f"{indent}ssl_session_timeout 1d;")
-        if not has_cache:
-            missing_lines.append(f"{indent}ssl_session_cache shared:SSL:50m;")
         if not has_tickets:
             missing_lines.append(f"{indent}ssl_session_tickets off;")
         if not has_proto:
@@ -1284,41 +1280,37 @@ class LeanStackUpgrader:
                 return service
         return None
 
-    def _verify_mariadb_service(self, service):
-        client = shutil.which('mariadb') or shutil.which('mysql')
-        if not client:
-            return False
-        commands = (["systemctl", "--no-ask-password", "restart", service],
-                    ["systemctl", "is-active", "--quiet", service],
-                    [client, '--user=root', '--connect-timeout=5', '--batch', '--skip-column-names', '-e', 'SELECT 1;'])
-        for command in commands:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-            if result.returncode:
-                return False
-        return result.stdout.strip() == '1'
-
-    def _apply_mariadb_configuration(self, directory, changes, native, live):
+    def _apply_mariadb_configuration(self, conf_dir, content, check_syntax):
+        from pathlib import Path
         deployment_helper()
-        from recovery import validate_mariadb_candidates
-        transaction = None
-        try:
-            service = self._mariadb_service_identity() if live else None
-            if live and not service:
-                raise RuntimeError('No active MariaDB service identity; active files unchanged')
-            transaction = self._configuration_transaction('mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live)
-            for path, content in changes.items():
-                transaction.stage(path, content)
-            transaction.validate(lambda candidates: not native or validate_mariadb_candidates(directory, candidates, transaction.directory).returncode == 0)
-            transaction.publish_checked(
-                lambda: not native or validate_mariadb_candidates(directory, {}, transaction.directory).returncode == 0,
-                lambda: not live or self._verify_mariadb_service(service))
-            if not live:
-                self.log(f'Offline MariaDB files updated; native validation={"checked" if native else "unchecked"}; runtime=unchecked.', Colors.YELLOW)
-            return True
-        except Exception as error:
-            phase = transaction.record['phase'] if transaction else 'unchanged'
-            self.log(f'MariaDB configuration failed ({type(error).__name__}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
-            return False
+        import db_policy
+
+        directory = Path(conf_dir).absolute()
+        path = directory / db_policy.PROFILE_NAME
+        active_root = self._live_configuration_root(directory, [path], '/etc/mysql')
+        mysql_dir = active_root or (directory.parent if directory.name in db_policy.PROFILE_DIRS else directory)
+        live = active_root is not None
+        native = check_syntax if check_syntax is not None else live
+        if live and not native:
+            raise db_policy.PolicyError('Live MariaDB configuration requires native validation')
+        service = self._mariadb_service_identity() if live and not self.dry_run else None
+        if live and not self.dry_run and not service:
+            raise db_policy.PolicyError('No active MariaDB service identity. Active files remain unchanged.')
+        root = Path('/') if mysql_dir == Path('/etc/mysql') else Path(os.environ.get('LEANSTACK_ROOT') or mysql_dir)
+        values, origins = db_policy.live_snapshot(required=True) if service else ({}, {})
+        paths = [mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS] if (
+            directory.name in db_policy.PROFILE_DIRS) else [path]
+        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)
+        if service and policy.can_retune:
+            from capacity import guard_tuning
+            guard_tuning(root, Path(self.db_file), database=content)
+        report = policy.summary() if self.dry_run else db_policy.apply_policy(
+            policy, dict.fromkeys(paths, content), lambda: self._configuration_transaction(
+                'mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live),
+            native=native, query=db_policy.default_query if service else None)
+        for line in db_policy.status_lines(report):
+            self.log(line, Colors.YELLOW)
+        return True
 
     def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d", check_syntax: bool = None) -> bool:
         """
@@ -1329,6 +1321,8 @@ class LeanStackUpgrader:
         - Subquery cache, semijoin, and index condition pushdown in optimizer_switch.
         - Adaptive hash index and secondary index change buffering.
         """
+        if conf_dir == '/etc/mysql/mariadb.conf.d' and os.environ.get('LEANSTACK_ROOT'):
+            conf_dir = os.path.join(os.environ['LEANSTACK_ROOT'], 'etc/mysql/mariadb.conf.d')
         if self.dry_run and not os.path.isdir(conf_dir):
             self.log(f"[Dry-Run] Would create and tune {conf_dir}; nothing written.", Colors.YELLOW)
             return True
@@ -1460,9 +1454,8 @@ thread_cache_size              = 128
 max_connections                = {max_conn}
 back_log                       = 512
 
-# --- Eliminate Profiling, Binary Log & Query Cache Mutex Contention ---
+# --- Eliminate Profiling & Query Cache Mutex Contention ---
 performance_schema             = OFF
-skip-log-bin
 skip-name-resolve              = 1
 query_cache_type               = 0
 query_cache_size               = 0
@@ -1478,7 +1471,6 @@ innodb_buffer_pool_load_at_startup  = ON
 # --- Redo Log & High-Throughput Transaction Writes ---
 innodb_log_file_size           = {log_mb}M
 innodb_log_buffer_size         = 64M
-innodb_flush_log_at_trx_commit = 2
 # innodb_flush_method            = O_DIRECT
 innodb_autoinc_lock_mode       = 2
 innodb_adaptive_hash_index     = 1
@@ -1520,9 +1512,7 @@ innodb_buffer_pool_size        = {bp_mb}M
 innodb_buffer_pool_dump_at_shutdown = ON
 innodb_buffer_pool_load_at_startup  = ON
 transaction_isolation          = READ-COMMITTED
-innodb_flush_log_at_trx_commit = 2
 performance_schema             = OFF
-skip-log-bin
 skip-name-resolve              = 1
 query_cache_type               = 0
 query_cache_size               = 0
@@ -1545,34 +1535,7 @@ innodb_read_io_threads         = {io_threads}
 innodb_write_io_threads        = {io_threads}
 innodb_flush_neighbors         = {flush_neighbors}
 """
-            if not self.dry_run:
-                from pathlib import Path
-                directory = Path(conf_dir).resolve()
-                root = directory.parent if directory.name in ('mariadb.conf.d', 'conf.d') else directory
-                active_root = self._live_configuration_root(directory, [conf_path], '/etc/mysql')
-                live = active_root is not None
-                if live:
-                    root = active_root
-                native = check_syntax if check_syntax is not None else live
-                if live and not native:
-                    raise ValueError('Live MariaDB configuration requires native validation')
-                changes = {conf_path: conf_content}
-                if native:
-                    alternate = root / ('conf.d' if directory.name == 'mariadb.conf.d' else 'mariadb.conf.d')
-                    if alternate != directory:
-                        changes[str(alternate / '99-leanstack-highqps.cnf')] = conf_content
-                    main = root / 'my.cnf'
-                    current = main.read_text()
-                    if 'mariadb.conf.d' not in current:
-                        changes[str(main)] = current + '\n!includedir ' + str(root / 'mariadb.conf.d') + '/\n'
-                changes = {path: content for path, content in changes.items()
-                           if self.force or not Path(path).exists() or Path(path).read_text().strip() != content.strip()}
-                if changes:
-                    if not self._apply_mariadb_configuration(root, changes, native, live):
-                        return False
-                    self.log(f'Reconciled MariaDB configuration at {conf_path}', Colors.GREEN, prefix='  ✔')
-
-            return True
+            return self._apply_mariadb_configuration(conf_dir, conf_content, check_syntax)
         except Exception as e:
             self.log(f"Notice: MariaDB tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
             return False
@@ -1607,6 +1570,9 @@ innodb_flush_neighbors         = {flush_neighbors}
         try:
             if live and not native:
                 raise ValueError('Live PHP configuration requires native validation')
+            if live:
+                from capacity import guard_tuning
+                guard_tuning(Path('/'), Path(self.db_file), php_changes={Path(path): body for path, body in changes.items()})
             canonical = {}
             for path, content in changes.items():
                 target = str(Path(path).resolve())
@@ -1627,7 +1593,8 @@ innodb_flush_neighbors         = {flush_neighbors}
             return True
         except Exception as error:
             phase = transaction.record['phase'] if transaction else 'unchanged'
-            self.log(f'PHP configuration failed ({type(error).__name__}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
+            detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+            self.log(f'PHP configuration failed ({detail}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
             return False
 
     def reconcile_php_opcache(self, php_root: str = '/etc/php', check_syntax: bool = None) -> bool:
@@ -1637,17 +1604,12 @@ innodb_flush_neighbors         = {flush_neighbors}
         - Scales opcache.memory_consumption dynamically based on available system RAM (128M - 512M).
         - Sets date.timezone = UTC in php.ini to eliminate filesystem stat(/etc/localtime) calls.
         """
-        ram_mb = 2048
-        if os.path.exists("/proc/meminfo"):
-            try:
-                with open("/proc/meminfo", "r") as f:
-                    for line in f:
-                        if line.startswith("MemTotal:"):
-                            ram_mb = int(line.split()[1]) // 1024
-                            break
-            except Exception:
-                pass
-        opcache_mb = max(128, min(512, int(ram_mb * 0.05)))
+        from pathlib import Path
+        deployment_helper()
+        from capacity import host_profile
+        root = Path(os.environ.get("LEANSTACK_ROOT") or ("/" if php_root == "/etc/php" else Path(php_root).parent))
+        php = host_profile(root.resolve())[2]["php"]
+        opcache_mb = php["opcache_memory_consumption"]
 
         reloaded = False
         opcache_ini_content = f"""; --- LeanStack High-Performance OPcache & JIT Profile ---
@@ -1662,8 +1624,8 @@ opcache.save_comments = 1
 opcache.fast_shutdown = 1
 opcache.validate_permission = 1
 opcache.validate_root = 1
-opcache.jit = tracing
-opcache.jit_buffer_size = 64M
+opcache.jit = {php['opcache_jit']}
+opcache.jit_buffer_size = {php['opcache_jit_buffer_size']}
 opcache.jit_max_root_traces = 5000
 opcache.jit_max_side_traces = 5000
 opcache.jit_hot_loop = 1
@@ -1823,6 +1785,7 @@ opcache.jit_hot_loop = 1
         import uuid
         deployment_helper()
         import valkey
+        from capacity import MIB, guard_tuning, host_profile
         operation = None
         try:
             root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve()
@@ -1832,14 +1795,7 @@ opcache.jit_hot_loop = 1
                 path = root / path.relative_to("/")
             if not path.is_file():
                 return False
-            ram_mb = 2048
-            if os.path.exists("/proc/meminfo"):
-                with open("/proc/meminfo", "r") as stream:
-                    for line in stream:
-                        if line.startswith("MemTotal:"):
-                            ram_mb = int(line.split()[1]) // 1024
-                            break
-            megabytes = max(128, min(int(ram_mb * 0.10), 2048))
+            megabytes = host_profile(root)[2]["valkey"]["maxmemory_mb"]
             content = path.read_bytes().decode('utf-8')
             candidate = valkey.maxmemory_candidate(content, megabytes)
             live = root == Path("/") and self._live_configuration_root(path.parent, [path], "/etc/valkey") is not None
@@ -1864,6 +1820,10 @@ opcache.jit_hot_loop = 1
                                              "/var/run/valkey/valkey.sock") if os.path.exists(name)), "/run/valkey/valkey.sock")
             valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
                 parent / ('valkey-capability-' + uuid.uuid4().hex), self.maintenance_lock, on_prepared=register)
+            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")
+            current_cap = valkey.get_maxmemory(credentials, socket)
+            if current_cap and megabytes * MIB > current_cap:
+                guard_tuning(root, Path(self.db_file), valkey_cap=megabytes * MIB)
             operation = parent / ('valkey-memory-' + uuid.uuid4().hex)
             result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
                 megabytes, operation, self.maintenance_lock,
@@ -1875,29 +1835,16 @@ opcache.jit_hot_loop = 1
             return False
 
     def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf", check_syntax: bool = None) -> bool:
-        """
-        Reconciles Angie web server worker parameters and microcache limits:
-        - Scales worker_connections (4096 / 8192 / 16384) based on CPU cores.
-        - Scales fastcgi_cache_path max_size (256m / 512m / 1024m) based on RAM.
-        """
+        """Reconcile worker connection limits while preserving existing cache allocations."""
         if not os.path.isfile(angie_conf):
             return False
 
         try:
-            cores = os.cpu_count() or 1
-            ram_mb = 2048
-            if os.path.exists("/proc/meminfo"):
-                try:
-                    with open("/proc/meminfo", "r") as f:
-                        for line in f:
-                            if line.startswith("MemTotal:"):
-                                ram_mb = int(line.split()[1]) // 1024
-                                break
-                except Exception:
-                    pass
-
-            worker_conn = 4096 if cores <= 2 else (8192 if cores <= 4 else 16384)
-            cache_max = "256m" if ram_mb <= 4096 else ("512m" if ram_mb <= 8192 else "1024m")
+            from pathlib import Path
+            deployment_helper()
+            from capacity import host_profile
+            root = Path(os.environ.get("LEANSTACK_ROOT") or ("/" if angie_conf == "/etc/angie/angie.conf" else Path(angie_conf).parent))
+            worker_conn = host_profile(root.resolve())[2]["angie"]["worker_connections"]
 
             with open(angie_conf, "r", encoding="utf-8") as f:
                 content = f.read()
@@ -1908,15 +1855,10 @@ opcache.jit_hot_loop = 1
                 content = re.sub(r"worker_connections\s+\d+;", f"worker_connections {worker_conn};", content)
                 modified = True
 
-            m_cache = re.search(r"max_size=([0-9a-zA-Z]+);", content)
-            if m_cache and m_cache.group(1).lower() != cache_max.lower():
-                content = re.sub(r"max_size=[0-9a-zA-Z]+;", f"max_size={cache_max};", content)
-                modified = True
-
             if modified and not self.dry_run:
                 if not self._apply_angie_configuration(os.path.dirname(angie_conf), {angie_conf: content}, check_syntax):
                     return False
-                self.log(f"Reconciled Angie worker_connections ({worker_conn}) and cache max_size ({cache_max})", Colors.GREEN, prefix="  ✔")
+                self.log(f"Reconciled Angie worker_connections ({worker_conn})", Colors.GREEN, prefix="  ✔")
             return True
         except Exception as e:
             self.log(f"Notice: Angie tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
@@ -2530,7 +2472,7 @@ from           noreply@{domain}
                         except Exception:
                             pass
 
-                # 3. Ensure Dedicated Cache Directory, Group Access & Angie Zone Exist.
+                # 3. Reconcile access for existing dedicated caches.
                 # Tenants do not join www-data or valkey. File group www-data is enough for Angie.
                 try:
                     import grp
@@ -2548,7 +2490,7 @@ from           noreply@{domain}
                     pass
 
                 site_cache_dir = f"/var/cache/angie/sites/{domain}"
-                if os.path.isdir("/var/cache/angie"):
+                if os.path.isdir(site_cache_dir) and os.path.isfile(f"/etc/angie/cache-zones/{domain}.conf"):
                     try:
                         import grp
                         os.chmod("/var/cache/angie", 0o755)
@@ -2556,10 +2498,8 @@ from           noreply@{domain}
                         w_info = grp.getgrnam("www-data")
                         os.chown("/var/cache/angie/sites", 0, w_info.gr_gid)
                         os.chmod("/var/cache/angie/sites", 0o711)
-                        subprocess.run(["find", "/var/cache/angie/sites", "-type", "f", "-mmin", "+60", "-delete"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     except Exception:
                         pass
-                    os.makedirs(site_cache_dir, exist_ok=True)
                     try:
                         import pwd, grp
                         u_info = pwd.getpwnam(user)
@@ -2585,23 +2525,6 @@ from           noreply@{domain}
                             subprocess.run([
                                 "setfacl", "-R", "-d", "-m", f"u:{user}:rwx,g:www-data:rwx,m::rwx", site_cache_dir
                             ], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        except Exception:
-                            pass
-
-                zone_key = "".join(c if c.isalnum() else "_" for c in domain.lower())
-                zone_conf = f"/etc/angie/cache-zones/{domain}.conf"
-                if os.path.isdir("/etc/angie/cache-zones"):
-                    if not os.path.exists(zone_conf):
-                        with open(zone_conf, "w") as f:
-                            f.write(f"fastcgi_cache_path {site_cache_dir} levels=1:2 keys_zone=CACHE_{zone_key}:20m inactive=60m max_size=256m use_temp_path=off;\n")
-                    else:
-                        try:
-                            with open(zone_conf, "r") as f:
-                                zc_content = f.read()
-                            if "inactive=7d" in zc_content or "max_size=512m" in zc_content:
-                                zc_content = zc_content.replace("inactive=7d", "inactive=60m").replace("max_size=512m", "max_size=256m")
-                                with open(zone_conf, "w") as f:
-                                    f.write(zc_content)
                         except Exception:
                             pass
 
@@ -3137,40 +3060,6 @@ from           noreply@{domain}
                 self.record_recovery_stage("tenant follow-up: " + stage)
                 if reconcile() is False:
                     raise RuntimeError("Required tenant follow-up failed: " + stage)
-
-            # Reconcile APCu system configuration across installed PHP versions
-            for p_ver in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
-                apcu_ini = f"/etc/php/{p_ver}/mods-available/apcu.ini"
-                if os.path.isfile(apcu_ini):
-                    try:
-                        with open(apcu_ini, "r") as f_ap:
-                            ap_data = f_ap.read()
-                        ap_mod = False
-                        if not re.search(r"^apc\.enabled\s*=\s*1", ap_data, re.M):
-                            if re.search(r"^;*apc\.enabled\s*=.*", ap_data, re.M):
-                                ap_data = re.sub(r"^;*apc\.enabled\s*=.*", "apc.enabled = 1", ap_data, flags=re.M)
-                            else:
-                                ap_data += "\napc.enabled = 1\n"
-                            ap_mod = True
-                        if not re.search(r"^apc\.shm_size\s*=\s*64M", ap_data, re.M):
-                            if re.search(r"^;*apc\.shm_size\s*=.*", ap_data, re.M):
-                                ap_data = re.sub(r"^;*apc\.shm_size\s*=.*", "apc.shm_size = 64M", ap_data, flags=re.M)
-                            else:
-                                ap_data += "\napc.shm_size = 64M\n"
-                            ap_mod = True
-                        if not re.search(r"^apc\.enable_cli\s*=\s*0", ap_data, re.M):
-                            if re.search(r"^;*apc\.enable_cli\s*=.*", ap_data, re.M):
-                                ap_data = re.sub(r"^;*apc\.enable_cli\s*=.*", "apc.enable_cli = 0", ap_data, flags=re.M)
-                            else:
-                                ap_data += "\napc.enable_cli = 0\n"
-                            ap_mod = True
-                        if ap_mod:
-                            with open(apcu_ini, "w") as f_ap:
-                                f_ap.write(ap_data)
-                            php_reloaded_needed = True
-                            self.log(f"Reconciled APCu 64MB shared memory in {apcu_ini}", Colors.GREEN, prefix="  ✔")
-                    except Exception as e:
-                        self.log(f"Notice: APCu config reconciliation: {e}", Colors.DIM, prefix="  ℹ")
 
         self.reconcile_valkey_socket()
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):

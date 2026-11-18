@@ -172,16 +172,16 @@ sudo cpctl profile:show agency_woocommerce
 
 | Profile Name | Target Workload | PHP | Memory Limit | Pool Mode | Redis/Valkey | Cloudflare Ready |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `default` | General Agency Sites & Blogs | 8.5 | 256M | dynamic | Yes | Optional |
-| `agency_woocommerce` | High-Throughput E-Commerce | 8.5 | 512M | dynamic | Yes | Yes |
-| `high_traffic` | Media, Publishing & High-QPS | 8.5 | 512M | dynamic | Yes | Yes |
-| `headless_wp` | Decoupled WP GraphQL / REST API | 8.5 | 256M | dynamic | Yes | Yes |
+| `default` | General agency sites and blogs | 8.5 | 256M | ondemand | Yes | Optional |
+| `agency_woocommerce` | WooCommerce | 8.5 | 512M | ondemand | Yes | Yes |
+| `high_traffic` | Media and publishing | 8.5 | 384M | ondemand | Yes | Yes |
+| `headless_wp` | WPGraphQL and REST API | 8.5 | 256M | ondemand | Yes | Yes |
 
 ---
 
 ### 3.2 Site Provisioning (`wp:create` / `site:create`)
 
-Provisioning a site is atomic: it creates an isolated POSIX Linux user, builds a dedicated PHP-FPM pool, provisions a MariaDB database and user, configures Valkey ACL credentials, generates cryptographic WordPress salts, issues Let's Encrypt SSL certificates, and compiles Angie vhost directives.
+Site creation provisions a Linux account, PHP-FPM pool, MariaDB database, Valkey credentials, WordPress files and Angie configuration. Each resource takes effect at a different stage. If setup fails, read the command's cleanup result before retrying.
 
 ```bash
 # 1. Standard agency site with default profile
@@ -193,6 +193,7 @@ sudo cpctl wp:create \
   --profile=agency_woocommerce \
   --php=8.5 \
   --memory-limit=512M \
+  --max-children=2 \
   --admin-user=storeadmin \
   --admin-email=ops@example.com \
   --site-title="Flagship Store" \
@@ -226,33 +227,30 @@ sudo cpctl site:info example.com --json
 
 ---
 
-### 3.4 Zero-Downtime PHP Migration (`site:php`)
+### 3.4 PHP pool changes and version migration
 
-Switch a live site from one PHP runtime to another instantly (e.g., PHP 8.4 to 8.5) with atomic socket migration:
+New sites request two workers by default. Use `--max-children` to request a different startup cap or change an existing pool. For example, seven workers with a 512 MiB PHP limit reserve 3.5 GiB before native allocations. Four such pools cannot fit on an 8 GiB host.
 
 ```bash
+sudo cpctl site:pool example.com --max-children=3
 sudo cpctl site:php example.com 8.5
 ```
-* **Process:** Stages new PHP-FPM pool, validates syntax via `php-fpm8.5 -t`, reloads pool, swaps Angie socket binding, and tests response. Zero requests are dropped.
+Admission accounts for the other sites, shared services, cron, native memory and headroom. PHP migration must also fit its temporary overlap while the old pool serves requests. On a refusal, read the named resource and requested cap. Free capacity, resolve the named inventory discrepancy, or request a smaller pool. `--force` cannot override a capacity refusal. Running sites keep their current caps during this check.
 
 ---
 
 ### 3.5 Deep Site Teardown (`site:delete`)
 
-Removes a site completely without leaving orphan databases, users, or cache directories:
+Confirm the domain before deleting a site. Deletion removes its database, files, accounts, caches and registration.
 
 ```bash
 sudo cpctl site:delete example.com
 ```
-* **Teardown Process:**
-  1. Creates safety backup of WordPress database in `/var/backups/cpctl/trash/`.
-  2. Drops MariaDB database and user.
-  3. Deletes Valkey ACL user credentials.
-  4. Removes PHP-FPM pool and reloads PHP service.
-  5. Purges Angie virtual host, SSL certificates, and tenant custom folders.
-  6. Wipes per-site FastCGI cache directory `/var/cache/angie/sites/example.com`.
-  7. Deletes POSIX user and home directory `/home/<user>`.
-  8. Unregisters record from SQLite `sites.db`.
+The command takes a safety database dump and checks the registered tenant against its Valkey credentials and key prefix. During cleanup, it restricts that tenant's cache writes, removes its keys in batches, verifies the sweep, then revokes the account. Teardown then removes the site's Angie configuration, FPM pool, database, files and registration.
+
+The shared cache keeps its data and process. Ubuntu Valkey 7.2.14 disconnects existing clients when it loads an ACL file, including clients belonging to other tenants. A successful delete loads the file twice. Clients may need to reconnect twice. In the Valkey 9.0.6 fixture, the other tenant's existing connection stayed usable.
+
+If cleanup reports an unknown prefix, missing credential or interrupted sweep, read the reported cause before retrying `site:delete`. Keep the registration and tenant configuration available for retry. The site being deleted can remain restricted while cleanup is incomplete. Avoid restarting the shared cache to clear one site's keys.
 
 ---
 
@@ -276,6 +274,9 @@ Verifies:
 LeanStack implements a multi-tier caching architecture designed to eliminate bottlenecks from page generation to edge delivery.
 
 ### 4.1 FastCGI Page Cache (Angie Web Tier)
+
+New sites request a 1 MiB metadata zone and a 64 MiB disk target for about 4,096 keys. One hundred new sites would request 100 MiB of zone memory and 6.25 GiB of disk targets before global caches. Hit rates and stored page sizes vary. Angie removes old files asynchronously, so treat the disk target as a planning value. Admission also checks the free space and inodes on the filesystem backing the cache path.
+
 * **Storage Location:** `/var/cache/angie/sites/${DOMAIN}/`
 * **Angie Cache Zone:** `CACHE_<sanitized_domain>`
 * **Features:**
@@ -414,6 +415,27 @@ Upgrader template publication records managed digests in private `/etc/lsctl/tem
 Keep the provenance file and selected templates in verified private configuration backups. After an interrupted or failed operation, retain the `templates-*` artifacts and compare recorded originals, current files and provenance before retrying. Public, linked, corrupt or oversized provenance requires review. Do not invent digests to bypass an unknown difference without first identifying the generated baseline and operator changes.
 
 File publication verifies byte integrity and selected-file recovery. It does not certify unrendered templates or strict YAML/profile semantics. Offline roots publish selected files and skip remaining host reconciliation; dry-run changes nothing. Other global host effects and full rendered/runtime recovery remain separate release gates.
+
+### 4.12 MariaDB commit policy and binary logs
+
+Fresh installs use `innodb_flush_log_at_trx_commit=1`. MariaDB requests a redo-log flush when it acknowledges a commit. The storage device and filesystem must honor that flush. An operator who accepts a larger loss window can set `innodb_flush_log_at_trx_commit=2` in an operator-owned MariaDB server drop-in. A host failure can then lose acknowledged writes since the last flush.
+
+Run `sudo lsctl db:tune` to inspect the resolved policy. Review the configured value, its source, the live value and any pending startup settings. `sudo lsctl db:tune --apply` changes tuning. Review its report before scheduling a database restart. If a generated file has unrecognized edits, inspect the named file and the effective include order before replacing it.
+
+For hosts that need binary logs, retain existing replication and recovery configuration. To opt in on a new host, put the following shape in `/etc/leanstack/db-policy.json`. Choose the server ID for the actual replication topology. Estimate daily bytes from this host's write rate. These numbers illustrate seven days of retention at 1 GiB per day.
+
+```json
+{
+  "binlog": {
+    "server_id": 42,
+    "retention_seconds": 604800,
+    "recovery_window_seconds": 604800,
+    "expected_bytes_per_day": 1073741824
+  }
+}
+```
+
+Review the disk check, apply the policy, and schedule a maintenance window if binary logging requires a restart. Check `log_bin`, `sync_binlog`, `server_id` and retention on the running server afterward. A usable point-in-time restore also requires a compatible base backup and a complete log chain. With binary logging disabled, recovery depends on the available verified backup.
 
 ## 5. Tenant Custom Configurations & Security Policies
 

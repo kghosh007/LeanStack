@@ -44,10 +44,9 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertEqual(v["maxmemory"], "128mb")
         self.assertEqual(v["port"], 0)
 
-        # Host budget uses 128 MB per worker and never drops below 2.
-        self.assertGreaterEqual(php["pm_max_children"], 2)
+        self.assertEqual(php["pm_max_children"], 0)
+        self.assertLess(php["capacity"]["surplus_bytes"], 0)
         self.assertEqual(php["host_budget_children"], php["pm_max_children"])
-        self.assertEqual(php["pm_max_children"], max(2, php["php_available_ram_mb"] // 128))
 
     def test_tier_6gb_vps(self):
         """6GB RAM, 4 vCPU tier - The perfectionist test from conversation-tuning.md."""
@@ -68,7 +67,7 @@ class TestHardwareTuning(unittest.TestCase):
         # Valkey ~614MB
         self.assertEqual(v["maxmemory"], "614mb")
 
-        self.assertEqual(php["pm_max_children"], max(2, php["php_available_ram_mb"] // 128))
+        self.assertEqual(php["pm_max_children"], php["php_available_ram_mb"] // php["worker_rss_mb"])
         self.assertEqual(php["host_budget_children"], php["pm_max_children"])
         self.assertEqual(php["opcache_jit"], "tracing")
 
@@ -182,7 +181,7 @@ class TestHardwareTuning(unittest.TestCase):
         doc = calc.to_document()
         card = format_summary_card(doc)
         self.assertEqual(doc, calc.generate_full_profile())
-        self.assertIn(f"{doc['php']['pm_max_children']} max workers", card)
+        self.assertIn(f"{doc['php']['pm_max_children']} workers at 128M", card)
         self.assertEqual(doc["php"]["host_budget_children"], doc["php"]["pm_max_children"])
 
     def test_provision_dry_run_lists_one_php(self):
@@ -252,7 +251,7 @@ class TestHardwareTuning(unittest.TestCase):
             "session.cookie_samesite = Lax",
             "max_execution_time = 300",
             "[mariadb]",
-            "innodb_flush_log_at_trx_commit = 2",
+            "innodb_flush_log_at_trx_commit = 1",
         ):
             self.assertIn(needle, blob)
         self.assertIn("whitelists.yaml", names)
@@ -412,12 +411,18 @@ class TestHardwareTuning(unittest.TestCase):
             executed = []
             def query(self, sql: str):
                 self.executed.append(sql)
-                return [["1"]]
+                if sql == "SHOW GLOBAL VARIABLES;":
+                    return [["innodb_flush_log_at_trx_commit", "1"], ["log_bin", "OFF"]]
+                return []
 
         collector = MockCollector()
         with tempfile.TemporaryDirectory() as tmp_dir:
-            res = ls_db_tune.apply_tuning_profile(ideal, conf_dir=tmp_dir, collector=collector)
+            res = ls_db_tune.apply_tuning_profile(ideal, conf_dir=tmp_dir, collector=collector,
+                                                 current_vars={'performance_schema': 'ON'})
             self.assertTrue(res)
+            self.assertTrue(res['restart_required'])
+            self.assertFalse(res['binlog_restart_required'])
+            self.assertIn('performance_schema: ON -> OFF', res['pending_startup_settings'])
 
             cnf_path = os.path.join(tmp_dir, "99-leanstack-highqps.cnf")
             self.assertTrue(os.path.isfile(cnf_path))
@@ -557,7 +562,9 @@ class TestHardwareTuning(unittest.TestCase):
             executed = []
             def query(self, sql: str):
                 self.executed.append(sql)
-                return [["1"]]
+                if sql == "SHOW GLOBAL VARIABLES;":
+                    return [["innodb_flush_log_at_trx_commit", "1"], ["log_bin", "OFF"]]
+                return []
 
         collector = MockCollector()
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -771,7 +778,6 @@ class TestHardwareTuning(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             calls = []
             orig_run = ls_db_tune.subprocess.run
-            orig_geteuid = getattr(ls_db_tune.os, "geteuid", None)
             def fake_run(cmd, *a, **kw):
                 calls.append(cmd)
                 class Ret:
@@ -779,7 +785,6 @@ class TestHardwareTuning(unittest.TestCase):
                 return Ret()
 
             ls_db_tune.subprocess.run = fake_run
-            ls_db_tune.os.geteuid = lambda: 0
             try:
                 res = ls_db_tune.apply_optimizations(
                     ideal=ideal,
@@ -792,11 +797,9 @@ class TestHardwareTuning(unittest.TestCase):
                 restart_cmds = [c for c in calls if "restart" in c]
                 self.assertEqual(len(restart_cmds), 0, f"Expected zero restarts, got: {restart_cmds}")
                 reload_cmds = [c for c in calls if "reload" in c]
-                self.assertEqual(len(reload_cmds), 1, f"Expected reload command, got: {calls}")
+                self.assertEqual(len(reload_cmds), 0, f"Unexpected service reload command: {calls}")
             finally:
                 ls_db_tune.subprocess.run = orig_run
-                if orig_geteuid:
-                    ls_db_tune.os.geteuid = orig_geteuid
 
     def test_wp_autoload_analyzer_thresholds(self):
         """Verify WPAutoloadAnalyzer correctly classifies autoload health into optimal (<800KB), warning (800-1200KB), and critical (>1200KB)."""
@@ -864,8 +867,8 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertIn("WORDPRESS AUTOLOAD OPTIONS HEALTH & BLOAT AUDITOR", res.stdout)
 
-    def test_innodb_flush_log_at_trx_commit_audit_and_apply(self):
-        """Verify ls-db-tune detects and penalizes flush_log_at_trx_commit=1 and applies=2 live."""
+    def test_innodb_flush_log_at_trx_commit_audit_accepts_durable_policy(self):
+        """Verify the audit accepts durable commits without suggesting relaxed flushing."""
         import importlib.machinery
         import importlib.util
         tuner_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "core", "bin", "ls-db-tune"))
@@ -880,7 +883,7 @@ class TestHardwareTuning(unittest.TestCase):
             "version": "12.3.3-MariaDB",
             "innodb_buffer_pool_size": "1433M",
             "transaction_isolation": "READ-COMMITTED",
-            "innodb_flush_log_at_trx_commit": "1",  # Sync disk fsync bottleneck
+            "innodb_flush_log_at_trx_commit": "1",
             "table_open_cache": "4096",
             "table_open_cache_instances": "4",
             "query_cache_type": "0",
@@ -898,10 +901,9 @@ class TestHardwareTuning(unittest.TestCase):
 
         flush_check = next((c for c in report["checks"] if c["name"] == "Transaction Commit Flushing"), None)
         self.assertIsNotNone(flush_check)
-        self.assertEqual(flush_check["status"], "WARN")
+        self.assertEqual(flush_check["status"], "PASS")
         self.assertIn("flush_log_at_trx_commit = 1", flush_check["value"])
-        self.assertTrue(any("innodb_flush_log_at_trx_commit = 2" in r for r in report["recommendations"]))
-        self.assertLess(report["score"], 100)
+        self.assertFalse(any("innodb_flush_log_at_trx_commit" in r for r in report["recommendations"]))
 
     def test_cron_queue_and_valkey_resilience(self):
         """Verify ls-cron-queue registers shutdown telemetry, defines WP_REDIS_GRACEFUL, and traps hook errors."""

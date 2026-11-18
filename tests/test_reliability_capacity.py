@@ -1,0 +1,251 @@
+"""Check capacity arithmetic and operator entry points."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core.lib.capacity import FpmInstance, MIB, MemoryState, Pool, calculate_memory, parse_memory_limit
+from core.lib import capacity
+from installer.probe import HardwareProbe, TuningCalculator
+
+
+class MemoryCapacityTests(unittest.TestCase):
+    def test_php_limit_units_and_invalid_values(self):
+        for text, expected in [("131072k", 128 * MIB), ("128M", 128 * MIB),
+                               ("1g", 1024 * MIB), ("134217728", 128 * MIB)]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_memory_limit(text, "memory_limit"), expected)
+        for text in ["", "-1", "0", "0M", "1MB", "1.5G", " 128M", "0128", "1025G", "١M"]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "site.ini: memory_limit"):
+                parse_memory_limit(text, "site.ini: memory_limit")
+
+    def test_worker_fit_exact_boundary(self):
+        state = MemoryState({"service": 64 * MIB}, {"8.5": FpmInstance()})
+        total = (64 + 32 + 128 + 32) * MIB
+        self.assertEqual(calculate_memory(total, state, 128 * MIB)["workers_fit"], 1)
+        self.assertEqual(calculate_memory(total - 1, state, 128 * MIB)["workers_fit"], 0)
+        self.assertEqual(calculate_memory(total, state, 512 * MIB)["workers_fit"], 0)
+
+    def test_pool_instances_and_cron_reservations(self):
+        enabled = FpmInstance(128 * MIB, 64 * MIB, 64 * MIB)
+        services = {"service": 256 * MIB}
+        baseline = MemoryState(services, {"8.4": enabled}, [Pool("8.4", 2, 128 * MIB)])
+        shared = MemoryState(services, {"8.4": enabled}, [*baseline.pools, Pool("8.4", 1, 512 * MIB)],
+                             [256 * MIB] * 7)
+        disabled = MemoryState(services, {"8.4": enabled, "8.5": FpmInstance()},
+                               [*baseline.pools, Pool("8.5", 1, 512 * MIB)], shared.cron_limits)
+        mixed = MemoryState(services, {"8.4": enabled, "8.5": enabled}, disabled.pools, shared.cron_limits)
+        shared_result, disabled_result, mixed_result = [calculate_memory(8192 * MIB, baseline, 128 * MIB, state)
+                                                       for state in (shared, disabled, mixed)]
+        self.assertEqual(shared_result["current_usage_bytes"], 864 * MIB)
+        self.assertEqual(shared_result["reservations_bytes"]["fpm_masters"], 32 * MIB)
+        self.assertEqual(shared_result["reservations_bytes"]["cli_cron"], 4 * 288 * MIB)
+        self.assertEqual(disabled_result["proposed_usage_bytes"] - shared_result["proposed_usage_bytes"], 32 * MIB)
+        self.assertEqual(mixed_result["proposed_usage_bytes"] - shared_result["proposed_usage_bytes"], 288 * MIB)
+
+    def test_simulated_shop_reproduction(self):
+        hardware = HardwareProbe(sim_ram_mb=8192, sim_cores=4).probe_all()
+        hardware["cpu"]["features"]["avx2"] = True
+        reference = TuningCalculator(hardware).calculate_php()["capacity"]
+        reservations = {key: value for key, value in reference["reservations_bytes"].items()
+                        if not key.startswith("fpm_") and key != "cli_cron"}
+        instances = {"8.5": FpmInstance(409 * MIB, 64 * MIB, 64 * MIB)}
+        result = calculate_memory(8192 * MIB, MemoryState(reservations, instances), 512 * MIB,
+                                  MemoryState(reservations, instances, [Pool("8.5", 7, 512 * MIB)] * 4,
+                                              [256 * MIB] * 4))
+        self.assertEqual(reference["surplus_bytes"], 2_793_930_753)
+        self.assertEqual(result["reservations_bytes"]["fpm_pool_limits"], 14_336 * MIB)
+        self.assertEqual(result["surplus_bytes"], 2_793_930_753 - (4 * 7 * 544 + 4 * 288) * MIB)
+        self.assertEqual(result["workers_fit"], 0)
+
+    def test_probe_and_provision_report_same_estimate(self):
+        args = ["--simulate-ram=512", "--simulate-cores=2", "--simulate-avx2=0"]
+        probe = [sys.executable, "-m", "installer.probe", *args]
+        document = json.loads(subprocess.check_output([*probe, "--json"], cwd=ROOT, text=True))
+        card = subprocess.check_output(probe, cwd=ROOT, text=True)
+        provision = subprocess.check_output([sys.executable, "-m", "installer.provision", *args, "--dry-run"],
+                                            cwd=ROOT, text=True)
+        self.assertEqual(document["php"]["pm_max_children"], 0)
+        self.assertEqual(document["php"]["pm_start_servers"], 0)
+        self.assertIn("0 workers at 128M", card)
+        self.assertIn("0 workers at 128M", provision)
+        surplus = f"{document['php']['capacity']['surplus_bytes'] / MIB:+.1f} MiB"
+        self.assertIn(surplus, card)
+        self.assertIn(surplus, provision)
+
+    def test_provision_reads_the_selected_root_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = Path(directory) / "proc"
+            proc.mkdir()
+            (proc / "meminfo").write_text("MemTotal: 524288 kB\nMemAvailable: 393216 kB\n")
+            result = subprocess.check_output([sys.executable, "-m", "installer.provision", "--dry-run",
+                                              "--root", directory, "--simulate-avx2=0"], cwd=ROOT, text=True)
+            self.assertIn("PHP estimate: 0 workers at 128M", result)
+
+
+class DiskCapacityTests(unittest.TestCase):
+    def test_hundred_site_projection_and_filesystem_reserves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            zones = [capacity.site_cache(f"shop-{index}.example", root / str(index), root / f"{index}.conf")
+                     for index in range(100)]
+            self.assertEqual(sum(zone.zone_bytes for zone in zones), 100 * MIB)
+            self.assertEqual(sum(zone.disk_bytes for zone in zones), 6400 * MIB)
+            enough = SimpleNamespace(f_bavail=8 * 1024 ** 3 // 4096, f_frsize=4096, f_blocks=20 * 1024 ** 3 // 4096,
+                                     f_favail=5_000_000, f_files=10_000_000)
+            with mock.patch.object(capacity.os, "statvfs", return_value=enough), mock.patch.object(
+                    capacity, "_cache_usage", side_effect=AssertionError("unexpected read of cache data")):
+                capacity.check_cache_storage(zones[:-1], zones[-1])
+            low_disk = SimpleNamespace(**vars(enough))
+            low_disk.f_bavail = 5 * 1024 ** 3 // 4096
+            with mock.patch.object(capacity.os, "statvfs", return_value=low_disk):
+                with self.assertRaisesRegex(ValueError, r"disk budget requires \d+ bytes, \d+ available"):
+                    capacity.check_cache_storage(zones[:-1], zones[-1])
+            low_nodes = SimpleNamespace(**vars(enough))
+            low_nodes.f_favail = 110_000
+            with mock.patch.object(capacity.os, "statvfs", return_value=low_nodes):
+                with self.assertRaisesRegex(ValueError, r"inode budget requires \d+ inodes, \d+ available"):
+                    capacity.check_cache_storage(zones[:-1], zones[-1])
+
+    def test_borderline_storage_credits_allocated_blocks_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old = capacity.site_cache("old.example", root / "old", root / "old.conf")
+            new = capacity.site_cache("new.example", root / "new", root / "new.conf")
+            old.path.mkdir()
+            with (old.path / "data").open("wb") as stream:
+                os.posix_fallocate(stream.fileno(), 0, 16 * MIB)
+            sizes = SimpleNamespace(f_bavail=368 * MIB // 4096, f_frsize=4096, f_blocks=4096 * MIB // 4096,
+                                    f_favail=100_000, f_files=200_000)
+            with mock.patch.object(capacity.os, "statvfs", return_value=sizes):
+                capacity.check_cache_storage([old], new)
+                with self.assertRaisesRegex(ValueError, "overlapping Angie cache path"):
+                    capacity.check_cache_storage([old, old], new)
+
+
+class SiteAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.registry = self.root / "var/lib/lsctl/sites.db"
+        self.cli = ROOT / "core/bin/lsctl"
+        self.env = dict(os.environ, LEANSTACK_ROOT=str(self.root), LEANSTACK_SIMULATE_RAM="8192",
+                        LEANSTACK_SIMULATE_CORES="4", _LEANSTACK_LSCTL_DELEGATED="1")
+
+    def invoke(self, *args):
+        return subprocess.run([self.cli, *args], env=self.env, text=True, capture_output=True, timeout=15)
+
+    def create(self, domain, *args):
+        return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
+
+    def success(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_real_site_create_refusal_reduction_delete_and_recreate(self):
+        self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
+        self.success(self.create("one.example", "--memory-limit=262144k"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        zone = self.root / "etc/angie/cache-zones/one.example.conf"
+        original = pool.read_bytes(), zone.read_bytes()
+        self.assertIn(b"pm.max_children = 2", original[0])
+        self.assertIn(b"keys_zone=CACHE_one_example:1m", original[1])
+        self.assertIn(b"max_size=64m", original[1])
+        denied = self.create("two.example", "--force")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("Largest safe cap: 0", denied.stderr)
+        self.assertEqual((pool.read_bytes(), zone.read_bytes()), original)
+        self.env["LEANSTACK_SIMULATE_RAM"] = "2048"
+        self.success(self.invoke("site:pool", "one.example", "--mode=dynamic", "--max-children=1"))
+        self.assertIn(b"pm.max_children = 1", pool.read_bytes())
+        expanded = self.invoke("site:pool", "one.example", "--max-children=2", "--force")
+        self.assertNotEqual(expanded.returncode, 0)
+        self.assertIn("PHP memory budget", expanded.stderr)
+        self.success(self.invoke("site:delete", "one.example", "--force"))
+        self.assertFalse(zone.exists())
+        self.assertFalse(pool.exists())
+        self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
+        self.success(self.create("one.example", "--max-children=1"))
+
+    def test_php_overlap_and_registry_drift_leave_current_site_serving(self):
+        self.success(self.create("shop.example", "--max-children=2", "--memory-limit=512m"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        original = pool.read_bytes()
+        target = self.root / "etc/php/8.4/fpm/pool.d"
+        target.mkdir(parents=True)
+        self.success(self.invoke("site:php", "shop.example", "8.5"))
+        self.env["LEANSTACK_SIMULATE_RAM"] = "4096"
+        denied = self.invoke("site:php", "shop.example", "8.4")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("PHP switch overlap", denied.stderr)
+        self.assertEqual(pool.read_bytes(), original)
+        self.assertEqual(list(target.iterdir()), [])
+        with sqlite3.connect(self.registry) as connection:
+            self.assertEqual(connection.execute("SELECT php_version FROM sites").fetchall(), [("8.5",)])
+            connection.execute("UPDATE sites SET memory_limit='1G'")
+        denied = self.create("other.example")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn(str(pool), denied.stderr)
+        self.assertIn("conflicts with registered site shop.example", denied.stderr)
+        self.assertEqual(pool.read_bytes(), original)
+
+    def test_malformed_or_unpublished_cache_zones_refuse_create(self):
+        angie = self.root / "etc/angie"
+        angie.mkdir(parents=True)
+        config = angie / "angie.conf"
+        config.write_text("events {}\nhttp {}\n")
+        refused = self.create("shop.example")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("outside configured Angie includes", refused.stderr)
+        config.write_text("events {}\nhttp { include /etc/angie/cache-zones/*.conf; }\n")
+        zone = angie / "cache-zones/operator.conf"
+        zone.parent.mkdir()
+        zone.write_text("fastcgi_cache_path /var/cache/operator keys_zone=OPERATOR:2m;\n")
+        refused = self.create("shop.example")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(zone), refused.stderr)
+        self.assertIn("unbounded settings", refused.stderr)
+        self.assertFalse((self.root / "etc/php").exists())
+
+    def test_tuning_checks_known_existing_tenant_reservations(self):
+        self.success(self.create("shop.example"))
+        with mock.patch.dict(os.environ, self.env):
+            with self.assertRaisesRegex(ValueError, "Capacity migration required"):
+                capacity.guard_tuning(self.root, self.registry, valkey_cap=8192 * MIB)
+            self.assertTrue(capacity.guard_tuning(self.root, self.registry, valkey_cap=128 * MIB))
+
+    def test_installed_helper_resolves_probe_for_create_alias(self):
+        from deployment import install_helpers
+
+        local = self.root / "usr/local"
+        self.cli = local / "bin/lsctl"
+        self.cli.parent.mkdir(parents=True)
+        installed = self.root / "etc/lsctl/lib"
+        repository = self.root / "opt/leanstack"
+        install_helpers(ROOT / "core/lib", installed)
+        source = (ROOT / "core/bin/lsctl").read_text().replace("/opt/leanstack", str(repository))
+        source = source.replace("/etc/lsctl/lib", str(installed))
+        self.cli.write_text(source)
+        self.cli.chmod(0o700)
+        for name in ("config", "templates"):
+            (local / name).symlink_to(ROOT / "core" / name)
+        (repository / "core").mkdir(parents=True)
+        (repository / "installer").symlink_to(ROOT / "installer")
+        result = self.invoke("wp:create", "--domain=installed.example", "--admin-email=ops@example.net")
+        self.success(result)
+        tuner = local / "bin/ls-db-tune"
+        source = (ROOT / "core/bin/ls-db-tune").read_text().replace("/opt/leanstack", str(repository))
+        tuner.write_text(source.replace("/etc/lsctl/lib", str(installed)))
+        result = subprocess.run([sys.executable, "-I", str(tuner), "--help"], cwd=self.root, text=True,
+                                capture_output=True, timeout=15)
+        self.success(result)
+        self.assertIn("usage:", result.stdout)

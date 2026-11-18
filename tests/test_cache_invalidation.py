@@ -551,7 +551,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         # LS-02: Global FastCGI cache wipe is eliminated from lsctl
         self.assertNotIn("rm -rf /var/cache/angie/fastcgi/*", lsctl_c)
         self.assertIn('find "$SITE_CACHE" -type f -delete', lsctl_c)
-        self.assertIn('rm -rf "${ANGIE_CACHE_DIR}/sites/${DOMAIN}"', lsctl_c)
+        self.assertIn('rm -rf "$SITE_CACHE_DIR"', lsctl_c)
 
         # LS-18: 4,096 directory fan-out loops eliminated
         self.assertNotIn("{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f}{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f}", lsctl_c)
@@ -559,8 +559,8 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         self.assertNotIn('hex_chars = "0123456789abcdef"', upgrade_c)
 
         # LS-18: /var/cache/angie/sites mode 0711 and root:www-data
-        self.assertIn("chmod 0711 /var/cache/angie/sites", lsctl_c)
-        self.assertIn("chown root:www-data /var/cache/angie/sites", lsctl_c)
+        self.assertIn('chmod 0711 "${ANGIE_CACHE_DIR}/sites"', lsctl_c)
+        self.assertIn('chown root:www-data "${ANGIE_CACHE_DIR}/sites"', lsctl_c)
         self.assertIn('os.chmod("/var/cache/angie/sites", 0o711)', upgrade_c)
         self.assertIn("chmod 0711 /var/cache/angie/sites", watcher_c)
         self.assertIn("chown root:www-data /var/cache/angie/sites", watcher_c)
@@ -622,7 +622,8 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
 
         old_pool = os.path.join(php_dir, "8.2", "fpm", "pool.d", "tenant_t1.conf")
         with open(old_pool, "w") as f:
-            f.write("[tenant_t1]\npm = ondemand\npm.max_children = 10\n")
+            f.write(f"[tenant_t1]\nuser = tenant_t1\nlisten = {run_php}/php8.2-tenant_t1.sock\n"
+                    "pm = ondemand\npm.max_children = 2\nphp_admin_value[memory_limit] = 256M\n")
 
         old_sock = os.path.join(run_php, "php8.2-tenant_t1.sock")
         with open(old_sock, "w") as f:

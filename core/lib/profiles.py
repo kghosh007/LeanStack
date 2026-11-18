@@ -13,6 +13,8 @@ import re
 import json
 from typing import Dict, Any, Optional, List, Tuple, Callable
 
+from capacity import parse_memory_limit
+
 try:
     import yaml
 except ImportError:
@@ -329,6 +331,14 @@ def interactive_text(prompt: str, default: str = "", validator: Optional[Callabl
         return val
 
 
+def _valid_memory_limit(value: str) -> bool:
+    try:
+        parse_memory_limit(value, "profile memory_limit")
+    except ValueError:
+        return False
+    return True
+
+
 def create_profile(profiles_path: str, args: List[str]) -> int:
     """
     Creates an operational profile either via interactive TUI menu or via CLI flags.
@@ -355,6 +365,11 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
             php = arg.split("=", 1)[1]
         elif arg.startswith("--mem=") or arg.startswith("--memory-limit="):
             mem = arg.split("=", 1)[1]
+            try:
+                parse_memory_limit(mem, arg.split("=", 1)[0])
+            except ValueError as error:
+                print(f"ERROR: {error}", file=sys.stderr)
+                return 1
         elif arg.startswith("--pool-mode="):
             pool = arg.split("=", 1)[1]
         elif arg == "--cf":
@@ -443,8 +458,8 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
                 mem = interactive_text(
                     "Enter custom memory limit (e.g. 768M)",
                     default="512M",
-                    validator=lambda s: bool(re.match(r"^[0-9]+[MG]$", s)),
-                    err_msg="Must end in M or G (e.g., 512M, 1G)."
+                    validator=_valid_memory_limit,
+                    err_msg="Use positive bytes or K/M/G up to 1 TiB (e.g., 512M, 1g)."
                 )
             else:
                 mem = mem_sel

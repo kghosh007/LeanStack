@@ -392,7 +392,7 @@ class ControlMutationTests(LockProcessFixture):
         self.stubs.mkdir()
         self.env.update(LEANSTACK_ROOT=str(self.host), LEANSTACK_DB=str(self.host / "var/lib/lsctl/sites.db"),
                         PATH=str(self.stubs) + os.pathsep + self.env["PATH"],
-                        _LEANSTACK_LSCTL_DELEGATED="1", LEANSTACK_SIMULATE_RAM="512", LEANSTACK_SIMULATE_CORES="1")
+                        _LEANSTACK_LSCTL_DELEGATED="1", LEANSTACK_SIMULATE_RAM="8192", LEANSTACK_SIMULATE_CORES="1")
         self.stub("systemctl", "exit 0")
         self.stub("angie", "exit 0")
         self.stub("chown", "exit 0")
@@ -510,27 +510,35 @@ esac''')
                 self.assertIn("busy", result.stdout + result.stderr)
 
     def test_two_creates_cannot_admit_same_capacity(self):
-        self.edit("lsctl", 'host_budget_children() {', 'host_budget_children() { echo 2; return;')
-        self.edit("lsctl", 'write_pool_file() {', '_fixture_write_pool_file() {')
-        wrapper = '''write_pool_file() {
-    echo ready
+        self.env['LEANSTACK_SIMULATE_RAM'] = '3800'
+        entered = self.root / 'pool-admission-complete'
+        self.edit('lsctl', 'write_pool_file() {', '_fixture_write_pool_file() {')
+        wrapper = f'''write_pool_file() {{
+    touch {shlex.quote(str(entered))}
     read -r release
     _fixture_write_pool_file "$@"
-}
+}}
 '''
-        self.edit("lsctl", '# Decide ownership before any state-dependent mutation read.',
+        self.edit('lsctl', '# Decide ownership before any state-dependent mutation read.',
                   wrapper + '# Decide ownership before any state-dependent mutation read.')
-        first = self.start_control("lsctl", "wp:create", "--domain=first.example.test",
-                                   "--admin-email=fixture@example.test", "--memory-limit=256M")
-        self.ready(first)
-        self.assertEqual(self.create("second.example.test").returncode, 75)
-        output, errors = first.communicate("release\n", timeout=8)
+        first = self.start_control('lsctl', 'wp:create', '--domain=first.example.test',
+                                   '--admin-email=fixture@example.test', '--memory-limit=256M', '--max-children=2')
+        self.wait_file(entered)
+        self.assertEqual(self.create('second.example.test').returncode, 75)
+        output, errors = first.communicate('release\n', timeout=8)
         self.assertEqual(first.returncode, 0, errors + output)
-        retry = self.create("second.example.test")
+        paths = list((self.host / 'etc/php').rglob('pool.d/*.conf'))
+        self.assertEqual(len(paths), 1)
+        original = paths[0].read_bytes()
+        self.assertIn(b'pm.max_children = 2', original)
+        retry = self.control('lsctl', 'wp:create', '--domain=second.example.test', '--force',
+                             '--admin-email=fixture@example.test', '--memory-limit=256M', '--max-children=2')
         self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-        self.assertIn("budget", (retry.stdout + retry.stderr).lower())
-        with closing(sqlite3.connect(self.env["LEANSTACK_DB"])) as connection:
-            self.assertEqual(connection.execute("SELECT domain FROM sites").fetchall(), [("first.example.test",)])
+        self.assertIn('PHP memory budget', retry.stderr)
+        self.assertEqual(paths[0].read_bytes(), original)
+        self.assertEqual(list((self.host / 'etc/php').rglob('pool.d/*.conf')), paths)
+        with closing(sqlite3.connect(self.env['LEANSTACK_DB'])) as connection:
+            self.assertEqual(connection.execute('SELECT domain FROM sites').fetchall(), [('first.example.test',)])
 
     def test_nested_autoupdate_cli_upgrader_and_child_failure_status(self):
         self.initialize_nightly_control_database()
@@ -713,9 +721,11 @@ fi
         self.assert_ok(self.create("delete.example.test"))
         entered = self.root / "delete-entered"
         finish = self.root / "delete-finish"
-        self.stub("mariadb-dump", f'''touch {shlex.quote(str(entered))}
-while [ ! -f {shlex.quote(str(finish))} ]; do sleep 0.02; done
-exit 1''')
+        self.stub("rm", f'''if [[ "$*" == *'/delete.example.test.conf'* ]]; then
+    touch {shlex.quote(str(entered))}
+    while [ ! -f {shlex.quote(str(finish))} ]; do sleep 0.02; done
+fi
+exec /usr/bin/rm "$@"''')
         deleted = self.start_control("lsctl", "site:delete", "delete.example.test", "--force")
         self.wait_file(entered)
         rewritten = self.root / "acl-rewritten"
@@ -839,7 +849,7 @@ read -r release'''
         self.edit("ls-autoupdate", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
         self.edit("ls-gatekeeper", '_process_tenant_config() {', '_process_tenant_config() {\n' + stall + '\n')
         self.fake_upgrade_work('print("ready", flush=True)\ninput()\nreturn True')
-        self.inject_python("ls-db-tune", 'def fixture_analysis(args):\n    print("ready", flush=True)\n    input()\nrun_analysis = fixture_analysis\n')
+        self.inject_python("ls-db-tune", 'def fixture_analysis(args, lock=None):\n    print("ready", flush=True)\n    input()\nrun_analysis = fixture_analysis\n')
         candidate = self.host / "home/client/nginx/custom-rules.conf"
         candidate.parent.mkdir(parents=True)
         candidate.write_text("# fixture")

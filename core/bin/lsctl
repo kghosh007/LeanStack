@@ -92,31 +92,37 @@ php_pool_root() {
     fi
 }
 
-host_budget_children() {
-    local repo="${SCRIPT_DIR}/../.."
-    leanstack_maintenance_external python3 - "$repo" "${LEANSTACK_SIMULATE_RAM:-}" "${LEANSTACK_SIMULATE_CORES:-}" << 'PY'
-import sys
-sys.path.insert(0, sys.argv[1])
-from installer.probe import HardwareProbe, TuningCalculator
-ram = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
-cores = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
-hw = HardwareProbe(sim_ram_mb=ram, sim_cores=cores).probe_all()
-print(TuningCalculator(hw).to_document()["php"]["host_budget_children"])
-PY
+site_resource_paths() {
+    if [ -n "${LEANSTACK_ROOT:-}" ]; then
+        ANGIE_CONF_DIR="${LEANSTACK_ROOT}/etc/angie"
+        ANGIE_CACHE_DIR="${LEANSTACK_ROOT}/var/cache/angie"
+        RUN_PHP_DIR="${LEANSTACK_ROOT}/run/php"
+    else
+        ANGIE_CONF_DIR="/etc/angie"
+        ANGIE_CACHE_DIR="/var/cache/angie"
+        RUN_PHP_DIR="/run/php"
+    fi
+    ANGIE_CONF_DIR="${LEANSTACK_ANGIE_DIR:-$ANGIE_CONF_DIR}"
+    ANGIE_CACHE_DIR="${LEANSTACK_CACHE_DIR:-$ANGIE_CACHE_DIR}"
+    RUN_PHP_DIR="${LEANSTACK_RUN_PHP_DIR:-$RUN_PHP_DIR}"
+    if [ -n "${LEANSTACK_ROOT:-}" ]; then
+        local root path
+        root=$(readlink -f "$LEANSTACK_ROOT") || exit 1
+        for path in "$ANGIE_CONF_DIR" "$ANGIE_CACHE_DIR" "$RUN_PHP_DIR"; do
+            if [[ $(readlink -m "$path") != "$root/"* ]]; then
+                echo "ERROR: Resource path '$path' escapes temporary root '$root'." >&2
+                exit 1
+            fi
+        done
+    fi
+    ZONE_FILE="${ANGIE_CONF_DIR}/cache-zones/${DOMAIN}.conf"
+    SITE_CACHE_DIR="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"
 }
 
-site_max_children() {
-    local mem="$1"
-    local budget="$2"
-    local mb="${mem%[MmGg]}"
-    case "$mem" in
-        *G|*g) mb=$((mb * 1024)) ;;
-    esac
-    [ -z "$mb" ] && mb=256
-    [ "$mb" -lt 1 ] && mb=256
-    local n=$(( budget * 128 / mb ))
-    [ "$n" -lt 2 ] && n=2
-    echo "$n"
+admit_site_capacity() {
+    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" admit \
+        "${LEANSTACK_ROOT:-/}" "$DB_FILE" "$1" "$DOMAIN" "$2" "$MEMORY_LIMIT" "$3" \
+        "$4" "$5" "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
 }
 
 fill_spare_servers() {
@@ -131,20 +137,6 @@ fill_spare_servers() {
     [ "$SITE_MAX_SPARE" -lt "$SITE_START" ] && SITE_MAX_SPARE=$SITE_START
     [ "$SITE_MAX_SPARE" -gt "$n" ] && SITE_MAX_SPARE=$n
     return 0
-}
-
-sum_pool_children() {
-    local root="$1"
-    local exclude="$2"
-    local sum=0
-    local f line
-    [ -d "$root" ] || { echo 0; return; }
-    while IFS= read -r f; do
-        [ "$f" = "$exclude" ] && continue
-        line=$(awk '/^pm.max_children/ {print $3; exit}' "$f")
-        [ -n "$line" ] && sum=$((sum + line))
-    done < <(find "$root" -path '*/fpm/pool.d/*.conf' -type f 2>/dev/null)
-    echo "$sum"
 }
 
 validate_domain() {
@@ -171,22 +163,6 @@ is_system_user() {
             return 0 ;;
         *) return 1 ;;
     esac
-}
-
-warn_php_budget() {
-    local have="$1"
-    local add="$2"
-    local budget="$3"
-    local force="${4:-0}"
-    local remain=$((budget - have))
-    if [ $((have + add)) -gt "$budget" ] || [ "$remain" -lt 2 ]; then
-        echo "host PHP budget exceeded"
-        if [ "$force" -ne 1 ]; then
-            echo "ERROR: Exceeding host PHP worker budget (${have} + ${add} > ${budget}). Use --force to override." >&2
-            return 1
-        fi
-    fi
-    return 0
 }
 
 write_pool_file() {
@@ -222,7 +198,98 @@ valkey_acl() {
     shift
     printf '%s\n' "$@" | command python3 "${LIB_DIR}/valkey.py" "$action" \
         --acl /etc/valkey/users.acl --credentials /etc/leanstack/valkey-admin.json \
-        --socket /run/valkey/valkey.sock --operations /var/backups/lsctl/operations || return $?
+        --socket /run/valkey/valkey.sock --operations /var/backups/lsctl/operations \
+        --registry "$DB_FILE" || return $?
+}
+
+create_require_unused_paths() {
+    local path
+    for path in "$@"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "ERROR: Site create path already exists: $path" >&2
+            return 1
+        fi
+    done
+}
+
+create_claim_file() {
+    (set -o noclobber; : > "$1") || return $?
+    CREATE_FILES+=("$1")
+}
+
+create_require_unused_account() {
+    local database status
+    for database in passwd group; do
+        if getent "$database" "$USER_NAME" >/dev/null; then
+            echo "ERROR: System $database entry for $USER_NAME already exists." >&2
+            return 1
+        else
+            status=$?
+            [[ "$status" == 2 ]] || return "$status"
+        fi
+    done
+}
+
+create_cleanup_paths() {
+    local path
+    for path in "${CREATE_FILES[@]}"; do
+        rm -f -- "$path" || echo "ERROR: Rollback could not remove $path." >&2
+    done
+    for path in "${CREATE_DIRS[@]}"; do
+        rm -rf -- "$path" || echo "ERROR: Rollback could not remove $path." >&2
+    done
+    if [[ "$CREATE_HOSTS" == 1 ]]; then
+        sed -i "/^127\.0\.0\.1 ${DOMAIN//./\\.}$/d" /etc/hosts || echo "ERROR: Rollback could not remove $DOMAIN from /etc/hosts." >&2
+    fi
+}
+
+create_cleanup_databases() {
+    if [[ "$CREATE_DB_USER" == 1 ]]; then
+        mariadb -e "DROP USER IF EXISTS '${DB_USER}'@'localhost';" || echo "ERROR: Rollback could not remove DB user ${DB_USER}@localhost." >&2
+    fi
+    if [[ "$CREATE_DB" == 1 ]]; then
+        mariadb -e "DROP DATABASE IF EXISTS \`${DB_NAME}\`;" || echo "ERROR: Rollback could not remove database $DB_NAME." >&2
+    fi
+}
+
+create_cleanup_user() {
+    local options=()
+    [[ "$CREATE_USER" == 1 ]] || return 0
+    [[ "$CREATE_HOME" == 0 ]] || options=(-r)
+    userdel "${options[@]}" "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
+}
+
+create_finish() {
+    local status="$1" registered
+    [[ "$BASHPID" == "$CREATE_OWNER" ]] || return "$status"
+    trap - EXIT
+    set +e
+    if [[ "$status" != 0 ]]; then
+        echo "ERROR: Site create failed during $CREATE_STAGE (exit $status). Automatic rollback." >&2
+        if [[ -n "$CREATE_PENDING" ]]; then
+            echo "ERROR: Ownership was not established for $CREATE_PENDING. Inspect for partial publication before retrying." >&2
+        fi
+        if [[ "$CREATE_STAGE" == "registration for $DOMAIN" ]] &&
+                ! { registered=$(db_query 'SELECT domain FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN") && [[ -z "$registered" ]]; }; then
+            echo "ERROR: Registration for $DOMAIN is uncertain. Tenant resources retained for controlled recovery." >&2
+        elif [[ "$CREATE_ACL" == attempted ]]; then
+            echo "ERROR: ACL publication for $USER_NAME is uncertain. Tenant resources retained for controlled recovery." >&2
+        elif [[ "$CREATE_ACL" == owned ]] && ! valkey_acl unset-owned "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"; then
+            echo "ERROR: ACL rollback for $USER_NAME failed. Tenant resources retained for controlled recovery." >&2
+        else
+            create_cleanup_paths
+            create_cleanup_databases
+            create_cleanup_user
+            if [[ "$CREATE_FPM_RELOADED" == 1 ]]; then
+                systemctl reload "php${PHP_VER}-fpm" || echo "ERROR: Rollback could not reload php${PHP_VER}-fpm." >&2
+            fi
+            if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
+                angie -t && systemctl reload angie || echo "ERROR: Rollback could not validate or reload Angie." >&2
+            fi
+        fi
+    fi
+    leanstack_maintenance_release
+    exit "$status"
 }
 
 grant_valkey_socket() {
@@ -493,6 +560,7 @@ Options for wp:create:
     --admin-email=me@site.com    (Prompted interactively if omitted)
     --admin-pass=secret          (Auto-generates if omitted)
     --memory-limit=512M          (Overrides profile default)
+    --max-children=2             (Starting PHP worker cap per site, subject to capacity)
     --cf                         (Enables Cloudflare Proxy & SSL headers)
     --site-title="My Store"      (Default: Domain name)
 
@@ -1135,6 +1203,7 @@ else:
         NEW_PHP="${3:-}"
         [ -z "$DOMAIN" ] || [ -z "$NEW_PHP" ] && { echo "Usage: sudo lsctl site:php <domain> <8.1|8.2|8.3|8.4|8.5>"; exit 1; }
         validate_domain "$DOMAIN" || exit 1
+        [[ "$NEW_PHP" =~ ^8\.[1-5]$ ]] || { echo "ERROR: Unsupported PHP version '$NEW_PHP'." >&2; exit 1; }
         PHP_ROOT="$(php_pool_root)"
         [ ! -d "${PHP_ROOT}/${NEW_PHP}" ] && { echo "ERROR: PHP ${NEW_PHP} is not installed on this system."; exit 1; }
 
@@ -1150,23 +1219,19 @@ else:
 
         [ "$OLD_PHP" == "$NEW_PHP" ] && { echo "Notice: Site is already executing on PHP ${NEW_PHP}."; exit 0; }
 
-        echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
-
-        ANGIE_CONF_DIR="${LEANSTACK_ANGIE_DIR:-/etc/angie}"
-        ANGIE_CACHE_DIR="${LEANSTACK_CACHE_DIR:-/var/cache/angie}"
-        RUN_PHP_DIR="${LEANSTACK_RUN_PHP_DIR:-/run/php}"
-
+        site_resource_paths
         NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/pool.d/${USER_NAME}.conf"
         OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/pool.d/${USER_NAME}.conf"
         NEW_SOCKET="${RUN_PHP_DIR}/php${NEW_PHP}-${USER_NAME}.sock"
         OLD_SOCKET="${RUN_PHP_DIR}/php${OLD_PHP}-${USER_NAME}.sock"
+        OLD_RETIRED="${OLD_POOL}.retiring"
 
-        if [ -f "$OLD_POOL" ]; then
-            SITE_MAX_CHILDREN=$(awk '/^pm.max_children/ {print $3; exit}' "$OLD_POOL")
+        SITE_MAX_CHILDREN=$(admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET") || exit 1
+        if [[ -e "$OLD_RETIRED" || -L "$OLD_RETIRED" ]]; then
+            echo "ERROR: Existing FPM recovery file '$OLD_RETIRED'; reconcile the previous switch first." >&2
+            exit 1
         fi
-        if [ -z "${SITE_MAX_CHILDREN:-}" ]; then
-            SITE_MAX_CHILDREN=$(site_max_children "$MEMORY_LIMIT" "$(host_budget_children)")
-        fi
+        echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
         write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
         FPM_BIN="php-fpm${NEW_PHP}"
         if ! type -P "$FPM_BIN" &>/dev/null; then
@@ -1235,11 +1300,23 @@ else:
             exit 1
         fi
 
-        # Purge Old Pool and socket
-        if [ -f "$OLD_POOL" ]; then
-            rm -f "$OLD_POOL"
-            systemctl reload "php${OLD_PHP}-fpm" 2>/dev/null || systemctl restart "php${OLD_PHP}-fpm" 2>/dev/null || true
+        db_exec "UPDATE sites SET php_version='${NEW_PHP}' WHERE domain='${DOMAIN}';"
+
+        # Retain the old allocation in the inventory if its release fails.
+        mv "$OLD_POOL" "$OLD_RETIRED"
+        OLD_RELEASED=0
+        if systemctl reload "php${OLD_PHP}-fpm" 2>/dev/null; then
+            for i in {1..8}; do
+                if [ ! -S "$OLD_SOCKET" ]; then OLD_RELEASED=1; break; fi
+                sleep 0.5
+            done
         fi
+        if [ "$OLD_RELEASED" -eq 0 ]; then
+            mv "$OLD_RETIRED" "$OLD_POOL"
+            echo "ERROR: ${DOMAIN} serves PHP ${NEW_PHP}. Check old FPM service and retire '${OLD_POOL}' before growing capacity." >&2
+            exit 1
+        fi
+        rm -f "$OLD_RETIRED"
         rm -f "${OLD_SOCKET}"
 
         # LS-02: Purge only per-site cache files without deleting directory structure
@@ -1248,7 +1325,6 @@ else:
             find "$SITE_CACHE" -type f -delete 2>/dev/null || true
         fi
 
-        db_exec "UPDATE sites SET php_version='${NEW_PHP}' WHERE domain='${DOMAIN}';"
         echo "✅ Atomically migrated ${DOMAIN} to PHP ${NEW_PHP}!"
         exit 0
         ;;
@@ -1261,13 +1337,12 @@ else:
         DOMAIN=""
         NEW_MODE=""
         NEW_MAX=""
-        FORCE=0
         shift
         while [ $# -gt 0 ]; do
             case "$1" in
-                --force) FORCE=1 ;;
+                --force) ;;
                 --mode=*) NEW_MODE="${1#--mode=}" ;;
-                --max-children=*) NEW_MAX="${1#--max-children=}" ;;
+                --max-children=*) NEW_MAX="${1#--max-children=}"; [ -n "$NEW_MAX" ] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
                 -*) echo "ERROR: unknown option '$1'." >&2; exit 1 ;;
                 *)
                     if [ -n "$DOMAIN" ]; then
@@ -1287,12 +1362,6 @@ else:
                 *) echo "ERROR: invalid pool mode '$NEW_MODE'." >&2; exit 1 ;;
             esac
         fi
-        if [ -n "$NEW_MAX" ]; then
-            if [[ ! "$NEW_MAX" =~ ^[0-9]+$ ]] || [ "$NEW_MAX" -lt 2 ]; then
-                echo "ERROR: max-children must be an integer >= 2." >&2
-                exit 1
-            fi
-        fi
         SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, site_path FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
         USER_NAME=$(echo "$SITE_ROW" | cut -d '|' -f 1)
@@ -1301,21 +1370,10 @@ else:
         MEMORY_LIMIT=$(echo "$SITE_ROW" | cut -d '|' -f 4)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         [ -n "$NEW_MODE" ] && POOL_MODE="$NEW_MODE"
+        site_resource_paths
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
-        if [ -n "$NEW_MAX" ]; then
-            SITE_MAX_CHILDREN="$NEW_MAX"
-        elif [ -f "$POOL_FILE" ]; then
-            SITE_MAX_CHILDREN=$(awk '/^pm.max_children/ {print $3; exit}' "$POOL_FILE")
-        fi
-        if [ -z "${SITE_MAX_CHILDREN:-}" ]; then
-            SITE_MAX_CHILDREN=$(site_max_children "$MEMORY_LIMIT" "$(host_budget_children)")
-        fi
-        HOST_BUDGET=$(host_budget_children)
-        USED_CHILDREN=$(sum_pool_children "$(php_pool_root)" "$POOL_FILE")
-        if ! warn_php_budget "$USED_CHILDREN" "$SITE_MAX_CHILDREN" "$HOST_BUDGET" "$FORCE"; then
-            exit 1
-        fi
-        SOCKET_PATH="/run/php/php${PHP_VER}-${USER_NAME}.sock"
+        SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
+        SITE_MAX_CHILDREN=$(admit_site_capacity pool "$PHP_VER" "$NEW_MAX" "$POOL_FILE" "$SOCKET_PATH") || exit 1
         BACKUP=""
         if [ -f "$POOL_FILE" ]; then
             BACKUP="${POOL_FILE}.bak"
@@ -1340,7 +1398,11 @@ else:
                 echo "ERROR: PHP syntax check failed." >&2
                 exit 1
             fi
-            systemctl reload "php${PHP_VER}-fpm" 2>/dev/null || systemctl restart "php${PHP_VER}-fpm" 2>/dev/null || true
+            if ! systemctl reload "php${PHP_VER}-fpm" 2>/dev/null; then
+                mv "$BACKUP" "$POOL_FILE"
+                echo "ERROR: PHP-FPM reload failed. Restored previous pool '$POOL_FILE'." >&2
+                exit 1
+            fi
         fi
         rm -f "$BACKUP"
         db_exec "UPDATE sites SET pool_mode='${POOL_MODE}' WHERE domain='${DOMAIN}';"
@@ -1371,6 +1433,19 @@ else:
         DB_USER=$(echo "$SITE_ROW" | cut -d '|' -f 4)
         CACHE_PREFIX=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
+        if ! [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$WEB_ROOT" == "/home/${USER_NAME}/htdocs" &&
+                "$DB_NAME" =~ ^[A-Za-z0-9_-]{1,64}$ && "$DB_USER" =~ ^[A-Za-z0-9_-]{1,80}$ ]] ||
+                is_system_user "$USER_NAME" || [[ "$DB_USER" == root || "$DB_NAME" == mysql ||
+                "$DB_NAME" == information_schema || "$DB_NAME" == performance_schema || "$DB_NAME" == sys ]]; then
+            echo "ERROR: Invalid registered tenant identity for $DOMAIN; reconcile the site registry and retry." >&2
+            exit 1
+        fi
+        SITE_ID_COLLISION=$(db_query 'SELECT domain FROM sites WHERE domain<>? AND (user=? OR db_name=? OR db_user=? OR site_path=?);' \
+            "$DOMAIN" "$USER_NAME" "$DB_NAME" "$DB_USER" "$WEB_ROOT")
+        if [[ -n "$SITE_ID_COLLISION" ]]; then
+            echo "ERROR: Registered tenant resources for $DOMAIN overlap another site; reconcile the site registry and retry." >&2
+            exit 1
+        fi
 
         if [ "$FORCE" -ne 1 ]; then
             echo "⚠️  WARNING: You are about to permanently delete '${DOMAIN}'."
@@ -1386,15 +1461,20 @@ else:
 
         MANAGE_VALKEY=0
         if [ -z "${LEANSTACK_ROOT:-}" ] || [ -f /etc/valkey/users.acl ]; then
-            valkey_acl check
             MANAGE_VALKEY=1
         fi
 
         echo ">>> Executing deep multi-tier teardown for: ${DOMAIN}..."
 
-        ANGIE_CONF_DIR="${LEANSTACK_ANGIE_DIR:-/etc/angie}"
-        ANGIE_CACHE_DIR="${LEANSTACK_CACHE_DIR:-/var/cache/angie}"
-        RUN_PHP_DIR="${LEANSTACK_RUN_PHP_DIR:-/run/php}"
+        site_resource_paths
+        if [ -n "${LEANSTACK_ROOT:-}" ] && [ "$MANAGE_VALKEY" -eq 0 ]; then
+            rm -f "$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf" "$ZONE_FILE" \
+                "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
+            rm -rf "$SITE_CACHE_DIR"
+            db_exec "DELETE FROM sites WHERE domain='$DOMAIN';"
+            echo "Site ${DOMAIN} removed from the temporary root."
+            exit 0
+        fi
 
         # 1. Pre-Deletion Safety Database Snapshot
         mkdir -p "$BACKUP_DIR"
@@ -1424,15 +1504,23 @@ else:
         fi
 
         if [ "$MANAGE_VALKEY" -eq 1 ]; then
-            valkey_acl delete "$USER_NAME"
+            WP_CONFIG="${WEB_ROOT}/wp-config.php"
+            if [[ ! -e "$WP_CONFIG" && ! -L "$WP_CONFIG" ]]; then
+                WP_CONFIG="${WEB_ROOT%/*}/wp-config.php"
+            fi
+            valkey_acl purge "$USER_NAME" "$CACHE_PREFIX" "$WP_CONFIG" "$DOMAIN" || {
+                status=$?
+                echo "ERROR: Cache cleanup required for $DOMAIN. Site registration retained. Correct the reported cause and retry site deletion." >&2
+                exit "$status"
+            }
         fi
 
         # 2. Web Server & ACME Purge
         rm -f "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
-        rm -f "${ANGIE_CONF_DIR}/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
-        rm -rf "${ANGIE_CACHE_DIR}/sites/${DOMAIN}" 2>/dev/null || true
+        rm -f "$ZONE_FILE"
+        rm -rf "$SITE_CACHE_DIR"
         rm -rf "${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}" 2>/dev/null || true
-        rm -rf "/var/lib/angie/acme/${DOMAIN}"* 2>/dev/null || true
+        rm -rf "/var/lib/angie/acme/${DOMAIN}" 2>/dev/null || true
         angie -t &>/dev/null && systemctl reload angie 2>/dev/null || true
 
         # 3. Terminate Tenant Processes & Remove Pools
@@ -1454,16 +1542,7 @@ DROP USER IF EXISTS '${DB_USER}'@'localhost';
 FLUSH PRIVILEGES;
 EOF
 
-        # 5. Invalidate In-Memory Cache Keys & Purge Valkey ACL
-        if [ -z "$CACHE_PREFIX" ] && [ -f "${WEB_ROOT}/wp-config.php" ]; then
-            CACHE_PREFIX=$(grep -E "define\(\s*['\"](WP_REDIS_PREFIX|WP_CACHE_KEY_SALT)['\"]\s*," "${WEB_ROOT}/wp-config.php" 2>/dev/null | head -n 1 | sed -E "s/.*['\"],?\s*['\"]([^'\"]+)['\"].*/\1/" || true)
-        fi
-        if [ -z "$CACHE_PREFIX" ]; then
-            CACHE_PREFIX="ls_${USER_NAME}_"
-        fi
-        if [[ "$CACHE_PREFIX" =~ ^[A-Za-z0-9_.:-]{3,64}$ ]]; then
-            valkey-cli -s /run/valkey/valkey.sock --scan --pattern "${CACHE_PREFIX}*" 2>/dev/null | xargs -r valkey-cli -s /run/valkey/valkey.sock del 2>/dev/null || true
-        fi
+        # 5. Remove the revoked tenant's socket access
         if [ "$MANAGE_VALKEY" -eq 1 ] && type -P setfacl >/dev/null && [ -d /run/valkey ]; then
             setfacl -x "u:${USER_NAME}" /run/valkey 2>/dev/null || true
             setfacl -x "u:${USER_NAME}" /run/valkey/valkey.sock 2>/dev/null || true
@@ -1480,7 +1559,7 @@ EOF
         db_exec "DELETE FROM sites WHERE domain='$DOMAIN';"
         rm -rf "${ANGIE_CACHE_DIR}/sites/${DOMAIN}" 2>/dev/null || true
 
-        echo "🗑️  Site ${DOMAIN} completely purged with zero orphans."
+        echo "🗑️  Site ${DOMAIN} removed."
         echo "Safety snapshot archived at: ${BACKUP_DIR}/"
         exit 0
         ;;
@@ -1493,19 +1572,19 @@ EOF
 
         PROFILE="default"
         DOMAIN=""
-        CLI_FORCE=0
         CLI_ADMIN_USER=""
         CLI_ADMIN_EMAIL=""
         CLI_ADMIN_PASS=""
         CLI_PHP=""
         CLI_POOL_MODE=""
-        CLI_MEM_LIMIT=""
+        unset CLI_MEM_LIMIT
+        CLI_MAX_CHILDREN=""
         CLI_CF=""
         CLI_TITLE=""
 
         for arg in "$@"; do
             case $arg in
-                --force) CLI_FORCE=1 ;;
+                --force) ;;
                 --domain=*) DOMAIN="${arg#*=}" ;;
                 --profile=*) PROFILE="${arg#*=}" ;;
                 --admin-user=*) CLI_ADMIN_USER="${arg#*=}" ;;
@@ -1514,6 +1593,7 @@ EOF
                 --php=*) CLI_PHP="${arg#*=}" ;;
                 --pool-mode=*) CLI_POOL_MODE="${arg#*=}" ;;
                 --memory-limit=*) CLI_MEM_LIMIT="${arg#*=}" ;;
+                --max-children=*) CLI_MAX_CHILDREN="${arg#*=}"; [ -n "$CLI_MAX_CHILDREN" ] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
                 --cf) CLI_CF=1 ;;
                 --cf=*) [ "${arg#*=}" == "on" ] && CLI_CF=1 || CLI_CF=0 ;;
                 --site-title=*) CLI_TITLE="${arg#*=}" ;;
@@ -1530,10 +1610,6 @@ EOF
         fi
         if [ -n "$CLI_PHP" ] && ! [[ "$CLI_PHP" =~ ^8\.[1-5]$ ]]; then
             echo "ERROR: Invalid or unsupported PHP version '$CLI_PHP'." >&2
-            exit 1
-        fi
-        if [ -n "$CLI_MEM_LIMIT" ] && ! [[ "$CLI_MEM_LIMIT" =~ ^[0-9]+[MG]$ ]]; then
-            echo "ERROR: Invalid memory limit format '$CLI_MEM_LIMIT'." >&2
             exit 1
         fi
         if [ -n "$CLI_ADMIN_USER" ] && ! [[ "$CLI_ADMIN_USER" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
@@ -1617,7 +1693,11 @@ except Exception:
             ondemand|dynamic|static) ;;
             *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
         esac
-        MEMORY_LIMIT="${CLI_MEM_LIMIT:-$P_MEM}"
+        MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
+        MEMORY_SOURCE="profile ${PROFILE} memory_limit"
+        if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
+        leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
+            "$MEMORY_SOURCE" >/dev/null || exit 1
         SITE_TITLE="${CLI_TITLE:-$DOMAIN}"
         [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
         CACHE_ARG="$P_CACHE"
@@ -1627,7 +1707,7 @@ except Exception:
 
         [ -z "$ADMIN_PASS" ] && ADMIN_PASS=$(openssl rand -hex 12)
 
-        EXISTS=$(db_query "SELECT count(*) FROM sites WHERE domain='$DOMAIN';")
+        EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
         [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
 
         # System User slug (Domain derived + random 4 hex chars, safe from SIGPIPE)
@@ -1643,71 +1723,76 @@ except Exception:
 
         WEB_ROOT="/home/${USER_NAME}/htdocs"
         LOG_DIR="/home/${USER_NAME}/logs"
-        SOCKET_PATH="/run/php/php${PHP_VER}-${USER_NAME}.sock"
-        HOST_BUDGET=$(host_budget_children)
-        SITE_MAX_CHILDREN=$(site_max_children "$MEMORY_LIMIT" "$HOST_BUDGET")
+        site_resource_paths
+        SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
-        USED_CHILDREN=$(sum_pool_children "$(php_pool_root)" "$POOL_FILE")
-        if ! warn_php_budget "$USED_CHILDREN" "$SITE_MAX_CHILDREN" "$HOST_BUDGET" "$CLI_FORCE"; then
+        SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
+        CREATE_OWNER="$BASHPID"
+        CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL= CREATE_HOSTS=0
+        CREATE_USER=0 CREATE_HOME=0 CREATE_DB=0 CREATE_DB_USER=0 CREATE_FPM_RELOADED=0 CREATE_ANGIE_RELOADED=0
+        CREATE_STAGE="identity preflight for $DOMAIN"
+        trap 'create_finish "$?"' EXIT
+
+        DB_NAME="${USER_NAME}_db"
+        DB_USER="${USER_NAME}_u"
+        SITE_ID_COLLISION=$(db_query 'SELECT domain FROM sites WHERE user=? OR db_name=? OR db_user=? OR site_path=?;' "$USER_NAME" "$DB_NAME" "$DB_USER" "$WEB_ROOT")
+        if [[ -n "$SITE_ID_COLLISION" ]]; then
+            echo "ERROR: Tenant resources for $USER_NAME already have a registry owner." >&2
             exit 1
         fi
+        create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
         if [ -n "${LEANSTACK_ROOT:-}" ]; then
+            CREATE_STAGE="PHP pool publication for $USER_NAME"
+            mkdir -p "$(dirname "$POOL_FILE")"
+            create_claim_file "$POOL_FILE"
+            create_claim_file "${POOL_FILE}.staged"
             write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+            CREATE_STAGE="Angie cache publication for $DOMAIN"
+            mkdir -p "$(dirname "$ZONE_FILE")" "$(dirname "$SITE_CACHE_DIR")"
+            mkdir "$SITE_CACHE_DIR"
+            CREATE_DIRS+=("$SITE_CACHE_DIR")
+            create_claim_file "$ZONE_FILE"
+            leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
+            CREATE_STAGE="registration for $DOMAIN"
             db_exec "INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix) VALUES ('${DOMAIN}', '${USER_NAME}', '${PHP_VER}', 'dedicated', '${POOL_MODE}', '${MEMORY_LIMIT}', 'wp_', ${IS_CF}, '${PROFILE}', '${WEB_ROOT}', '${USER_NAME}_db', '${USER_NAME}_u', 'fixture', '${ADMIN_USER}', 'fixture', '${ADMIN_EMAIL}', 'latest', '${CACHE_KEY_SALT:-ls_${USER_NAME}_}');"
             echo ">>> Pool: ${POOL_MODE} max_children=${SITE_MAX_CHILDREN}"
             exit 0
         fi
 
-        valkey_acl check
-
         RAND_PREFIX=$(openssl rand -hex 3)
         TABLE_PREFIX="wp_${RAND_PREFIX}_"
         RAND_SALT=$(openssl rand -hex 3)
         CACHE_KEY_SALT="${RAND_SALT}_"
-
-        # Rollback Trap
-        USER_CREATED=0
-        ACL_ATTEMPTED=0
-        cleanup_on_error() {
-            trap - ERR
-            echo "❌ Provisioning failed. Executing automatic rollback..."
-            if [ "$USER_CREATED" -ne 1 ]; then
-                echo "ERROR: Tenant ownership was not established; inspect partial user creation before retrying." >&2
-                exit 1
-            fi
-            if [ "$ACL_ATTEMPTED" -eq 1 ] && ! valkey_acl delete "$USER_NAME"; then
-                echo "ERROR: ACL rollback incomplete; tenant resources retained for controlled recovery." >&2
-                exit 1
-            fi
-            mariadb <<EOF 2>/dev/null || true
-DROP DATABASE IF EXISTS \`${DB_NAME:-${USER_NAME}_db}\`;
-DROP USER IF EXISTS '${DB_USER:-${USER_NAME}_u}'@'localhost';
-FLUSH PRIVILEGES;
-EOF
-            rm -f "/etc/angie/http.d/${DOMAIN}.conf" "/etc/php/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
-            rm -f "/etc/angie/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
-            rm -rf "/var/cache/angie/sites/${DOMAIN}" 2>/dev/null || true
-            rm -rf "/etc/angie/tenant-custom/${DOMAIN}" 2>/dev/null || true
-            if [ -n "$USER_NAME" ] && ! is_system_user "$USER_NAME"; then
-                userdel -r "$USER_NAME" 2>/dev/null || rm -rf "/home/${USER_NAME}"
-            fi
-            sed -i "/ ${DOMAIN}$/d" /etc/hosts 2>/dev/null || true
-            db_exec "DELETE FROM sites WHERE domain='$DOMAIN';" 2>/dev/null || true
-            angie -t &>/dev/null && systemctl reload angie 2>/dev/null || true
+        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
+        PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
+        create_require_unused_paths "/home/${USER_NAME}" "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
+        create_require_unused_account
+        DB_COLLISION=$(mariadb --batch --skip-column-names -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$DB_NAME'; SELECT User FROM mysql.user WHERE User='$DB_USER' AND Host='localhost';")
+        if [[ -n "$DB_COLLISION" ]]; then
+            echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
             exit 1
-        }
-        trap cleanup_on_error ERR
+        fi
+        valkey_acl absent "$USER_NAME" "$CACHE_KEY_SALT"
 
         echo ">>> Provisioning Site: ${DOMAIN} (Profile: ${PROFILE})"
         echo ">>> Tenant: ${USER_NAME} | PHP: ${PHP_VER} | Pool: ${POOL_MODE}"
 
+        CREATE_STAGE="system account creation for $USER_NAME"
         groupadd -f tenants
         groupadd -f valkey
-        if ! useradd -m -s /bin/false -U -G tenants -d "/home/${USER_NAME}" "$USER_NAME"; then
-            cleanup_on_error
+        CREATE_PENDING="system account and group for $USER_NAME"
+        useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" "$USER_NAME"
+        CREATE_USER=1 CREATE_PENDING=
+        CREATE_STAGE="home directory creation for $USER_NAME"
+        mkdir -p /home/
+        mkdir -m 750 "/home/${USER_NAME}"
+        CREATE_HOME=1
+        chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
+        if ! grep -Fqx "127.0.0.1 ${DOMAIN}" /etc/hosts; then
+            CREATE_PENDING="hosts entry for $DOMAIN"
+            echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts
+            CREATE_HOSTS=1 CREATE_PENDING=
         fi
-        USER_CREATED=1
-        grep -q " ${DOMAIN}" /etc/hosts || echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts
 
         mkdir -p "$WEB_ROOT" "$LOG_DIR" "/home/${USER_NAME}/tmp"
 
@@ -1718,6 +1803,7 @@ EOF
         [ ! -x "$WP_BIN" ] && WP_BIN=$(type -P wp 2>/dev/null || echo "/usr/local/bin/wp")
 
         # Download or copy WordPress Core
+        CREATE_STAGE="WordPress core download for $DOMAIN"
         if [ -d "$WP_MASTER_TEMPLATE" ] && [ -f "${WP_MASTER_TEMPLATE}/wp-settings.php" ]; then
             cp -a "${WP_MASTER_TEMPLATE}/"* "${WEB_ROOT}/"
         else
@@ -1726,39 +1812,52 @@ EOF
         fi
 
         # MariaDB Database Creation
-        DB_NAME="${USER_NAME}_db"
-        DB_USER="${USER_NAME}_u"
+        CREATE_STAGE="database creation for $DB_NAME"
         DB_PASS=$(openssl rand -hex 12)
-
+        CREATE_PENDING="database $DB_NAME"
+        mariadb -e "CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;"
+        CREATE_DB=1 CREATE_PENDING=
+        CREATE_STAGE="database user creation for ${DB_USER}@localhost"
+        CREATE_PENDING="database user ${DB_USER}@localhost"
         mariadb <<EOF
-CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
-CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
+CREATE USER '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
+EOF
+        CREATE_DB_USER=1 CREATE_PENDING=
+        CREATE_STAGE="database grant for ${DB_USER}@localhost"
+        mariadb <<EOF
 GRANT ALL PRIVILEGES ON \`${DB_NAME}\`.* TO '${DB_USER}'@'localhost';
-FLUSH PRIVILEGES;
 EOF
 
         # PHP-FPM pool from the host budget and this site's memory_limit.
+        CREATE_STAGE="PHP pool publication for $USER_NAME"
+        mkdir -p "$(dirname "$POOL_FILE")"
+        create_claim_file "$POOL_FILE"
+        create_claim_file "${POOL_FILE}.staged"
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
 
+        CREATE_STAGE="PHP-FPM validation for $USER_NAME"
         if type -P "php-fpm${PHP_VER}" &>/dev/null; then
             leanstack_maintenance_external "php-fpm${PHP_VER}" -t
         elif [ -x "/usr/sbin/php-fpm${PHP_VER}" ]; then
             leanstack_maintenance_external "/usr/sbin/php-fpm${PHP_VER}" -t
         elif type -P php-fpm &>/dev/null; then
             php-fpm -t
+        else
+            echo "ERROR: Required PHP-FPM validator for ${PHP_VER} unavailable." >&2
+            exit 1
         fi
-        systemctl reload "php${PHP_VER}-fpm" 2>/dev/null || systemctl restart "php${PHP_VER}-fpm" 2>/dev/null || true
+        CREATE_STAGE="PHP-FPM reload for $USER_NAME"
+        CREATE_FPM_RELOADED=1
+        systemctl reload "php${PHP_VER}-fpm" 2>/dev/null || systemctl restart "php${PHP_VER}-fpm" 2>/dev/null
         TARGET_SOCKET="unix:${SOCKET_PATH}"
 
         # Cryptographic Salts
-        SALT_KEYS="define( 'AUTH_KEY',         '$(openssl rand -hex 32)' );
-define( 'SECURE_AUTH_KEY',  '$(openssl rand -hex 32)' );
-define( 'LOGGED_IN_KEY',    '$(openssl rand -hex 32)' );
-define( 'NONCE_KEY',        '$(openssl rand -hex 32)' );
-define( 'AUTH_SALT',        '$(openssl rand -hex 32)' );
-define( 'SECURE_AUTH_SALT', '$(openssl rand -hex 32)' );
-define( 'LOGGED_IN_SALT',   '$(openssl rand -hex 32)' );
-define( 'NONCE_SALT',       '$(openssl rand -hex 32)' );"
+        CREATE_STAGE="WordPress credential generation for $DOMAIN"
+        SALT_KEYS=""
+        for SALT_NAME in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+            SALT_VALUE=$(openssl rand -hex 32)
+            printf -v SALT_KEYS "%sdefine( '%s', '%s' );\n" "$SALT_KEYS" "$SALT_NAME" "$SALT_VALUE"
+        done
 
         [ "$CACHE_ARG" == "on" ] && CACHE_LINE="define( 'WP_CACHE', true );" || CACHE_LINE="// define( 'WP_CACHE', false );"
 
@@ -1766,11 +1865,14 @@ define( 'NONCE_SALT',       '$(openssl rand -hex 32)' );"
         VALKEY_PASS=$(openssl rand -hex 16)
         VALKEY_DB=0
 
-        ACL_ATTEMPTED=1
+        CREATE_STAGE="Valkey ACL publication for $USER_NAME"
+        CREATE_ACL=attempted
         valkey_acl set "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"
+        CREATE_ACL=owned
         grant_valkey_socket
 
         # Generate wp-config.php
+        CREATE_STAGE="WordPress configuration for $DOMAIN"
         WP_CONFIG="${WEB_ROOT}/wp-config.php"
         cp "${TEMPLATE_DIR}/wp-config.php.tpl" "$WP_CONFIG"
         sed -i "s|{{DB_NAME}}|${DB_NAME}|g" "$WP_CONFIG"
@@ -1784,7 +1886,8 @@ define( 'NONCE_SALT',       '$(openssl rand -hex 32)' );"
         sed -i "s|{{VALKEY_PASSWORD}}|${VALKEY_PASS}|g" "$WP_CONFIG"
         sed -i "s|{{VALKEY_DATABASE}}|${VALKEY_DB}|g" "$WP_CONFIG"
 
-        awk -v r="$SALT_KEYS" '{gsub(/\{\{SALT_KEYS\}\}/, r)}1' "$WP_CONFIG" > "${WP_CONFIG}.tmp" && mv "${WP_CONFIG}.tmp" "$WP_CONFIG"
+        awk -v r="$SALT_KEYS" '{gsub(/\{\{SALT_KEYS\}\}/, r)}1' "$WP_CONFIG" > "${WP_CONFIG}.tmp"
+        mv "${WP_CONFIG}.tmp" "$WP_CONFIG"
 
         # Hardened Multi-Tenant Filesystem Permissions
         chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
@@ -1831,9 +1934,11 @@ EOF
         chmod 644 "${WEB_ROOT}/wp-content/mu-plugins"/*.php 2>/dev/null || true
 
         # Scaffold Nginx Tenant Custom Configuration & Security Headers
+        CREATE_STAGE="Angie configuration for $DOMAIN"
         TENANT_NGINX="/home/${USER_NAME}/nginx"
-        PROD_CUSTOM="/etc/angie/tenant-custom/${DOMAIN}"
-        mkdir -p "$TENANT_NGINX" "$PROD_CUSTOM"
+        mkdir -p "$TENANT_NGINX" "$(dirname "$PROD_CUSTOM")"
+        mkdir "$PROD_CUSTOM"
+        CREATE_DIRS+=("$PROD_CUSTOM")
 
         cat > "${TENANT_NGINX}/custom-early.conf" << 'EOF'
 # ==============================================================================
@@ -1886,12 +1991,12 @@ EOF
 
         # Scaffold Per-Site Dedicated FastCGI Cache Directory & Angie Zone
         ZONE_KEY=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
-        SITE_CACHE_DIR="/var/cache/angie/sites/${DOMAIN}"
-        mkdir -p /var/cache/angie/sites /etc/angie/cache-zones
-        chmod 755 /var/cache/angie 2>/dev/null || true
-        chown root:www-data /var/cache/angie/sites 2>/dev/null || true
-        chmod 0711 /var/cache/angie/sites 2>/dev/null || true
-        mkdir -p "$SITE_CACHE_DIR"
+        mkdir -p "${ANGIE_CACHE_DIR}/sites" "${ANGIE_CONF_DIR}/cache-zones"
+        chmod 755 "$ANGIE_CACHE_DIR" 2>/dev/null || true
+        chown root:www-data "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
+        chmod 0711 "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
+        mkdir "$SITE_CACHE_DIR"
+        CREATE_DIRS+=("$SITE_CACHE_DIR")
         chown "${USER_NAME}:www-data" "$SITE_CACHE_DIR"
         chmod 2770 "$SITE_CACHE_DIR"
         if type -P setfacl &>/dev/null; then
@@ -1899,9 +2004,8 @@ EOF
             setfacl -R -d -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
         fi
 
-        cat > "/etc/angie/cache-zones/${DOMAIN}.conf" << EOF
-fastcgi_cache_path ${SITE_CACHE_DIR} levels=1:2 keys_zone=CACHE_${ZONE_KEY}:20m inactive=60m max_size=256m use_temp_path=off;
-EOF
+        create_claim_file "$ZONE_FILE"
+        leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
 
         # Compatibility symlink for plugins expecting .nginx.conf
         ln -sf "${TENANT_NGINX}/custom-early.conf" "${WEB_ROOT}/.nginx.conf"
@@ -1914,6 +2018,7 @@ EOF
         chmod 644 "${PROD_CUSTOM}"/*.conf "/etc/angie/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
 
         # WP-CLI Core Installation
+        CREATE_STAGE="WordPress installation for $DOMAIN"
         sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" core install \
             --path="${WEB_ROOT}" \
             --url="https://${DOMAIN}" \
@@ -1968,8 +2073,10 @@ EOF
         fi
 
         # Angie Virtual Host Generation
+        CREATE_STAGE="Angie vhost publication for $DOMAIN"
         ensure_ssl_fallback
-        VHOST_FILE="/etc/angie/http.d/${DOMAIN}.conf"
+        mkdir -p "$(dirname "$VHOST_FILE")"
+        create_claim_file "$VHOST_FILE"
         cp "${TEMPLATE_DIR}/vhost.conf.tpl" "$VHOST_FILE"
         sed -i "s|{{DOMAIN}}|${SERVER_NAMES}|g" "$VHOST_FILE"
         sed -i "s|{{PRIMARY_DOMAIN}}|${DOMAIN}|g" "$VHOST_FILE"
@@ -1990,8 +2097,14 @@ EOF
             if ! angie -t &>/dev/null; then
                 sed -i "s|fastcgi_cache_purge CACHE_${ZONE_KEY} \"httpsGET\\\$host\\\$1\";|return 204;|g" "$VHOST_FILE"
             fi
+            CREATE_STAGE="Angie validation for $DOMAIN"
             angie -t
-            systemctl reload angie 2>/dev/null || true
+            CREATE_STAGE="Angie reload for $DOMAIN"
+            CREATE_ANGIE_RELOADED=1
+            systemctl reload angie
+        else
+            echo "ERROR: Required Angie validator unavailable." >&2
+            exit 1
         fi
 
         # Verify ACME Let's Encrypt Certificate Provisioning
@@ -2012,6 +2125,7 @@ EOF
         fi
 
         # Register in SQLite
+        CREATE_STAGE="registration for $DOMAIN"
         db_exec "
 INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -2019,7 +2133,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
             "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT"
 
-        trap - ERR
+        trap leanstack_maintenance_release EXIT
 
         # Dispatch non-SMTP site credentials email to administrator
         send_site_credentials_email "$DOMAIN" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "$DB_NAME" "$DB_USER" "$DB_PASS" "$TABLE_PREFIX" "$PHP_VER" "$PROFILE" "$USER_NAME" "$WEB_ROOT"
@@ -2229,6 +2343,11 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         echo ">>> Storage & Memory Health:"
         df -h / | awk 'NR==2 {print "  Disk / Usage: "$3" used / "$2" total ("$5" full)"}'
         free -m | awk 'NR==2 {print "  Memory Usage: "$3"MB used / "$2"MB total"}'
+        if [ -f "${LIB_DIR}/db_policy.py" ] &&
+           { [ -f "${LEANSTACK_ROOT:-}/etc/leanstack/db-policy.json" ] ||
+             [ -S "${LEANSTACK_ROOT:-}/run/mysqld/mysqld.sock" ]; }; then
+            python3 "${LIB_DIR}/db_policy.py" "${LEANSTACK_ROOT:-/}" || true
+        fi
         echo "=========================================================="
         exit 0
         ;;

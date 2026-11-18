@@ -15,6 +15,12 @@ import platform
 import subprocess
 from typing import Dict, Any, List
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
+from db_policy import FLUSH, PolicyError, RELAXED_RISK, resolve_policy
+from capacity import (DEFAULT_APCU_BYTES, GLOBAL_ANGIE_ZONES_MIB, MIB, REFERENCE_MEMORY_LIMIT,
+                      FpmInstance, MemoryState, calculate_memory, parse_memory_limit,
+                      service_reservations)
+
 def run_cmd(cmd: List[str], timeout: int = 3) -> str:
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
@@ -25,15 +31,19 @@ def run_cmd(cmd: List[str], timeout: int = 3) -> str:
 class HardwareProbe:
     """Probes the physical and virtual hardware environment."""
 
-    def __init__(self, sim_ram_mb: int = None, sim_cores: int = None):
+    def __init__(self, sim_ram_mb: int = None, sim_cores: int = None, *, root="/"):
         self.sim_ram_mb = sim_ram_mb
         self.sim_cores = sim_cores
+        self.root = os.path.abspath(root)
+
+    def _path(self, name):
+        return os.path.join(self.root, name.lstrip("/"))
 
     def probe_cpu(self) -> Dict[str, Any]:
         info = {
             "arch": platform.machine(),
             "model": "Generic CPU",
-            "cores": os.cpu_count() or 1,
+            "cores": (os.cpu_count() or 1) if self.root == "/" else 1,
             "flags": [],
             "features": {
                 "aes": False,
@@ -47,10 +57,12 @@ class HardwareProbe:
         if self.sim_cores:
             info["cores"] = self.sim_cores
 
-        if os.path.exists("/proc/cpuinfo"):
+        if os.path.exists(self._path("/proc/cpuinfo")):
             try:
-                with open("/proc/cpuinfo", "r") as f:
+                with open(self._path("/proc/cpuinfo"), "r") as f:
                     content = f.read()
+                if self.root != "/" and not self.sim_cores:
+                    info["cores"] = len(re.findall(r"(?m)^processor\s*:", content)) or 1
                 for line in content.splitlines():
                     if line.startswith("model name") and info["model"] == "Generic CPU":
                         info["model"] = line.split(":", 1)[1].strip()
@@ -79,19 +91,21 @@ class HardwareProbe:
         }
         if self.sim_ram_mb:
             info["total_mb"] = self.sim_ram_mb
+            info["total_bytes"] = self.sim_ram_mb * MIB
             info["available_mb"] = int(self.sim_ram_mb * 0.8)
             info["swap_total_mb"] = 2048
             return info
 
-        if os.path.exists("/proc/meminfo"):
+        if os.path.exists(self._path("/proc/meminfo")):
             try:
-                with open("/proc/meminfo", "r") as f:
+                with open(self._path("/proc/meminfo"), "r") as f:
                     for line in f:
                         parts = line.split(":")
                         key = parts[0].strip()
                         val = parts[1].strip().split()[0]
                         if key == "MemTotal":
                             info["total_mb"] = int(val) // 1024
+                            info["total_bytes"] = int(val) * 1024
                         elif key == "MemAvailable":
                             info["available_mb"] = int(val) // 1024
                         elif key == "SwapTotal":
@@ -99,16 +113,17 @@ class HardwareProbe:
             except Exception:
                 pass
 
-        if os.path.exists("/proc/swaps"):
+        if os.path.exists(self._path("/proc/swaps")):
             try:
-                with open("/proc/swaps", "r") as f:
+                with open(self._path("/proc/swaps"), "r") as f:
                     if "zram" in f.read():
                         info["has_zram"] = True
             except Exception:
                 pass
 
         if info["total_mb"] == 0:
-            info["total_mb"] = 2048  # Safe default fallback
+            info["total_mb"] = 2048 if self.root == "/" else 8192
+            info["total_bytes"] = info["total_mb"] * MIB
         return info
 
     def probe_storage(self) -> Dict[str, Any]:
@@ -121,7 +136,7 @@ class HardwareProbe:
             "free_gb": 0
         }
         try:
-            st = os.statvfs("/")
+            st = os.statvfs(self.root)
             info["total_gb"] = round((st.f_blocks * st.f_frsize) / (1024 ** 3), 1)
             info["free_gb"] = round((st.f_bavail * st.f_frsize) / (1024 ** 3), 1)
         except Exception:
@@ -130,8 +145,8 @@ class HardwareProbe:
         # Prioritize root mount device if inspectable via /proc/mounts
         root_dev = ""
         try:
-            if os.path.exists("/proc/mounts"):
-                with open("/proc/mounts", "r") as f_m:
+            if os.path.exists(self._path("/proc/mounts")):
+                with open(self._path("/proc/mounts"), "r") as f_m:
                     for line in f_m:
                         parts = line.split()
                         if len(parts) >= 2 and parts[1] == "/":
@@ -140,16 +155,17 @@ class HardwareProbe:
         except Exception:
             pass
 
-        if "nvme" in root_dev or glob.glob("/dev/nvme*"):
+        if "nvme" in root_dev or glob.glob(self._path("/dev/nvme*")):
             info["is_nvme"] = True
             info["disk_type"] = "NVMe SSD"
             info["root_disk"] = root_dev or "nvme"
             return info
 
         base_root_dev = re.sub(r'p?\d+$', '', root_dev) if root_dev else ""
-        if base_root_dev and os.path.exists(f"/sys/block/{base_root_dev}/queue/rotational"):
+        rotational_path = self._path(f"/sys/block/{base_root_dev}/queue/rotational")
+        if base_root_dev and os.path.exists(rotational_path):
             try:
-                with open(f"/sys/block/{base_root_dev}/queue/rotational", "r") as f:
+                with open(rotational_path, "r") as f:
                     rot = f.read().strip()
                 if "nvme" in base_root_dev:
                     info["is_nvme"] = True
@@ -168,9 +184,9 @@ class HardwareProbe:
                 pass
 
         # Fallback: scan rotational property for block devices
-        for block_path in glob.glob("/sys/block/*/queue/rotational"):
+        for block_path in glob.glob(self._path("/sys/block/*/queue/rotational")):
             try:
-                dev = block_path.split("/")[3]
+                dev = block_path.split("/")[-3]
                 if dev.startswith("loop") or dev.startswith("ram"):
                     continue
                 with open(block_path, "r") as f:
@@ -218,9 +234,9 @@ class HardwareProbe:
         }
 
     def _get_ubuntu_version(self) -> str:
-        if os.path.exists("/etc/os-release"):
+        if os.path.exists(self._path("/etc/os-release")):
             try:
-                with open("/etc/os-release") as f:
+                with open(self._path("/etc/os-release")) as f:
                     for line in f:
                         if line.startswith("VERSION_ID="):
                             return line.split("=")[1].strip().strip('"')
@@ -294,14 +310,15 @@ def check_pqc_and_tls13() -> Dict[str, Any]:
 class TuningCalculator:
     """Calculates deterministic tuning parameters based on probed hardware."""
 
-    def __init__(self, hardware: Dict[str, Any]):
+    def __init__(self, hardware: Dict[str, Any], *, root=None):
         self.hw = hardware
+        self.root = root or os.environ.get("LEANSTACK_ROOT") or "/"
         self.ram_mb = hardware["ram"]["total_mb"]
         self.cores = hardware["cpu"]["cores"]
         self.features = hardware["cpu"]["features"]
         self.is_nvme = hardware["storage"]["is_nvme"]
 
-    def calculate_mariadb(self) -> Dict[str, Any]:
+    def calculate_mariadb(self, *, include_durability=True) -> Dict[str, Any]:
         """
         MariaDB High-QPS Tuning
         Addresses the 237 QPS bottleneck:
@@ -330,7 +347,8 @@ class TuningCalculator:
 
         # Table cache instances matching vCPUs (up to 16)
         table_cache_inst = min(self.cores, 16)
-        for c_path in ["/etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf", "/etc/mysql/conf.d/99-leanstack-highqps.cnf"]:
+        for rel in ["etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf", "etc/mysql/conf.d/99-leanstack-highqps.cnf"]:
+            c_path = os.path.join(self.root, rel)
             if os.path.exists(c_path):
                 try:
                     with open(c_path, "r", encoding="utf-8") as f_c:
@@ -390,7 +408,7 @@ class TuningCalculator:
             "innodb_buffer_pool_instances": instances,
             "innodb_log_file_size": f"{log_file_size_mb}M",
             "innodb_log_buffer_size": "64M",
-            "innodb_flush_log_at_trx_commit": 2,
+            **({FLUSH: resolve_policy(self.root).flush} if include_durability else {}),
             "innodb_flush_method": "O_DIRECT",
             "innodb_adaptive_hash_index": 1,
             "innodb_change_buffering": "all",
@@ -437,40 +455,17 @@ class TuningCalculator:
             "save": ""  # Disable RDB snapshots to prevent disk stalls
         }
 
-    def calculate_php(self) -> Dict[str, Any]:
+    def calculate_php_settings(self) -> Dict[str, Any]:
         """PHP-FPM worker bounds, OPcache, and JIT compiler configuration."""
-        mb_pool = self.calculate_mariadb()["innodb_buffer_pool_size_mb"]
-        mb_valkey = self.calculate_valkey()["maxmemory_mb"]
-        # OS and Angie reserve: ~600MB
-        php_headroom_mb = max(512, self.ram_mb - mb_pool - mb_valkey - 600)
-
-        # One host budget. 128 MB RSS per worker, floor of 2.
-        max_children = max(2, php_headroom_mb // 128)
-        start_servers = min(max_children, max(2, max_children // 4))
-        min_spare = min(start_servers, max(2, max_children // 8))
-        max_spare = min(max_children, max(start_servers, max_children // 2))
-
-        # OPcache memory: 5% of RAM, clamped between 128M and 512M
         opcache_mb = max(128, min(512, int(self.ram_mb * 0.05)))
-
-        # JIT compiler: enabled if CPU has AVX2 or SSE4.2
         has_jit_hw = self.features.get("avx2", False) or self.features.get("sse4_2", False) or self.features.get("neon", False)
-        jit_mode = "tracing" if has_jit_hw else "disable"
-        jit_buffer_mb = 64 if has_jit_hw else 0
-
         return {
-            "php_available_ram_mb": php_headroom_mb,
-            "pm_max_children": max_children,
-            "host_budget_children": max_children,
-            "worker_rss_mb": 128,
-            "pm_start_servers": start_servers,
-            "pm_min_spare_servers": min_spare,
-            "pm_max_spare_servers": max_spare,
             "opcache_memory_consumption": opcache_mb,
             "opcache_interned_strings_buffer": 32,
             "opcache_max_accelerated_files": 30000,
-            "opcache_jit": jit_mode,
-            "opcache_jit_buffer_size": f"{jit_buffer_mb}M"
+            "opcache_jit": "tracing" if has_jit_hw else "disable",
+            "opcache_jit_buffer_size": "64M" if has_jit_hw else "0M",
+            "apcu_shm_size": f"{DEFAULT_APCU_BYTES // MIB}M",
         }
 
     def calculate_angie(self) -> Dict[str, Any]:
@@ -483,6 +478,7 @@ class TuningCalculator:
             "worker_rlimit_nofile": 65535,
             "worker_connections": worker_conn,
             "fastcgi_cache_max_size": cache_max,
+            "shared_zones_mib": dict(GLOBAL_ANGIE_ZONES_MIB),
             "brotli_comp_level": 4,  # Dynamic PHP responses (balance CPU vs ratio)
             "brotli_static_comp_level": 6,
             "pqc_curve": "X25519MLKEM768:x25519:prime256v1:secp384r1",
@@ -518,17 +514,59 @@ class TuningCalculator:
         }
 
     def to_document(self) -> Dict[str, Any]:
-        return {
+        """Build a fresh-install tuning document with the reference worker estimate."""
+        document = {
             "hardware": self.hw,
             "mariadb": self.calculate_mariadb(),
             "valkey": self.calculate_valkey(),
-            "php": self.calculate_php(),
+            "php": self.calculate_php_settings(),
             "angie": self.calculate_angie(),
             "kernel": self.calculate_kernel()
         }
+        update_php_capacity(document, ("8.5",))
+        return document
+
+    def calculate_php(self) -> Dict[str, Any]:
+        """Return FPM configuration and its reference-worker capacity estimate."""
+        return self.to_document()["php"]
 
     def generate_full_profile(self) -> Dict[str, Any]:
         return self.to_document()
+
+
+def update_php_capacity(document: Dict[str, Any], php_versions) -> None:
+    """Refresh a tuning document's estimate for the selected independent FPM instances."""
+    hw, php = document["hardware"], document["php"]
+    total = hw["ram"].get("total_bytes", hw["ram"]["total_mb"] * MIB)
+    maria = document["mariadb"]
+    database = {key: parse_memory_limit(maria[field], f"mariadb.{field}") for key, field in (
+        ("innodb_buffer_pool", "innodb_buffer_pool_size"),
+        ("innodb_log_buffer", "innodb_log_buffer_size"),
+        ("aria_pagecache", "aria_pagecache_buffer_size"),
+    )}
+    cache = document["valkey"]["maxmemory_mb"] * MIB
+    zone_bytes = sum(document["angie"].get("shared_zones_mib", GLOBAL_ANGIE_ZONES_MIB).values()) * MIB
+    services = service_reservations(total, hw["cpu"]["cores"], database, cache, zone_bytes)
+    apcu = parse_memory_limit(php.get("apcu_shm_size", "64M"), "php.apcu_shm_size")
+    jit = 0 if php["opcache_jit"] in {"off", "disable"} else parse_memory_limit(
+        php["opcache_jit_buffer_size"], "php.opcache_jit_buffer_size")
+    instance = FpmInstance(php["opcache_memory_consumption"] * MIB, jit, apcu)
+    state = MemoryState(services, {version: instance for version in php_versions})
+    limit = parse_memory_limit(REFERENCE_MEMORY_LIMIT, "reference worker")
+    capacity = calculate_memory(total, state, limit)
+    children = capacity["workers_fit"]
+    start = min(children, max(1, children // 4))
+    php.update({
+        "capacity": capacity,
+        "reference_worker_memory_limit": REFERENCE_MEMORY_LIMIT,
+        "php_available_ram_mb": max(0, capacity["surplus_bytes"] // MIB),
+        "pm_max_children": children,
+        "host_budget_children": children,
+        "worker_rss_mb": capacity["requested_worker_bytes"] // MIB,
+        "pm_start_servers": start,
+        "pm_min_spare_servers": min(start, max(1, children // 8)),
+        "pm_max_spare_servers": min(children, max(start, children // 2)),
+    })
 
 
 def format_summary_card(profile: Dict[str, Any]) -> str:
@@ -560,11 +598,14 @@ def format_summary_card(profile: Dict[str, Any]) -> str:
         row("", f"Buffers: sort={c['sort_buffer_size']}, join={c['join_buffer_size']} | IO: {c['innodb_io_capacity']}/{c['innodb_io_capacity_max']}"),
         row("", f"Isolation: {c['transaction_isolation']} | Table Cache: {c['table_open_cache_instances']} inst"),
         row("In-Memory Cache:", f"Valkey {v['maxmemory']} ({v['maxmemory_policy']}) via Unix Socket"),
-        row("PHP Application:", f"{p['pm_max_children']} max workers | OPcache: {p['opcache_memory_consumption']}M | JIT: {p['opcache_jit']}"),
+        row("PHP Estimate:", f"{p['pm_max_children']} workers at {p['reference_worker_memory_limit']} + native margin"),
+        row("RAM Surplus:", f"{p['capacity']['surplus_bytes'] / MIB:+.1f} MiB before site pools and cron"),
         row("Angie Web Server:", f"Workers: {a['worker_processes']} ({a['worker_connections']} conn, cache: {a.get('fastcgi_cache_max_size', '256m')}) | HTTP/3"),
         row("Linux Kernel:", f"BBR + FQ | TCP Fast Open: {k['tcp_fastopen']} | ZRAM: {k['zram_size_mb']}M ({k['zram_comp_algo']})"),
         "└────────────────────────────────────────────────────────────────────────┘"
     ]
+    if c[FLUSH] == 2:
+        lines.append(RELAXED_RISK)
     return "\n".join(lines)
 
 
@@ -586,7 +627,11 @@ if __name__ == "__main__":
             hw["cpu"]["features"]["sse4_2"] = False
             hw["cpu"]["features"]["neon"] = False
     calculator = TuningCalculator(hw)
-    profile = calculator.generate_full_profile()
+    try:
+        profile = calculator.generate_full_profile()
+    except (PolicyError, OSError, subprocess.TimeoutExpired) as error:
+        print(f'MariaDB policy check failed ({error})', file=sys.stderr)
+        sys.exit(1)
 
     if args.json:
         print(json.dumps(profile, indent=2))

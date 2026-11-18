@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'core/lib'))
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction
+import db_policy
 import recovery
 from backup import create_backup, verify_backup
 
@@ -592,10 +593,14 @@ class MariaDBConfigurationTests(unittest.TestCase):
         self.config = self.root / 'mysql'
         self.conf_dir = self.config / 'mariadb.conf.d'
         self.conf_dir.mkdir(parents=True)
+        self.alternate = self.config / 'conf.d' / db_policy.PROFILE_NAME
+        self.alternate.parent.mkdir()
         self.main = self.config / 'my.cnf'
-        self.main.write_text('# original\n')
-        self.managed = self.conf_dir / '99-leanstack-highqps.cnf'
-        self.managed.write_text('[mysqld]\nmax_connections=20\n')
+        self.original_main = f'!includedir {self.alternate.parent}\n!includedir {self.conf_dir}\n'
+        self.main.write_text(self.original_main)
+        self.managed = self.conf_dir / db_policy.PROFILE_NAME
+        body = f'[mysqld]\n{db_policy.FLUSH} = 1\nmax_connections = 20\n'
+        self.managed.write_text(db_policy.PROFILE_SEAL + db_policy._digest(body) + '\n' + body)
         self.managed.chmod(0o640)
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         self.upgrader.backup_dir = str(self.root / 'backups')
@@ -606,10 +611,29 @@ class MariaDBConfigurationTests(unittest.TestCase):
         self.native = mock.patch.object(recovery, 'validate_mariadb_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
         self.validator = self.native.start()
         self.addCleanup(self.native.stop)
-        for name, value in (('_mariadb_service_identity', 'mariadb'), ('_verify_mariadb_service', True)):
-            patcher = mock.patch.object(self.upgrader, name, return_value=value)
-            setattr(self, name, patcher.start())
-            self.addCleanup(patcher.stop)
+        identity = mock.patch.object(self.upgrader, '_mariadb_service_identity', return_value='mariadb')
+        self.service_identity = identity.start()
+        self.addCleanup(identity.stop)
+        self.live_flush = '1'
+        self.fail_readback = False
+        query = mock.patch.object(db_policy, 'default_query', side_effect=self.sql)
+        self.query = query.start()
+        self.addCleanup(query.stop)
+        original_snapshot = db_policy.live_snapshot
+        snapshot = mock.patch.object(db_policy, 'live_snapshot', side_effect=lambda query=None, **kwargs:
+                                     original_snapshot(self.sql if query is None else query, **kwargs))
+        self.snapshot = snapshot.start()
+        self.addCleanup(snapshot.stop)
+
+    def sql(self, statement):
+        if statement == 'SHOW GLOBAL VARIABLES;':
+            if self.fail_readback and self.live_flush == '1':
+                self.fail_readback = False
+                return None
+            return [[db_policy.FLUSH, self.live_flush], ['log_bin', 'OFF']]
+        if statement.startswith(f'SET GLOBAL {db_policy.FLUSH} = '):
+            self.live_flush = statement.removesuffix(';').split()[-1]
+        return []
 
     def apply(self):
         return self.upgrader.reconcile_mariadb_tuning(str(self.conf_dir), check_syntax=True)
@@ -618,70 +642,72 @@ class MariaDBConfigurationTests(unittest.TestCase):
         original = self.managed.read_bytes()
         def reject(directory, candidates, operation):
             self.assertEqual(self.managed.read_bytes(), original)
-            self.assertIn(str(self.main), candidates)
+            self.assertEqual(set(candidates), {str(self.managed), str(self.alternate)})
             return subprocess.CompletedProcess([], 1, '', 'invalid option')
         self.validator.side_effect = reject
         self.assertFalse(self.apply())
         self.assertEqual(self.managed.read_bytes(), original)
-        self.assertEqual(self.main.read_text(), '# original\n')
-        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
-        self._verify_mariadb_service.assert_not_called()
+        self.assertEqual(self.main.read_text(), self.original_main)
+        self.assertFalse(self.alternate.exists())
+        self.query.assert_not_called()
 
-    def test_failed_restart_restores_only_recorded_files(self):
-        self._verify_mariadb_service.side_effect = [False, True]
+    def test_failed_sql_readback_restores_only_recorded_files_and_live_flush(self):
+        self.live_flush = '2'
+        self.fail_readback = True
         original = self.managed.read_bytes()
-        operator = self.config / 'operator.cnf'
-        operator.write_text('preserve\n')
+        operator = self.conf_dir / 'operator.cnf'
+        operator.write_text('[mysqld]\n# preserve\n')
         self.assertFalse(self.apply())
+        self.assertIn(mock.call(f'SET GLOBAL {db_policy.FLUSH} = 1;'), self.query.call_args_list)
+        self.assertIn(mock.call(f'SET GLOBAL {db_policy.FLUSH} = 2;'), self.query.call_args_list)
+        self.assertEqual(self.live_flush, '2')
         self.assertEqual(self.managed.read_bytes(), original)
         self.assertEqual(self.managed.stat().st_mode & 0o777, 0o640)
-        self.assertEqual(self.main.read_text(), '# original\n')
-        self.assertEqual(operator.read_text(), 'preserve\n')
-        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
+        self.assertEqual(self.main.read_text(), self.original_main)
+        self.assertEqual(operator.read_text(), '[mysqld]\n# preserve\n')
+        self.assertFalse(self.alternate.exists())
         record = next((self.root / 'backups').rglob('operation.json'))
         self.assertEqual(json.loads(record.read_text())['phase'], 'configuration_restored')
 
-    def test_both_configs_are_reconciled_even_when_only_alternate_drifts(self):
+    def test_both_managed_configs_converge_and_operator_alternate_survives(self):
         self.assertTrue(self.apply())
-        alternate = self.config / 'conf.d/99-leanstack-highqps.cnf'
-        self.assertEqual(self.managed.read_bytes(), alternate.read_bytes())
-        self.assertIn(str(self.conf_dir), self.main.read_text())
+        self.assertEqual(self.managed.read_bytes(), self.alternate.read_bytes())
+        self.assertEqual(self.main.read_text(), self.original_main)
         self.validator.reset_mock()
         self.assertTrue(self.apply())
         self.validator.assert_not_called()
-        alternate.write_text('stale alternate\n')
+        self.alternate.write_text('[mysqld]\n# operator override\nmax_connections=31\n')
+        original_alternate = self.alternate.read_bytes()
+        original_managed = self.managed.read_bytes()
         self.assertTrue(self.apply())
-        self.assertEqual(self.managed.read_bytes(), alternate.read_bytes())
-        self.validator.assert_called_once()
+        self.assertEqual(self.alternate.read_bytes(), original_alternate)
+        self.assertEqual(self.managed.read_bytes(), original_managed)
+        self.validator.assert_not_called()
 
     def test_no_active_service_or_dry_run_never_publishes(self):
         original = self.managed.read_bytes()
-        self._mariadb_service_identity.return_value = None
+        self.service_identity.return_value = None
         self.assertFalse(self.apply())
         self.assertEqual(self.managed.read_bytes(), original)
         self.upgrader.dry_run = True
         self.assertTrue(self.apply())
         self.assertFalse((self.root / 'backups').exists())
+        self.snapshot.assert_not_called()
 
-    def test_native_custom_mariadb_root_does_not_restart_host_service(self):
+    def test_native_custom_mariadb_root_validates_without_host_service_calls(self):
         self.live_patch.stop()
         with mock.patch.object(self.module.subprocess, 'run', side_effect=AssertionError('host command')):
             self.assertTrue(self.apply())
-        self._mariadb_service_identity.assert_not_called()
-        self._verify_mariadb_service.assert_not_called()
+        self.service_identity.assert_not_called()
+        self.snapshot.assert_not_called()
 
-    def test_service_check_requires_restart_process_and_exact_sql_response(self):
-        for failing in (0, 1, 2, None):
-            values = [subprocess.CompletedProcess([], int(index == failing), '1\n', '') for index in range(3)]
-            with mock.patch.object(self.module.shutil, 'which', return_value='mariadb'), \
-                 mock.patch.object(self.module.subprocess, 'run', side_effect=values) as run:
-                result = self.module.LeanStackUpgrader._verify_mariadb_service(self.upgrader, 'mariadb')
-            self.assertEqual(result, failing is None)
-            self.assertEqual(run.call_count, 3 if failing is None else failing + 1)
-        values = [subprocess.CompletedProcess([], 0, 'unexpected', '')] * 3
-        with mock.patch.object(self.module.shutil, 'which', return_value='mariadb'), \
-             mock.patch.object(self.module.subprocess, 'run', side_effect=values):
-            self.assertFalse(self.module.LeanStackUpgrader._verify_mariadb_service(self.upgrader, 'mariadb'))
+    def test_readiness_requires_effective_commit_variable(self):
+        for rows in (None, [], [['unexpected', '1']]):
+            with self.subTest(rows=rows), mock.patch.object(self, 'sql', return_value=rows):
+                self.assertFalse(self.apply())
+                self.assertFalse(self.alternate.exists())
+                self.validator.assert_not_called()
+        self.assertTrue(self.apply())
 
     def test_native_help_uses_supported_options_and_rejects_error_diagnostics(self):
         self.native.stop()
@@ -699,20 +725,28 @@ class MariaDBConfigurationTests(unittest.TestCase):
                 recovery.validate_mariadb_candidates(self.config, {}, self.root)
 
     def test_partial_publication_restores_files_and_failed_recovery_is_explicit(self):
+        for code, phase in ((0, 'configuration_restored'), (1, 'recovery_required')):
+            with self.subTest(restored_validation=code):
+                self._assert_partial_mariadb_publication(code, phase)
+
+    def _assert_partial_mariadb_publication(self, code, phase):
         original = self.managed.read_bytes()
         replace = recovery.replace_file
+        before = set((self.root / 'backups').rglob('operation.json'))
         def failed(source, target, owner):
-            if str(source).endswith('.candidate') and Path(target) == self.main:
+            if str(source).endswith('.candidate') and Path(target) == self.managed:
+                self.assertTrue(self.alternate.exists(), 'first candidate must already be published')
                 raise OSError('publish full')
             return replace(source, target, owner)
-        self._verify_mariadb_service.return_value = False
+        self.validator.side_effect = [subprocess.CompletedProcess([], status, '', '') for status in (0, code)]
         with mock.patch.object(recovery, 'replace_file', side_effect=failed):
             self.assertFalse(self.apply())
         self.assertEqual(self.managed.read_bytes(), original)
-        self.assertEqual(self.main.read_text(), '# original\n')
-        self.assertFalse((self.config / 'conf.d/99-leanstack-highqps.cnf').exists())
-        record = next((self.root / 'backups').rglob('operation.json'))
-        self.assertEqual(json.loads(record.read_text())['phase'], 'recovery_required')
+        self.assertEqual(self.main.read_text(), self.original_main)
+        self.assertFalse(self.alternate.exists())
+        self.query.assert_not_called()
+        [record] = set((self.root / 'backups').rglob('operation.json')) - before
+        self.assertEqual(json.loads(record.read_text())['phase'], phase)
 
 
 class PHPConfigurationTests(unittest.TestCase):

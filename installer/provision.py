@@ -14,7 +14,9 @@ from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
+from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, guard_tuning
 from deployment import ANGIE_READINESS_CONF
+import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
 import valkey
 from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
@@ -23,23 +25,23 @@ CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
 
 try:
-    from installer.probe import HardwareProbe, TuningCalculator
+    from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
 except ImportError:
-    from probe import HardwareProbe, TuningCalculator
+    from probe import HardwareProbe, TuningCalculator, update_php_capacity
 
 
 def _load_profile(args):
     if args.profile:
         raw = sys.stdin.read() if args.profile == "-" else open(args.profile, encoding="utf-8").read()
         return json.loads(raw)
-    probe = HardwareProbe(sim_ram_mb=args.simulate_ram, sim_cores=args.simulate_cores)
+    probe = HardwareProbe(sim_ram_mb=args.simulate_ram, sim_cores=args.simulate_cores, root=args.root)
     hw = probe.probe_all()
     if args.simulate_avx2 is not None:
         hw["cpu"]["features"]["avx2"] = bool(args.simulate_avx2)
         if args.simulate_avx2 == 0:
             hw["cpu"]["features"]["sse4_2"] = False
             hw["cpu"]["features"]["neon"] = False
-    return TuningCalculator(hw).to_document()
+    return TuningCalculator(hw, root=args.root).to_document()
 
 
 def _php_versions(values):
@@ -138,7 +140,6 @@ thread_cache_size              = {db["thread_cache_size"]}
 max_connections                = {db["max_connections"]}
 back_log                       = {db["back_log"]}
 performance_schema             = {db["performance_schema"]}
-skip-log-bin
 skip-name-resolve              = {db["skip_name_resolve"]}
 query_cache_type               = {db["query_cache_type"]}
 query_cache_size               = {db["query_cache_size"]}
@@ -148,7 +149,6 @@ innodb_buffer_pool_dump_at_shutdown = ON
 innodb_buffer_pool_load_at_startup  = ON
 innodb_log_file_size           = {db["innodb_log_file_size"]}
 innodb_log_buffer_size         = {db["innodb_log_buffer_size"]}
-innodb_flush_log_at_trx_commit = {db["innodb_flush_log_at_trx_commit"]}
 innodb_autoinc_lock_mode       = 2
 innodb_adaptive_hash_index     = {db["innodb_adaptive_hash_index"]}
 innodb_io_capacity             = {db["innodb_io_capacity"]}
@@ -176,9 +176,7 @@ innodb_buffer_pool_size        = {db["innodb_buffer_pool_size"]}
 innodb_buffer_pool_dump_at_shutdown = ON
 innodb_buffer_pool_load_at_startup  = ON
 transaction_isolation          = READ-COMMITTED
-innodb_flush_log_at_trx_commit = {db["innodb_flush_log_at_trx_commit"]}
 performance_schema             = {db["performance_schema"]}
-skip-log-bin
 skip-name-resolve              = {db["skip_name_resolve"]}
 query_cache_type               = {db["query_cache_type"]}
 query_cache_size               = {db["query_cache_size"]}
@@ -206,6 +204,7 @@ innodb_flush_neighbors         = {db["innodb_flush_neighbors"]}
 
 def _angie_conf(profile):
     angie = profile["angie"]
+    zones = angie.get("shared_zones_mib", GLOBAL_ANGIE_ZONES_MIB)
     return f"""user www-data;
 pid /run/angie.pid;
 worker_processes {angie["worker_processes"]};
@@ -234,14 +233,14 @@ http {{
     access_log /var/log/angie/access.log combined buffer=64k flush=5m;
     error_log /var/log/angie/error.log warn;
 
-    fastcgi_cache_path /var/cache/angie/fastcgi levels=1:2 keys_zone=WORDPRESS:100m inactive=60m max_size={angie["fastcgi_cache_max_size"]};
+    fastcgi_cache_path /var/cache/angie/fastcgi levels=1:2 keys_zone=WORDPRESS:{zones['WORDPRESS']}m inactive=60m max_size={angie["fastcgi_cache_max_size"]};
     fastcgi_cache_key "$scheme$request_method$host$request_uri";
     fastcgi_cache_use_stale error timeout updating invalid_header http_500 http_503;
     fastcgi_ignore_headers Cache-Control Expires;
 
-    limit_req_zone $binary_remote_addr zone=perip:20m rate=20r/s;
-    limit_req_zone $server_name zone=persite:20m rate=150r/s;
-    limit_req_zone $binary_remote_addr zone=wplogin:10m rate=2r/s;
+    limit_req_zone $binary_remote_addr zone=perip:{zones['perip']}m rate=20r/s;
+    limit_req_zone $server_name zone=persite:{zones['persite']}m rate=150r/s;
+    limit_req_zone $binary_remote_addr zone=wplogin:{zones['wplogin']}m rate=2r/s;
     limit_req_status 429;
 
     client_max_body_size 128M;
@@ -266,7 +265,7 @@ http {{
     }}
 
     ssl_session_timeout 1d;
-    ssl_session_cache shared:SSL:50m;
+    ssl_session_cache shared:SSL:{zones['SSL']}m;
     ssl_session_tickets off;
     ssl_session_ticket_key /etc/angie/tls_session_ticket.key;
 
@@ -330,13 +329,13 @@ opcache.jit_hot_loop = 1
 """
 
 
-def _php_runtime_ini(is_cli=False):
+def _php_runtime_ini(is_cli=False, apcu_size="64M"):
     if is_cli:
         disable_funcs = "exec,passthru,shell_exec,system,dl,show_source,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
         apc_settings = "apc.enable_cli = 0\n"
     else:
         disable_funcs = "exec,passthru,shell_exec,system,proc_open,popen,dl,show_source,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
-        apc_settings = "apc.enabled = 1\napc.shm_size = 64M\napc.ttl = 3600\n"
+        apc_settings = f"apc.enabled = 1\napc.shm_size = {apcu_size}\napc.ttl = 3600\n"
 
     return f"""expose_php = Off
 memory_limit = 256M
@@ -369,7 +368,7 @@ whitelist:
 """
 
 
-def render_files(profile, php_versions):
+def render_files(profile, php_versions, *, policy=None):
     """Return relative path to file body for one profile and the selected PHP versions."""
     kernel = profile["kernel"]
     angie = profile["angie"]
@@ -426,8 +425,6 @@ def render_files(profile, php_versions):
             "RuntimeDirectoryMode=0750\n"
             "UMask=007\n"
         ),
-        "etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf": _mariadb_cnf(profile),
-        "etc/mysql/conf.d/99-leanstack-highqps.cnf": _mariadb_cnf(profile),
         "etc/angie/angie.conf": _angie_conf(profile),
         "etc/angie/snippets/brotli.conf": (
             "brotli on;\n"
@@ -439,11 +436,18 @@ def render_files(profile, php_versions):
         "etc/angie/modules.d/cache-purge.conf": "load_module modules/ngx_http_cache_purge_module.so;\n",
         "etc/crowdsec/parsers/s02-enrich/whitelists.yaml": _whitelists(),
     }
+    policy = policy or db_policy.resolve_policy()
+    for directory in db_policy.PROFILE_DIRS:
+        path = policy.mysql_dir / directory / db_policy.PROFILE_NAME
+        body = policy.render(path, _mariadb_cnf(profile))
+        if body is not None:
+            files[str(path.relative_to(policy.root))] = body
     for ver in php_versions:
         base = f"etc/php/{ver}"
         files[f"{base}/fpm/conf.d/99-leanstack-opcache.ini"] = _opcache_ini(profile)
         files[f"{base}/cli/conf.d/99-leanstack-opcache.ini"] = _opcache_ini(profile)
-        files[f"{base}/fpm/conf.d/98-leanstack-runtime.ini"] = _php_runtime_ini(is_cli=False)
+        files[f"{base}/fpm/conf.d/98-leanstack-runtime.ini"] = _php_runtime_ini(
+            apcu_size=profile["php"].get("apcu_shm_size", "64M"))
         files[f"{base}/cli/conf.d/98-leanstack-runtime.ini"] = _php_runtime_ini(is_cli=True)
     return files
 
@@ -760,7 +764,7 @@ def validate_host(php_versions):
         _run([f"php-fpm{ver}", "-t"], phase="configuration validation")
 
 
-def host_services(php_versions, cache_before, cache_socket, maintenance_lock):
+def host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile=None):
     _run(["chown", "-R", "valkey:valkey", "/etc/valkey"])
     _run(["chown", "valkey:valkey", "/var/lib/valkey"])
     _run(["chmod", "750", "/etc/valkey"])
@@ -772,7 +776,9 @@ def host_services(php_versions, cache_before, cache_socket, maintenance_lock):
     except OSError as error:
         print(f"WARNING: [optional GRUB repair] {sanitized_detail(error)}", file=sys.stderr)
     valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)
-    for service in ["mariadb", "angie", *[f"php{ver}-fpm" for ver in php_versions]]:
+    if profile is not None:
+        _install_database_policy(profile, maintenance_lock)
+    for service in ["angie", *[f"php{ver}-fpm" for ver in php_versions]]:
         _run(["systemctl", "enable", service], phase=f"service activation: {service}")
         _run(["systemctl", "restart", service], phase=f"service activation: {service}")
         _run(["systemctl", "is-active", "--quiet", service], phase=f"service activation: {service}")
@@ -821,11 +827,46 @@ def preflight_cache(files, socket, lock):
     return state
 
 
+def _install_database_policy(profile, lock):
+    state = subprocess.run(['systemctl', 'is-active', '--quiet', 'mariadb'], timeout=30, check=False)
+    if state.returncode not in (0, 3):
+        raise db_policy.PolicyError('Determine MariaDB service state before applying configuration')
+    active = state.returncode == 0
+    values, origins = db_policy.live_snapshot(required=active)
+    if not active and values:
+        raise db_policy.PolicyError('MariaDB socket belongs to a server outside the managed service')
+    policy = db_policy.resolve_policy(live=values, origins=origins)
+    body = _mariadb_cnf(profile)
+    bodies = dict.fromkeys(policy.profiles, body)
+
+    def start():
+        _run(['systemctl', 'start', 'mariadb'], phase='database activation')
+        _run(['systemctl', 'is-active', '--quiet', 'mariadb'], phase='database activation')
+
+    def stop():
+        return subprocess.run(['systemctl', 'stop', 'mariadb'], timeout=30, check=False).returncode == 0
+
+    report = db_policy.apply_policy(policy, bodies, lambda: db_policy.open_transaction('/', lock), native=True,
+                                    query=db_policy.default_query, start=None if active else start,
+                                    stop=None if active else stop)
+    _run(['systemctl', 'enable', 'mariadb'], phase='database activation')
+    print('\n'.join(db_policy.status_lines(report)))
+
+
 def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None):
-    files = render_files(profile, php_versions)
+    if "hardware" in profile and "php" in profile:
+        update_php_capacity(profile, php_versions)
+    policy = db_policy.resolve_policy(root)
+    files = render_files(profile, php_versions, policy=policy)
     lines = dry_run_lines(php_versions, files)
     if dry_run:
         print("\n".join(lines))
+        php = profile.get("php", {})
+        if "capacity" in php:
+            surplus = php["capacity"]["surplus_bytes"] / MIB
+            print(f"PHP estimate: {php['pm_max_children']} workers at {php['reference_worker_memory_limit']} "
+                  f"plus native margin; {surplus:+.1f} MiB before site pools and cron.")
+        print("\n".join(db_policy.status_lines(policy.summary())))
         return lines
     live = os.path.abspath(root) == "/"
     if live and os.geteuid() != 0:
@@ -834,6 +875,15 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
     phase = "package setup"
     try:
         if live:
+            phase = 'capacity preflight'
+            registry = Path('/var/lib/lsctl/sites.db')
+            if not registry.exists():
+                registry = Path('/var/lib/cpctl/sites.db')
+            if guard_tuning(Path('/'), registry,
+                            php_changes={Path('/') / path: body for path, body in files.items() if path.startswith('etc/php/')},
+                            database=files.get('etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf') if policy.can_retune else None,
+                            valkey_cap=profile['valkey'].get('maxmemory_mb', 0) * MIB or None):
+                files.pop('etc/angie/angie.conf', None)
             phase = 'cache preflight'
             cache_socket = profile['valkey']['unixsocket']
             cache_before = preflight_cache(files, cache_socket, maintenance_lock)
@@ -855,6 +905,11 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
             prepare_host()
             completed.append(phase)
         phase = "configuration publication"
+        if live:
+            files = {path: content for path, content in files.items() if not path.startswith('etc/mysql/')}
+        else:
+            db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()
+                                                 if path.startswith('etc/mysql/')})
         write_files(root, files)
         completed.append(phase)
         if live:
@@ -868,9 +923,9 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
             validate_host(php_versions)
             completed.append(phase)
             phase = "service activation"
-            host_services(php_versions, cache_before, cache_socket, maintenance_lock)
+            host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile)
             completed.append(phase)
-    except (ProvisionError, OSError, valkey.AdminUnavailable) as error:
+    except (ProvisionError, OSError, RuntimeError, subprocess.TimeoutExpired, db_policy.PolicyError) as error:
         failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "operation failed", str(error))
         failure.completed = completed
         if failure is error:
@@ -895,12 +950,15 @@ def main(argv=None):
         if len(ver.split(".")) != 2 or not all(part.isdigit() for part in ver.split(".")):
             print(f"invalid php version {ver}", file=sys.stderr)
             return 2
-    profile = _load_profile(args)
     try:
+        profile = _load_profile(args)
         apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1")
     except MaintenanceBusy as error:
         print(f"BUSY: {error}", file=sys.stderr)
         return 75
+    except db_policy.PolicyError as error:
+        print(f"ERROR: Database policy: {sanitized_detail(error)}", file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
         print(f"ERROR: Maintenance ownership failed: {sanitized_detail(error)}", file=sys.stderr)
         return 1

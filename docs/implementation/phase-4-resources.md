@@ -1,94 +1,87 @@
 # Phase 4 — Budget host resources and preserve service policy
 
-## P4.1 — Define one weighted capacity calculation
+## Delivery agreement
 
-**Effort:** High. **Depends on:** P2.2; P0.2 capacity policy. **Addresses:** R05 and R06 foundation.
+Four milestones correspond to four operator outcomes. P4.1 supplies the calculation used by P4.2. Finish both outstanding site lifecycle cases together under P4.3. P4.4 can be developed independently, but shares installer and upgrade writers with P4.2. Implement in that order with GPT-6.2 Sol at high reasoning. The planner reviews each milestone against its acceptance cases before moving on.
 
-**Read:** `installer/probe.py.TuningCalculator.calculate_php`, `calculate_mariadb`, `calculate_valkey`, `calculate_angie`; `lsctl.host_budget_children`, `site_max_children`, `sum_pool_children`, `warn_php_budget`; `ls-db-tune` PHP tuning writers; profile parsing; tuning tests.
+The limits protect existing WordPress sites when an operator changes the host. Perform the calculation on demand, under the existing maintenance lock for mutations. Keep the request path, control panel polling cost, and idle process count unchanged. Use Python's standard library, existing CLI dispatch, native services and configuration transactions. The acceptance unit is a working operator command or installer path. A parser, helper, source assertion or passing mock alone does not close a milestone.
 
-**Allowed changes:** a minimal `core/lib/capacity.py` if needed by multiple languages, probe calculation, `tests/test_reliability_capacity.py`, existing tuning tests.
+At baseline `b6262b7`, P4.1, P4.2 and P4.4 were open. P4.3 had native component evidence through c3, leaving c4 and c5. Historical P4.3 evidence follows the active plan. Independent recovery replay is outside Phase 4.
 
-**Implement:**
-1. Define all internal memory units as bytes or MiB consistently. Parse supported PHP limits including K/M/G; reject malformed/unlimited limits for admission unless an explicit bounded policy exists.
-2. Calculate reservations for OS/control services, MariaDB including overhead, Valkey including overhead, global and site Angie shared zones, FPM master/OPcache/JIT per active PHP version, cron workers, and safety headroom.
-3. Weight each site's children by a conservative per-worker private-memory allowance: at least its configured PHP memory limit plus documented native overhead, calibrated against measured private RSS/USS. Do not treat memory_limit as total process RSS.
-4. Keep shared pages counted once per actual shared allocation. Record which inputs are configured capacity and which are measurements. Avoid adding whole-process RSS for every worker and counting OPcache repeatedly.
-5. Return total reservations, remaining capacity, admissible children and reason codes. Never manufacture `max(512, remaining)` or force two workers when memory cannot fit them.
-6. Keep legacy count fields as derived compatibility output if consumers require them, but admission must use weighted units. Document the operational limitations of estimates.
+**Verification on 18 November 2026.** All four Phase 4 workflows passed their component checks. Full discovery passed 777 Python tests with no skips, including the private MariaDB fixture. All ten shell checks passed. The installer and upgrader both ship the capacity and database policy helpers. The installed CLI fixture exercises site creation and loads the tuner from the installed helper directory. See [PHP capacity](evidence/P4.1.md), [site admission and Angie caching](evidence/P4.2.md), [tenant cache cleanup and failed creation](evidence/P4.3.md) and [MariaDB policy](evidence/P4.4.md). Phase 8 retains full-host, crash recovery and workload validation.
 
-**Verify:** V and deterministic calculations for tiny/2GiB/8GiB/large hosts, mixed PHP versions, mixed 128M/512M limits, OPcache/JIT changes and exhausted reserves. Reproduce the audit's four 512M × seven-worker case and show why it cannot be admitted on 8GiB. Test every parser edge and units conversion.
+## P4.1 — Explain what fits on this host
 
-**If failure:** enumerate missing/double-counted reserves and stale input writers. Do not lower conservative reserves to satisfy old minimum-two tests; update those assertions only to reflect the documented new contract.
+**Operator problem.** Four shops each request seven workers with a 512 MiB PHP limit. On the simulated 8 GiB, four-core host, the current probe reports 3,973 MiB available to PHP and a budget of 31 workers. All 28 fit the count. Their PHP limits alone total 14,336 MiB, or 14 GiB. An operator can accept the configuration and first discover the problem when several checkouts overlap.
 
-**Finish:** evidence then C: `feat: calculate weighted host capacity reservations`.
+**Implementation.**
 
-## P4.2 — Enforce capacity during lifecycle and size caches
+1. Put one deterministic calculation in `core/lib/capacity.py`. Accept host capacity, service reservations, pool settings and a proposed change. Keep filesystem reads and service probes outside the arithmetic. Use integer bytes internally. Support PHP byte counts and K/M/G quantities with documented case handling. Refuse zero, unlimited, negative, malformed or implausibly large input with the offending field and source.
+2. Reserve OS/control processes and safety headroom, MariaDB buffers and working overhead, Valkey cap and overhead, cron concurrency, Angie cache/rate/TLS zones, and the actual shared FPM allocations. Charge a master and enabled OPcache/JIT/APCu allocations per independent instance. Count suballocations once. Charge each configured child its site's PHP limit plus a conservative allowance for native allocations. Include CLI cron separately when it runs outside FPM.
+3. Document the source of each allowance. Use effective settings where available. Record which remaining values are estimates. Use private memory measurements from an isolated PHP workload for calibration where available. Preserve units, workload and PHP build with the evidence. Capacity is a planning estimate. It cannot enforce a process RSS limit or establish a saleable tenant count.
+4. Return itemized reservations, current and proposed usage, signed surplus or deficit, and how many workers of the **requested size** fit. When the remainder cannot fit one worker, return zero. Retain installer output fields required by existing callers as labelled estimates for an explicit reference worker. Remove the artificial 512 MiB remainder and two-worker floor. Render a zero-capacity result without generating an invalid FPM pool.
+5. Reuse the calculation in the installer probe and its summary. Match the profile and CLI limit parsers to the same contract when they accept user input. Keep shipped profile memory limits intact.
 
-**Effort:** High. **Depends on:** P4.1, P1.4. **Addresses:** R05 and R06 integration.
+**Acceptance.** Verify exact arithmetic for the 8 GiB reproduction, tiny, 2 GiB and larger hosts, 128 MiB versus 512 MiB pools, mixed versions, disabled/enabled shared caches, exact fit and one byte short. Two pools on one FPM instance share its reservation. Starting a second instance incurs its own reservation. Test K/M/G, lowercase suffixes, raw bytes and invalid limits. Verify the installer document and operator summary agree. Record the assumptions behind the estimates.
 
-**Read:** lsctl create/pool/PHP-switch/delete paths and `write_pool_file`; upgrader tenant/pool/cache reconciliation; all writers of `keys_zone`, `max_size`, `pm.max_children`; global Angie cache config; CLI budget display.
+## P4.2 — Refuse a site change before it harms another site
 
-**Allowed changes:** lsctl, upgrader, relevant tuning writers, capacity helper, cache/pool templates and affected tests.
+**Operator problem.** Two operators can request the last available capacity. A PHP switch can look safe after cutover but briefly need two FPM services. A hundred default site zones currently request 2,000 MiB of shared memory and 25 GiB of disk targets before the global cache. Free RAM alone cannot answer any of those questions.
 
-**Implement:**
-1. Under the maintenance lock, enumerate actual managed pools across PHP versions and active shared zones. Compute the proposed post-change state, excluding the old pool when replacing it.
-2. Refuse growth that exceeds available memory or cache storage allowance before creating resources. Existing over-budget state produces a clear report and blocks growth; it does not trigger automatic destructive downsizing.
-3. Replace unconditional per-site 20MiB keys zones with a documented bounded size derived from intended cache key capacity and supported runtime measurements. Validate minimum/maximum and leave headroom.
-4. Include site cache disk limits and filesystem free/inode reserve in admission. Configured `max_size` is a target managed asynchronously, not an instantaneous filesystem quota.
-5. Preserve current cache prefix/path isolation and inspect global zone users before removing or reducing any zone.
-6. Keep create, PHP change, pool change, delete, installer and upgrade writers consistent. Upgrade should report required capacity migration rather than silently amplifying it.
+**Implementation.**
 
-**Verify:** V; process race from P1.4, create/delete/recreate, PHP switch without double-counting, mixed limits, 100-site capacity estimate, invalid persisted config and stale SQLite/config disagreement. Validate generated Angie/FPM configuration in P8.1; measure reservations and worker behavior in P8.3.
+1. Under the existing host maintenance lock, read actual managed FPM pools, running/configured FPM instances, Angie zones and cache paths, then reconcile them with registered sites. Account for known non-tenant reservations. Identify duplicate, unmanaged, unbounded or conflicting inputs by path. Block unsafe growth when their cost cannot be bounded. Hold the same lock through validation and publication. A dry run against a temporary root reads that root throughout.
+2. Evaluate the full proposed state for `wp:create`/`site:create`, `site:pool`, and `site:php` before creating a user, schema, pool, socket or cache directory. Exclude only the confirmed resource being replaced. For PHP migration also check the temporary overlap required by the current handoff, then release the old allocation only after cutover. A rejected change leaves the current site serving.
+3. Respect explicit worker requests. For new sites with no explicit cap, propose a documented modest starting cap, show it to the operator and let the same `--max-children=N` option used by `site:pool` specify a different request at create time. Proposed starting target is two workers per new site. If that target cannot fit, show the largest safe cap and allow the operator to choose it. Never force two on a short host. An explicit cap on an existing site survives an upgrade.
+4. Report the constrained resource, required versus available amount and an actionable cap or deficit. General `--force` must not bypass admission. Existing over-budget tenants keep serving. Allow a verified reduction or deletion that does not worsen another constrained resource. Refuse unsafe or ambiguous growth. An upgrade that would widen limits reports a migration requirement.
+5. Size each **new** Angie cache zone from its intended bounded key count and documented metadata cost, with supported minimum, maximum and margins. Validate cache disk targets against the filesystem that hosts the path. Group paths by device, account for already allocated cache bytes once, and preserve free bytes and inodes. Angie enforces `max_size` asynchronously. Preserve existing prefixes, paths and shared-zone consumers. Avoid bulk resize or cache flush on upgrade.
+6. Apply the same numbers to installer rendering, create, tuning or upgrade writers that change those allocations, and the next calculation after a delete. Reuse the existing pool template and publication checks where they already accept the right values. Keep admission out of WordPress and the web request path.
 
-**If failure:** inspect whether the code counted actual pools or only SQLite rows, whether replaced resources were excluded, and whether a manual override is present. Stop on inconsistent inventory; do not silently guess a lower reservation.
+**Acceptance.** Run real remapped lifecycle commands. Race two creates for the last slot and verify only one can consume it. Check create/delete/recreate, explicit limits, pool replacement, same-version no-op, cross-version switch including overlap, low disk bytes, low inodes, 100-site projection, malformed configuration, SQLite drift, and reductions on a full host. Capture existing tenant configuration and service state before refusals and compare afterward. Verify installer, upgrader and CLI agree on equivalent inputs. Exercise generated configs with Angie and FPM where available. Phase 8.3 owns checkout latency, memory pressure and supported density measurements.
 
-**Finish:** evidence then C: `fix: enforce weighted tenant and cache admission`.
+## P4.3 — Delete one tenant cleanly and contain a failed create
 
-## P4.3 — Reload tenant ACLs without routine cache restarts
+**Operator problem.** Deleting Shop A currently revokes its ACL and later attempts an unauthenticated key scan, ignores errors and reports zero orphans. A failed create can also reach cleanup after only some resources were created. Incorrect cleanup can leave stale customer data or delete something the failed operation never owned.
 
-**Execution split:** P4.3a establishes private credentials and authenticated command primitives; P4.3b1 prepares persistent identity files and backup coverage; P4.3b2a verifies package/service boundary primitives; P4.3b2b integrates installer startup and controlled initialization; P4.3c1 verifies transactional ACL reloads; P4.3c2 integrates site lifecycle callers; P4.3c3 integrates upgrader reconciliation. Verify and commit each independently. P3.3c3d depends on P4.3a–P4.3c3 because live CONFIG operations require the same administration channel.
+**Existing work.** Keep the private administration credential, controlled bootstrap, transactional ACL reload, ordinary lifecycle wiring and upgrade reconciliation already verified through c3. Reuse the native two-tenant fixture and authenticated reload. Reopen those paths only for a reproduced regression in these two workflows.
 
-**Effort:** High. **Depends on:** P1.4, P2.2. **Addresses:** R15 plus operational follow-ups #0088/#0090; tenant ACL security redesign remains deferred.
+**Delete (c4).** Validate the site's registered identity, exclusive literal prefix and usable tenant credential before destructive teardown. Read the credential as data from the known tenant config without executing tenant PHP or exposing the secret in process arguments or logs. Reuse the existing credential and tenant ACL permissions. Fence the selected account's cache writes before the final sweep and ACL removal. This also covers PHP and cron clients using the same credential. Account for client reconnects on Valkey builds that drop existing connections during an ACL reload. Walk the cursor through empty intermediate pages to completion. Check the literal prefix on each key and unlink it in bounded, binary-safe batches. Bound time and memory. Verify the prefix is empty and revoke the ACL while writers remain quiesced. Ambiguous prefixes, failed auth, concurrent external writers or an incomplete scan must produce an actionable, retryable result. Retain the registration and credentials needed for retry. Preserve other tenants' keys and the cache server PID.
 
-**Read:** lsctl `valkey_tenant_acl_line`, socket group setup and ACL LOAD calls; create/delete/error cleanup; upgrader ACL generation; provision Valkey configuration; existing Redis ACL tests.
+**Failed create (c5).** Capture the original nonzero exit at each required stage. Dispatch rollback once from the maintenance-lock owner and keep child processes from inheriting the lock. Establish ownership before undoing each account, schema, grant, path, ACL, vhost or registry entry. Refuse collisions before using create-if-absent operations. Treat ambiguous partial publication as operator recovery with the affected resource named. Report the primary failure and any cleanup failure separately. Reuse the current trap and lifecycle machinery where possible.
 
-**Allowed changes:** those source writers, a small shared ACL reload helper only if repeated code warrants it, `tests/test_reliability_acl_reload.py`, existing ACL tests and operations docs.
+**Acceptance.** On an isolated cache with default user off, keep a second tenant's sentinel and PID across delete, retry and failed create. Cover empty and large keyspaces, cursor pages with zero matches, prefix overlap, whitespace/binary keys, concurrent writes, absent or invalid credentials and a failed batch. Inject failures at user creation, core download, DB creation, FPM validation, publication and registration. Verify exactly one owner performs rollback, pre-existing resources survive, and the lock can be reacquired. Exercise the real lifecycle branch as well as the temporary-root path. Preserve existing no-restart ACL tests.
 
-**Implement:**
-1. Define one operator administration identity with only the actual ACL-management/verification commands required by supported Valkey. Store its credential outside tenant files; never print it or pass it visibly as a CLI password argument.
-2. Bootstrap new installs before service start. Existing hosts with no usable admin identity need a documented one-time controlled initialization, potentially a cache restart with expected cache loss. Do not pretend live bootstrap is possible without any authorized management channel.
-3. Stage the updated ACL file, retain prior bytes, and perform authenticated `ACL LOAD`. Verify expected user state through the supported admin command.
-4. On rejected ACL, restore the previous disk file and ensure live ACL state remains known. Return a failure or transaction rollback result.
-5. Remove automatic restart fallback from ordinary create/delete/rollback/upgrade ACL changes. Preserve tenant socket-group access and all existing tenant command rules for this operational step.
-6. Keep credentials compatible across future ACL replacements; do not accidentally remove the admin identity on the next tenant change.
+## P4.4 — Keep acknowledged orders durable and preserve host policy
 
-**Verify:** V on disposable Redis/Valkey with the default user off: create/delete a tenant, preserve another tenant's cached sentinel and server PID, reject invalid ACL, simulate missing credentials and failed load. Test the deployed Valkey version in P8.1; Redis compatibility alone is insufficient.
+**Operator problem.** A shop can confirm payment before a host failure. LeanStack's current probe, installer, upgrader and DB tuner select relaxed flushing, and generated files disable binary logging. Reapplying tuning can erase a deliberate durability or replication policy.
 
-**If failure:** inspect authentication identity, supported ACL subcommand names, file ownership and retained admin rule. Report required bootstrap instead of restarting silently.
+**Implementation.**
 
-**Finish:** evidence then C: `fix: apply tenant ACL updates through authenticated reload`.
+1. Give probe, installer, upgrade and tuner one policy resolver. Fresh installations default to `innodb_flush_log_at_trx_commit=1`. Allow an intentional relaxed value of 2 through operator configuration and describe the acknowledged-write loss window. Keep recommendations and live `SET GLOBAL` paths consistent with the resolved policy.
+2. Apply explicit operator policy first. Identify historical generated values from known writer output or recorded ownership and content. Inspect effective include order across both generated locations and operator drop-ins. A bare `2` provides insufficient provenance. Preserve edited or ambiguous configuration and report the file or setting requiring a choice. Rerunning install, upgrade or tuning must converge without flipping an override.
+3. Keep binlogs optional. On an existing host preserve enabled logging, server identity, replication settings and active recovery chains. Remove unconditional emission of `skip-log-bin`. For an explicit opt-in, validate a compatible server ID, `sync_binlog=1`, retention that covers the chosen recovery window and available disk headroom. Report space through existing operator checks. Never purge a chain during migration. On backup-only installations report exposure since the most recent verified backup when known. Binlog shipping, scheduling and restore orchestration belong to optional recovery extensions.
+4. Validate the generated candidate before activation. Use the existing bounded configuration transaction, SQL readiness and the effective runtime variables. Distinguish applied dynamic changes from a restart-required configuration. Keep the running service usable if a candidate fails. Require the normal maintenance window for a restart. A configuration-only result must say when the old policy still applies.
 
-## P4.4 — Set durable database defaults without erasing operator policy
+**Acceptance.** Cover fresh installs, recognized legacy output, unknown/custom files, explicit relaxed mode, conflicting includes, existing replication, binlogs enabled/disabled, invalid retention or disk headroom, failed validation and repeated upgrade/tune. Verify both file contents and live variables on an isolated MariaDB fixture. Preserve existing logs and replica settings. Phase 8.2 owns crash and PITR restore drills. Phase 8.3 owns measured commit latency on representative storage.
 
-**Effort:** High. **Depends on:** P3.1; P0.2 durability and binlog decision for activation. **Addresses:** R03 configuration.
+## Approved implementation scope
 
-**Read:** probe MariaDB calculation; provision MariaDB config writers; upgrader `reconcile_mariadb_tuning`; `ls-db-tune` apply/recommendation paths; all occurrences of flush/binlog settings.
+The following paths bound the logical change. Edit only paths needed by the four outcomes.
 
-**Allowed changes:** those writers, the existing configuration document/parser, `tests/test_reliability_durability.py`, tuning tests and DB operating docs.
+| Area | Files and purpose |
+| --- | --- |
+| Capacity and admission | New `core/lib/capacity.py`, `installer/probe.py`, `installer/provision.py`, `core/lib/profiles.py`, `core/bin/lsctl`, `core/bin/ls-upgrade`. One calculation, compatible inputs, generated reservations and lifecycle enforcement. `core/templates/pool.conf.tpl` only if the existing placeholders cannot express the approved cap. |
+| Site cleanup | `core/bin/lsctl`, `core/lib/valkey.py`, and `core/lib/maintenance.sh` only if failure propagation requires a change to the shared wrapper. |
+| DB policy | New `core/lib/db_policy.py` if needed to share policy across the independent writers, `installer/probe.py`, `installer/provision.py`, `core/bin/ls-upgrade`, `core/bin/ls-db-tune`, and `core/bin/lsctl` for an existing operator check if needed. |
+| Packaging | `core/lib/deployment.py` lists both Python helpers in the shared installer and upgrader manifest. The installed-command fixture loads each from the deployed directory. |
+| Checks | New `tests/test_reliability_capacity.py` and `tests/test_reliability_durability.py`. Extend `tests/test_reliability_acl_lifecycle.py`, `tests/test_reliability_locking.py`, `tests/test_invariants.py`, `tests/test_tuning.py`, `tests/test_cache_invalidation.py`, `tests/test_cli_and_templates.py`, `tests/test_upgrade_and_migration.py` where they exercise affected contracts. The approved extension covers MariaDB cases in `tests/test_reliability_recovery.py` and `tests/test_reliability_install.py`, and registration cases in `tests/test_reliability_state.py`. |
+| Operator guidance and evidence | `docs/OPERATIONS_MANUAL.md`, this plan, the Phase 4 entries in `plan.md`, and one sanitized evidence record per milestone under `docs/implementation/evidence/P4.{1,2,3,4}.md`. Preserve existing dirty work and historical records. |
 
-**Implement:**
-1. Set fresh-install durable mode to `innodb_flush_log_at_trx_commit=1`. Expose a clearly labelled intentional relaxed mode only through existing operator configuration, with its durability consequence.
-2. Define precedence once: explicit operator policy overrides generated defaults. Migrate old generated settings using provenance, not just the current value; do not silently classify every old `2` as an intentional choice.
-3. Stop reconcilers/tuners from unconditionally forcing `skip-log-bin`. PITR is an optional operator policy, recommended for tighter commerce targets. If selected, configure supported binlog settings, `sync_binlog=1`, server identity, recovery-window-aware retention and space monitoring. If disabled, record the resulting backup-only RPO. Do not force one policy across variable open-source installations.
-4. Preserve compatible existing binlogs/replication settings. Do not rotate/purge logs required by a backup chain during config migration.
-5. Validate configuration before activation and verify effective runtime variables afterward. Document which changes require restart and their maintenance window.
-6. Avoid claiming flush=1 guarantees storage hardware durability without testing the host/storage assumptions.
+**Verification and handoff.** For each milestone run its narrow reproducer first, then full Python discovery, the shell suite, changed-script syntax and whitespace checks. Use native component fixtures for service semantics. Record actual versions, checks, skips and pending release drills. Commit only the verified milestone and its evidence. Report one completed operator outcome, outstanding outcomes, and the next step. Keep the Phase 8 platform, crash and workload checks visible even if every local check passes. The implementation approval covers these files and outcomes. A material change to that scope returns to the owner.
 
-**Verify:** V; fresh defaults, explicit override, old generated config, repeated upgrade/tune, binlog-on/off and invalid policy fixtures. P8.2 checks live variables, crash recovery and PITR if enabled; P8.3 measures write-performance impact.
+## Historical P4.3 implementation and native evidence
 
-**If failure:** compare generated configuration, includes/order and effective variables. Do not fix a failing package version by deleting operator settings. Leave policy unactivated if the compatibility or recovery gate is unresolved.
-
-**Finish:** evidence then C: `fix: preserve explicit database durability policy`.
+The entries below retain the original delivery sequence and evidence links. The four milestones above govern current execution.
 
 ### P4.3a — Authenticated administration primitives
 
@@ -108,7 +101,7 @@ Integrate new-install credentials and hashed ACL identity before initial service
 
 ### P4.3c — Integrate transactional ACL reloads
 
-**Status:** IN PROGRESS; c1–c3 code and native component verified; full-host/release validation pending. **Effort:** High. **Depends on:** P4.3b.
+**Status:** c1–c5 implemented and component-verified. Full-host release checks belong to Phase 8. **Effort:** High. **Depends on:** P4.3b.
 
 Read every create/delete/rollback/upgrader ACL writer. Reuse one authenticated reload path with recorded prior file bytes, stable administration rule, expected-user verification and bounded failure recovery. Replace ignored errors and automatic restart fallbacks. Preserve tenant rules and socket-group behavior. Verify every real entry point, invalid ACL, missing identity, recovery failure, retained sentinel/PID, inherited ownership and credential redaction. Run V and commit: `fix: apply tenant ACL updates through authenticated reload`. Resume P3.3c3d afterward.
 
@@ -156,12 +149,12 @@ Replace per-site/global direct ACL publication and restart fallbacks in the upgr
 
 #### P4.3c4 — Authenticated site cache-key cleanup
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2. **Addresses:** #0088. This follow-up does not block P3.3c3d's administration prerequisite, but remains a release gate.
+**Status:** Verified with the real site command and native Valkey. See [cleanup and rollback evidence](evidence/P4.3.md). **Addresses:** #0088.
 
 Read site deletion key scanning, existing tenant credential/prefix readers and cache command rules. Use the tenant's existing authorized credentials to scan/delete only that prefix in bounded batches before revoking its ACL. Do not broaden administration data access or use FLUSHDB/FLUSHALL. Require checked command results and an explicit cleanup-required result when credentials/cache are unavailable; remove the unconditional zero-orphans claim. Verify literal prefix isolation, empty result, concurrent/large key sets, missing/invalid credentials, command failure and preserved other-tenant sentinel/PID. Run V and native cache tests. Commit: `fix: check authenticated tenant cache cleanup`.
 
 #### P4.3c5 — Create command failure dispatch and resource ownership
 
-**Status:** TODO. **Effort:** High. **Depends on:** P4.3c2. **Addresses:** #0090. Independent of P3.3c3d; remains a release gate.
+**Status:** Verified with the real site command and native MariaDB. See [cleanup and rollback evidence](evidence/P4.3.md). **Addresses:** #0090.
 
 Read Bash maintenance wrappers, ERR propagation and every required create-stage command. Reproduce failed wrapped commands with temporary entry fixtures before editing. Preserve each command's nonzero status and dispatch rollback exactly once, without running cleanup inside an unowned child or changing close-only flock ownership. Track actual resource ownership before any deletion; retain uncertain partial resources for explicit recovery. Verify injected failures at user creation, core download, database creation, FPM validation, configuration publication and registration, including pre-existing collision resources and rollback failures. Run V, strict real-process locking/lifecycle checks and native fixtures. Commit: `fix: preserve create failure and cleanup ownership boundaries`.

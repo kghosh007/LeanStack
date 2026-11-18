@@ -4,7 +4,9 @@ import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import sys
+import time
 from pathlib import Path
 import unittest
 from contextlib import closing
@@ -21,31 +23,31 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.fixture.binaries = ('lsctl',)
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
+        self.fixture.env['LEANSTACK_SIMULATE_RAM'] = '8192'
+        self.fixture.env['LEANSTACK_SIMULATE_CORES'] = '8'
         self.root, self.host = self.fixture.root, self.fixture.host
         self.user_deleted = self.root / 'user-deleted'
         self.user_added = self.root / 'user-added'
         self.services = self.root / 'services'
         self.fixture.stub('systemctl', 'printf "%s\\n" "$*" >> ' + shlex.quote(str(self.services)))
-        for name in ('groupadd', 'php', 'php-fpm8.5', 'sudo'):
+        for name in ('groupadd', 'php', 'php-fpm8.5', 'sudo', 'sleep'):
             self.fixture.stub(name, 'exit 0')
         self.fixture.stub('useradd', 'touch ' + shlex.quote(str(self.user_added)))
         self.fixture.stub('userdel', 'touch ' + shlex.quote(str(self.user_deleted)))
         self.fixture.edit('lsctl', 'PHP_BIN="/usr/bin/php${PHP_VER}"', 'PHP_BIN=' + shlex.quote(str(self.fixture.stubs / 'php')))
         self.fixture.edit('lsctl', 'WP_MASTER_TEMPLATE="/opt/templates/wordpress"',
                           'WP_MASTER_TEMPLATE=' + shlex.quote(str(self.host / 'opt/templates/wordpress')))
-        self.fixture.edit('lsctl', 'if [ -n "${LEANSTACK_ROOT:-}" ]; then\n            write_pool_file',
-                          'if false; then\n            write_pool_file')
-        self.end_create = '''db_exec "INSERT INTO sites (domain,user,php_version,pool_type,pool_mode,memory_limit,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,site_path,cache_prefix) VALUES ('${DOMAIN}','${USER_NAME}','${PHP_VER}','dedicated','${POOL_MODE}','${MEMORY_LIMIT}','${DB_NAME}','${DB_USER}','fixture','fixture','fixture','fixture@example.test','${WEB_ROOT}','${CACHE_KEY_SALT}');"
-        trap - ERR
-        exit 0
-'''
-        self.fixture.edit('lsctl', '        # Generate wp-config.php', self.end_create + '        # Generate wp-config.php')
+        self.root_gate = 'if [ -n "${LEANSTACK_ROOT:-}" ]; then\n            CREATE_STAGE="PHP pool publication for $USER_NAME"'
+        self.native_gate = self.root_gate.replace('[ -n "${LEANSTACK_ROOT:-}" ]', 'false')
+        self.fixture.edit('lsctl', self.root_gate, self.native_gate)
+        self.end_create = '        # Register in SQLite'
         self.credentials = valkey.new_admin()
         self.original = ('user default off\n' + valkey.admin_acl_line(self.credentials) + '\n'
-                         'user other on >Other123 ~other:* -@all +ping +get +set\n')
+                         'user other on >Other123 ~other:* -@all +ping +get +set +scan\n')
         server = shutil.which('valkey-server') or shutil.which('redis-server')
         if not server:
             self.skipTest('Valkey/Redis server unavailable')
+        self.server_version = subprocess.check_output([server, '--version'], text=True)
         context = acl_server(server, self.original)
         self.process, self.socket, work = context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
@@ -73,6 +75,29 @@ class SiteAclLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             return connection.execute('SELECT domain,user FROM sites').fetchall()
 
+    def selected(self):
+        self.fixture.assert_ok(self.fixture.create('selected.example.test'))
+        user = self.rows()[0][1]
+        config = self.host / 'home' / user / 'htdocs/wp-config.php'
+        password, prefix = valkey._tenant_cache_settings(config, user, '')
+        return user, password, prefix.encode(), config
+
+    def delete(self):
+        return self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
+
+    def inject_helper(self, code):
+        entrypoint = self.root / 'valkey-test-entry.py'
+        entrypoint.write_text(f'import sys\nsys.path.insert(0, {str(locking.LIB)!r})\nimport valkey\n' +
+                              code + '\nraise SystemExit(valkey.main())\n')
+        self.fixture.edit('lsctl', 'command python3 "${LIB_DIR}/valkey.py"',
+                          'command python3 ' + shlex.quote(str(entrypoint)))
+
+    def put_keys(self, user, password, keys):
+        with valkey._tenant_connection(self.socket, user, password) as (connection, stream):
+            for key in keys:
+                valkey._resp_send(connection, b'SET', key, b'x')
+                self.assertEqual(valkey._resp_line(stream, b'+'), b'OK')
+
     def test_create_delete_keep_other_tenant_and_server(self):
         result = self.fixture.create('selected.example.test')
         self.fixture.assert_ok(result)
@@ -84,10 +109,163 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
         self.unchanged_other()
 
-    def test_error_after_acl_publication_removes_only_created_tenant(self):
-        self.fixture.edit('lsctl', self.end_create, 'false\n')
-        result = self.fixture.create('failed.example.test')
+    def test_delete_binary_keys_and_empty_intermediate_cursor_pages(self):
+        user, password, prefix, _ = self.selected()
+        self.put_keys(user, password, [prefix + b'\x00\xff \r\n\t'] +
+                      [prefix + str(index).encode() for index in range(1024)])
+        self.put_keys('other', self.other['password'], [b'other:' + str(index).encode() for index in range(8192)])
+        self.fixture.assert_ok(self.delete())
+        with valkey._tenant_connection(self.socket, 'other', self.other['password']) as (connection, stream):
+            valkey._sweep_tenant(connection, stream, prefix, time.monotonic() + 3, remove=False)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_overlapping_registry_and_live_acl_refuse_cleanup(self):
+        user, password, prefix, _ = self.selected()
+        self.put_keys(user, password, [prefix + b'sentinel'])
+        database = self.fixture.env['LEANSTACK_DB']
+        with closing(sqlite3.connect(database)) as connection, connection:
+            columns = [column[1] for column in connection.execute('PRAGMA table_info(sites)') if column[1] != 'id']
+            overrides = {'domain': "'registered.example.test'", 'user': "'registered'", 'cache_prefix': "cache_prefix || 'long'",
+                         'db_name': "'registered_db'", 'db_user': "'registered_u'", 'site_path': "'/registered'"}
+            connection.execute(f"INSERT INTO sites ({','.join(columns)}) SELECT " +
+                               ','.join(overrides.get(column, column) for column in columns) + ' FROM sites')
+        self.assertIn('overlaps another registered site', self.delete().stderr)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("DELETE FROM sites WHERE domain='registered.example.test'")
+        with self.acl.open('a') as stream:
+            stream.write(f'user external on >test123 ~{prefix.decode()}long* -@all +set\n')
+        self.assertEqual(valkey.command(self.credentials, self.socket, 'ACL', 'LOAD'), 'OK')
+        result = self.delete()
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn('overlaps or is ambiguous for ACL user external', result.stderr)
+        self.assertTrue(self.rows())
+        self.unchanged_other()
+
+    def test_missing_and_invalid_tenant_credentials_preserve_state(self):
+        user, password, prefix, config = self.selected()
+        self.put_keys(user, password, [prefix + b'sentinel'])
+        original = config.read_text()
+        config.unlink()
+        result = self.delete()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('restore the tenant configuration and retry', result.stderr)
+        config.write_text(original.replace(password, 'Wrong123'))
+        result = self.delete()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('credentials or ACL do not match', result.stderr)
+        self.assertNotIn(password, result.stderr + result.stdout)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertFalse(self.user_deleted.exists())
+        config.write_text(original)
+        self.fixture.assert_ok(self.delete())
+        self.unchanged_other()
+
+    def test_failed_unlink_retains_credentials_and_allows_retry(self):
+        user, password, prefix, config = self.selected()
+        self.put_keys(user, password, [prefix + b'\x00\xfe'])
+        fault = self.root / 'unlink-fault'
+        fault.touch()
+        self.inject_helper(f'''from pathlib import Path
+send = valkey._resp_send
+def inject(connection, *parts):
+    if parts[0] == b'UNLINK' and Path({str(fault)!r}).exists():
+        return send(connection, b'INVALID_UNLINK')
+    return send(connection, *parts)
+valkey._resp_send = inject
+''')
+        result = self.delete()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cache cleanup required', result.stderr)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertTrue(config.exists())
+        self.assertEqual(valkey.get_user(self.credentials, self.socket, user)['commands'], '-@all +scan +unlink')
+        self.unchanged_other()
+        fault.unlink()
+        self.fixture.assert_ok(self.delete())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_retry_after_successful_revocation_reuses_verified_cleanup(self):
+        user, password, prefix, config = self.selected()
+        self.put_keys(user, password, [prefix + b'sentinel'])
+        marker = self.root / 'registry-delete-fault'
+        marker.touch()
+        self.fixture.edit('lsctl', '        # 7. Remove from Database',
+                          f'        [[ ! -f {shlex.quote(str(marker))} ]] || exit 42\n        # 7. Remove from Database')
+        self.assertEqual(self.delete().returncode, 42)
+        self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
+        self.assertEqual(len(self.rows()), 1)
+        config.unlink()
+        marker.unlink()
+        self.fixture.assert_ok(self.delete())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_existing_connection_cannot_write_during_final_sweep(self):
+        user, password, prefix, _ = self.selected()
+        ready, proceed = self.root / 'fenced', self.root / 'proceed'
+        reloads = self.root / 'reloads'
+        self.inject_helper(f'''from pathlib import Path
+import time
+fence = valkey._fence_tenant
+command = valkey.command
+def count_reload(credentials, socket, *arguments):
+    result = command(credentials, socket, *arguments)
+    if arguments == ('ACL', 'LOAD'):
+        with Path({str(reloads)!r}).open('a') as stream:
+            stream.write('load\\n')
+    return result
+def check(*args):
+    result = fence(*args)
+    Path({str(ready)!r}).touch()
+    until = time.monotonic() + 5
+    while not Path({str(proceed)!r}).exists() and time.monotonic() < until:
+        time.sleep(0.01)
+    return result
+valkey._fence_tenant = check
+valkey.command = count_reload
+''')
+        with (valkey._tenant_connection(self.socket, user, password) as selected,
+              valkey._tenant_connection(self.socket, 'other', self.other['password']) as other):
+            process = self.fixture.start_control('lsctl', 'site:delete', 'selected.example.test', '--force')
+            deadline = time.monotonic() + 5
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists())
+            try:
+                self.assertIn(self.set_live(*selected, prefix + b'concurrent'), ('denied', 'disconnected'))
+                with valkey._tenant_connection(self.socket, user, password) as reauthenticated:
+                    self.assertEqual(self.set_live(*reauthenticated, prefix + b'reconnect'), 'denied')
+                other_result = self.set_live(*other, b'other:existing-client')
+                if re.search(r'\bv=7\.2\.', self.server_version):
+                    self.assertIn(other_result, ('allowed', 'disconnected'))
+                else:
+                    self.assertEqual(other_result, 'allowed')
+                self.put_keys('other', self.other['password'], [b'other:while-deleting'])
+            finally:
+                proceed.touch()
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertEqual(reloads.read_text().splitlines(), ['load', 'load'])
+        self.unchanged_other()
+
+    @staticmethod
+    def set_live(connection, stream, key):
+        try:
+            valkey._resp_send(connection, b'SET', key, b'writes')
+            reply = stream.readline(512)
+        except (BrokenPipeError, ConnectionResetError):
+            return 'disconnected'
+        if not reply:
+            return 'disconnected'
+        return {b'-NOPERM': 'denied', b'+OK': 'allowed'}.get(reply.split()[0], 'error')
+
+    def test_error_after_acl_publication_removes_only_created_tenant(self):
+        self.fixture.edit('lsctl', self.end_create, 'exit 27\n' + self.end_create)
+        result = self.fixture.create('failed.example.test')
+        self.assertEqual(result.returncode, 27)
+        self.assertEqual(result.stderr.count('Automatic rollback'), 1)
         self.assertTrue(self.user_deleted.exists(), result.stdout + result.stderr)
         self.assertEqual(self.acl.read_text(), self.original)
         self.assertEqual(self.rows(), [])
@@ -106,7 +284,7 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.assertEqual(self.acl.read_bytes(), before)
         self.unchanged_other()
 
-    def test_failed_useradd_never_deletes_unowned_tenant(self):
+    def test_preexisting_home_is_not_owned(self):
         self.fixture.stub('useradd', 'exit 9')
         self.fixture.stub('openssl', 'if [ "${3:-}" = 2 ]; then echo abcd; else /usr/bin/openssl "$@"; fi')
         user = re.sub('[^a-z0-9]+', '_', 'collision.example.test\n')[:14].rstrip('_') + '_abcd'
@@ -114,14 +292,103 @@ class SiteAclLifecycleTests(unittest.TestCase):
         marker.parent.mkdir(parents=True); marker.write_text('preserve')
         result = self.fixture.create('collision.example.test')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('ownership was not established', result.stderr, result.stdout + result.stderr)
+        self.assertIn('Site create path already exists', result.stderr, result.stdout + result.stderr)
         self.assertFalse(self.user_deleted.exists())
         self.assertEqual(marker.read_text(), 'preserve')
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
+    def test_required_create_failures_keep_status_and_release_lock(self):
+        self.fixture.stub('useradd', '[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99\nexit 9')
+        self.assert_rollback(9, 'system account creation', False)
+        self.fixture.stub('useradd', 'exit 0')
+        self.fixture.stub('php', 'exit 18')
+        self.assert_rollback(18, 'WordPress core download', True)
+        self.fixture.stub('php', 'exit 0')
+        self.fixture.stub('mariadb', '''[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99
+[[ "$*" != *'CREATE DATABASE'* ]] || exit 19
+cat >/dev/null''')
+        self.assert_rollback(19, 'database creation', True)
+        self.fixture.stub('mariadb', 'cat >/dev/null')
+        self.fixture.stub('php-fpm8.5', 'exit 20')
+        self.assert_rollback(20, 'PHP-FPM validation', True)
+        self.fixture.stub('php-fpm8.5', 'exit 0')
+        self.fixture.stub('cp', '[[ "$*" != *vhost.conf.tpl* ]] || exit 21\nexec /usr/bin/cp "$@"')
+        self.assert_rollback(21, 'Angie vhost publication', True)
+        self.fixture.stub('cp', 'exec /usr/bin/cp "$@"')
+        database = self.fixture.env['LEANSTACK_DB']
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON sites "
+                               "WHEN NEW.domain='failed.example.test' BEGIN SELECT RAISE(ABORT,'injected failure'); END")
+        self.assert_rollback(1, 'registration', True)
+
+    def assert_rollback(self, code, stage, owned_user):
+        self.user_deleted.unlink(missing_ok=True)
+        self.fixture.stub('userdel', 'echo "$*" >> ' + shlex.quote(str(self.user_deleted)))
+        result = self.fixture.create('failed.example.test')
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        self.assertIn(f'failed during {stage}', result.stderr)
+        self.assertEqual(result.stderr.count('Automatic rollback'), 1)
+        self.assertEqual(self.user_deleted.exists(), owned_user)
+        if owned_user:
+            self.assertEqual(len(self.user_deleted.read_text().splitlines()), 1)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.acl.read_text(), self.original)
+        self.fixture.assert_ok(self.fixture.contender())
+        self.unchanged_other()
+
+    def test_preexisting_database_and_acl_cannot_be_adopted(self):
+        self.fixture.stub('mariadb', '''if [[ "$*" == *information_schema.SCHEMATA* ]]; then
+    echo existing
+    exit 0
+fi
+exit 99''')
+        result = self.fixture.create('collision.example.test')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('already exists', result.stderr)
+        self.assertFalse(self.user_added.exists())
+        self.fixture.stub('mariadb', 'cat >/dev/null')
+        self.fixture.stub('openssl', 'if [ "${3:-}" = 2 ]; then echo abcd; else /usr/bin/openssl "$@"; fi')
+        user = 'collision_exam_abcd'
+        with self.acl.open('a') as stream:
+            stream.write(f'user {user} on >test123 ~external:* -@all +set\n')
+        self.assertEqual(valkey.command(self.credentials, self.socket, 'ACL', 'LOAD'), 'OK')
+        before = self.acl.read_bytes()
+        result = self.fixture.create('collision.example.test')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f'Cache ACL user {user} already exists', result.stderr)
+        self.assertFalse(self.user_added.exists())
+        self.assertEqual(self.acl.read_bytes(), before)
+        self.unchanged_other()
+
+    def test_temporary_root_registration_failure_removes_owned_configuration(self):
+        self.fixture.edit('lsctl', self.native_gate, self.root_gate)
+        self.fixture.edit('lsctl', '            CREATE_STAGE="registration for $DOMAIN"',
+                          '            CREATE_STAGE="registration for $DOMAIN"\n            exit 32')
+        result = self.fixture.create('failed.example.test')
+        self.assertEqual(result.returncode, 32, result.stderr + result.stdout)
+        self.assertEqual(result.stderr.count('Automatic rollback'), 1)
+        self.assertFalse(list((self.host / 'etc/php').rglob('*.conf')))
+        self.assertEqual(self.rows(), [])
+        self.fixture.assert_ok(self.fixture.contender())
+        self.unchanged_other()
+
+    def test_ambiguous_registration_retains_the_published_tenant(self):
+        self.fixture.edit('lsctl', '        # Dispatch non-SMTP site credentials',
+                          '        exit 31\n        # Dispatch non-SMTP site credentials')
+        self.fixture.edit('lsctl', '        trap leanstack_maintenance_release EXIT\n\n        exit 31',
+                          '        exit 31')
+        result = self.fixture.create('selected.example.test')
+        self.assertEqual(result.returncode, 31, result.stderr + result.stdout)
+        self.assertIn('Registration for selected.example.test is uncertain', result.stderr)
+        user = self.rows()[0][1]
+        self.assertFalse(self.user_deleted.exists())
+        self.assertIsNotNone(valkey.get_user(self.credentials, self.socket, user))
+        self.fixture.assert_ok(self.fixture.contender())
+        self.unchanged_other()
+
     def test_failed_acl_cleanup_retains_tenant_resources_and_nonzero_status(self):
-        self.fixture.edit('lsctl', self.end_create, 'chmod 644 ' + shlex.quote(str(self.private)) + '\nfalse\n')
+        self.fixture.edit('lsctl', self.end_create, 'chmod 644 ' + shlex.quote(str(self.private)) + '\nfalse\n' + self.end_create)
         result = self.fixture.create('recovery.example.test')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('resources retained for controlled recovery', result.stderr)
@@ -132,8 +399,8 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.unchanged_other()
 
     def test_failed_acl_set_reaches_cleanup_and_retains_resources_on_uncertainty(self):
-        self.fixture.edit('lsctl', '        ACL_ATTEMPTED=1',
-                          '        chmod 644 ' + shlex.quote(str(self.private)) + '\n        ACL_ATTEMPTED=1')
+        self.fixture.edit('lsctl', '        CREATE_ACL=attempted',
+                          '        chmod 644 ' + shlex.quote(str(self.private)) + '\n        CREATE_ACL=attempted')
         result = self.fixture.create('set-failed.example.test')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('resources retained for controlled recovery', result.stderr)
@@ -145,8 +412,8 @@ class SiteAclLifecycleTests(unittest.TestCase):
     def test_delete_load_failure_stops_before_database_or_user_teardown(self):
         self.fixture.assert_ok(self.fixture.create('selected.example.test'))
         before = self.acl.read_bytes()
-        self.fixture.edit('lsctl', '            valkey_acl delete "$USER_NAME"',
-                          '            chmod 644 ' + shlex.quote(str(self.private)) + '\n            valkey_acl delete "$USER_NAME"')
+        self.fixture.edit('lsctl', '            valkey_acl purge',
+                          '            chmod 644 ' + shlex.quote(str(self.private)) + '\n            valkey_acl purge')
         result = self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(len(self.rows()), 1)

@@ -1,0 +1,674 @@
+#!/usr/bin/env bash
+# Run one installed-host case on a guarded, disposable Ubuntu VM.
+set +x
+set -eEuo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+driver=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$driver/guard.sh"
+
+A=fixture-a.example.test
+B=fixture-b.example.test
+baseline=bb4e9b408804d13161a8087014b637c1b667fd00
+candidate=${P8_CANDIDATE:-26a37af5782a1f55f9c95e0005a90ae369795591}
+php=${P8_PHP:-8.5}
+root=/opt/leanstack
+action=${1:-}
+run=${2:-}
+phase=preflight
+site_password="P8.1-fixture-'é-password"
+
+fail() {
+    printf 'P8.1 %s %s: %s\n' "$action" "$phase" "$1" >&3
+    exit 1
+}
+
+check() { python3 "$driver/phase8_lifecycle.py" "$@"; }
+host_command() (umask 022; exec "$@")
+lsctl() { host_command /usr/local/bin/lsctl "$@"; }
+manager() { systemctl show --value --property="$2" "$1"; }
+
+gate() {
+    # Reject remapped product paths and stale inherited leases.
+    local variable
+    for variable in ${!LEANSTACK_@} ${!_LEANSTACK_@}; do
+        case "$variable" in
+            LEANSTACK_EXPECTED_MACHINE_ID|LEANSTACK_ORIGIN_MACHINE_ID) ;;
+            *) fail 'unset inherited LeanStack overrides' ;;
+        esac
+    done
+    [[ $(< /proc/1/comm) == systemd ]] || fail 'expected systemd as PID 1'
+    source /etc/os-release
+    [[ "$ID" == ubuntu && "$VERSION_ID" =~ ^(22|24|26)\.04$ ]] || fail 'expected a candidate Ubuntu guest'
+    [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$php" =~ ^8\.[1-5]$ ]] || fail 'invalid candidate SHA or PHP version'
+}
+
+record_platform() {
+    date -u --iso-8601=seconds
+    printf '%s %s %s\n' "$PRETTY_NAME" "$(uname -m)" "$(dpkg --print-architecture)"
+    systemd --version
+    df -h / /home /var/log
+    df -i / /home /var/log
+}
+
+check_repo() {
+    local expected=$1
+    local repo=${P8_BARE_REPO:?set the guest-local bare repository path}
+    [[ "$repo" =~ ^/[a-zA-Z0-9_./-]+$ && -f "$repo/HEAD" ]]
+    if command -v git >/dev/null; then
+        [[ $(git -C "$repo" rev-parse HEAD) == "$expected" ]]
+        [[ $(git -C "$repo" rev-parse --is-bare-repository) == true ]]
+        [[ $(git -C "$repo" for-each-ref --format=x refs/heads) == x ]]
+    fi
+}
+
+bootstrap() {
+    local revision=$1 entry=${P8_INSTALL_SCRIPT:?set the exact install.sh copy outside the checkout}
+    phase=bootstrap-source
+    [[ "$entry" == /* && "$entry" != "$root"/* && -f "$entry" ]]
+    check_repo "$revision"
+    if [[ -e "$root" ]]; then
+        [[ $(git -C "$root" rev-parse HEAD) == "$revision" ]]
+        [[ $(git -C "$root" remote get-url origin) == "file://$P8_BARE_REPO" ]]
+        [[ -z $(git -C "$root" status --porcelain --untracked-files=no) ]]
+    fi
+    if command -v git >/dev/null; then
+        git -C "$P8_BARE_REPO" show "$revision:install.sh" | cmp "$entry" -
+    else
+        local digest=${P8_INSTALL_SHA256:?set the selected install.sh SHA-256 for a guest without Git}
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s  %s\n' "$digest" "$entry" | sha256sum --check
+    fi
+    phase=bootstrap-install
+    LEANSTACK_REPO_URL="file://$P8_BARE_REPO" host_command bash "$entry" --non-interactive --php="$php" </dev/null
+    phase=bootstrap-payload
+    check_repo "$revision"
+    [[ $(git -C "$root" remote get-url origin) == "file://$P8_BARE_REPO" ]]
+    check payload "$root" "$revision" "$entry" "$revision:install.sh"
+    native_checks
+}
+
+upgrade() {
+    local wrapper=$1 current
+    phase=upgrade-preflight
+    check_repo "$candidate"
+    current=$(git -C "$root" rev-parse HEAD)
+    [[ "$current" == "$baseline" || "$current" == "$candidate" ]]
+    if [[ "$action" == legacy-upgrade ]]; then [[ "$current" == "$baseline" ]]; fi
+    [[ $(git -C "$root" remote get-url origin) == "file://$P8_BARE_REPO" ]]
+    snapshot "$run/before.json"
+    order_snapshot "$run/before-orders.json"
+    if [[ "$current" == "$candidate" ]]; then inventory > "$run/before-inventory"; fi
+    git -C "$P8_BARE_REPO" show "$wrapper:update.sh" > "$run/update.sh"
+    sha256sum "$run/update.sh"
+    phase=standalone-upgrade
+    host_command bash "$run/update.sh" --no-git-pull </dev/null
+    phase=upgrade-payload
+    git -C "$P8_BARE_REPO" show "$wrapper:update.sh" | cmp "$run/update.sh" -
+    check payload "$root" "$candidate" "$run/update.sh" "$wrapper:update.sh"
+    if [[ "$action" == legacy-upgrade ]]; then verify_legacy_logs; fi
+    native_checks
+    phase=upgrade-tenant-state
+    snapshot "$run/after.json"
+    check compare "$run/before.json" "$run/after.json" both
+    if [[ "$current" == "$candidate" ]]; then inventory | cmp "$run/before-inventory" -; fi
+    phase=upgrade-checkout
+    checkout
+    order_snapshot "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json"
+}
+
+native_checks() {
+    local package unit version
+    local -a packages=(angie angie-module-brotli angie-module-cache-purge mariadb-server mariadb-client
+        valkey-server "php${php}-cli" "php${php}-fpm")
+    phase=installed-parsers
+    if [[ "$action" != baseline ]]; then packages+=(logrotate); fi
+    for package in "${packages[@]}"; do
+        dpkg-query -W -f='${Package} ${Version} ${Architecture} ${Status}\n' "$package" |
+            awk '/ install ok installed$/{print; found=1} END{exit !found}'
+        apt-cache policy "$package"
+    done
+    lsctl help
+    /usr/local/bin/cpctl help
+    angie -t
+    for version in /usr/sbin/php-fpm8.*; do "$version" -t; done
+    systemd-analyze verify /etc/systemd/system/{cp-cron,cp-cf-sync,ls-watcher,ls-autoupdate}.{service,timer} \
+        /etc/systemd/system/ls-gatekeeper.service
+    phase=installed-unit-state
+    for unit in cp-cron.timer cp-cf-sync.timer ls-watcher.timer ls-autoupdate.timer ls-gatekeeper.service; do
+        systemctl is-active "$unit"
+        systemctl is-enabled "$unit"
+    done
+    [[ $(manager ls-cron.timer Id) == cp-cron.timer && $(manager cp-gatekeeper.service Id) == ls-gatekeeper.service ]]
+    phase=static-readiness
+    static_readiness
+    lsctl watcher:status --json
+    lsctl cron:status --json
+}
+
+inventory() {
+    local unit
+    for unit in cp-cron.timer cp-cf-sync.timer ls-watcher.timer ls-autoupdate.timer ls-gatekeeper.service logrotate.timer; do
+        systemctl show -p FragmentPath -p UnitFileState -p Triggers "$unit"
+    done
+    find /etc/logrotate.d -maxdepth 1 -type f -name 'leanstack*' -print0 |
+        sort -z | xargs -0 -r sha256sum
+    awk '/^user / {print $2}' /etc/valkey/users.acl | sort
+}
+
+repeat_install() {
+    snapshot "$run/before.json"
+    inventory > "$run/before-inventory"
+    bootstrap "$candidate"
+    phase=repeat-install-tenant-state
+    snapshot "$run/after.json"
+    check compare "$run/before.json" "$run/after.json" both
+    inventory | cmp "$run/before-inventory" -
+}
+
+static_readiness() {
+    local code
+    [[ $(ss -H -ltn 'sport = :9089' | awk '{print $4}') == 127.0.0.1:9089 ]]
+    code=$(curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+        -o "$run/readiness.body" -w '%{http_code}' http://127.0.0.1:9089/__leanstack_ready)
+    [[ "$code" == 200 ]]
+    cmp "$run/readiness.body" <(printf 'leanstack-angie-ready\n')
+}
+
+check_http_status() {
+    local domain=$1 expected=$2 status
+    status=$(http "$domain" '/?phase8_probe=1' -o /dev/null -w '%{http_code}' --no-fail)
+    [[ "$status" =~ ^($expected)$ ]]
+}
+
+health_case() {
+    local tenant_php other_php
+    phase=tenant-php-failure
+    snapshot "$run/before.json"
+    site "$A"; tenant_php=$site_php
+    site "$B"; other_php=$site_php
+    [[ "$tenant_php" != "$other_php" ]] || fail 'move Shop A to a different installed PHP version first'
+    stopped_service="php$tenant_php-fpm.service"
+    systemctl is-active "$stopped_service"
+    static_readiness
+    check_http_status "$A" 200
+    check_http_status "$B" 200
+    trap 'status=$?; systemctl start "$stopped_service" || status=1; exit "$status"' EXIT
+    systemctl stop "$stopped_service"
+    check_http_status "$A" '50[0234]'
+    static_readiness
+    check_http_status "$B" 200
+    systemctl start "$stopped_service"
+    trap - EXIT
+    check_http_status "$A" 200
+    snapshot "$run/after.json"
+    check compare "$run/before.json" "$run/after.json" both
+}
+
+prepare_legacy_logs() {
+    phase=legacy-fixture
+    [[ $(git -C "$root" rev-parse HEAD) == "$baseline" ]]
+    snapshot "$run/seeded.json"
+    if [[ -L /var/log/cpctl ]]; then
+        [[ $(readlink -f /var/log/cpctl) == /var/log/lsctl ]]
+        unlink /var/log/cpctl
+    fi
+    mkdir -p /var/log/{cpctl,lsctl}
+    [[ ! -L /var/log/lsctl ]]
+    set -o noclobber
+    printf 'old unique\n' > /var/log/cpctl/p81-unique.log
+    printf 'old collision\n' > /var/log/cpctl/p81-collision.log
+    printf 'current collision\n' > /var/log/lsctl/p81-collision.log
+    set +o noclobber
+}
+
+verify_legacy_logs() {
+    phase=legacy-log-preservation
+    local file line matches
+    for line in 'old unique' 'old collision' 'current collision'; do
+        matches=0
+        for file in /var/log/{cpctl,lsctl}/p81-*.log*; do
+            if [[ -f "$file" ]] && grep -Fxq -- "$line" "$file"; then matches=$((matches + 1)); fi
+        done
+        (( matches > 0 )) || fail 'a seeded legacy log record is unavailable after upgrade'
+    done
+}
+
+site() {
+    local domain=$1 fields
+    lsctl site:info "$domain" --json > "$run/site.json"
+    /usr/local/bin/cpctl site:info "$domain" --json | cmp "$run/site.json" -
+    fields=$(check site "$run/site.json" "$domain")
+    IFS=$'\t' read -r account schema db_user prefix cache_prefix webroot site_php mode <<< "$fields"
+}
+
+wp() { host_command runuser -u "$account" -- "/usr/bin/php$site_php" /usr/local/bin/wp --path="$webroot" "$@"; }
+site_wp() { wp eval "$(cat)" "$@"; }
+
+create() {
+    local domain=$1 profile=$2
+    lsctl wp:create --domain="$domain" --profile="$profile" --php="$php" \
+        --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password"
+}
+
+seed_site() {
+    local domain=$1 label=$2 token="fixture-$2-v1"
+    site "$domain"
+    site_wp "$label" "$token" "$site_password" <<'PHP'
+global $wpdb;
+[$label, $token, $password] = $args;
+if (!wp_check_password($password, get_user_by('login', 'p8administrator')->user_pass)) {
+    throw new RuntimeException('Fixture login password differs');
+}
+$table = $wpdb->prefix . 'leanstack_phase8';
+if (false === $wpdb->query("CREATE TABLE IF NOT EXISTS $table (id INT PRIMARY KEY, value VARCHAR(40))")
+    || false === $wpdb->replace($table, ['id' => 1, 'value' => $token])) {
+    throw new RuntimeException('Fixture SQL write failed');
+}
+$upload = wp_get_upload_dir()['basedir'];
+if (!wp_mkdir_p($upload) || false === file_put_contents("$upload/leanstack-fixture-$label.txt", "$token\n")) {
+    throw new RuntimeException('Fixture upload write failed');
+}
+$cache = new Redis();
+$cache->connect('/run/valkey/valkey.sock');
+$cache->auth([WP_REDIS_USERNAME, WP_REDIS_PASSWORD]);
+if (!$cache->set(WP_REDIS_PREFIX . 'phase8-sentinel', $token)) {
+    throw new RuntimeException('Fixture cache write failed');
+}
+PHP
+    sqlite3 -readonly /var/lib/lsctl/sites.db \
+        "SELECT COUNT(*) FROM sites WHERE domain='$domain' AND admin_pass='${site_password//\'/\'\'}';" |
+        cmp - <(printf '1\n')
+}
+
+install_mail_sink() {
+    local fixture="$webroot/wp-content/mu-plugins/phase8-fixture.php"
+    [[ ! -e "$fixture" ]]
+    runuser -u "$account" -- tee "$fixture" >/dev/null <<'PHP'
+<?php
+add_filter('pre_wp_mail', '__return_true');
+add_action('template_redirect', static function () {
+    if (isset($_GET['phase8_probe'])) {
+        global $wpdb;
+        nocache_headers();
+        wp_send_json([
+            'php' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION,
+            'sql' => (int) $wpdb->get_var('SELECT 1'),
+        ]);
+    }
+});
+foreach (['a', 'b'] as $site) {
+    foreach (['once', 'recurring'] as $kind) {
+        $hook = "leanstack_fixture_{$site}_$kind";
+        add_action($hook, static function () use ($hook) {
+            update_option($hook, (int) get_option($hook) + 1, false);
+        });
+    }
+}
+PHP
+}
+
+seed_checkout() {
+    site "$B"
+    wp plugin is-active woocommerce
+    site_wp <<'PHP'
+$checkout = wp_insert_post([
+    'post_title' => 'P8 Checkout', 'post_name' => 'p8-checkout', 'post_status' => 'publish',
+    'post_type' => 'page', 'post_content' => '[woocommerce_checkout]',
+], true);
+if (is_wp_error($checkout) || !$checkout) {
+    throw new RuntimeException('Fixture checkout page failed');
+}
+update_option('woocommerce_checkout_page_id', $checkout);
+update_option('woocommerce_enable_guest_checkout', 'yes');
+update_option('woocommerce_checkout_login_reminder', 'no');
+update_option('woocommerce_default_country', 'US:CA');
+update_option('woocommerce_currency', 'USD');
+update_option('woocommerce_calc_taxes', 'no');
+update_option('woocommerce_bacs_settings', ['enabled' => 'yes', 'title' => 'Fixture bank transfer']);
+$product = new WC_Product_Simple();
+$product->set_name('P8.1 fixture');
+$product->set_status('publish');
+$product->set_virtual(true);
+$product->set_regular_price('10.00');
+update_option('phase8_product_id', $product->save(), false);
+PHP
+}
+
+snapshot_site() {
+    local domain=$1 label=$2
+    site "$domain"
+    local uid
+    uid=$(id -u "$account")
+    [[ $(stat -c '%u %a' "$webroot/wp-config.php") == "$uid 600" ]]
+    "/usr/bin/php$site_php" -l "$webroot/wp-config.php" >&2
+    wp core version >&2
+    local name
+    for name in bridge cron holepunch; do
+        "/usr/bin/php$site_php" -l "$webroot/wp-content/mu-plugins/leanstack-$name.php" >&2
+    done
+    http "$domain" '/?phase8_probe=1' | python3 -c 'import json,sys
+assert json.load(sys.stdin) == {"php": sys.argv[1], "sql": 1}, "unexpected live PHP/SQL response"
+' "$site_php"
+    site_wp "$label" <<'PHP'
+global $wpdb;
+$label = $args[0];
+$file = wp_get_upload_dir()['basedir'] . "/leanstack-fixture-$label.txt";
+$cache = new Redis();
+$cache->connect('/run/valkey/valkey.sock');
+$cache->auth([WP_REDIS_USERNAME, WP_REDIS_PASSWORD]);
+echo wp_json_encode([
+    'upload' => hash_file('sha256', $file),
+    'database' => $wpdb->get_var("SELECT value FROM ${$wpdb->prefix}leanstack_phase8 WHERE id=1"),
+    'cache' => $cache->get(WP_REDIS_PREFIX . 'phase8-sentinel'),
+]);
+PHP
+}
+
+snapshot() {
+    local result=$1
+    lsctl site:list --json > "$run/sites.json"
+    python3 -c 'import json, sys
+rows = json.load(open(sys.argv[1]))
+assert sorted(row["domain"] for row in rows) == ["fixture-a.example.test", "fixture-b.example.test"]
+' "$run/sites.json"
+    snapshot_site "$A" a > "$run/a-state.json"
+    cp "$run/site.json" "$run/a-site.json"
+    snapshot_site "$B" b > "$run/b-state.json"
+    cp "$run/site.json" "$run/b-site.json"
+    python3 - "$run" > "$result" <<'PY'
+import json, sys
+from pathlib import Path
+directory = Path(sys.argv[1])
+sites = {}
+for key in ('a', 'b'):
+    site = json.loads((directory / f'{key}-site.json').read_text())
+    sites[site['domain']] = site | json.loads((directory / f'{key}-state.json').read_text())
+json.dump(sites, sys.stdout)
+PY
+    check pair "$result"
+}
+
+http() {
+    local domain=$1 uri=$2
+    shift 2
+    # The bundled fallback certificate has no fixture DNS SAN. Pin its public key
+    # and route directly to the private listener, with proxies and redirects disabled.
+    local pin
+    pin=$(openssl x509 -in /etc/angie/ssl/default.crt -pubkey -noout |
+        openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+    [[ -n "$pin" ]]
+    curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --insecure --pinnedpubkey "sha256//$pin" \
+        --silent --show-error --fail --max-time 20 "$@" "https://$domain$uri"
+}
+
+order_snapshot() {
+    site "$B"
+    site_wp > "$1" <<'PHP'
+$orders = wc_get_orders([
+    'billing_email' => 'checkout@fixture-b.example.test', 'limit' => -1, 'orderby' => 'ID', 'order' => 'ASC',
+]);
+echo wp_json_encode(array_map(static function ($order) {
+    return [
+        'id' => $order->get_id(), 'total' => number_format((float) $order->get_total(), 2, '.', ''),
+        'status' => $order->get_status(), 'items' => array_values(array_map(static function ($item) {
+            return [$item->get_name(), (int) $item->get_quantity()];
+        }, $order->get_items())),
+    ];
+}, $orders));
+PHP
+}
+
+checkout() {
+    local product page nonce cookies
+    site "$B"
+    product=$(wp option get phase8_product_id)
+    page=$(wp eval 'echo wp_make_link_relative(get_permalink(wc_get_page_id("checkout")));')
+    [[ "$product" =~ ^[1-9][0-9]*$ && "$page" =~ ^/[a-z0-9/?=_-]+$ && "$page" != //* ]]
+    cookies=$(mktemp "$run/cookies.XXXXXX")
+    http "$B" "/?add-to-cart=$product" -c "$cookies" -b "$cookies" > "$run/cart.html"
+    http "$B" "$page" -c "$cookies" -b "$cookies" > "$run/checkout.html"
+    nonce=$(check nonce "$run/checkout.html")
+    http "$B" '/?wc-ajax=checkout' -b "$cookies" -c "$cookies" \
+        --data "woocommerce-process-checkout-nonce=$nonce" --data 'billing_first_name=Phase8' \
+        --data 'billing_last_name=Fixture' --data 'billing_country=US' --data 'billing_state=CA' \
+        --data 'billing_address_1=1 Fixture Road' --data 'billing_city=Sacramento' \
+        --data 'billing_postcode=95814' --data 'billing_phone=2025550100' \
+        --data 'billing_email=checkout@fixture-b.example.test' --data 'payment_method=bacs' \
+        --data 'terms=on' --data 'terms-field=1' > "$run/checkout-response.json"
+    python3 -c 'import json,sys
+assert json.load(open(sys.argv[1])).get("result") == "success", "fixture checkout failed"
+' "$run/checkout-response.json"
+}
+
+cron_case() {
+    local domain label timeout before after trigger initial
+    phase=scheduled-cron
+    systemctl is-active cp-cron.timer
+    initial=$(manager cp-cron.timer LastTriggerUSecMonotonic)
+    [[ "$initial" =~ ^[0-9]+$ ]]
+    for label in a b; do
+        if [[ "$label" == a ]]; then domain=$A; else domain=$B; fi
+        site "$domain"
+        wp eval "wp_schedule_single_event(time()+5, 'leanstack_fixture_${label}_once', [], true) === true || exit(1);"
+        wp eval "wp_schedule_event(time()+5, 'hourly', 'leanstack_fixture_${label}_recurring', [], true) === true || exit(1);"
+    done
+    timeout=$((SECONDS + 180))
+    while (( SECONDS < timeout )); do
+        trigger=$(manager cp-cron.timer LastTriggerUSecMonotonic)
+        if [[ "$trigger" =~ ^[0-9]+$ ]] && (( trigger > initial )); then
+            site "$A"
+            before=$(wp eval 'echo get_option("leanstack_fixture_a_once", 0), " ", get_option("leanstack_fixture_a_recurring", 0);')
+            site "$B"
+            after=$(wp eval 'echo get_option("leanstack_fixture_b_once", 0), " ", get_option("leanstack_fixture_b_recurring", 0);')
+            if [[ "$before" == '1 1' && "$after" == '1 1' ]]; then
+                journalctl -b -u cp-cron.timer -u cp-cron.service -n 40 --no-pager
+                lsctl cron:status --json
+                return
+            fi
+        fi
+        sleep 5
+    done
+    fail 'both tenants did not record one scheduled callback per hook'
+}
+
+seed() {
+    phase=seed-tenants
+    # Only populate an empty site registry.
+    lsctl site:list --json | python3 -c 'import json,sys; assert json.load(sys.stdin) == []'
+    create "$A" default
+    create "$B" agency_woocommerce
+    seed_site "$A" a
+    install_mail_sink
+    seed_site "$B" b
+    install_mail_sink
+    seed_checkout
+    phase=seed-checkout
+    checkout
+    order_snapshot "$run/orders.json"
+    snapshot "$run/seed.json"
+}
+
+lifecycle() {
+    local old_account old_php target
+    phase=lifecycle-baseline
+    snapshot "$run/before.json"
+    order_snapshot "$run/before-orders.json"
+    site "$A"
+    old_account=$account old_php=$site_php target=${P8_MIGRATE_PHP:-$php}
+    [[ "$target" =~ ^8\.[1-5]$ ]]
+    phase=duplicate-and-pool
+    if create "$A" default; then fail 'duplicate site was accepted'; fi
+    snapshot "$run/duplicate.json"
+    check compare "$run/before.json" "$run/duplicate.json" both
+    lsctl site:pool "$A" --mode=dynamic --max-children=2
+    site "$A"
+    [[ "$mode" == dynamic ]]
+    if [[ "$target" != "$old_php" ]]; then
+        phase=php-migration
+        lsctl site:php "$A" "$target"
+        site "$A"
+        [[ "$site_php" == "$target" ]]
+        http "$A" '/?phase8_lifecycle=migrated' > "$run/migrated.html"
+        lsctl site:php "$A" "$old_php"
+    fi
+    snapshot "$run/pool.json"
+    check compare "$run/before.json" "$run/pool.json" b
+    phase=delete-and-recreate
+    printf '%s\n' "$A" | lsctl site:delete "$A"
+    [[ ! -e "/home/$old_account" && ! -e "/var/log/lsctl/sites/$old_account" ]]
+    create "$A" default
+    seed_site "$A" a
+    install_mail_sink
+    snapshot "$run/after.json"
+    check compare "$run/before.json" "$run/after.json" b
+    phase=lifecycle-checkout
+    checkout
+    order_snapshot "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json"
+}
+
+marker() {
+    local domain=$1 token=$2 list=$3
+    [[ $(http "$domain" "/?phase8_marker=$token" -o /dev/null -w '%{http_code}') == 200 ]]
+    printf '%s\n' "$token" >> "$list"
+}
+
+wait_rotation() {
+    local initial=$1 end=$((SECONDS + $2)) trigger started
+    while (( SECONDS < end )); do
+        trigger=$(manager logrotate.timer LastTriggerUSecMonotonic)
+        started=$(manager logrotate.service ExecMainStartTimestampMonotonic)
+        if [[ "$trigger" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] &&
+            (( trigger > initial && started >= trigger )) &&
+            [[ $(manager logrotate.service ActiveState) == inactive &&
+               $(manager logrotate.service Result) == success ]]; then
+            return
+        fi
+        sleep 1
+    done
+    fail 'native logrotate timer and successful service invocation were not observed'
+}
+
+restore_timer() {
+    if [[ -n ${dropin:-} ]]; then
+        rm -f -- "$dropin" && systemctl daemon-reload && systemctl restart logrotate.timer &&
+            systemctl show -p TimersCalendar -p RandomizedDelayUSec logrotate.timer |
+                cmp "$run/original-schedule" - || return 1
+    fi
+    return 0
+}
+
+accelerate_timer() {
+    local directory=/run/systemd/system/logrotate.timer.d
+    [[ "$action" == rotate-fast ]] || return 0
+    mkdir -p "$directory"
+    (set -o noclobber; printf '[Timer]\nOnCalendar=\nOnActiveSec=30s\nRandomizedDelaySec=0\nAccuracySec=1s\n' > "$directory/90-leanstack-phase8.conf")
+    dropin="$directory/90-leanstack-phase8.conf"
+    trap 'status=$?; restore_timer || status=1; exit "$status"' EXIT
+    systemctl daemon-reload
+    systemctl restart logrotate.timer
+}
+
+oversize_log() {
+    awk 'BEGIN{for (i=0;i<284000;i++) print "P8.1 synthetic padding, written only on the disposable Ubuntu VM"}' >> "$1"
+    [[ $(stat -c %s "$1") -gt 16777216 ]]
+}
+
+rotation_evidence() {
+    local directory=$1 old_inode=$2 manifest=$3 original_permissions
+    [[ $(stat -c %i "$directory/access.log.1") == "$old_inode" &&
+       $(stat -c %i "$directory/access.log") != "$old_inode" ]]
+    original_permissions=$(stat -c '%u %g %a' "$directory/access.log.1")
+    [[ $(stat -c '%u %g %a' "$directory/access.log") == "$original_permissions" ]]
+    [[ $(stat -c %a "$directory/access.log") == 640 ]]
+    check markers "$directory" "$manifest"
+}
+
+rotation_access() {
+    local own=$1 other=$2
+    runuser -u "$account" -- test -r "$own/access.log"
+    runuser -u "$account" -- test -r "$own/access.log.1"
+    if runuser -u "$account" -- test -r "$other/access.log"; then fail 'tenant can read the other shop logs'; fi
+}
+
+rotation() {
+    local log_a log_b initial old_a old_b angie_pid fpm_pid i wait=${P8_ROTATE_WAIT:-180}
+    local token="p81-$(date +%s)-$BASHPID"
+    phase=rotation-setup
+    [[ "$wait" =~ ^[1-9][0-9]{0,4}$ ]]
+    snapshot "$run/before.json"
+    site "$A"; log_a="/var/log/lsctl/sites/$account"
+    site "$B"; log_b="/var/log/lsctl/sites/$account"
+    systemctl is-active logrotate.timer
+    systemctl show -p TimersCalendar -p RandomizedDelayUSec logrotate.timer > "$run/original-schedule"
+    initial=$(manager logrotate.timer LastTriggerUSecMonotonic)
+    [[ "$initial" =~ ^[0-9]+$ ]]
+    angie_pid=$(manager angie.service MainPID)
+    fpm_pid=$(manager "php$site_php-fpm.service" MainPID)
+    [[ "$angie_pid" -gt 1 && "$fpm_pid" -gt 1 ]]
+    old_a=$(stat -c %i "$log_a/access.log")
+    old_b=$(stat -c %i "$log_b/access.log")
+    marker "$A" "$token-a-0" "$run/a-markers"
+    marker "$B" "$token-b-0" "$run/b-markers"
+    oversize_log "$log_a/access.log"
+    oversize_log "$log_b/access.log"
+    phase=scheduled-rotation
+    accelerate_timer
+    for i in {1..8}; do
+        marker "$A" "$token-a-$i" "$run/a-markers"
+        marker "$B" "$token-b-$i" "$run/b-markers"
+        sleep 4
+    done
+    wait_rotation "$initial" "$wait"
+    systemctl show -p InvocationID -p ExecMainStatus -p ExecMainStartTimestampMonotonic logrotate.service
+    journalctl -b -u logrotate.timer -u logrotate.service -n 40 --no-pager
+    marker "$A" "$token-a-9" "$run/a-markers"
+    marker "$B" "$token-b-9" "$run/b-markers"
+    phase=rotation-log-accounting
+    # The deployed Angie vhost buffers writes for up to a minute.
+    sleep 65
+    rotation_evidence "$log_a" "$old_a" "$run/a-markers"
+    rotation_evidence "$log_b" "$old_b" "$run/b-markers"
+    site "$A"; rotation_access "$log_a" "$log_b"
+    site "$B"; rotation_access "$log_b" "$log_a"
+    [[ $(manager angie.service MainPID) == "$angie_pid" &&
+       $(manager "php$site_php-fpm.service" MainPID) == "$fpm_pid" ]]
+    snapshot "$run/after.json"
+    check compare "$run/before.json" "$run/after.json" both
+    restore_timer
+    trap - EXIT
+}
+
+case "$action" in
+    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast) ;;
+    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+esac
+leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
+exec 3>&2
+[[ $EUID == 0 ]] || fail 'run as root in the disposable guest'
+[[ "$run" == /* && "$run" != "$root"/* ]] || fail 'select a new private evidence directory outside the checkout'
+gate
+mkdir -- "$run"
+exec >"$run/private.log" 2>&1
+trap 'status=$?; printf "P8.1 %s %s failed (exit %s). See private guest evidence.\n" "$action" "$phase" "$status" >&3; exit "$status"' ERR
+trap 'printf "P8.1 %s %s interrupted. See private guest evidence.\n" "$action" "$phase" >&3; exit 143' TERM
+record_platform
+
+case "$action" in
+    fresh|baseline)
+        [[ ! -e "$root" && ! -L "$root" ]]
+        if [[ "$action" == fresh ]]; then bootstrap "$candidate"; else bootstrap "$baseline"; fi ;;
+    seed) seed ;;
+    repeat-install) repeat_install ;;
+    upgrade) upgrade "$candidate" ;;
+    legacy-upgrade) upgrade "$baseline" ;;
+    legacy-prep) prepare_legacy_logs ;;
+    lifecycle) lifecycle ;;
+    inspect) native_checks; snapshot "$run/installed.json" ;;
+    cron) cron_case ;;
+    health) health_case ;;
+    rotate|rotate-fast) rotation ;;
+esac
+printf 'P8.1 %s: case completed. Full platform acceptance requires all applicable cases.\n' "$action" >&3

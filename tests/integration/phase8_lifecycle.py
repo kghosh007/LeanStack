@@ -1,0 +1,205 @@
+"""Check private observations from the guarded P8.1 guest driver."""
+
+import argparse
+from collections import Counter
+import gzip
+import hashlib
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+DOMAINS = ("fixture-a.example.test", "fixture-b.example.test")
+BASELINE = "bb4e9b408804d13161a8087014b637c1b667fd00"
+IDENTITY = ("user", "db_name", "db_user", "table_prefix", "cache_prefix", "site_path")
+SITE_STATE = (*IDENTITY, "php_version", "pool_mode", "upload", "database", "cache")
+PAYLOAD = {
+    **{f"core/bin/{name}": f"usr/local/bin/{name}" for name in ("lsctl", "ls-upgrade")},
+    **{f"core/lib/{name}.py": f"etc/lsctl/lib/{name}.py" for name in
+       ("deployment", "db", "tenant_config", "cron", "valkey", "log_rotation")},
+    **{f"core/templates/{name}": f"etc/lsctl/templates/{name}" for name in
+       ("vhost.conf.tpl", "pool.conf.tpl", "leanstack-bridge.php.tpl",
+        "leanstack-cron.php.tpl", "leanstack-holepunch.php.tpl")},
+}
+MARKER = re.compile(rb' "(?:GET|HEAD) /\?phase8_marker=([a-z0-9-]+) HTTP/[0-9.]+" 200 ')
+
+
+def require(condition, reason):
+    """Fail the case without printing observed private values."""
+    if not condition:
+        raise ValueError(reason)
+
+
+def load(path):
+    """Read a private JSON observation file."""
+    return json.loads(Path(path).read_text())
+
+
+def git(checkout, *args):
+    """Read an exact Git object or revision from the fixture repository."""
+    return subprocess.check_output(["git", "-C", str(checkout), *args], stderr=subprocess.PIPE)
+
+
+def verify_payload(checkout, revision, entry, script, installed_root=Path("/")):
+    """Require the selected revision, wrapper bytes and installed payload."""
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "expected a full Git revision")
+    require(git(checkout, "rev-parse", "HEAD").decode().strip() == revision,
+            "installed checkout is at the wrong revision")
+    require(not git(checkout, "status", "--porcelain", "--untracked-files=no"),
+            "installed checkout has tracked modifications")
+    require(entry.read_bytes() == git(checkout, "show", script),
+            "entry script differs from its recorded Git object")
+    for source, dest in PAYLOAD.items():
+        if revision == BASELINE and source == "core/lib/log_rotation.py":
+            continue
+        require((installed_root / dest).read_bytes() == git(checkout, "show", f"{revision}:{source}"),
+                f"deployed payload differs at {dest}")
+    return hashlib.sha256(entry.read_bytes()).hexdigest()
+
+
+def site_info(path, domain):
+    """Check the shipped CLI redaction and validate paths before use in fixtures."""
+    site = load(path)
+    require(domain in DOMAINS and site.get("domain") == domain, "unexpected tenant")
+    require(all(site.get(key) == "[REDACTED]" for key in ("admin_pass", "db_pass")),
+            "site info is missing credential redaction")
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", site.get("user", "")), "unsafe tenant user")
+    require(site.get("site_path") == f'/home/{site["user"]}/htdocs', "unexpected document root")
+    require(re.fullmatch(r"8\.[1-5]", site.get("php_version", "")), "unsupported tenant PHP")
+    for key in ("db_name", "db_user", "cache_prefix", "table_prefix"):
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", site.get(key, "")), f"invalid tenant {key}")
+    return site
+
+
+def verify_pair(observations):
+    """Require two independent registered tenants and their actual fixture sentinels."""
+    require(set(observations) == set(DOMAINS), "fixture must contain exactly Shop A and Shop B")
+    first, second = (observations[domain] for domain in DOMAINS)
+    for field in IDENTITY:
+        # A WordPress table prefix is scoped by its database, unlike a cache prefix.
+        if field != "table_prefix":
+            require(first.get(field) and second.get(field) and first[field] != second[field],
+                    f"fixture tenants overlap or lack {field}")
+    for index, state in enumerate((first, second)):
+        token = f"fixture-{'ab'[index]}-v1"
+        require(all(state.get(field) for field in SITE_STATE), "missing required tenant observation")
+        require(state["upload"] == hashlib.sha256((token + "\n").encode()).hexdigest(),
+                "tenant upload differs")
+        require(state["database"] == token and state["cache"] == token, "tenant sentinels differ")
+
+
+def compare(before, after, domains=DOMAINS):
+    """Fail closed on missing observations or any changes to selected tenant state."""
+    verify_pair(before)
+    verify_pair(after)
+    for domain in domains:
+        for field in SITE_STATE:
+            require(before[domain][field] == after[domain][field], f"{domain} changed {field}")
+
+
+class CheckoutNonce(HTMLParser):
+    """Read the classic WooCommerce checkout nonce from the served page."""
+
+    def __init__(self):
+        super().__init__()
+        self.values = []
+
+    def handle_starttag(self, tag, attrs):
+        """Collect only inputs for the WooCommerce checkout action."""
+        attrs = dict(attrs)
+        if tag == "input" and attrs.get("name") == "woocommerce-process-checkout-nonce":
+            self.values.append(attrs.get("value"))
+
+
+def checkout_nonce(page):
+    """Return one valid checkout nonce, or reject the observed page."""
+    form = CheckoutNonce()
+    form.feed(page)
+    require(len(form.values) == 1 and re.fullmatch("[a-f0-9]{10}", form.values[0] or ""),
+            "checkout did not serve one usable nonce")
+    return form.values[0]
+
+
+def checkout_orders(before, after):
+    """Require previously acknowledged orders and two distinct new fixture orders."""
+    require(isinstance(before, list) and isinstance(after, list), "missing checkout observations")
+    require(before and len(after) == len(before) + 1, "expected one additional order")
+    require(after[:-1] == before, "previous WooCommerce order changed")
+    for order in after:
+        require(isinstance(order["id"], int) and order["id"] > 0 and order["total"] == "10.00"
+                and order["status"] == "on-hold" and order["items"] == [["P8.1 fixture", 1]],
+                "WooCommerce order differs from the submitted fixture")
+    require(len({order["id"] for order in after}) == len(after), "checkout reused a prior order")
+
+
+def verify_markers(directory, expected):
+    """Count every successful fixture request across the live log and archives."""
+    require(expected and len(expected) == len(set(expected)), "invalid request marker manifest")
+    wanted = {token.encode() for token in expected}
+    run_prefix = expected[0].rsplit("-", 2)[0].encode() + b"-"
+    require(all(token.startswith(run_prefix) for token in wanted), "mixed request marker runs")
+    files = sorted(directory.glob("access.log.*"))
+    require(len(files) <= 4, "access log exceeds four archives")
+    require((directory / "access.log.1").is_file(), "latest archive is unavailable")
+    counts = Counter()
+    for path in (directory / "access.log", *files):
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rb") as lines:
+            for line in lines:
+                match = MARKER.search(line)
+                if match and match[1].startswith(run_prefix):
+                    counts[match[1]] += 1
+    require(counts == Counter(wanted), "request markers are missing, duplicated or routed to the wrong tenant")
+
+
+def main():
+    """Dispatch read-only assertions for the guest driver."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    cases = parser.add_subparsers(dest="case", required=True)
+    for name, fields in {
+        "payload": ("checkout", "revision", "entry", "script"),
+        "site": ("path", "domain"),
+        "pair": ("path",),
+        "compare": ("before", "after", "scope"),
+        "nonce": ("page",),
+        "orders": ("before", "after"),
+        "markers": ("directory", "manifest"),
+    }.items():
+        case = cases.add_parser(name)
+        for field in fields:
+            case.add_argument(field)
+    args = parser.parse_args()
+    try:
+        dispatch(args)
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        detail = str(error) if type(error) is ValueError else "invalid or unavailable private observation"
+        print(f"P8.1 {args.case}: {detail}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def dispatch(args):
+    """Use explicit field selection when emitting tenant observations."""
+    if args.case == "payload":
+        print(verify_payload(Path(args.checkout), args.revision, Path(args.entry), args.script))
+    elif args.case == "site":
+        site = site_info(args.path, args.domain)
+        print(*(site[field] for field in (*IDENTITY, "php_version", "pool_mode")), sep="\t")
+    elif args.case == "pair":
+        verify_pair(load(args.path))
+    elif args.case == "compare":
+        require(args.scope in ("both", "b"), "unknown tenant comparison scope")
+        compare(load(args.before), load(args.after), DOMAINS if args.scope == "both" else DOMAINS[1:])
+    elif args.case == "nonce":
+        print(checkout_nonce(Path(args.page).read_text()))
+    elif args.case == "orders":
+        checkout_orders(load(args.before), load(args.after))
+    elif args.case == "markers":
+        verify_markers(Path(args.directory), Path(args.manifest).read_text().splitlines())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -190,21 +190,16 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("HTTP_CF_VISITOR", content)
 
     def test_cron_queue_sandboxing(self):
-        """Verify cp-cron-queue applies strict PHP open_basedir, proc_open disabling, and flock lock."""
-        cron_bin = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
-        self.assertTrue(os.path.exists(cron_bin))
-        with open(cron_bin, "r") as f:
+        """Verify the tenant adapter retains scoped open_basedir and disabled functions."""
+        with open(os.path.join(BASE_DIR, "core", "lib", "cron.py"), "r") as f:
             content = f.read()
-        self.assertIn("-d open_basedir=", content)
-        self.assertIn("-d disable_functions=", content)
-        self.assertIn("proc_open,", content)  # proc_open IS disabled matching FPM pool
+        self.assertIn('f"open_basedir={open_basedir}"', content)
+        self.assertIn('f"disable_functions={DISABLED}"', content)
+        self.assertIn("proc_open,", content)
         self.assertIn("popen,", content)
-        self.assertNotIn(":/tmp", content)    # Global /tmp must NOT be in open_basedir
-        self.assertIn("flock -n", content)
-        self.assertIn(".cron_status.json", content)
-        self.assertIn("/home/${user}/nginx", content)
+        self.assertNotIn('"/tmp"', content)
+        self.assertIn("fcntl.LOCK_NB", content)
         self.assertIn("/etc/ssl/certs", content)
-        self.assertIn("xargs -r", content)
 
     def test_leanstack_shield_mu_plugin(self):
         """Verify leanstack-shield.php.tpl disables XML-RPC and hides version."""
@@ -480,12 +475,12 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("/var/lib/lsctl/sites.db", gk)
         self.assertIn("/var/lib/cpctl/sites.db", gk)
 
-        cron_path = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
+        cron_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cron_path, "r") as f:
             cq = f.read()
         self.assertIn("LEANSTACK_DB", cq)
-        self.assertIn("/var/lib/lsctl/sites.db", cq)
-        self.assertIn("/var/lib/cpctl/sites.db", cq)
+        self.assertIn('root / "var/lib/lsctl/sites.db"', cq)
+        self.assertIn('root / "var/lib/cpctl/sites.db"', cq)
 
     def test_cf_sync_permissions(self):
         """Verify Cloudflare sync snippet enforces 0644 readable permissions."""
@@ -764,12 +759,11 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertEqual(brace_count, 0, f"Unbalanced braces in {bridge_tpl}: final count {brace_count}")
 
     def test_cron_queue_chdir_and_working_directory(self):
-        """Verify ls-cron-queue runs WP-CLI within tenant site_path and cp-cron.service sets WorkingDirectory=/tmp."""
-        cron_bin = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
-        with open(cron_bin, "r") as f:
+        """Verify the versioned PHP starts in the tenant directory and the host unit uses /tmp."""
+        with open(os.path.join(BASE_DIR, "core", "lib", "cron.py"), "r") as f:
             content = f.read()
-        self.assertIn('cd "$site_path"', content)
-        self.assertIn('sudo_cmd=(sudo -u "$user" -H)', content)
+        self.assertIn("cwd=directory", content)
+        self.assertIn('"user": account.pw_uid', content)
 
         service_file = os.path.join(BASE_DIR, "systemd", "cp-cron.service")
         with open(service_file, "r") as f:
@@ -948,16 +942,13 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn('local df_strict="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"', watcher_content)
 
     def test_ls_cron_queue_sudo_arguments(self):
-        """Verify ls-cron-queue uses sudo -u "$user" -H without --chdir and runs native PHP cron loop without WP-CLI proc_open."""
-        cq_path = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
+        """Verify the queue uses native versioned PHP and the common WordPress runner."""
+        cq_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cq_path, "r") as f:
             cq_content = f.read()
-        self.assertIn('sudo_cmd=(sudo -u "$user" -H)', cq_content)
-        self.assertNotIn('--chdir', cq_content)
-        self.assertIn('"_get_cron_array"', cq_content)
-        self.assertIn('do_action_ref_array($hook, $args);', cq_content)
-        self.assertIn('LS_TELEMETRY:', cq_content)
-        self.assertIn('"${sudo_cmd[@]}" env TMPDIR="/home/${user}/tmp"', cq_content)
+        self.assertIn('f"php{site.php_version}"', cq_content)
+        self.assertIn('leanstack_run_due_cron("ls-cron-queue")', cq_content)
+        self.assertIn('"TMPDIR": str(temp)', cq_content)
         self.assertNotIn('cron event run --due-now', cq_content)
 
         for unit_name in ("cp-cron.service", "cp-cron.timer"):
@@ -967,14 +958,14 @@ class TestProfilesAndTemplates(unittest.TestCase):
             self.assertNotIn("Alias=ls-cron.", unit_content)
 
     def test_ls_cron_queue_surfaces_sandbox_warnings(self):
-        """Verify ls-cron-queue does not filter or suppress open_basedir sandbox errors."""
-        cq_path = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
+        """Verify failed tenant execution cannot leak plugin output through the result channel."""
+        cq_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cq_path, "r") as f:
             cq_content = f.read()
-        self.assertIn('-d display_errors=Off', cq_content)
-        self.assertIn('-d error_reporting="E_ALL & ~E_WARNING & ~E_NOTICE & ~E_DEPRECATED"', cq_content)
-        self.assertNotIn('open_basedir restriction in effect', cq_content)
-        self.assertNotIn('grep -v -E "open_basedir', cq_content)
+        self.assertIn('"display_errors=Off"', cq_content)
+        self.assertIn("stderr=subprocess.DEVNULL", cq_content)
+        self.assertIn('"no_valid_result"', cq_content)
+        self.assertIn('"exit_status_mismatch"', cq_content)
 
     def test_upgrade_git_resilience_and_safe_directory(self):
         """Verify ls-upgrade and update.sh avoid safe.directory=* and verify repository ownership."""
@@ -1040,6 +1031,7 @@ exit 0
             # Test execution with mock systemctl
             env = os.environ.copy()
             env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+            env["LEANSTACK_ROOT"] = td
             res = subprocess.run([lsctl_path, "cron:status"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.assertEqual(res.returncode, 0)
             self.assertIn("cp-cron.service - LeanStack Centralized Anti-Thundering WP-Cron Queue", res.stdout)
@@ -1854,11 +1846,11 @@ exit 0
         self.assertNotIn('chmod 666 "$LOCK_FILE"', autoupdate_code)
         self.assertNotIn('/tmp/ls-maintenance.lock', autoupdate_code)
 
-        cron_path = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
+        cron_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cron_path, "r") as f:
             cron_code = f.read()
-        self.assertIn('chmod 600 "$LOCK_FILE"', cron_code)
-        self.assertNotIn('chmod 666 "$LOCK_FILE"', cron_code)
+        self.assertIn('root / "run/ls-cron.lock"', cron_code)
+        self.assertIn('stat.S_IMODE(opened.st_mode) != 0o600', cron_code)
         self.assertNotIn('/tmp/ls-cron.lock', cron_code)
 
         # LS-16: Telemetry secret hardening
@@ -2040,10 +2032,10 @@ exit 0
         self.assertIn('${LIB_DIR}/profiles.py', lsctl_code)
         self.assertNotIn("def load_yaml", lsctl_code)
 
-        cron_path = os.path.join(BASE_DIR, "core", "bin", "ls-cron-queue")
+        cron_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cron_path, "r") as f:
             cron_code = f.read()
-        self.assertIn('db.py" cron-sites', cron_code)
+        self.assertIn('from db import registered_cron_sites', cron_code)
 
         upgrade_path = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
         with open(upgrade_path, "r") as f:

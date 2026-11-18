@@ -23,6 +23,8 @@ server {
     server_name {{DOMAIN}};
     root {{WEB_ROOT}};
 
+    location = /wp-cron.php { return 403; }
+
     acme acme_{{ZONE_KEY}};
 
     # Internal Loopback Surgical Cache Purge Endpoint (Port 80 Loopback)
@@ -47,6 +49,7 @@ server {
 
     server_name {{DOMAIN}};
     root {{WEB_ROOT}};
+    location = /wp-cron.php { return 403; }
     index index.php index.html;
     charset utf-8;
 

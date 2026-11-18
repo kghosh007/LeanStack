@@ -163,22 +163,22 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
         conn.close()
 
 
-def cron_sites(db_path: str, domain_filter: Optional[str] = None) -> int:
-    if not os.path.exists(db_path):
-        return 0
+def registered_cron_sites(db_path: str, domain_filter: Optional[str] = None) -> list:
+    """Return registered site identities in stable order from a single read-only query."""
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    query = "SELECT id, domain, user, site_path, php_version FROM sites"
+    if domain_filter:
+        query += " WHERE domain = ?"
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        return conn.execute(query + " ORDER BY id", (domain_filter,) if domain_filter else ()).fetchall()
 
-    conn = get_connection(db_path)
-    cur = conn.cursor()
-    try:
-        if domain_filter:
-            cur.execute("SELECT domain, user, site_path, php_version FROM sites WHERE domain = ?", (domain_filter,))
-        else:
-            cur.execute("SELECT domain, user, site_path, php_version FROM sites")
-        for r in cur.fetchall():
-            print(f"{r['domain']}|{r['user']}|{r['site_path']}|{r['php_version']}")
-        return 0
-    finally:
-        conn.close()
+
+def cron_sites(db_path: str, domain_filter: Optional[str] = None) -> int:
+    for _, domain, user, site_path, version in registered_cron_sites(db_path, domain_filter):
+        print(f"{domain}|{user}|{site_path}|{version}")
+    return 0
 
 
 def main():

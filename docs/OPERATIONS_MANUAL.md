@@ -473,17 +473,44 @@ LeanStack uses native Linux systemd timers instead of visitor-triggered WordPres
 
 | Service / Timer | Schedule | Description |
 | :--- | :--- | :--- |
-| `cp-cron.timer` | Every 60s | Executes `cp-cron-queue`. Dispatches serialized WP-CLI crons across all sites, eliminating CPU spikes. |
+| `cp-cron.timer` | Every 60s while the service is available | Runs due WordPress hooks through each site's registered PHP CLI, with up to four sites active at once. |
 | `cp-cf-sync.timer` | Daily (03:00) | Executes `cp-cf-sync`. Fetches current Cloudflare IPv4 & IPv6 CIDR blocks, updates `cloudflare-realip.conf`, and reloads Angie. |
 | `cp-gatekeeper.service` | Continuous Daemon | Inotify watcher that validates tenant custom rules and security headers via `cp-nginx-linter`. |
 
-### Managing Services:
+### Running and checking scheduled jobs
+
+Run `sudo lsctl cron:run --domain=shop.example` to dispatch one registered site. Use `sudo lsctl cron:run` to start a rotating batch. Inspect dispatch with `sudo lsctl cron:status --json`. The WordPress administrator can also use **Run Now** in the LeanStack cron dashboard. Both paths take the same site lock. A busy site already has a runner. The host command exits with 75 when the host is busy or every visited site is busy. Failures and timeouts produce a nonzero exit.
+
+For a delayed job, first check the timer, then the last scheduled batch. `visited` counts dispatch attempts. `deferred` counts sites still waiting when that batch closed. `oldest_dispatch_wait_seconds` measures time since a known host dispatch. `unknown_dispatch_sites` counts sites without a usable dispatch time. To investigate a specific order, check its due hook and the WooCommerce or Action Scheduler record inside the site.
+
+The host reserves 60 seconds per site plus five seconds for termination. Batches admit work for at most 150 seconds inside the 180-second service timeout. Rotation resumes after the last attempted site. A targeted run leaves that position intact. A host crash between recording a turn and starting PHP can defer that site until rotation wraps. With 25 sites each using 60 seconds, four workers can offer all sites a turn within four started batches. The elapsed time depends on when those batches actually start.
+
+### Reviewing a failed or interrupted hook
+
+If a shipping hook bought a label and then exited, check the carrier before repeating it. In the LeanStack cron dashboard, inspect the hook, scheduled time and attempt state. **Acknowledge occurrence** after reconciling the external effect. Use **Retry occurrence** only when replay is safe. Confirm the external check and submit once. An old form cannot replay a newer attempt. A future recurrence keeps its own identity.
+
+A callback counts as successful when it returns. A scheduling failure or an uncertain callback stays visible across later runs. The tenant-private journal retains up to 20 run summaries and 64 unresolved occurrences within a 1 MiB snapshot. A full journal stops new claims until an administrator resolves entries. Keep its directory and lock in place. Deleting them discards evidence and can break exclusion with a running process.
+
+An individual event with more than 64 KiB of serialized arguments stays in WordPress. Other eligible events can still run. The dashboard counts blocked occurrences and shows up to ten hook names, due times and reasons. Inspect the owning plugin. For a large job, store its input with the plugin and schedule a small identifier.
+
+Ordinary hooks get zero automatic retries. A plugin that owns an idempotent operation can opt in by exact hook name. For example, a catalog index rebuild that overwrites the same derived index can declare:
+
+```php
+add_filter( 'leanstack_cron_idempotent_hook', static function ( $safe, $hook ) {
+    return $safe || 'my_store_rebuild_catalog_index' === $hook;
+}, 10, 2 );
+```
+
+A caught callback failure can then get up to two retries, eligible after one and five minutes. A later run must acquire the site lock before it can retry. A process interruption requires review. Payments, emails and shipping labels need their own evidence of idempotency. WooCommerce and Action Scheduler retain their own job histories.
+
+Managed vhosts reject direct HTTP calls to `/wp-cron.php`. Point an external scheduler at the authenticated host command if it must trigger a run. Independent WP-CLI jobs and plugin workers can still invoke hooks outside LeanStack. If an upgrade reports a custom vhost or scheduler conflict, inspect the named site and path before changing the operator-owned configuration.
+
+During the first upgrade from the legacy runner, let active manual cron requests finish before starting migration. A graceful FPM reload allows an existing PHP request to finish with its original code. If the upgrader is abruptly killed, complete the upgrade and verify the affected site before pressing **Run Now**. Shared ownership applies once both entry points use the new runner.
+
+### Managing other services
 ```bash
 # Check cron timer status
 systemctl status cp-cron.timer
-
-# Manually trigger WP-Cron queue
-sudo cpctl cron:run
 
 # Manually trigger Cloudflare IP sync
 sudo cpctl cf:sync

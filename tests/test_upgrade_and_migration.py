@@ -142,9 +142,8 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(mock_home, "tmp")).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(mock_home, "logs")).st_mode), 0o750)
 
-        # 3. Assert all 4 MU-plugins exist in the tenant's mu-plugins directory
+        # 3. The cron runner and bridge are covered by checked rollout fixtures.
         expected_plugins = [
-            "leanstack-bridge.php",
             "leanstack-holepunch.php",
             "leanstack-apcu.php",
             "leanstack-shield.php"

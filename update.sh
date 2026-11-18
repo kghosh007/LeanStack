@@ -120,7 +120,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
             b_name=$(basename "$b")
             # Do not copy legacy wrappers as files to /usr/local/bin; they must strictly be symlinks
             case "$b_name" in
-                cpctl|cp-*) continue ;;
+                cpctl|cp-*|ls-cron-queue) continue ;;
             esac
             rm -f "/usr/local/bin/${b_name}"
             cp -f "$b" "/usr/local/bin/${b_name}"
@@ -129,7 +129,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
     done
     # Legacy compatibility links: safely unlink before creating fresh symlinks
     for leg in cpctl:lsctl cp-upgrade:ls-upgrade cp-gatekeeper:ls-gatekeeper \
-               cp-nginx-linter:ls-nginx-linter cp-cron-queue:ls-cron-queue \
+               cp-nginx-linter:ls-nginx-linter \
                cp-cf-sync:ls-cf-sync cp-watcher:ls-watcher cp-autoupdate:ls-autoupdate \
                cp-db-tune:ls-db-tune; do
         leg_name="${leg%%:*}"
@@ -139,7 +139,13 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
     done
 
     if [ -d "${INSTALL_DIR}/core/templates" ]; then
-        cp -a "${INSTALL_DIR}/core/templates/"* /etc/lsctl/templates/ 2>/dev/null || true
+        for template in "${INSTALL_DIR}/core/templates/"*; do
+            # Keep managed cron callers and template provenance for the checked rollout.
+            case "${template##*/}" in
+                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|wp-config.php.tpl|vhost.conf.tpl) continue ;;
+            esac
+            cp -a "$template" /etc/lsctl/templates/ 2>/dev/null || true
+        done
     fi
     if [ -d "${INSTALL_DIR}/core/snippets" ] && [ -d "/etc/angie" ]; then
         mkdir -p /etc/angie/snippets
@@ -149,9 +155,9 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
         for u in "${INSTALL_DIR}/systemd/"*.service "${INSTALL_DIR}/systemd/"*.timer; do
             [ -f "$u" ] || continue
             u_name=$(basename "$u")
-            if [ "$u_name" == "cp-gatekeeper.service" ]; then
-                continue
-            fi
+            case "$u_name" in
+                cp-gatekeeper.service|cp-cron.service|cp-cron.timer|ls-cron.service|ls-cron.timer) continue ;;
+            esac
             rm -f "/etc/systemd/system/${u_name}"
             cp -f "$u" "/etc/systemd/system/${u_name}"
         done

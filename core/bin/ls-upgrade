@@ -483,7 +483,7 @@ class LeanStackUpgrader:
             self.log("Database schema is fully up to date.", Colors.GREEN, prefix="  ✔")
         return applied_count
 
-    def sync_binaries(self):
+    def _sync_control_payload(self):
         """Stage exact payload bytes and create only verified compatibility aliases."""
         from pathlib import Path
         import hashlib
@@ -605,7 +605,7 @@ class LeanStackUpgrader:
         from pathlib import Path
         import hashlib
         import stat
-        deployment_helper()
+        deployment = deployment_helper()
         from recovery import require_lock, signature
         require_lock(self.maintenance_lock)
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
@@ -650,7 +650,8 @@ class LeanStackUpgrader:
                 raise RuntimeError('Template destination symlink requires operator review')
             original = signature(path)
             content = source.read_bytes(); digest = hashlib.sha256(content).hexdigest()
-            if original is not None and original['sha256'] not in (digest, previous.get(source.name)):
+            accepted = (digest, previous.get(source.name), deployment.CRON_LEGACY_TEMPLATES.get(source.name))
+            if original is not None and original['sha256'] not in accepted:
                 raise RuntimeError('Template provenance is unknown or changed; preserve operator edits and review before updating')
             sources[str(source)] = digest
             next_state[source.name] = digest
@@ -2297,10 +2298,132 @@ www-data hard nofile 65535
         self.reconcile_valkey_socket()
         return True
 
+    def _plan_tenant_cron(self, root, sites):
+        """Preflight every registered site before publishing the shared runner or its callers."""
+        import pwd
+        from pathlib import Path
+        deployment = deployment_helper()
+        sources, accepted = deployment.cron_sources(Path(self.templates_dir), root)
+        files, vhosts = {}, {}
+        for domain, user, site_path, _ in sites:
+            try:
+                planned, vhost, contents = deployment.cron_site_plan(root, domain, user, site_path, sources, accepted)
+                account = pwd.getpwnam(user)
+                if not account.pw_uid:
+                    raise ValueError('Registered WordPress site cannot run as root')
+                if vhost in vhosts or files.keys() & planned.keys():
+                    raise ValueError('Registered sites share a cron rollout destination')
+            except (OSError, ValueError, KeyError) as error:
+                detail = str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError) else type(error).__name__
+                raise RuntimeError(f'Managed cron rollout for {domain}: {detail}') from None
+            for path, (before, after) in planned.items():
+                files[path] = (before, after, (account.pw_uid, account.pw_gid), domain)
+            vhosts[vhost] = contents
+        return files, vhosts
+
+    def _restore_tenant_cron_files(self, entries):
+        deployment = deployment_helper()
+        failed = []
+        for path, before, after, owner, domain in reversed(entries):
+            try:
+                current = deployment._cron_read(path) if os.path.lexists(path) else None
+                if current != before:
+                    deployment.publish_cron_tenant_file(path, after, before, owner)
+            except Exception:
+                failed.append(f'{domain} {path.name}')
+        if failed:
+            raise RuntimeError('Tenant cron recovery required for ' + ', '.join(failed))
+
+    def _publish_tenant_cron_files(self, files):
+        """Publish every runner before changing any dashboard caller."""
+        deployment = deployment_helper()
+        order = {'leanstack-cron.php': 0, 'wp-config.php': 1, 'leanstack-bridge.php': 2}
+        updated = []
+        for path, (before, after, owner, domain) in sorted(files.items(), key=lambda entry: order[entry[0].name]):
+            if before == after:
+                continue
+            updated.append((path, before, after, owner, domain))
+            try:
+                deployment.publish_cron_tenant_file(path, before, after, owner)
+                if deployment._cron_read(path) != after:
+                    raise ValueError('Published tenant cron bytes did not match')
+            except Exception as error:
+                self._restore_tenant_cron_files(updated)
+                raise RuntimeError(f'Managed cron rollout for {domain} could not publish {path.name} ({type(error).__name__})') from None
+        return updated
+
+    def _reload_cron_php(self, root, versions):
+        """Request a graceful refresh for the live pools whose dashboard code changed."""
+        if str(root) != '/' or not os.path.isdir('/run/systemd/system'):
+            return
+        for version in sorted(versions):
+            if not re.fullmatch(r'8\.[1-5]', version):
+                raise RuntimeError('Cannot refresh unknown registered PHP version for cron rollout')
+            service = f'php{version}-fpm'
+            active = subprocess.run(['systemctl', '--no-ask-password', 'is-active', '--quiet', service], timeout=15)
+            if active.returncode == 3:
+                continue
+            if active.returncode or subprocess.run(
+                    ['systemctl', '--no-ask-password', 'reload', service], timeout=30).returncode:
+                raise RuntimeError(f'Failed to refresh {service} for managed cron rollout')
+
+    def _activate_cron_rollout(self, root, files, vhosts, sites):
+        """Keep the batch excluded while changing tenant callers and the host queue."""
+        angie = str(root / 'etc/angie')
+        changes = {str(path): after for path, (before, after) in vhosts.items() if before != after}
+        updated = self._publish_tenant_cron_files(files)
+        changed_sites = {entry[4] for entry in updated}
+        php_versions = {version for domain, _, _, version in sites if domain in changed_sites}
+        vhosts_active = False
+        try:
+            if changes:
+                if any(path.read_bytes() != before.encode() for path, (before, _) in vhosts.items()):
+                    raise RuntimeError('A tenant vhost changed during cron rollout')
+                if not self._apply_angie_configuration(angie, changes):
+                    raise RuntimeError('Could not validate or activate tenant wp-cron blockers')
+                vhosts_active = True
+            self._reload_cron_php(root, php_versions)
+            if self._sync_control_payload() is False:
+                raise RuntimeError('Could not publish managed host cron queue')
+        except Exception:
+            self._restore_tenant_cron_files(updated)
+            if vhosts_active and not self._apply_angie_configuration(
+                    angie, {str(path): vhosts[path][0] for path in vhosts if str(path) in changes}):
+                raise RuntimeError('Tenant wp-cron vhost recovery required; retain rollout artifacts') from None
+            self._reload_cron_php(root, php_versions)
+            raise
+
+    def sync_binaries(self):
+        """Deploy the shared WordPress runner before switching the host and dashboard callers."""
+        from pathlib import Path
+        deployment_helper()
+        from cron import QueueBusy, host_lock
+        root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+        sites = []
+        if not self.dry_run and os.path.isfile(self.db_file):
+            database = Path(self.db_file).resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(database, uri=True)) as connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE name='sites' AND type='table'").fetchone():
+                    sites = connection.execute('SELECT domain,user,site_path,php_version FROM sites ORDER BY domain').fetchall()
+        if not sites:
+            return self._sync_control_payload()
+        domains = ', '.join(site[0] for site in sites)
+        try:
+            with host_lock(root):
+                files, vhosts = self._plan_tenant_cron(root, sites)
+                self._activate_cron_rollout(root, files, vhosts, sites)
+        except QueueBusy:
+            raise RuntimeError('Managed cron batch is active; wait for it to finish and retry rollout') from None
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f'ERROR: Managed cron rollout incomplete for {domains}. {error}', file=sys.stderr)
+            raise
+        self.log(f'Verified managed cron rollout for {len(sites)} site(s).', Colors.GREEN)
+        return True
+
     def sync_tenants(self) -> int:
         """
         Synchronizes all existing active tenant sites:
-        - Deploys updated MU-plugins (leanstack-bridge, leanstack-holepunch, leanstack-apcu, leanstack-shield)
+        - Deploys unrelated managed MU-plugins after checked cron rollout
         - Ensures tenant Nginx custom files and cache-config.conf exist
         - Ensures dedicated per-site FastCGI cache directories and Angie cache zones exist
         """
@@ -2350,10 +2473,19 @@ www-data hard nofile 65535
             elif sites and not self.dry_run:
                 self.log("Database permissions unchecked: root access is required.", Colors.YELLOW)
 
+        if not self.dry_run and (os.geteuid() == 0 or os.environ.get('LEANSTACK_ROOT')):
+            self.record_recovery_stage('tenant follow-up: control payload')
+            try:
+                if self.sync_binaries() is False:
+                    raise RuntimeError('Required tenant follow-up failed: control payload')
+            except Exception:
+                conn.close()
+                raise
+            self.record_recovery_stage('tenant reconciliation')
+
         synced_count = 0
         php_reloaded_needed = False
         mu_plugins = [
-            ("leanstack-bridge.php.tpl", "leanstack-bridge.php"),
             ("leanstack-holepunch.php.tpl", "leanstack-holepunch.php"),
             ("leanstack-apcu.php.tpl", "leanstack-apcu.php"),
             ("leanstack-shield.php.tpl", "leanstack-shield.php"),
@@ -3052,8 +3184,7 @@ from           noreply@{domain}
         if acl_enabled:
             self.reconcile_valkey_acls(acl_updates, acl_file=acl_file, socket=socket)
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
-            for stage, reconcile in (("control payload", self.sync_binaries),
-                                     ("templates and profiles", self.sync_templates_and_profiles),
+            for stage, reconcile in (("templates and profiles", self.sync_templates_and_profiles),
                                      ("Angie TLS", self.reconcile_angie_tls),
                                      ("MariaDB tuning", self.reconcile_mariadb_tuning),
                                      ("PHP tuning", self.reconcile_php_opcache)):
@@ -3781,8 +3912,6 @@ from           noreply@{domain}
             if pulled and not self.dry_run and "--post-pull" not in sys.argv:
                 new_script = os.path.join(self.core_dir, "bin", "ls-upgrade")
                 if os.path.isfile(new_script):
-                    self.sync_binaries()
-                    self.sync_templates_and_profiles()
                     self.log("Re-executing upgrade with updated code...", Colors.CYAN, prefix="  🔄")
                     try:
                         options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
@@ -3807,7 +3936,8 @@ from           noreply@{domain}
         # 5. Binaries & Recommended Packages & PHP Repo
         self.upgrade_stage = "payload deployment"
         self.record_recovery_stage(self.upgrade_stage)
-        self.sync_binaries()
+        if self.sync_binaries() is False:
+            return False
         self.upgrade_stage = "recommended packages"
         if not self.reconcile_recommended_packages():
             return False

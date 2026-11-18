@@ -1,68 +1,74 @@
-# Phase 5 — Coordinate cron and bound its work
+# Phase 5 — Reliable scheduled jobs for managed WordPress sites
 
-Preserve the previous native PHP runner fix: do not return to a WP-CLI execution path that requires disabled `proc_open`.
+## Delivered and verified
 
-## P5.1 — Share one per-site execution owner
+All three milestones passed local verification on 19 November 2026. GPT-6.2 Sol High implemented the approved scope. The full Python suite passed 811 tests with zero skips, including 34 cron regressions. All ten shell checks passed. Changed Python files parsed with Python 3.10 grammar. Changed Bash entry points passed syntax checks. Both PHP templates and the PHP test fixture passed lint on PHP 8.5.4.
 
-**Effort:** High. **Depends on:** P2.2. **Addresses:** R08 coordination.
+| Milestone | Observed behavior |
+| --- | --- |
+| [P5.1 — One owner and ordered rollout](evidence/P5.1.md) | A real WordPress admin request reported busy during a host callback. The callback produced one side effect. Fresh and upgrade fixtures covered the installer, site creation, tenant sync and standalone updater. |
+| [P5.2 — Durable outcomes and deliberate replay](evidence/P5.2.md) | Two subsequent ticks preserved one uncertain side effect. Administrator replay delivered the reviewed occurrence, kept its future recurrence and rejected a repeated form. |
+| [P5.3 — Bounded fair dispatch](evidence/P5.3.md) | All 25 slow sites got a turn within four started batches. The real CLI timed out a PHP worker after 60.14 seconds. |
 
-**Read:** `ls-cron-queue.run_site_cron` and embedded PHP; bridge `handle_run_cron_now` and telemetry methods; site-create/upgrader MU-plugin deployment; generated `DISABLE_WP_CRON` setting; cron service/timers.
+The native checks used private WordPress, MariaDB, PHP-FPM and Angie instances. Supported-host systemd cleanup after scheduler SIGKILL and event lateness under production load remain Phase 8 release checks.
 
-**Allowed changes:** cron queue, bridge template, `core/templates/leanstack-cron.php.tpl` (new shared runner), its site-create/upgrade deployment lists, `core/templates/vhost.conf.tpl` for the managed cron route, `tests/test_reliability_cron.py`, PHP fixtures under `tests/integration/`.
+## Outcome and baseline
 
-**Implement:**
-1. Move the duplicated due-event loop into `leanstack-cron.php.tpl`, deployed as a MU-plugin with one `leanstack_run_due_cron` entry point. Both native CLI and dashboard call it after WordPress bootstrap. Deploy the helper before its callers; a missing helper produces a visible failure.
-2. Acquire a per-site nonblocking `flock` in that shared runner for the whole due-event pass. Resolve one stable site-specific lock beside the existing per-site cron status location through the shared PHP helper; CLI and dashboard must not calculate different paths. Verify both PHP users and open_basedir permit it. Never unlink the lock file on normal release.
-3. Distinguish busy/skipped from success and failure. A terminated owner must release its OS lock; do not rely only on a timestamp lease.
-4. Inventory alternate triggers. Keep `DISABLE_WP_CRON` enabled for managed sites and explicitly reject direct HTTP `/wp-cron.php` in their vhost; this platform already replaces HTTP cron with the native queue. Remove documented external schedules that invoke native WordPress/WP-CLI cron directly, replacing them with the managed queue command. If a site explicitly requires an alternate trigger, leave its rollout blocked until that trigger calls the same runner; do not silently break an operator integration or claim coordination of unmodified third-party code.
-5. Preserve current capability/nonce checks for the dashboard, PHP sandbox paths, selected PHP version, telemetry and canonical/legacy invocation.
+At `c4c10cc`, the timer and the dashboard each contain their own WordPress cron loop. The shell takes a batch lock when it can open it. The dashboard never takes that lock. Both remove events before invoking their callbacks. The shell counts an exception as processed, masks timeout and batch exit statuses, and starts each scan at the beginning of an unordered registry query. The server already has one canonical systemd timer and compatibility aliases.
 
-**Verify:** V; PHP integration fixture launches dashboard and CLI concurrently and proves one callback invocation; distinct sites can run concurrently; kill/retry releases ownership; busy result does not overwrite a prior success as a new completed run. Assert runner never calls proc_open. Native/alternate-trigger coverage is required in P8.2.
+Three outcomes close the implementation. A shop gets one active managed runner. An operator can distinguish delivered work from a callback that may already have had side effects. All eligible sites receive dispatch opportunities within a bounded number of batches. Use the existing timer, tenant PHP runtime, filesystem and site registry. The base install gains no resident worker, external queue, WP-CLI dependency or request-time polling. WooCommerce and Action Scheduler keep their own job records and retry rules.
 
-**If failure:** inspect different lock paths, bootstrap ordering, PHP open_basedir and user permissions. Do not put all sites behind the maintenance lock or bypass the PHP sandbox to make the test pass.
+## P5.1 — Give the scheduled and manual paths one owner
 
-**Finish:** evidence then C: `fix: coordinate cron entry points per tenant`.
+**Why.** A merchant presses Run Now while the timer handles the same order email. Two processes can read the same due event before either removes it. A host-only lock cannot coordinate a request already running inside the site's PHP-FPM pool.
 
-## P5.2 — Preserve failure evidence and make retry semantics explicit
+**Implementation.**
 
-**Effort:** High. **Depends on:** P5.1. **Addresses:** R08 failure/delivery semantics.
+1. Move the common due-event entry point to the managed MU-plugin `leanstack-cron.php`. Load definitions cheaply. The batch launches the registered PHP version as the tenant, with the current sandbox, WordPress environment, and bootstrap. The authenticated dashboard calls the same function. Preserve its capability and nonce checks. The canonical and legacy queue commands use the same host entry point.
+2. Acquire one nonblocking exclusive `flock` before reading due events or recovering interrupted state. Hold the descriptor through callback, journal and summary writes. Use one deterministic tenant-private path resolved identically by both callers, including supported older layouts. Treat an inaccessible lock as an error. Release by closing the descriptor and keep its inode in place. A losing caller reports busy without changing completion history. Different sites run independently.
+3. Ship the runner through actual create, sync, installer and upgrade paths. Publish the helper before switching callers. A partial rollout must identify the affected site. Preserve tenant customizations. Keep `DISABLE_WP_CRON` enabled on managed sites and reject the direct `/wp-cron.php` HTTP route on fresh and safely recognized existing vhosts. Report a conflicting custom route or known alternate scheduler before replacing it. Explain how an external operator can use the managed command. Unmanaged CLI calls and independent plugin workers are outside this ownership guarantee.
+4. Use the site's tenant identity for per-site writes. Historical telemetry can be read from its previous location. Host-wide state lives outside tenant-writable directories. Keep ordinary web requests free of lock acquisition, scans and journal reads.
 
-**Read:** shared runner, WordPress reschedule/unschedule result handling, CLI timeout/status parsing, bridge `update_cron_status_meta`, dashboard notices.
+**Accept when.** Hold a callback open and invoke the actual dashboard and CLI paths simultaneously. Exactly one callback records a side effect. The other returns busy. Another site's job still runs. Kill the lock holder and reacquire the same file. Exercise fresh and installed layouts, the legacy alias, a missing helper, unwritable lock, missing PHP version, an unauthorized dashboard request, invalid nonce and a custom vhost conflict. Check the HTTP route using Angie where available and lint rendered PHP.
 
-**Allowed changes:** shared PHP runner, bridge, cron queue and focused tests. Reuse WordPress options or an existing per-site state store; no new queue service.
+## P5.2 — Make failure visible and replay deliberate
 
-**Implement:**
-1. Identify an event by original timestamp, hook and WordPress's existing argument key; do not invent a different argument serialization. Before destructive scheduling changes, persist a bounded execution record with event identity, run ID and state.
-2. Check reschedule/unschedule failures and preserve WordPress recurrence behavior. Do not claim changing the unschedule order alone gives exactly-once execution.
-3. Record success only after callback returns successfully. Record exceptions, fatal shutdowns and outer timeouts as failed or uncertain; count attempted/succeeded/failed separately.
-4. Default ambiguous/partially executed events to `needs_review`. Automatic retries are allowed only for explicitly retry-safe/idempotent hooks, with bounded attempts/backoff and a retained terminal failure. Other hooks need a deliberate operator retry. Never blindly replay payments, mail or other side effects.
-5. Reconcile interrupted running records on the next run without losing the failure. Bound history size/age, retaining unresolved failures. Store only the minimum diagnostic data and avoid customer payloads in shared logs.
-6. Propagate PHP/timeout exit status through Bash and the final batch. Remove unconditional `|| true` masking. Dashboard notices and JSON must reflect the actual result.
+**Why.** A shop's integration records a shipping label, then its PHP process exits before returning. A green dashboard hides the failure. Running it again without checking the shipping provider can buy a second label. A delayed recurring job also needs its future occurrence preserved.
 
-**Verify:** V plus PHP fixtures for success, exception before/after a synthetic side effect, fatal error, failed reschedule, timeout and process kill. Assert no false completed status, no silent disappearance, bounded retry and no automatic replay of an uncertain non-idempotent event. Test stderr without telemetry and telemetry plus nonzero exit.
+**Implementation.**
 
-**If failure:** inspect which layer swallowed the status and whether callback side effects preceded failure. Do not “repair” an uncertain event by deleting its record or resetting attempts.
+1. Under the site lock, identify each due occurrence by the original WordPress timestamp, hook and existing argument key. Record the run and occurrence before rescheduling, unscheduling or entering the callback. Keep any arguments needed for retry in tenant-private storage. Shared logs and status summaries contain bounded identifiers and counts. Keep raw arguments, plugin output and exception text that might contain customer data out of shared diagnostics.
+2. Use the WordPress scheduling APIs, request their error returns, and check each result. Preserve core recurrence behavior. Invoke the callback only after the required scheduling steps succeed. After a partial scheduling change, reconcile with the exact original and future occurrence. If the result is ambiguous, retain it for review. A later recurring occurrence is a different event.
+3. Count attempted, succeeded, failed and uncertain outcomes. Record success only after the callback returns. A normal exception can follow an external side effect. Classify an interrupted in-flight event for review on the next acquisition, including fatal exit, PHP `exit`, timeout, TERM and SIGKILL. Exit status takes precedence over any text emitted by the child. A successful run must never erase an unresolved outcome.
+4. Default to zero automatic retries. Permit an explicitly declared idempotent hook to opt in using a WordPress filter. Proposed cap is two retries after the first attempt with delays of at least one and five minutes. Persist attempts and eligibility under the same site lock. Do not enqueue a second recurrence or automatically classify payments, emails, webhooks or the Action Scheduler dispatcher as retry-safe.
+5. Provide a deliberate review action in the existing dashboard. An authorized operator can acknowledge an externally reconciled event, or explicitly retry the exact retained occurrence after checking the external system. Reject stale or repeated submissions using occurrence identity and state. A successful retry must not schedule the next recurrence twice. Protect payloads and refuse unsafe replay if the original arguments cannot be recovered faithfully.
+6. Retain at most 20 recent run summaries for compatibility. Bound unresolved event records by count and bytes. Never evict unresolved entries to make room. At the limit, report review required and stop before claiming another event. Keep this work proportional to due events. Preserve legacy history fields for current consumers, count completed callbacks accurately, and expose the new outcomes in the dashboard and CLI.
 
-**Finish:** evidence then C: `fix: retain cron failures and propagate execution status`.
+**Accept when.** Exercise one-shot and recurring success with real WordPress data. Inject reschedule failure, unschedule failure, failed journal publication, thrown exception before and after a synthetic side effect, fatal shutdown, timeout, and kill between schedule mutation and post-callback write. Check the cron array, retained record, counters, later recurrence and side-effect count after two more ticks. Verify backoff across restarts, retry exhaustion, explicit replay and acknowledgment, duplicate form submission, full journal and legacy telemetry. Test zero events, stderr without a valid result, and valid-looking output followed by a nonzero exit. Exercise the bounded state transition with small fixtures and reserve payment tests for synthetic effects.
 
-## P5.3 — Schedule fair batches within a service deadline
+## P5.3 — Give every eligible site a turn within the service deadline
 
-**Effort:** High. **Depends on:** P5.2, P4.1. **Addresses:** R07.
+**Why.** On a host with 25 shops, the first few sites can use each tick's available time. Work at Shop 25 can be late even when the timer looks healthy. Extending the service timeout leaves the same ordering problem.
 
-**Read:** queue site enumeration and xargs dispatch; `systemd/cp-cron.service`, `ls-cron.timer`, `cp-cron.timer`; cron status reporting; SQLite helper.
+**Implementation.**
 
-**Allowed changes:** queue and small scheduler helper only if needed, DB helper/state schema if chosen, cron service/timers, cron tests.
+1. Retain one canonical host batch lock. Read registered sites in stable site-ID order and persist the next dispatch position in one small, atomically replaced host-owned state file. Keep scheduled rotation separate from `--domain` requests. A missing target is a distinct failure. A busy host is visible. Do not silently proceed unlocked. Avoid a second queue database or periodic agent.
+2. Rotate around the last attempted site. Record progress at dispatch so an interrupted batch makes forward progress. Document the small crash window between recording progress and starting a child. A skipped turn is revisited on wraparound. On an invalid cursor, log the reset and recover deterministically. Handle sparse IDs, deletions, new registrations, empty batches and busy or failing sites.
+3. Reuse Phase 4's four-worker ceiling. Use a monotonic 150-second batch budget within the existing 180-second systemd timeout. Allow 60 seconds per site and a bounded five-second termination grace. Start a child only when its full execution and cleanup window fits. Start comparisons use monotonic time. Wall time is for reporting across invocations.
+4. The scheduler supervises and reaps its child process groups. On timeout or TERM, stop new admissions, terminate, escalate after grace, and reap the children. Preserve per-site results, mixed-batch failures and truthful timeout status. A scheduled pass can report normal deferrals without claiming the deferred sites ran. Avoid an unbounded stdout/stderr capture or a database poll per site. Keep JSON status additive for existing callers.
+5. Report cursor, visited/deferred/busy/failed/timed-out counts and oldest known dispatch wait. Keep an unknown age distinguishable from zero, especially on first install or after a cursor reset. This is host dispatch lateness. WordPress event latency requires a due timestamp from the tenant. Document the difference. Preserve the existing timer and aliases unless a real check demonstrates a unit change is required.
 
-**Implement:**
-1. Use deterministic site ordering and persist a next-site cursor outside tenant-controlled status. Update it atomically as work is dispatched, so killing a batch does not always restart at the first site.
-2. Start with explicit, compatible timing: the existing 180-second outer service timeout, at most a 150-second internal batch budget, and a 60-second per-site deadline plus bounded termination grace. Recalculate if supported policy changes; never start work that cannot fit the remaining budget.
-3. Use a monotonic clock for deadlines. Limit concurrency to the configured cap (currently four) and the cron reserve from P4.1. Wait/reap all children and terminate their process groups on deadline.
-4. Advance fairly past failed/slow sites. Handle additions/deletions between ticks and an invalid cursor without permanently skipping a tenant.
-5. Expose next cursor, oldest pending age, skipped/busy, failed and timed-out counts. Keep explicit `--domain` requests from corrupting the normal round-robin cursor.
-6. Preserve one canonical timer schedule and legacy aliases. A repeated batch must not grow overlapping children or leave the service active indefinitely.
+**Fairness acceptance.** With a fake monotonic clock and 25 sites taking 60 seconds, only two four-site waves fit in 150 seconds with the five-second reserve. Eight sites can launch per full batch. All 25 must be offered a turn within four started batches under the fixture assumptions. Measure elapsed time separately, since ticks can coalesce while a oneshot service runs. Repeat with fast, slow, busy and failing sites, late ticks, clock jumps, membership changes and an explicit-domain invocation between batches. Assert maximum concurrency, no launches inside the final unsafe window and no surviving child processes after timeout or termination. Include one real subprocess group test in addition to fake-clock arithmetic.
 
-**Verify:** V with fake clock and 25 sites at 60-second duration: later sites are dispatched across successive ticks, concurrency never exceeds the cap, no new launch violates remaining deadline and every eligible site receives a turn within the computed bound. Test added/deleted sites, corrupt state, TERM and explicit-domain execution. Real timing and systemd kill behavior go to P8.2/P8.3.
+## File scope and verification
 
-**If failure:** inspect cursor publication versus launch, wall-clock usage and orphan process groups. Increasing service timeout alone is not a fairness fix.
+| Area | Proposed paths and purpose |
+| --- | --- |
+| Tenant execution and presentation | New `core/templates/leanstack-cron.php.tpl`, plus `core/templates/leanstack-bridge.php.tpl` for shared execution, review, notices and compatibility. `core/templates/vhost.conf.tpl` and existing `core/templates/wp-config.php.tpl` where needed for managed HTTP cron. |
+| Host dispatch, inventory and packaging | `core/bin/ls-cron-queue`, `core/bin/lsctl`, `core/bin/ls-upgrade`, `core/lib/deployment.py`. Use a small new `core/lib/cron.py` for deterministic scheduling and process supervision, or put that code in the existing executable if installed callers permit it. `core/lib/db.py` and `core/lib/capacity.py` only for existing inventory/concurrency contracts. `installer/tui.py`, `installer/provision.py`, `core/bin/cp-cron-queue`, and the canonical `systemd/cp-cron.service` or `cp-cron.timer` only if their actual delivery contracts require changes. |
+| Regression and native fixtures | New `tests/test_reliability_cron.py` and narrowly scoped PHP/native cron fixtures under `tests/integration/`. Update cron-specific assertions in `tests/test_cli_and_templates.py`, `tests/test_tuning.py`, `tests/test_upgrade_and_migration.py`, `tests/test_reliability_deploy.py`, `tests/test_reliability_acl_lifecycle.py` or `tests/test_reliability_recovery.py` only where the existing test embeds an obsolete contract. |
+| Operator documentation and proof | `docs/OPERATIONS_MANUAL.md`, this plan, Phase 5 entries in `plan.md`, and `docs/implementation/evidence/P5.{1,2,3}.md`. Preserve unrelated worktree edits. |
 
-**Finish:** evidence then C: `fix: schedule bounded fair cron batches`.
+Use GPT-6.2 Sol High for implementation. Verify the three workflows through their normal entry points. Test both the PHP state transitions and real scheduler processes. Run rendered-PHP lint, changed Bash/Python syntax, full Python discovery, the ten shell checks and whitespace checks. Prefer local private sockets, disposable databases and synthetic WordPress hooks. Record the runtime versions, substitutions, skips, and precise native coverage. Phase 8 owns supported-host systemd kill behavior, production-load lateness and the broader recovery drill. Report failed or unverified cases explicitly and commit only the verified Phase 5 scope.
+
+The owner approved all three milestones and one additional entry point, `update.sh`. This standalone updater previously copied the host cron launcher before the ordered upgrader could install the corresponding tenant runner. Its regression belongs with rollout verification.

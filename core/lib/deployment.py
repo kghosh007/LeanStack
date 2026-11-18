@@ -6,11 +6,12 @@ from pathlib import Path
 import shutil
 import stat
 import re
+import secrets
 import tempfile
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
-           "recovery.py", "valkey.py", "capacity.py", "db_policy.py")
+           "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
@@ -34,6 +35,264 @@ server {
     location / { return 444; }
 }
 '''
+
+_CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
+_CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
+_CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
+CRON_PLUGINS = ('leanstack-cron.php', 'leanstack-bridge.php')
+# Exact generated assets shipped before the shared cron runner (c4c10cc).
+CRON_LEGACY_TEMPLATES = {
+    'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',
+    'vhost.conf.tpl': '93faf6e0663096a553c664b2890917f111b6b32a76c8fbdd72025a245294fc16',
+}
+
+
+def managed_cron_vhost(content, domain, site_path):
+    """Add the exact HTTP blocker only to recognized LeanStack server blocks."""
+    if not re.search(r'^# LeanStack Virtual Host Configuration for: ' + re.escape(domain) + r'(?:[ \t]|$)', content, re.M | re.I):
+        raise ValueError('Unrecognized tenant vhost')
+    if _CRON_ROUTE.search('\n'.join(line.split('#', 1)[0] for line in content.replace(_CRON_BLOCK, '').splitlines())):
+        raise ValueError('Custom wp-cron route requires operator review')
+    servers = list(re.finditer(r'(?ms)^server[ \t]*\{\n.*?^\}[ \t]*(?=\n|$)', content))
+    if not 1 <= len(servers) <= 2 or len(servers) != len(re.findall(r'(?m)^server[ \t]*\{', content)):
+        raise ValueError('Unrecognized tenant vhost structure')
+    for server in reversed(servers):
+        block = server[0]
+        names = re.findall(r'(?m)^[ \t]+server_name[ \t]+([^;\n]+);', block)
+        roots = list(re.finditer(r'(?m)^[ \t]+root[ \t]+([^;\n]+);\n', block))
+        if (len(names) != 1 or domain.casefold() not in names[0].lower().split()
+                or len(roots) != 1 or roots[0][1] != str(site_path) or block.count(_CRON_BLOCK) > 1):
+            raise ValueError('Tenant vhost identity or custom cron route requires operator review')
+        if _CRON_BLOCK not in block:
+            offset = server.start() + roots[0].end()
+            content = content[:offset] + _CRON_BLOCK + content[offset:]
+    return content
+
+
+def managed_cron_wp_config(content):
+    """Keep literal DISABLE_WP_CRON enabled and support the standard WordPress bootstrap."""
+    declaration = re.compile(r'''(?im)^([ \t]*define[ \t]*\([ \t]*['"]DISABLE_WP_CRON['"][ \t]*,[ \t]*)(true|false|1|0)([ \t]*\)[ \t]*;)''')
+    uncommented = '\n'.join(line for line in content.splitlines() if not line.lstrip().startswith(('//', '#', '*')))
+    if re.search(r'\bDISABLE_WP_CRON\b', uncommented):
+        if len(list(declaration.finditer(content))) != 1 or len(re.findall(r'\bDISABLE_WP_CRON\b', uncommented)) != 1:
+            raise ValueError('Custom DISABLE_WP_CRON declaration requires operator review')
+        return declaration.sub(r'\g<1>true\g<3>', content, count=1)
+    anchor = re.compile(r'''(?m)^[ \t]*require_once[ \t]+ABSPATH[ \t]*\.[ \t]*['"]wp-settings\.php['"][ \t]*;''')
+    matches = list(anchor.finditer(content))
+    if len(matches) != 1:
+        raise ValueError('Unrecognized WordPress bootstrap in wp-config.php')
+    offset = matches[0].start()
+    return content[:offset] + "define( 'DISABLE_WP_CRON', true );\n" + content[offset:]
+
+
+def cron_route_conflict(paths):
+    """Return a custom include with an explicit wp-cron route, if present."""
+    for index, path in enumerate(paths):
+        if index >= 128:
+            raise ValueError('Too many tenant includes for checked cron rollout')
+        try:
+            content = _cron_read(path).decode('utf-8')
+        except (OSError, UnicodeError):
+            raise ValueError(f'Cannot safely inspect custom cron configuration file: {path}') from None
+        if any(_CRON_ROUTE.search(line.split('#', 1)[0]) for line in content.splitlines()):
+            return path
+    return None
+
+
+def alternate_cron_trigger(root, domain, user, site_path):
+    """Return the local scheduler file that already dispatches this site's WP cron."""
+    spool = root / 'var/spool/cron'
+    tenant_jobs = {spool / 'crontabs' / user, spool / user}
+    system_jobs = {root / 'etc/crontab', spool / 'crontabs/root', spool / 'root'}
+    for suffix in ('d', 'hourly', 'daily', 'weekly', 'monthly'):
+        system_jobs.update((root / ('etc/cron.' + suffix)).glob('*'))
+    system_jobs.update((root / 'etc/systemd/system').glob('*.service'))
+    site = re.compile(r'(?<![\w.-])(?:' + '|'.join(map(re.escape, (domain, str(site_path), user))) + r')(?![\w.-])', re.I)
+    for path in sorted(tenant_jobs | system_jobs):
+        if path.is_file():
+            target = path if path in tenant_jobs else path.resolve()
+            # A package unit may be a symlink to a regular unit within this host.
+            if not target.is_relative_to(root):
+                raise ValueError(f'Unsupported cron inventory file: {path}')
+            for line in _cron_read(target).decode('utf-8', errors='replace').splitlines():
+                command = line.split('#', 1)[0]
+                if _CRON_TRIGGER.search(command) and (path in tenant_jobs or site.search(command)):
+                    return path
+    return None
+
+
+def _cron_read(path, limit=1024 * 1024):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError(f'Unsafe or oversized cron rollout file: {path}')
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError(f'Oversized cron rollout file: {path}')
+    return content
+
+
+def cron_sources(templates, root=None):
+    """Read required package templates and previous managed digests before rollout."""
+    content = {name: _cron_read(templates / (name + '.tpl')) for name in CRON_PLUGINS}
+    if any(not value.startswith(b'<?php') for value in content.values()):
+        raise ValueError('Incomplete cron MU-plugin templates')
+    if any(b'function ' + name + b'(' not in content[CRON_PLUGINS[0]] for name in (
+            b'leanstack_run_due_cron', b'leanstack_cron_status', b'leanstack_cron_retry', b'leanstack_cron_acknowledge')):
+        raise ValueError('Shared cron helper is incomplete')
+    accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
+    accepted[CRON_PLUGINS[1]].add(CRON_LEGACY_TEMPLATES['leanstack-bridge.php.tpl'])
+    record = root / 'etc/lsctl/template-state.json' if root is not None else None
+    if record is not None and os.path.lexists(record):
+        info = record.lstat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('Cron template provenance is not private and owned')
+        previous = json.loads(_cron_read(record)).get('templates', {})
+        for name in CRON_PLUGINS:
+            digest = previous.get(name + '.tpl')
+            if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
+                accepted[name].add(digest)
+    return content, accepted
+
+
+def _cron_site_vhost(angie, domain, site_path):
+    paths = {entry.resolve(strict=True) for directory in ('http.d', 'sites-available', 'sites-enabled')
+             for name in (domain, domain + '.conf') if os.path.lexists(entry := angie / directory / name)}
+    if len(paths) != 1:
+        raise ValueError('Missing or ambiguous tenant Angie vhost')
+    path = paths.pop()
+    if not path.is_relative_to(angie):
+        raise ValueError('Tenant vhost points outside Angie configuration')
+    before = _cron_read(path).decode('utf-8')
+    return path, (before, managed_cron_vhost(before, domain, site_path))
+
+
+def cron_site_plan(root, domain, user, site_path, sources, accepted):
+    """Plan verified cron changes for one installed site without writing any file."""
+    if (not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', domain)
+            or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', user)):
+        raise ValueError('Invalid registered site identity')
+    site_path = Path(site_path)
+    content = site_path / 'wp-content'
+    mu = content / 'mu-plugins'
+    if (not site_path.is_absolute() or not site_path.is_relative_to(root) or site_path.resolve() != site_path
+            or content.resolve() != content or mu.resolve() != mu or not content.is_dir()
+            or not (site_path / 'wp-load.php').is_file()):
+        raise ValueError('Registered WordPress layout is missing or uses an unsupported custom path')
+    if conflict := alternate_cron_trigger(root, domain, user, site_path):
+        raise ValueError(f'Alternate cron trigger in {conflict}; replace it with lsctl cron:run --domain={domain}')
+    angie = root / 'etc/angie'
+    custom = (angie / 'tenant-custom' / domain, site_path.parent / 'nginx', content / 'nginx-custom')
+    for directory in custom:
+        if os.path.lexists(directory) and (directory.resolve() != directory or not directory.is_dir()):
+            raise ValueError(f'Unsupported custom cron configuration directory: {directory}')
+    if conflict := cron_route_conflict(path for directory in custom for path in directory.glob('*.conf')):
+        raise ValueError(f'Custom wp-cron route in {conflict}; reconcile it before rollout')
+    vhost, vhost_content = _cron_site_vhost(angie, domain, site_path)
+    wp_config = site_path / 'wp-config.php'
+    if not os.path.lexists(wp_config):
+        wp_config = site_path.parent / 'wp-config.php'
+    before = _cron_read(wp_config)
+    files = {wp_config: (before, managed_cron_wp_config(before.decode('utf-8')).encode())}
+    for name in CRON_PLUGINS:
+        target = mu / name
+        previous = _cron_read(target) if os.path.lexists(target) else None
+        if previous is not None and hashlib.sha256(previous).hexdigest() not in accepted[name]:
+            raise ValueError(f'Unknown customized MU-plugin {target}; preserve and reconcile it before rollout')
+        files[target] = (previous, sources[name])
+    return files, vhost, vhost_content
+
+
+def preflight_cron_install(core, root):
+    """Require ordered upgrade before the installer changes an unreconciled live queue."""
+    import sqlite3
+    from contextlib import closing
+    databases = {path.resolve() for name in ('lsctl', 'cpctl')
+                 if (path := root / 'var/lib' / name / 'sites.db').is_file()}
+    sites = []
+    try:
+        for database in sorted(databases):
+            with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE name='sites' AND type='table'").fetchone():
+                    sites.extend(connection.execute('SELECT domain,user,site_path FROM sites'))
+        if not sites:
+            return False
+        sources, accepted = cron_sources(core / 'templates')
+        queue = root / 'usr/local/bin/ls-cron-queue'
+        alias = queue.with_name('cp-cron-queue')
+        if (_cron_read(queue) != _cron_read(core / 'bin/ls-cron-queue') or not alias.is_symlink()
+                or alias.resolve() != queue):
+            raise ValueError('Registered host needs its cron queue migrated')
+        for domain, user, site_path in sites:
+            files, _, vhost = cron_site_plan(root, domain, user, site_path, sources, accepted)
+            if any(before != after for before, after in files.values()) or vhost[0] != vhost[1]:
+                raise ValueError(f'{domain} still needs its managed cron rollout')
+    except (OSError, sqlite3.Error, ValueError) as error:
+        raise RuntimeError('Use ls-upgrade to safely reconcile cron on this registered host: ' + str(error)) from None
+    return True
+
+
+def _replace_cron_tenant_file(path, before, after):
+    """Compare and replace a planned path from a subprocess with tenant privileges."""
+    if path.resolve() != path:
+        raise ValueError('Tenant cron file path changed')
+    path.parent.mkdir(exist_ok=True)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = '.leanstack-cron-' + secrets.token_hex(12)
+    try:
+        try:
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            saved = None
+            mode = 0o644
+        else:
+            with os.fdopen(descriptor, 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                    raise ValueError('Unknown tenant cron file ownership')
+                mode = stat.S_IMODE(info.st_mode)
+                saved = stream.read(1024 * 1024 + 1)
+        if saved != before:
+            raise ValueError('Tenant cron file changed')
+        if after is None:
+            os.unlink(path.name, dir_fd=parent)
+        else:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(after)
+                stream.flush()
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+        os.close(parent)
+
+
+def publish_cron_tenant_file(path, before, after, owner):
+    """Publish a tenant file without giving its writable ancestors control of root I/O."""
+    import subprocess
+    import sys
+    uid, gid = owner
+    if uid == 0:
+        raise ValueError('Registered WordPress site cannot run as root')
+    identity = {'user': uid, 'group': gid, 'extra_groups': []} if os.geteuid() == 0 else {}
+    if not identity and (uid, gid) != (os.geteuid(), os.getegid()):
+        raise ValueError('Cannot establish tenant identity')
+    payload = json.dumps([None if value is None else value.hex() for value in (before, after)])
+    code = (f'import json, sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); '
+            'from deployment import Path, _replace_cron_tenant_file; '
+            '_replace_cron_tenant_file(Path(sys.argv[1]), '
+            '*(None if value is None else bytes.fromhex(value) for value in json.load(sys.stdin)))')
+    result = subprocess.run([sys.executable, '-I', '-c', code, str(path)], input=payload, text=True,
+                            capture_output=True, timeout=15, **identity)
+    if result.returncode:
+        raise RuntimeError('Tenant cron file ownership or publication failed')
 
 
 def install_file(source, destination, mode=None):
@@ -94,8 +353,8 @@ def control_payload_paths(source, root="/"):
     return sorted(paths)
 
 
-def verify_payload(core, binary_target, helper_target):
-    """Check the finished command/helper set against the same source payload."""
+def verify_payload(core, binary_target, helper_target, *, template_target=None):
+    """Check installed helpers and commands, plus cron templates when installing them."""
     core = Path(core)
     validate_source(core)
     pairs = [(core / "lib" / name, Path(helper_target) / name) for name in HELPERS]
@@ -105,6 +364,11 @@ def verify_payload(core, binary_target, helper_target):
     for source, destination in pairs:
         if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(destination.read_bytes()).digest():
             raise OSError(f"Installed payload does not match source: {source.name}")
+    if template_target is not None:
+        plugins, _ = cron_sources(core / 'templates')
+        for name in (*(plugin + '.tpl' for plugin in plugins), 'wp-config.php.tpl', 'vhost.conf.tpl'):
+            if _cron_read(core / 'templates' / name) != _cron_read(Path(template_target) / name):
+                raise OSError(f'Installed managed cron template does not match source: {name}')
 
 
 def unit_payload(source):

@@ -922,17 +922,11 @@ except Exception:
         ;;
 
     cron:run)
-        shift 1 || true
-        if [ -x "/usr/local/bin/cp-cron-queue" ]; then
-            /usr/local/bin/cp-cron-queue "$@"
-        elif [ -x "/usr/local/bin/ls-cron-queue" ]; then
-            /usr/local/bin/ls-cron-queue "$@"
-        elif [ -f "${SCRIPT_DIR}/cp-cron-queue" ]; then
-            bash "${SCRIPT_DIR}/cp-cron-queue" "$@"
-        else
-            bash "${SCRIPT_DIR}/ls-cron-queue" "$@"
+        shift
+        if [ -x "${SCRIPT_DIR}/ls-cron-queue" ]; then
+            exec "${SCRIPT_DIR}/ls-cron-queue" "$@"
         fi
-        exit 0
+        exec /usr/local/bin/ls-cron-queue "$@"
         ;;
 
     cron:status)
@@ -967,28 +961,8 @@ except Exception:
             fi
         done
 
-        LOCK_HELD="false"
-        for lf in "/run/ls-cron.lock" "/tmp/ls-cron.lock"; do
-            if [ -e "$lf" ]; then
-                if ! flock -s -n "$lf" true 2>/dev/null; then
-                    LOCK_HELD="true"
-                    break
-                fi
-            fi
-        done
-
         if [ "$JSON_OUT" -eq 1 ]; then
-            leanstack_maintenance_external python3 - "$CRON_TIMER" "$CRON_SVC" "$LOCK_HELD" << 'PY'
-import sys, json, datetime
-ct, cs, lh = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3].strip()
-print(json.dumps({
-    "cron_timer": ct,
-    "cron_service": cs,
-    "cron_locked": (lh == "true"),
-    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-}, indent=2))
-PY
-            exit 0
+            exec python3 "${LIB_DIR}/cron.py" --status --json --timer "$CRON_TIMER" --service "$CRON_SVC"
         fi
 
         echo "=========================================================="
@@ -1025,26 +999,7 @@ PY
         fi
 
         echo ""
-        LOG_DISPLAY_PATH=""
-        if [ -f /var/log/lsctl/cron.log ]; then
-            LOG_DISPLAY_PATH="/var/log/lsctl/cron.log"
-        elif [ -f /var/log/cpctl/cron.log ]; then
-            LOG_DISPLAY_PATH="/var/log/cpctl/cron.log"
-        fi
-
-        if [ -n "$LOG_DISPLAY_PATH" ]; then
-            FILTERED_LOGS=$(grep -v "not allowed to use.*--chdir" "$LOG_DISPLAY_PATH" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 10 || true)
-            echo "Recent Cron Logs (${LOG_DISPLAY_PATH}):"
-            if [ -n "$FILTERED_LOGS" ]; then
-                echo "$FILTERED_LOGS"
-            else
-                echo "  (No errors or execution warnings reported in cron.log)"
-            fi
-        else
-            echo "Recent Cron Logs:"
-            echo "  (No errors or execution warnings reported in cron.log)"
-        fi
-        exit 0
+        exec python3 "${LIB_DIR}/cron.py" --status --timer "$CRON_TIMER" --service "$CRON_SVC"
         ;;
 
     profile:list|profile:ls)
@@ -1759,6 +1714,14 @@ except Exception:
             exit 0
         fi
 
+        CREATE_STAGE="managed cron template preflight for $DOMAIN"
+        for cron_template in leanstack-cron.php.tpl leanstack-bridge.php.tpl; do
+            if [[ ! -s "${TEMPLATE_DIR}/${cron_template}" || ! -r "${TEMPLATE_DIR}/${cron_template}" ]]; then
+                echo "ERROR: Managed cron rollout for $DOMAIN requires ${cron_template}. Restore the installed templates and retry." >&2
+                exit 1
+            fi
+        done
+
         RAND_PREFIX=$(openssl rand -hex 3)
         TABLE_PREFIX="wp_${RAND_PREFIX}_"
         RAND_SALT=$(openssl rand -hex 3)
@@ -1923,8 +1886,11 @@ EOF
         chmod 640 "${LOG_DIR}/msmtp.log"
 
         # Deploy LeanStack MU-Plugins Suite
+        CREATE_STAGE="managed cron plugin publication for $DOMAIN"
         mkdir -p "${WEB_ROOT}/wp-content/mu-plugins"
-        for tpl in leanstack-shield.php leanstack-bridge.php leanstack-holepunch.php leanstack-apcu.php leanstack-smtp.php; do
+        cp "${TEMPLATE_DIR}/leanstack-cron.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-cron.php"
+        cp "${TEMPLATE_DIR}/leanstack-bridge.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-bridge.php"
+        for tpl in leanstack-shield.php leanstack-holepunch.php leanstack-apcu.php leanstack-smtp.php; do
             if [ -f "${TEMPLATE_DIR}/${tpl}.tpl" ]; then
                 cp "${TEMPLATE_DIR}/${tpl}.tpl" "${WEB_ROOT}/wp-content/mu-plugins/${tpl}"
             fi

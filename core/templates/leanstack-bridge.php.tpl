@@ -119,6 +119,7 @@ class LeanStackBridge {
 
         // Anti-Thundering Background Cron Queue Handlers
         add_action( 'admin_post_leanstack_run_cron_now', array( $this, 'handle_run_cron_now' ) );
+        add_action( 'admin_post_leanstack_review_cron', array( $this, 'handle_review_cron' ) );
         add_filter( 'site_status_tests', array( $this, 'register_site_health_cron_test' ) );
         add_action( 'wp_dashboard_setup', array( $this, 'register_dashboard_widgets' ) );
         add_action( 'admin_bar_menu', array( $this, 'register_admin_bar_node' ), 100 );
@@ -1333,7 +1334,7 @@ class LeanStackBridge {
     public function get_cron_status() {
         $meta = array(
             'last_run'               => null,
-            'status'                 => 'active',
+            'status'                 => 'helper_missing',
             'ran_via'                => 'systemd_timer',
             'duration_ms'            => 0,
             'cpu_ms'                 => 0,
@@ -1345,75 +1346,26 @@ class LeanStackBridge {
             'avg_memory_mb'          => 0,
             'total_runs'             => 0,
             'total_events_processed' => 0,
+            'pending'                => array(),
+            'blocked'                => array(),
+            'blocked_count'          => 0,
         );
-        if ( $this->cron_status_file && file_exists( $this->cron_status_file ) ) {
-            $raw = @file_get_contents( $this->cron_status_file );
+        if ( function_exists( 'leanstack_cron_status' ) ) {
+            return array_merge( $meta, leanstack_cron_status() );
+        }
+        if ( $this->cron_status_file && is_file( $this->cron_status_file ) ) {
+            $raw = @file_get_contents( $this->cron_status_file, false, null, 0, 262144 );
             $json = json_decode( $raw, true );
             if ( is_array( $json ) ) {
-                $meta = array_merge( $meta, $json );
+                $meta = array_merge( $meta, array_intersect_key( $json, $meta ) );
+                $meta['status'] = 'helper_missing';
+                $meta['history'] = array_slice( (array) $meta['history'], 0, 20 );
+                $meta['pending'] = array();
+                $meta['blocked'] = array();
+                $meta['blocked_count'] = 0;
             }
         }
         return $meta;
-    }
-
-    public function update_cron_status_meta( $file, $duration_ms, $cpu_ms, $memory_mb, $events_processed, $iso_timestamp, $ran_via = 'ls-cron-queue' ) {
-        $existing = array();
-        if ( $file && file_exists( $file ) ) {
-            $raw = @file_get_contents( $file );
-            $json = json_decode( $raw, true );
-            if ( is_array( $json ) ) {
-                $existing = $json;
-            }
-        }
-
-        $history = isset( $existing['history'] ) && is_array( $existing['history'] ) ? $existing['history'] : array();
-        $run_entry = array(
-            'timestamp'        => $iso_timestamp,
-            'duration_ms'      => (float) $duration_ms,
-            'cpu_ms'           => (float) $cpu_ms,
-            'memory_mb'        => (float) $memory_mb,
-            'events_processed' => (int) $events_processed,
-            'ran_via'          => $ran_via,
-        );
-        array_unshift( $history, $run_entry );
-        $history = array_slice( $history, 0, 20 );
-
-        $total_dur = 0;
-        $total_cpu = 0;
-        $total_mem = 0;
-        foreach ( $history as $h ) {
-            $total_dur += isset( $h['duration_ms'] ) ? (float) $h['duration_ms'] : 0;
-            $total_cpu += isset( $h['cpu_ms'] ) ? (float) $h['cpu_ms'] : 0;
-            $total_mem += isset( $h['memory_mb'] ) ? (float) $h['memory_mb'] : 0;
-        }
-        $count = count( $history );
-        $avg_duration = $count > 0 ? round( $total_dur / $count, 2 ) : (float) $duration_ms;
-        $avg_cpu = $count > 0 ? round( $total_cpu / $count, 2 ) : (float) $cpu_ms;
-        $avg_mem = $count > 0 ? round( $total_mem / $count, 2 ) : (float) $memory_mb;
-
-        $total_runs = ( isset( $existing['total_runs'] ) ? (int) $existing['total_runs'] : 0 ) + 1;
-        $total_events = ( isset( $existing['total_events_processed'] ) ? (int) $existing['total_events_processed'] : 0 ) + (int) $events_processed;
-
-        $payload = array(
-            'last_run'               => $iso_timestamp,
-            'status'                 => 'completed',
-            'ran_via'                => $ran_via,
-            'duration_ms'            => (float) $duration_ms,
-            'cpu_ms'                 => (float) $cpu_ms,
-            'memory_mb'              => (float) $memory_mb,
-            'events_processed'       => (int) $events_processed,
-            'history'                => $history,
-            'avg_duration_ms'        => $avg_duration,
-            'avg_cpu_ms'             => $avg_cpu,
-            'avg_memory_mb'          => $avg_mem,
-            'total_runs'             => $total_runs,
-            'total_events_processed' => $total_events,
-        );
-
-        if ( $file ) {
-            @file_put_contents( $file, json_encode( $payload, JSON_PRETTY_PRINT ) );
-        }
-        return $payload;
     }
 
     public function handle_run_cron_now() {
@@ -1421,70 +1373,89 @@ class LeanStackBridge {
             wp_die( __( 'Unauthorized.', 'leanstack' ) );
         }
         check_admin_referer( 'leanstack_run_cron_action', 'leanstack_nonce' );
+        $this->require_cron_post();
+        $result = function_exists( 'leanstack_run_due_cron' )
+            ? leanstack_run_due_cron( 'wp_dashboard' ) : array( 'status' => 'helper_missing' );
+        $this->redirect_cron_result( $result );
+    }
 
-        $t0 = microtime( true );
-        $r0 = function_exists( 'getrusage' ) ? getrusage() : null;
-
-        $cron_array = _get_cron_array();
-        $executed = 0;
-        $now = time();
-
-        if ( ! empty( $cron_array ) ) {
-            foreach ( $cron_array as $timestamp => $hooks ) {
-                if ( $timestamp <= $now ) {
-                    foreach ( $hooks as $hook => $keys ) {
-                        foreach ( $keys as $k => $data ) {
-                            $schedule = isset( $data['schedule'] ) ? $data['schedule'] : false;
-                            $args = isset( $data['args'] ) ? $data['args'] : array();
-                            if ( $schedule ) {
-                                wp_reschedule_event( $timestamp, $schedule, $hook, $args );
-                            }
-                            wp_unschedule_event( $timestamp, $hook, $args );
-                            do_action_ref_array( $hook, $args );
-                            $executed++;
-                        }
-                    }
-                }
-            }
+    public function handle_review_cron() {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( __( 'Unauthorized.', 'leanstack' ) );
         }
-
-        $duration_ms = round( ( microtime( true ) - $t0 ) * 1000, 2 );
-        $cpu_ms = 0;
-        if ( $r0 && function_exists( 'getrusage' ) ) {
-            $r1 = getrusage();
-            $utime = ( $r1['ru_utime.tv_sec'] - $r0['ru_utime.tv_sec'] ) + ( $r1['ru_utime.tv_usec'] - $r0['ru_utime.tv_usec'] ) / 1e6;
-            $stime = ( $r1['ru_stime.tv_sec'] - $r0['ru_stime.tv_sec'] ) + ( $r1['ru_stime.tv_usec'] - $r0['ru_stime.tv_usec'] ) / 1e6;
-            $cpu_ms = round( ( $utime + $stime ) * 1000, 2 );
+        $this->require_cron_post();
+        $id = is_string( $_POST['attempt_id'] ?? null ) ? wp_unslash( $_POST['attempt_id'] ) : '';
+        if ( ! preg_match( '/\A[a-f0-9]{32}\z/', $id ) ) {
+            wp_die( __( 'Invalid cron attempt.', 'leanstack' ), '', array( 'response' => 400 ) );
         }
-        $memory_mb = round( memory_get_peak_usage( true ) / ( 1024 * 1024 ), 2 );
-        $iso_now = gmdate( 'Y-m-d\TH:i:s\Z' );
-
-        $status_data = $this->update_cron_status_meta( $this->cron_status_file, $duration_ms, $cpu_ms, $memory_mb, $executed, $iso_now, 'wp_dashboard' );
-
-        // Also mirror to candidate nginx dir if distinct
-        $doc_root = rtrim( ABSPATH, '/' );
-        $alt_cron_file = dirname( $doc_root ) . '/nginx/.cron_status.json';
-        if ( $alt_cron_file !== $this->cron_status_file && is_dir( dirname( $alt_cron_file ) ) ) {
-            @file_put_contents( $alt_cron_file, json_encode( $status_data, JSON_PRETTY_PRINT ) );
+        check_admin_referer( 'leanstack_review_cron_' . $id, 'leanstack_nonce' );
+        $operation = $_POST['review_operation'] ?? '';
+        if ( '1' !== ( $_POST['external_checked'] ?? '' ) || ! in_array( $operation, array( 'retry', 'acknowledge' ), true ) ) {
+            wp_die( __( 'Review the external system before submitting a cron action.', 'leanstack' ), '', array( 'response' => 400 ) );
         }
+        $callback = 'retry' === $operation ? 'leanstack_cron_retry' : 'leanstack_cron_acknowledge';
+        $result = function_exists( $callback ) ? $callback( $id ) : array( 'status' => 'helper_missing' );
+        if ( 'acknowledge' === $operation && 'ok' === ( $result['status'] ?? '' ) ) {
+            $result['status'] = 'acknowledged';
+        }
+        $this->redirect_cron_result( $result );
+    }
 
+    private function require_cron_post() {
+        if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+            wp_die( __( 'Cron actions require POST.', 'leanstack' ), '', array( 'response' => 405 ) );
+        }
+    }
+
+    private function redirect_cron_result( $result ) {
+        $status = $result['status'] ?? 'failed';
+        if ( ! in_array( $status, array( 'ok', 'busy', 'review_required', 'stale', 'helper_missing', 'acknowledged' ), true ) ) {
+            $status = 'failed';
+        }
+        $fields = array( $status );
+        foreach ( array( 'attempted', 'succeeded', 'failed', 'uncertain' ) as $key ) {
+            $fields[] = max( 0, (int) ( $result[$key] ?? 0 ) );
+        }
+        $summary = implode( '.', $fields );
+        $fallback = admin_url( 'tools.php?page=leanstack-cron' );
         $referer = wp_get_referer();
-        if ( $referer && false !== strpos( $referer, 'wp-admin' ) ) {
-            wp_safe_redirect( add_query_arg( array( 'cron_dispatched' => $executed ), $referer ) );
-        } else {
-            wp_safe_redirect( add_query_arg( array( 'page' => 'leanstack-cron', 'cron_dispatched' => $executed ), admin_url( 'tools.php' ) ) );
-        }
+        $target = $referer && false !== strpos( $referer, 'wp-admin' ) ? wp_validate_redirect( $referer, $fallback ) : $fallback;
+        wp_safe_redirect( add_query_arg( array(
+            'leanstack_cron_result' => $summary,
+            'leanstack_cron_notice' => wp_create_nonce( 'leanstack_cron_notice_' . $summary ),
+        ), $target ) );
         exit;
     }
 
     public function render_cron_admin_notices() {
-        if ( isset( $_GET['cron_dispatched'] ) ) {
-            ?>
-            <div class="notice notice-success is-dismissible">
-                <p><?php printf( esc_html__( 'LeanStack Background Cron Queue executed successfully (%d scheduled event(s) processed).', 'leanstack' ), (int) $_GET['cron_dispatched'] ); ?></p>
-            </div>
-            <?php
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
         }
+        $summary = is_string( $_GET['leanstack_cron_result'] ?? null ) ? wp_unslash( $_GET['leanstack_cron_result'] ) : '';
+        $nonce = is_string( $_GET['leanstack_cron_notice'] ?? null ) ? wp_unslash( $_GET['leanstack_cron_notice'] ) : '';
+        if ( ! preg_match( '/\A([a-z_]{1,20})(?:\.[0-9]{1,10}){4}\z/', $summary )
+            || ! wp_verify_nonce( $nonce, 'leanstack_cron_notice_' . $summary ) ) {
+            return;
+        }
+        $messages = array(
+            'ok'              => array( 'success', __( 'Cron dispatch finished.', 'leanstack' ) ),
+            'busy'            => array( 'warning', __( 'Cron is already running for this site. No events were claimed.', 'leanstack' ) ),
+            'failed'          => array( 'error', __( 'Cron dispatch failed. Inspect the queue before retrying.', 'leanstack' ) ),
+            'review_required' => array( 'warning', __( 'Cron review is required. Check for external side effects before retrying.', 'leanstack' ) ),
+            'stale'           => array( 'warning', __( 'This cron attempt changed. Reload the queue before submitting another action.', 'leanstack' ) ),
+            'helper_missing'  => array( 'error', __( 'Managed cron helper unavailable. Ask the host operator to run lsctl sync-tenants.', 'leanstack' ) ),
+            'acknowledged'    => array( 'success', __( 'Cron occurrence acknowledged.', 'leanstack' ) ),
+        );
+        list( $status, $attempted, $succeeded, $failed, $uncertain ) = explode( '.', $summary );
+        if ( ! isset( $messages[$status] ) ) {
+            return;
+        }
+        list( $level, $message ) = $messages[$status];
+        printf( '<div class="notice notice-%s is-dismissible"><p>%s</p></div>', esc_attr( $level ), esc_html(
+            $message . ( 'ok' === $status || 'review_required' === $status || 'failed' === $status
+                ? ' ' . sprintf( __( 'Attempted: %d. Succeeded: %d. Failed: %d. Uncertain: %d.', 'leanstack' ),
+                    (int) $attempted, (int) $succeeded, (int) $failed, (int) $uncertain ) : '' )
+        ) );
     }
 
     public function register_dashboard_widgets() {
@@ -1514,7 +1485,7 @@ class LeanStackBridge {
                 }
             }
         }
-        $last_run_text = __( 'Active (awaiting next 60s trigger)', 'leanstack' );
+        $last_run_text = __( 'No dispatch recorded', 'leanstack' );
         if ( ! empty( $cron_meta['last_run'] ) ) {
             $last_time = strtotime( $cron_meta['last_run'] );
             $last_run_text = sprintf( __( '%s ago (%s)', 'leanstack' ), human_time_diff( $last_time ), $this->format_site_time( $last_time, 'H:i:s T' ) );
@@ -1524,7 +1495,7 @@ class LeanStackBridge {
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #f0f0f1;">
                 <div>
                     <span class="dashicons dashicons-yes-alt" style="color: #00a32a; vertical-align: middle;"></span>
-                    <strong style="color: #00a32a; font-size: 14px;"><?php _e( 'Server-Managed Queue Active', 'leanstack' ); ?></strong>
+                    <strong><?php echo esc_html( ucfirst( str_replace( '_', ' ', $cron_meta['status'] ) ) ); ?></strong>
                 </div>
                 <span class="badge" style="background: #e7f5ea; color: #007017; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;">
                     <?php _e( 'systemd: 60s timer', 'leanstack' ); ?>
@@ -1633,17 +1604,21 @@ class LeanStackBridge {
 
     public function site_health_test_cron_queue() {
         $cron_meta = $this->get_cron_status();
+        $disabled = defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON;
+        $healthy = $disabled && ! in_array( $cron_meta['status'], array( 'helper_missing', 'failed', 'review_required' ), true )
+            && empty( $cron_meta['pending'] ) && empty( $cron_meta['blocked_count'] );
 
         return array(
             'label'       => __( 'Scheduled tasks are managed by LeanStack Anti-Thundering Queue', 'leanstack' ),
-            'status'      => 'good',
+            'status'      => $healthy ? 'good' : 'recommended',
             'badge'       => array(
                 'label' => __( 'Performance', 'leanstack' ),
                 'color' => 'blue',
             ),
             'description' => sprintf(
                 '<p>%s</p>',
-                __( 'WordPress stock visitor-spawned crons are intentionally disabled (DISABLE_WP_CRON = true) to prevent visitor page load latency. The LeanStack systemd background queue manages scheduled tasks with strict concurrency bounds.', 'leanstack' )
+                $healthy ? __( 'The LeanStack background queue manages this site’s scheduled tasks.', 'leanstack' )
+                    : __( 'Check the managed cron helper, the WordPress cron setting, and any occurrences awaiting review.', 'leanstack' )
             ),
             'actions'     => sprintf(
                 '<p><a href="%s" class="button button-secondary">%s</a></p>',
@@ -2006,9 +1981,6 @@ class LeanStackBridge {
             <?php if ( isset( $_GET['purged_cf'] ) ) : ?>
                 <div class="notice notice-success is-dismissible"><p><?php _e( 'Cloudflare Edge CDN cache purge request dispatched.', 'leanstack' ); ?></p></div>
             <?php endif; ?>
-            <?php if ( isset( $_GET['cron_dispatched'] ) ) : ?>
-                <div class="notice notice-success is-dismissible"><p><?php printf( __( 'LeanStack Background Cron Queue executed successfully (%d scheduled events processed).', 'leanstack' ), (int) $_GET['cron_dispatched'] ); ?></p></div>
-            <?php endif; ?>
             <?php if ( isset( $_GET['saved_smtp'] ) ) : ?>
                 <div class="notice notice-success is-dismissible"><p><?php _e( 'Transactional Email (SMTP) configuration saved and synced with OS msmtp relay.', 'leanstack' ); ?></p></div>
             <?php endif; ?>
@@ -2281,6 +2253,57 @@ class LeanStackBridge {
         <?php
     }
 
+    private function render_cron_reviews( $pending ) {
+        if ( empty( $pending ) ) {
+            return;
+        }
+        ?>
+        <h4><?php esc_html_e( 'Occurrences awaiting review', 'leanstack' ); ?></h4>
+        <p><?php esc_html_e( 'Check the external system for side effects. Retry only when repeating the occurrence is safe. Acknowledge once you have reconciled it.', 'leanstack' ); ?></p>
+        <?php foreach ( $pending as $attempt ) : ?>
+            <div class="notice notice-warning inline">
+                <p><code><?php echo esc_html( $attempt['hook'] ); ?></code> <?php echo esc_html( $this->format_site_time( $attempt['scheduled_at'] ) ); ?>
+                    (<?php echo esc_html( $attempt['state'] ); ?>)</p>
+                <?php if ( $attempt['can_retry'] || $attempt['can_acknowledge'] ) : ?>
+                <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+                    <?php wp_nonce_field( 'leanstack_review_cron_' . $attempt['attempt_id'], 'leanstack_nonce' ); ?>
+                    <input type="hidden" name="action" value="leanstack_review_cron">
+                    <input type="hidden" name="attempt_id" value="<?php echo esc_attr( $attempt['attempt_id'] ); ?>">
+                    <label><input type="checkbox" name="external_checked" value="1" required> <?php esc_html_e( 'I checked the external system', 'leanstack' ); ?></label>
+                    <?php if ( $attempt['can_retry'] ) : ?>
+                        <button type="submit" class="button" name="review_operation" value="retry"><?php esc_html_e( 'Retry occurrence', 'leanstack' ); ?></button>
+                    <?php endif; ?>
+                    <?php if ( $attempt['can_acknowledge'] ) : ?>
+                        <button type="submit" class="button" name="review_operation" value="acknowledge"><?php esc_html_e( 'Acknowledge occurrence', 'leanstack' ); ?></button>
+                    <?php endif; ?>
+                </form>
+                <?php endif; ?>
+            </div>
+        <?php endforeach;
+    }
+
+    private function render_blocked_cron_events( $summary ) {
+        if ( empty( $summary['blocked_count'] ) ) {
+            return;
+        }
+        $reasons = array(
+            'event_shape'       => __( 'Unsupported event data', 'leanstack' ),
+            'arguments_limit'   => __( 'Arguments exceed the supported storage limit', 'leanstack' ),
+            'argument_identity' => __( 'Arguments do not match the original event identity', 'leanstack' ),
+        );
+        ?>
+        <div class="notice notice-warning inline">
+            <p><?php printf( esc_html__( 'Skipped scheduled occurrences: %d. Check the corresponding plugin configuration.', 'leanstack' ), (int) $summary['blocked_count'] ); ?></p>
+            <ul>
+                <?php foreach ( $summary['blocked'] as $event ) : ?>
+                    <li><code><?php echo esc_html( $event['hook'] ); ?></code> <?php echo esc_html( $this->format_site_time( $event['scheduled_at'] ) ); ?>
+                        (<?php echo esc_html( $reasons[$event['reason']] ?? __( 'Unsupported event', 'leanstack' ) ); ?>)</li>
+                <?php endforeach; ?>
+            </ul>
+        </div>
+        <?php
+    }
+
     public function render_cron_tab_content() {
         $cron_meta = $this->get_cron_status();
         $cron_array = _get_cron_array();
@@ -2351,20 +2374,19 @@ class LeanStackBridge {
                         <td><span class="dashicons dashicons-shield" style="color: #00a32a;"></span> <?php _e( 'Protected (Visitor requests decoupled)', 'leanstack' ); ?></td>
                     </tr>
                     <tr>
-                        <td><strong><?php _e( 'Last Server Queue Dispatch', 'leanstack' ); ?></strong></td>
+                        <td><strong><?php _e( 'Last Managed Dispatch', 'leanstack' ); ?></strong></td>
                         <td>
                             <?php
                             if ( ! empty( $cron_meta['last_run'] ) ) {
                                 $last_time = strtotime( $cron_meta['last_run'] );
                                 printf( esc_html__( '%s (%s ago)', 'leanstack' ), esc_html( $this->format_site_time( $last_time ) ), human_time_diff( $last_time ) );
                             } else {
-                                _e( 'Systemd Active (Awaiting next 60s trigger)', 'leanstack' );
+                                _e( 'No dispatch recorded', 'leanstack' );
                             }
                             ?>
                         </td>
                         <td>
-                            <span class="dashicons dashicons-marker" style="color: #00a32a;"></span>
-                            <?php echo esc_html( ucfirst( isset( $cron_meta['status'] ) ? $cron_meta['status'] : 'active' ) ); ?>
+                            <?php echo esc_html( ucfirst( str_replace( '_', ' ', $cron_meta['status'] ) ) ); ?>
                         </td>
                     </tr>
                     <tr>
@@ -2402,8 +2424,6 @@ class LeanStackBridge {
                             <?php endif; ?>
                         </td>
                         <td>
-                            <span class="dashicons dashicons-chart-line" style="color: #00a32a;"></span>
-                            <strong style="color: #00a32a;"><?php _e( 'Optimal Health', 'leanstack' ); ?></strong>
                         </td>
                     </tr>
                 </tbody>
@@ -2423,6 +2443,9 @@ class LeanStackBridge {
                 </form>
             </div>
 
+            <?php $this->render_blocked_cron_events( $cron_meta ); ?>
+            <?php $this->render_cron_reviews( $cron_meta['pending'] ); ?>
+
             <?php if ( ! empty( $cron_meta['history'] ) && is_array( $cron_meta['history'] ) ) : ?>
             <hr style="margin: 30px 0; border: 0; border-top: 1px solid #eee;">
             <h4><?php printf( __( 'Recent Queue Executions (%d recorded)', 'leanstack' ), count( $cron_meta['history'] ) ); ?></h4>
@@ -2433,7 +2456,8 @@ class LeanStackBridge {
                         <th><?php _e( 'Duration', 'leanstack' ); ?></th>
                         <th><?php _e( 'CPU Time', 'leanstack' ); ?></th>
                         <th><?php _e( 'Peak Memory', 'leanstack' ); ?></th>
-                        <th><?php _e( 'Events Processed', 'leanstack' ); ?></th>
+                        <th><?php _e( 'Succeeded', 'leanstack' ); ?></th>
+                        <th><?php _e( 'Attempted / Failed / Uncertain', 'leanstack' ); ?></th>
                         <th><?php _e( 'Trigger Source', 'leanstack' ); ?></th>
                     </tr>
                 </thead>
@@ -2444,7 +2468,8 @@ class LeanStackBridge {
                             <td><strong><?php echo esc_html( isset( $run['duration_ms'] ) ? $run['duration_ms'] : '0' ); ?> ms</strong></td>
                             <td><?php echo esc_html( isset( $run['cpu_ms'] ) ? $run['cpu_ms'] : '0' ); ?> ms</td>
                             <td><?php echo esc_html( isset( $run['memory_mb'] ) ? $run['memory_mb'] : '0' ); ?> MB</td>
-                            <td><?php echo (int) ( isset( $run['events_processed'] ) ? $run['events_processed'] : 0 ); ?></td>
+                            <td><?php echo (int) ( $run['succeeded'] ?? $run['events_processed'] ?? 0 ); ?></td>
+                            <td><?php if ( isset( $run['attempted'] ) ) { printf( '%d / %d / %d', (int) $run['attempted'], (int) ( $run['failed'] ?? 0 ), (int) ( $run['uncertain'] ?? 0 ) ); } else { echo '—'; } ?></td>
                             <td><code><?php echo esc_html( isset( $run['ran_via'] ) ? $run['ran_via'] : 'queue' ); ?></code></td>
                         </tr>
                     <?php endforeach; ?>

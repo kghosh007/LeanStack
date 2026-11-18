@@ -14,6 +14,7 @@ import subprocess
 import shutil
 import json
 import glob
+from pathlib import Path
 from contextlib import contextmanager
 from typing import Dict, Any, List, Optional
 
@@ -24,7 +25,7 @@ from telemetry import (
 from probe import HardwareProbe, TuningCalculator, format_summary_card
 from provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError, MaintenanceBusy
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
-from deployment import install_file, install_helpers, install_units, activate_units, verify_payload
+from deployment import install_file, install_helpers, install_units, activate_units, verify_payload, preflight_cron_install
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5"):
@@ -304,6 +305,7 @@ class LeanStackInstaller:
         if self.dry_run:
             time.sleep(0.3)
             return
+        existing_cron = preflight_cron_install(Path(self.base_dir) / 'core', Path('/'))
         # Helpers must be complete before installing commands that import them.
         install_helpers(os.path.join(self.base_dir, "core", "lib"), "/etc/lsctl/lib")
         # Install all control plane binaries into /usr/local/bin
@@ -318,6 +320,8 @@ class LeanStackInstaller:
         if os.path.exists(bin_dir):
             for b in os.listdir(bin_dir):
                 if b in legacy_names or b.startswith("cp-") or b == "cpctl":
+                    continue
+                if existing_cron and b == 'ls-cron-queue':
                     continue
                 src = os.path.join(bin_dir, b)
                 if os.path.isfile(src):
@@ -337,12 +341,12 @@ class LeanStackInstaller:
                 ("cp-db-tune", "ls-db-tune")
             ]
             for leg_name, target_name in legacy_links:
+                if existing_cron and leg_name == 'cp-cron-queue':
+                    continue
                 leg_path = f"/usr/local/bin/{leg_name}"
                 if os.path.islink(leg_path) or os.path.exists(leg_path):
                     os.remove(leg_path)
                 os.symlink(target_name, leg_path)
-
-        verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib")
 
         # Populate /etc/lsctl/templates and baseline profiles
         os.makedirs("/etc/lsctl/templates", exist_ok=True)
@@ -362,6 +366,8 @@ class LeanStackInstaller:
         if os.path.exists(tpl_dir):
             for t in os.listdir(tpl_dir):
                 shutil.copy2(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
+        verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib",
+                       template_target="/etc/lsctl/templates")
 
         prof_src = os.path.join(self.base_dir, "core", "config", "profiles.yaml")
         if os.path.exists(prof_src) and not os.path.exists("/etc/lsctl/profiles.yaml"):

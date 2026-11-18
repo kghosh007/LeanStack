@@ -906,15 +906,14 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertFalse(any("innodb_flush_log_at_trx_commit" in r for r in report["recommendations"]))
 
     def test_cron_queue_and_valkey_resilience(self):
-        """Verify ls-cron-queue registers shutdown telemetry, defines WP_REDIS_GRACEFUL, and traps hook errors."""
-        cron_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "core", "bin", "ls-cron-queue"))
+        """Verify the native adapter bootstraps resilient cache and the common cron runner."""
+        cron_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "core", "lib", "cron.py"))
         with open(cron_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("register_shutdown_function", content)
         self.assertIn("WP_REDIS_GRACEFUL", content)
-        self.assertIn("try {", content)
-        self.assertIn("catch (\\Throwable", content)
-        self.assertIn("LS_TELEMETRY:", content)
+        self.assertIn('leanstack_run_due_cron("ls-cron-queue")', content)
+        self.assertIn("catch (Throwable", content)
+        self.assertIn('"php://fd/"', content)
 
     def test_valkey_watcher_noauth_handling(self):
         """Verify ls-watcher treats NOAUTH as a healthy, running Valkey instance without triggering false restarts."""

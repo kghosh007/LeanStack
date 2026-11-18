@@ -528,12 +528,16 @@ class AngieConfigurationTests(unittest.TestCase):
                 self.config, {'/etc/angie/fixture.conf': 'candidate'}, check_syntax=False))
         transaction.assert_not_called()
 
-    def test_native_activation_checks_reload_and_process_and_stops_on_failure(self):
-        for statuses, expected in (([19], 1), ([0, 20], 2), ([0, 0], 2)):
-            with mock.patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], status) for status in statuses]) as run:
-                self.assertEqual(self.module.LeanStackUpgrader._verify_angie_service(self.upgrader), statuses == [0, 0])
-                self.assertEqual(run.call_count, expected)
-                self.assertEqual(run.call_args.kwargs['timeout'], 30)
+    def test_native_activation_checks_reload_process_and_http(self):
+        for statuses, body, expected in (([19], '', False), ([0, 20], '', False),
+                                         ([0, 0, 22], '', False), ([0, 0, 0], 'wrong\n', False),
+                                         ([0, 0, 0], 'leanstack-angie-ready\n', True)):
+            with self.subTest(statuses=statuses, body=body):
+                results = [subprocess.CompletedProcess([], status, stdout=body) for status in statuses]
+                with mock.patch.object(self.module.subprocess, 'run', side_effect=results) as run:
+                    self.assertEqual(self.module.LeanStackUpgrader._verify_angie_service(self.upgrader), expected)
+                    self.assertEqual(run.call_count, len(statuses))
+                    self.assertEqual(run.call_args.kwargs['timeout'], 10 if len(statuses) == 3 else 30)
 
     def test_invalid_encoding_is_preserved_without_publication(self):
         raw = self.original + b'# operator byte \xff\n'

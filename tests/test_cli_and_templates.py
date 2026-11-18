@@ -521,7 +521,7 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("journalctl --vacuum", w)
 
     def test_autonomous_updater(self):
-        """Verify ls-autoupdate has snapshot, non-interactive apt, rollback, and reloads."""
+        """Verify the packaged updater keeps preflight, snapshots and update stages."""
         updater_path = os.path.join(BASE_DIR, "core", "bin", "ls-autoupdate")
         self.assertTrue(os.path.exists(updater_path) and os.access(updater_path, os.X_OK))
         with open(updater_path, "r") as f:
@@ -532,8 +532,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("--force-confold", u)
         self.assertIn("cscli hub", u)
         self.assertIn("cli update", u)
-        self.assertIn("update --quiet", u)
-        self.assertIn("ROLLBACK", u)
         self.assertIn("reload angie", u)
 
     def test_systemd_watcher_and_updater_units(self):
@@ -1711,13 +1709,9 @@ exit 0
         self.assertIn("--no-git-pull", upgrade_code)
         self.assertIn("--no-git-pull", autoupdate_code)
 
-        # LS-09: Safe rollback without destructive rm -rf /etc/angie
+        # The remapped updater test checks preservation through the command.
         self.assertNotIn("rm -rf /etc/angie", autoupdate_code)
         self.assertNotIn("rm -rf /etc/php", autoupdate_code)
-        self.assertIn('cp -a "$BACKUP_DIR/angie/." /etc/angie/', autoupdate_code)
-        self.assertIn('cp -a "$BACKUP_DIR/php/." /etc/php/', autoupdate_code)
-        self.assertIn("Core update and schema migration failed", autoupdate_code)
-        self.assertIn("rollback_system", autoupdate_code)
 
     def test_site_info_show_credentials_flag(self):
         """Verify site:info hides credentials by default and reveals them when --show-credentials is supplied."""

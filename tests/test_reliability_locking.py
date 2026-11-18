@@ -533,22 +533,181 @@ esac''')
             self.assertEqual(connection.execute("SELECT domain FROM sites").fetchall(), [("first.example.test",)])
 
     def test_nested_autoupdate_cli_upgrader_and_child_failure_status(self):
+        self.initialize_nightly_control_database()
         self.edit("ls-autoupdate", 'main "$@"', '''preflight_syntax_check() { :; }
-create_snapshot() { :; }
 update_system_packages() { :; }
 update_crowdsec() { :; }
 update_wp_cli() { :; }
 post_upgrade_verification() { :; }
 main "$@"''')
-        self.fake_upgrade_work('''assert self.maintenance_lock.inherited
-return True''')
+        self.stub("curl", "printf 'leanstack-angie-ready\\n'")
+        self.inject_python("ls-upgrade", '''
+def fixture_update(self):
+    assert self.maintenance_lock.inherited
+    if not self.recovery_operation:
+        raise SystemExit(23)
+    assert self.recovery_operation.record['context']['package_changes_started']
+    return True
+LeanStackUpgrader._run_upgrade = fixture_update
+''')
         self.assert_ok(self.control("ls-autoupdate"))
+        operation = next((self.host / "var/backups/lsctl").glob("*.operation/upgrade.json"))
+        self.assertEqual(json.loads(operation.read_text())["phase"], "complete")
         # The wrapper propagates the child's actual nonzero result.
-        self.edit("ls-upgrade", 'return True\nLeanStackUpgrader.run_upgrade',
-                  'raise SystemExit(23)\nLeanStackUpgrader.run_upgrade')
         result = self.control("lsctl", "update", "--no-git-pull")
         self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
         self.assert_ok(self.contender())
+
+    def initialize_nightly_control_database(self):
+        """Create the minimal control snapshot input for a remapped nightly run."""
+        control = Path(self.env["LEANSTACK_DB"])
+        control.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(control)) as connection, connection:
+            connection.execute("CREATE TABLE sentinel(value)")
+        return control
+
+    def _nightly_package_fixture(self):
+        """Set up fake package work that writes changes newer than the backup."""
+        control = self.initialize_nightly_control_database()
+        tenant = self.host / "shop.db"
+        operator = self.host / "etc/angie/operator.conf"
+        operator.parent.mkdir(parents=True)
+        operator.write_text("original operator configuration\n")
+        with closing(sqlite3.connect(tenant)) as connection, connection:
+            connection.execute("CREATE TABLE sentinel(value)")
+        (self.host / "etc/apt/sources.list.d").mkdir(parents=True)
+        (self.host / "etc/apt/sources.list.d/sury-php.list").touch()
+        self.stub("apt-get", f"""
+python3 - {shlex.quote(str(self.host / "var/backups/lsctl"))} <<'PY' || exit
+import json
+from pathlib import Path
+import sys
+record = json.loads(next(Path(sys.argv[1]).glob("*.operation/upgrade.json")).read_text())
+assert record["context"]["package_changes_started"]
+assert (Path(record["backup"]) / "manifest.json").is_file()
+PY
+if [[ "$1" == install ]]; then
+    python3 - {shlex.quote(str(control))} {shlex.quote(str(tenant))} <<'PY'
+import sqlite3
+import sys
+for path in sys.argv[1:]:
+    with sqlite3.connect(path) as connection:
+        connection.execute("INSERT INTO sentinel VALUES ('new order')")
+PY
+    printf 'new operator configuration\n' > {shlex.quote(str(operator))}
+fi
+""")
+        self.stub("dpkg-query", """if [[ "$2" == *Status* && "$3" == angie ]]; then echo 'angie install ok installed'; fi""")
+        self.stub("cscli", "exit 0")
+        self.stub("wp", "exit 0")
+        self.stub("angie", f'[[ "$(cat {shlex.quote(str(operator))})" == original* ]]')
+        self.inject_python("ls-upgrade", "LeanStackUpgrader._run_upgrade = lambda self: True")
+        return control, tenant, operator
+
+    def test_nightly_postcheck_failure_preserves_newer_state(self):
+        control, tenant, operator = self._nightly_package_fixture()
+        result = self.control("lsctl", "update:auto")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for database in (control, tenant):
+            with closing(sqlite3.connect(database)) as connection:
+                self.assertEqual(connection.execute("SELECT value FROM sentinel").fetchall(), [("new order",)])
+        self.assertEqual(operator.read_text(), "new operator configuration\n")
+        self.assertIn("Recovery required after Angie syntax validation", result.stdout)
+        self.assertIn("angie -t", result.stdout)
+        self.assertNotIn("System restored", result.stdout)
+        path = next((self.host / "var/backups/lsctl").glob("*.operation/upgrade.json"))
+        record = json.loads(path.read_text())
+        self.assertEqual(record["phase"], "nightly core complete; service checks pending")
+        self.assertIn(str(path), result.stdout)
+        self.assertIn(record["backup"], result.stdout)
+        self.assert_ok(self.python(f"from backup import verify_backup\nverify_backup({record['backup']!r})"))
+
+    def test_nightly_interruption_after_core_keeps_postchecks_pending(self):
+        self.initialize_nightly_control_database()
+        self.edit("ls-autoupdate", 'main "$@"', '''update_system_packages() { :; }
+update_crowdsec() { :; }
+update_wp_cli() { :; }
+post_upgrade_verification() { touch "$POSTCHECK"; read -r released; }
+main "$@"''')
+        self.inject_python("ls-upgrade", "LeanStackUpgrader._run_upgrade = lambda self: True")
+        marker = self.root / "postcheck"
+        self.env["POSTCHECK"] = str(marker)
+        process = self.start_control("lsctl", "update:auto")
+        self.wait_file(marker)
+        path = next((self.host / "var/backups/lsctl").glob("*.operation/upgrade.json"))
+        self.stop(process)
+        record = json.loads(path.read_text())
+        self.assertEqual(record["phase"], "nightly core complete; service checks pending")
+        self.assertTrue(record["context"]["package_changes_started"])
+        restart = self.control("ls-upgrade", "--no-git-pull", "--nightly-stage", "complete",
+                               "--nightly-backup", record["backup"])
+        self.assertEqual(restart.returncode, 1, restart.stderr + restart.stdout)
+        self.assertEqual(json.loads(path.read_text())["phase"], record["phase"])
+        self.assert_ok(self.contender())
+
+    def test_nightly_child_failure_keeps_parent_backup_and_skips_postchecks(self):
+        self.initialize_nightly_control_database()
+        self.edit("ls-autoupdate", 'main "$@"', '''update_system_packages() { :; }
+update_crowdsec() { :; }
+update_wp_cli() { :; }
+post_upgrade_verification() { echo unexpected postchecks; }
+main "$@"''')
+        self.inject_python("ls-upgrade", """
+def fixture_update(self):
+    self.record_recovery_stage("migrations")
+    return False
+LeanStackUpgrader._run_upgrade = fixture_update
+""")
+        result = self.control("lsctl", "update:auto")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Recovery required after core update and schema migration", result.stdout)
+        self.assertNotIn("unexpected postchecks", result.stdout)
+        self.assertNotIn("finished cleanly", result.stdout)
+        backup_root = self.host / "var/backups/lsctl"
+        path = next(backup_root.glob("*.operation/upgrade.json"))
+        record = json.loads(path.read_text())
+        self.assertEqual(record["phase"], "failed: migrations")
+        self.assertEqual(list(backup_root.glob("*/manifest.json")), [Path(record["backup"]) / "manifest.json"])
+
+    def test_tuning_restores_only_angie_and_checks_http(self):
+        config = self.host / "etc/angie/angie.conf"
+        config.parent.mkdir(parents=True)
+        config.write_text("events { worker_connections 1024; }\n")
+        config.chmod(0o640)
+        original = config.read_bytes()
+        operator = config.with_name("operator.conf")
+        operator.write_text("keep this operator edit\n")
+        order = self.host / "shop.db"
+        with closing(sqlite3.connect(order)) as connection, connection:
+            connection.execute("CREATE TABLE orders(id)")
+            connection.execute("INSERT INTO orders VALUES (104)")
+        # Stub only earlier tuning stages and the real parser namespace in this fixture.
+        self.inject_python("ls-upgrade", f"""
+from pathlib import Path
+deployment_helper()
+import recovery
+recovery.validate_angie_candidates = lambda *args: subprocess.CompletedProcess([], 0)
+LeanStackUpgrader._live_configuration_root = lambda self, *a: Path({str(config.parent)!r})
+LeanStackUpgrader.reconcile_mariadb_tuning = lambda self, **kw: True
+LeanStackUpgrader.reconcile_valkey_tuning = lambda self: True
+""")
+        self.stub("mariadb-dump", f"touch {shlex.quote(str(self.root / 'dump-used'))}; exit 1")
+        self.stub("curl", f"""
+if grep -q 'worker_connections 1024;' {shlex.quote(str(config))}; then
+    printf 'leanstack-angie-ready\\n'
+else
+    printf 'wrong response\\n'
+fi
+""")
+        result = self.control("lsctl", "sys:tune")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("recorded configuration restored", result.stdout, result.stderr)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(operator.read_text(), "keep this operator edit\n")
+        with closing(sqlite3.connect(order)) as connection:
+            self.assertEqual(connection.execute("SELECT id FROM orders").fetchall(), [(104,)])
+        self.assertFalse((self.root / "dump-used").exists())
 
     def test_delete_excludes_acl_rewrite(self):
         self.assert_ok(self.create("delete.example.test"))

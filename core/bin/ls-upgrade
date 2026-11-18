@@ -27,6 +27,18 @@ from contextlib import closing, nullcontext, contextmanager
 from typing import Dict, Any, List, Tuple, Optional
 
 
+ANGIE_READINESS = ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
+                   "--connect-timeout", "2", "--max-time", "5",
+                   "http://127.0.0.1:9089/__leanstack_ready"]
+ANGIE_READY_BODY = "leanstack-angie-ready\n"
+
+
+def angie_http_ready():
+    """Check the local Angie listener and its expected response body."""
+    ready = subprocess.run(ANGIE_READINESS, capture_output=True, text=True, timeout=10)
+    return ready.returncode == 0 and ready.stdout == ANGIE_READY_BODY
+
+
 def deployment_helper():
     for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
                       "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
@@ -97,18 +109,20 @@ class LeanStackUpgrader:
             return
         print(f"{color}{prefix} {msg}{Colors.RESET}")
 
-    def begin_recovery(self, backup):
+    def begin_recovery(self, backup, directory=None):
+        """Create an operation for a verified backup, optionally at a caller-owned path."""
         from pathlib import Path
         import uuid
         deployment = deployment_helper()
         from recovery import UpgradeOperation, sync_directory
         paths = deployment.control_payload_paths(self.base_dir, os.environ.get("LEANSTACK_ROOT") or "/")
-        operations = Path(self.backup_dir) / "operations"
-        operations.mkdir(mode=0o700, exist_ok=True)
-        sync_directory(operations.parent)
+        if directory is None:
+            operations = Path(self.backup_dir) / "operations"
+            operations.mkdir(mode=0o700, exist_ok=True)
+            sync_directory(operations.parent)
+            directory = operations / uuid.uuid4().hex
         self.recovery_operation = UpgradeOperation.create(
-            operations / uuid.uuid4().hex,
-            self.maintenance_lock, backup, self.base_dir, paths)
+            directory, self.maintenance_lock, backup, self.base_dir, paths)
 
     def record_recovery_stage(self, phase, **flags):
         self.upgrade_stage = phase
@@ -162,7 +176,7 @@ class LeanStackUpgrader:
             result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             if result.returncode:
                 return False
-        return True
+        return angie_http_ready()
 
     def _live_configuration_root(self, directory, paths, standard):
         from pathlib import Path
@@ -3758,8 +3772,8 @@ from           noreply@{domain}
                     raise RuntimeError("Angie configuration validation failed")
                 self.run_upgrade_command("Angie reload", ["systemctl", "--no-ask-password", "reload", "angie"])
                 self.run_upgrade_command("Angie process readiness", ["systemctl", "is-active", "--quiet", "angie"])
-                ready = self.run_upgrade_command("Angie static readiness", ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*", "--connect-timeout", "2", "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])
-                if ready.stdout != "leanstack-angie-ready\n":
+                ready = self.run_upgrade_command("Angie static readiness", ANGIE_READINESS)
+                if ready.stdout != ANGIE_READY_BODY:
                     raise RuntimeError("Angie static readiness body is invalid")
             if target in ("valkey", "all"):
                 self.upgrade_stage = "Valkey snapshot"
@@ -3840,7 +3854,8 @@ from           noreply@{domain}
             success = self._run_upgrade()
             if not success:
                 raise RuntimeError("Required upgrade stage failed")
-            self.record_recovery_stage("complete")
+            nightly = self.recovery_operation and self.recovery_operation.record.get("nightly_parent")
+            self.record_recovery_stage("nightly core complete; service checks pending" if nightly else "complete")
             return True
         except Exception as error:
             self.failed_stage = self.upgrade_stage
@@ -3948,6 +3963,51 @@ from           noreply@{domain}
         return True
 
 
+def dispatch_nightly(args, upgrader):
+    """Continue the shell updater's backup-bound run under its inherited lease."""
+    from pathlib import Path
+    from recovery import UpgradeOperation
+
+    lock = upgrader.maintenance_lock
+    if (not lock or not lock.inherited or not args.nightly_backup or not args.no_git_pull
+            or args.post_pull or args.recovery_operation or args.stack_upgrade is not None
+            or args.reconcile_tuning or args.sync_tenants_only or args.migrate_only):
+        raise ValueError("Nightly stages require the owning updater and its maintenance lease")
+    supplied = Path(args.nightly_backup)
+    backup = supplied.resolve(strict=True)
+    expected_root = Path(upgrader.backup_dir).resolve()
+    if (supplied != backup or backup.parent != expected_root
+            or not re.fullmatch(r"pre_upgrade_[0-9]{8}_[0-9]{6}", backup.name)):
+        raise ValueError("Unexpected nightly backup location")
+    directory = backup.with_name(backup.name + ".operation")
+    if directory.is_symlink():
+        raise ValueError("Unexpected nightly operation location")
+
+    if args.nightly_stage == "prepare":
+        upgrader.begin_recovery(backup, directory)
+        operation = upgrader.recovery_operation
+        operation.record["nightly_parent"] = os.getppid()
+        operation.mark("nightly repository, packages or optional updates",
+                       package_changes_started=True, untracked_mutations_started=True)
+        return 0
+
+    operation = UpgradeOperation.load(directory, lock)
+    if operation.record.get("nightly_parent") != os.getppid() or operation.record["backup"] != str(backup):
+        raise ValueError("Nightly operation does not belong to this updater")
+    expected = ("nightly core complete; service checks pending" if args.nightly_stage == "complete"
+                else "nightly repository, packages or optional updates")
+    if operation.record["phase"] != expected:
+        raise ValueError("Nightly operation stage is out of order")
+    upgrader.recovery_operation = operation
+    if args.nightly_stage == "complete":
+        if shutil.which("angie") and not angie_http_ready():
+            raise RuntimeError("Angie did not serve its readiness response")
+        operation.mark("complete")
+        return 0
+    operation.mark("nightly core update")
+    return 0 if upgrader.run_upgrade() else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description="LeanStack Autonomous Upgrade & Migration Engine")
     parser.add_argument("--dry-run", action="store_true", help="Simulate upgrade steps without altering system files")
@@ -3955,6 +4015,8 @@ def main():
     parser.add_argument("--force", action="store_true", help="Re-apply all migrations and sync routines")
     parser.add_argument("--post-pull", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--recovery-operation", help=argparse.SUPPRESS)
+    parser.add_argument("--nightly-stage", choices=("prepare", "core", "complete"), help=argparse.SUPPRESS)
+    parser.add_argument("--nightly-backup", help=argparse.SUPPRESS)
     parser.add_argument("--delegated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--repo-dir", help="Path to LeanStack repository directory")
     parser.add_argument("--db-file", help="Path to SQLite sites.db file")
@@ -4003,6 +4065,15 @@ def main():
             allow_cache_eviction=args.allow_cache_eviction
         )
         upgrader.maintenance_lock = lock
+        if args.nightly_stage or args.nightly_backup:
+            try:
+                if not args.nightly_stage:
+                    raise ValueError("Missing nightly stage")
+                return dispatch_nightly(args, upgrader)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"ERROR: Nightly {args.nightly_stage or 'dispatch'} failed ({type(error).__name__}).",
+                      file=sys.stderr)
+                return 1
         # Delegation is a known control child; ordinary subprocesses keep defaults.
         if "--delegated" not in sys.argv and os.path.exists("/opt/leanstack/core/bin/ls-upgrade"):
             opt_real = os.path.realpath("/opt/leanstack/core/bin/ls-upgrade")
@@ -4016,6 +4087,8 @@ def main():
                     raise ValueError("Recovery operation is only valid for an owned post-pull continuation")
                 from recovery import UpgradeOperation
                 upgrader.recovery_operation = UpgradeOperation.load(args.recovery_operation, lock)
+                if "nightly_parent" in upgrader.recovery_operation.record:
+                    raise ValueError("Nightly operation requires the nightly updater")
             return dispatch_upgrade(args, upgrader)
         except Exception as error:
             stage = upgrader.failed_stage or upgrader.upgrade_stage or "dispatch"

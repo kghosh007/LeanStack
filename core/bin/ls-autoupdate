@@ -48,6 +48,26 @@ log() {
 
 BACKUP_DIR="/var/backups/lsctl/pre_upgrade_$(date +%Y%m%d_%H%M%S)"
 
+nightly_upgrade() {
+    local upgrader
+    for upgrader in "/opt/leanstack/core/bin/ls-upgrade" "${SCRIPT_DIR}/ls-upgrade" "/usr/local/bin/ls-upgrade"; do
+        if [ -f "$upgrader" ]; then
+            command python3 "$upgrader" --quiet --no-git-pull --nightly-stage "$1" --nightly-backup "$BACKUP_DIR"
+            return $?
+        fi
+    done
+    log "[FATAL] Required upgrade engine unavailable."
+    return 127
+}
+
+recovery_required() {
+    local code="$1" stage="$2" action="$3"
+    log "[FATAL] Recovery required after $stage (exit $code)."
+    log "[RECOVERY] Backup: $BACKUP_DIR. Operation: ${BACKUP_DIR}.operation/upgrade.json."
+    log "[RECOVERY] $action"
+    return "$code"
+}
+
 # 3. Pre-Flight Syntax & Resource Validation
 preflight_syntax_check() {
     log "[PREFLIGHT] Checking Angie web server syntax before proceeding..."
@@ -188,97 +208,34 @@ update_wp_cli() {
 # 8. LeanStack Core & Migrations Update
 update_leanstack_core() {
     log "[CORE] Updating LeanStack core control plane and database schema..."
-    local upgrader_bin="/usr/local/bin/lsctl"
-    local code=0
-    if [ -x "$upgrader_bin" ]; then
-        "$upgrader_bin" update --quiet --no-git-pull || code=$?
-    elif [ -x "${SCRIPT_DIR}/ls-upgrade" ]; then
-        command python3 "${SCRIPT_DIR}/ls-upgrade" --quiet --no-git-pull || code=$?
-    elif [ -x "${SCRIPT_DIR}/lsctl" ]; then
-        "${SCRIPT_DIR}/lsctl" update --quiet --no-git-pull || code=$?
-    elif [ -x "/usr/local/bin/cp-upgrade" ]; then
-        /usr/local/bin/cp-upgrade --quiet --no-git-pull || code=$?
-    else
-        code=127
-    fi
-    if [ "$code" -ne 0 ]; then
-        log "[FATAL] Core update and schema migration failed (exit code $code). Preserve backup; recovery review is required."
-        return "$code"
-    fi
+    nightly_upgrade core || recovery_required "$?" "core update and schema migration" \
+        "Read the failed stage in the upgrade log and operation record before retrying."
 }
 
-# 9. Atomic In-Place Rollback Engine
-rollback_system() {
-    log "[ROLLBACK] Initiating atomic in-place rollback from snapshot ${BACKUP_DIR}..."
-    if [ -d "$BACKUP_DIR/angie" ]; then
-        mkdir -p /etc/angie
-        cp -a "$BACKUP_DIR/angie/." /etc/angie/
-        log "[ROLLBACK] Restored /etc/angie in-place from ${BACKUP_DIR}/angie"
-    fi
-    if [ -d "$BACKUP_DIR/php" ]; then
-        mkdir -p /etc/php
-        cp -a "$BACKUP_DIR/php/." /etc/php/
-        log "[ROLLBACK] Restored /etc/php in-place from ${BACKUP_DIR}/php"
-    fi
-    if [ -d "$BACKUP_DIR/valkey" ]; then
-        mkdir -p /etc/valkey
-        cp -a "$BACKUP_DIR/valkey/." /etc/valkey/
-        log "[ROLLBACK] Restored /etc/valkey in-place from ${BACKUP_DIR}/valkey"
-    fi
-    if [ -d "$BACKUP_DIR/mysql" ]; then
-        mkdir -p /etc/mysql
-        cp -a "$BACKUP_DIR/mysql/." /etc/mysql/
-        log "[ROLLBACK] Restored /etc/mysql in-place from ${BACKUP_DIR}/mysql"
-    fi
-    if [ -f "$BACKUP_DIR/sites.db" ]; then
-        cp -f "$BACKUP_DIR/sites.db" /var/lib/lsctl/sites.db 2>/dev/null || true
-    fi
-    if [ -f "$BACKUP_DIR/sites_cpctl.db" ]; then
-        cp -f "$BACKUP_DIR/sites_cpctl.db" /var/lib/cpctl/sites.db 2>/dev/null || true
-    fi
-    if type -P angie &>/dev/null; then
-        angie -t 2>/dev/null || true
-        systemctl reload angie 2>/dev/null || systemctl restart angie 2>/dev/null || true
-    fi
-    log "[ROLLBACK] System restored to previous operational state."
-    exit 1
-}
-
-# 10. Post-Upgrade Verification & Automatic Rollback on Failure
+# 9. Post-Upgrade Verification
 post_upgrade_verification() {
     log "[VERIFY] Running post-upgrade configuration syntax test..."
     if type -P angie &>/dev/null; then
-        if ! angie -t 2>/dev/null; then
-            log "[FATAL] Post-upgrade Angie syntax test failed! Initiating rollback from snapshot..."
-            rollback_system
-        fi
-    fi
-
-    # Zero-downtime graceful reloads
-    log "[RELOAD] Performing zero-downtime graceful reloads..."
-    if systemctl is-active --quiet angie 2>/dev/null; then
-        systemctl reload angie || {
-            local code=$?
-            log "[FATAL] Required Angie reload failed (exit $code); recovery review is required."
-            return "$code"
-        }
+        angie -t || recovery_required "$?" "Angie syntax validation" \
+            "Run angie -t and correct the reported configuration error before retrying." || return $?
+        systemctl is-active --quiet angie || recovery_required "$?" "Angie process check" \
+            "Inspect systemctl status angie before retrying." || return $?
+        systemctl reload angie || recovery_required "$?" "Angie reload" \
+            "Inspect journalctl -u angie -n 50 for the reload failure." || return $?
         log "[RELOAD] Angie reloaded."
     fi
 
     if type -P systemctl &>/dev/null; then
-        for svc in $(systemctl list-units --type=service --state=running 'php*-fpm*' --no-legend 2>/dev/null | awk '{print $1}'); do
-            if [ -n "$svc" ]; then
-                systemctl reload "$svc" || {
-                    local code=$?
-                    log "[FATAL] Required PHP-FPM reload failed for $svc (exit $code)."
-                    return "$code"
-                }
-            fi
+        local services svc
+        services=$(systemctl list-units --type=service --state=running 'php*-fpm*' --no-legend --plain | awk '{print $1}') ||
+            recovery_required "$?" "PHP-FPM service discovery" "Check the systemd service list before retrying." || return $?
+        for svc in $services; do
+            systemctl reload "$svc" || recovery_required "$?" "$svc reload" \
+                "Inspect journalctl -u $svc -n 50 for the reload failure." || return $?
         done
         log "[RELOAD] Active PHP-FPM pools reloaded."
     fi
 
-    log "[SUCCESS] Required update stages completed; recovery validation remains separate."
 }
 
 main() {
@@ -287,11 +244,19 @@ main() {
     log "=========================================================="
     preflight_syntax_check || return $?
     create_snapshot || return $?
-    update_system_packages || return $?
+    nightly_upgrade prepare || {
+        local code=$?
+        log "[FATAL] Update stopped before host changes. Could not record the verified backup at $BACKUP_DIR."
+        return "$code"
+    }
+    update_system_packages || recovery_required "$?" "repository or package update" \
+        "Inspect the first APT error above and check package state with dpkg --audit." || return $?
     update_crowdsec
     update_wp_cli
     update_leanstack_core || return $?
     post_upgrade_verification || return $?
+    nightly_upgrade complete || recovery_required "$?" "final HTTP readiness or completion record" \
+        "Check the local Angie readiness URL and operation record before running another update." || return $?
     log "=========================================================="
     log "✔ Update cycle finished cleanly."
     log "=========================================================="

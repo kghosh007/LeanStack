@@ -497,11 +497,13 @@ class AutomaticUpgradeTests(unittest.TestCase):
     def test_apt_pipeline_failure_survives_logging_and_stops_main(self):
         source = (ROOT / 'core/bin/ls-autoupdate').read_text()
         functions = '\n'.join(re.search(rf'(?ms)^{name}\(\) \{{\n.*?^\}}$', source).group()
-                              for name in ('update_system_packages', 'main'))
+                              for name in ('recovery_required', 'update_system_packages', 'main'))
         stubs = '''log() { echo "$*"; }
 SCRIPT_DIR=/nonexistent-fixture
+BACKUP_DIR=/nonexistent-fixture/backup
 preflight_syntax_check() { :; }
 create_snapshot() { :; }
+nightly_upgrade() { [ "$1" = prepare ]; }
 configure_php_repository() { :; }
 apt-get() { if [ "$1" = "$APT_FAILURE" ]; then return 17; fi; return 0; }
 dpkg-query() { echo 'fixture install ok installed'; }
@@ -520,15 +522,18 @@ post_upgrade_verification() { echo unexpected; }
 
     def test_reload_failure_propagates_even_when_main_is_conditional(self):
         source = (ROOT / 'core/bin/ls-autoupdate').read_text()
-        function = re.search(r'(?ms)^post_upgrade_verification\(\) \{\n.*?^\}$', source).group()
+        functions = '\n'.join(re.search(rf'(?ms)^{name}\(\) \{{\n.*?^\}}$', source).group()
+                              for name in ('recovery_required', 'post_upgrade_verification'))
         stubs = '''log() { echo "$*"; }
+BACKUP_DIR=/nonexistent-fixture/backup
 type() { return 0; }
 angie() { return 0; }
 systemctl() { if [ "$1" = reload ]; then return 19; fi; return 0; }
 '''
-        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + stubs + function + '\npost_upgrade_verification || exit $?'],
+        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + stubs + functions + '\npost_upgrade_verification || exit $?'],
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 19)
+        self.assertIn('Recovery required after Angie reload', result.stdout)
         self.assertNotIn('[SUCCESS]', result.stdout)
 
 

@@ -93,6 +93,14 @@ Next step:
 
 The commit containing the entry is the step commit. Obtain its hash after committing; return it to the user and include it in the next step's entry if needed. Do not amend just to write a commit's own hash into itself.
 
+### P3.3d — Nightly failure and scoped Angie recovery
+
+**Code verified, live pending.** The nightly shell creates one verified backup and records the recovery boundary before package work. Its core child uses that operation. The shell completes the record only after final checks. Failure preserves current state and gives the operator the failed stage, backup and first diagnostic action.
+
+Remapped CLI fixtures preserve data written after the backup and operator edits. They cover child failure, interruption before final checks and an Angie configuration repair verified through the HTTP readiness check. The scoped repair invokes no tenant SQL dumps. Full local discovery passed 732 tests. All 10 shell pillars, Bash syntax, Python 3.10 grammar and whitespace checks passed.
+
+Actual Angie and WooCommerce recovery on a disposable host remains pending. Selected tenant database restore remains open.
+
 ### P0.1 — Baseline and fixture isolation
 
 - Status: **CODE VERIFIED; LIVE PENDING**.

@@ -481,7 +481,7 @@ Commands:
   migrate         Run database schema migrations only
   sync-tenants    Reconcile MU-plugins and configs across all sites
   stack-upgrade   Upgrade server stack component (mariadb|angie|valkey|all) [version]
-  db:restore      Selectively restore tenant databases from pre-upgrade backup
+  db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
 Options for wp:create:
@@ -516,7 +516,7 @@ require_root() {
 # Decide ownership before any state-dependent mutation read.
 MAINTENANCE_REQUIRED=0
 case "$COMMAND" in
-    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|db:restore|db-restore)
+    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto)
         MAINTENANCE_REQUIRED=1 ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
@@ -751,16 +751,15 @@ PY
     db:restore|db-restore)
         require_root
         shift || true
-        if [ -f "/opt/leanstack/scripts/restore_tenant_dbs.py" ]; then
-            python3 /opt/leanstack/scripts/restore_tenant_dbs.py "$@"
-        elif [ -f "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" ]; then
-            leanstack_maintenance_external python3 "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" "$@"
-        elif [ -f "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py" ]; then
-            leanstack_maintenance_external python3 "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py" "$@"
-        else
-            leanstack_maintenance_external python3 "/opt/leanstack/scripts/restore_tenant_dbs.py" "$@"
-        fi
-        exit 0
+        for restore_script in "/opt/leanstack/scripts/restore_tenant_dbs.py" \
+                "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py"; do
+            if [[ -f "$restore_script" ]]; then
+                export LEANSTACK_DB="$DB_FILE"
+                exec python3 "$restore_script" "$@"
+            fi
+        done
+        echo "ERROR: Tenant restore script is unavailable." >&2
+        exit 1
         ;;
 
     qm|site:qm)

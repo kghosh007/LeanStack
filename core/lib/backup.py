@@ -91,6 +91,13 @@ def verify_backup(folder):
             if record['type'] == 'control_sqlite':
                 with closing(sqlite3.connect((folder / record['path']).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
                     expected.update(connection.execute('SELECT domain, db_name FROM sites').fetchall())
+        if 'selected_tenant' in manifest:
+            domain = manifest['selected_tenant']
+            if not isinstance(domain, str) or not domain:
+                raise RuntimeError('Invalid selected tenant')
+            expected = {row for row in expected if row[0] == domain}
+            if len(expected) != 1 or manifest['full_server_logical']:
+                raise RuntimeError('Invalid selected tenant inventory')
         if expected != {(row['domain'], row['database']) for row in manifest['tenants']}:
             raise RuntimeError('Tenant inventory does not match control snapshots')
     if {row['path'] for row in artifacts.values() if row['type'] == 'tenant_sql'} != {row['artifact'] for row in manifest['tenants']}:
@@ -122,18 +129,23 @@ def verify_backup(folder):
     return manifest
 
 
-def run_query(client, sql):
-    result = subprocess.run([client, '--user=root', '--batch', '--skip-column-names', '--raw',
+def run_query(client, sql, *, local=False):
+    """Return root query output using the local socket when requested."""
+    options = ['--protocol=socket'] if local else []
+    result = subprocess.run([client, *options, '--user=root', '--batch', '--skip-column-names', '--raw',
                              '--execute', sql], capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise RuntimeError('MariaDB backup inventory query failed')
     return result.stdout.strip()
 
 
-def dump_sql(dump_tool, path, databases, global_lock=False):
+def dump_sql(dump_tool, path, databases, global_lock=False, *, local=False):
+    """Write and verify a complete SQL artifact for the requested databases."""
     options = ['--user=root', '--opt', '--skip-force', '--quick', '--routines', '--events', '--triggers', '--hex-blob',
                '--comments', '--dump-date', '--lock-all-tables' if global_lock else '--single-transaction']
     options += ['--databases', *databases] if databases else ['--all-databases']
+    if local:
+        options.insert(0, '--protocol=socket')
     raw_path = path.with_suffix('.raw')
     try:
         # Disk-backed stderr avoids pipe deadlocks and never exposes SQL/credentials.
@@ -151,7 +163,7 @@ def dump_sql(dump_tool, path, databases, global_lock=False):
 
 
 def create_backup(destination, control_databases, config_roots, source_dir,
-                  require_mariadb=False, full_server=False, consistency='transactional'):
+                  require_mariadb=False, full_server=False, consistency='transactional', *, selected_tenant=None):
     """Publish a new backup directory only after every required artifact verifies.
 
     Caller holds maintenance ownership. Incomplete directories survive failures for
@@ -159,6 +171,8 @@ def create_backup(destination, control_databases, config_roots, source_dir,
     """
     if consistency not in ('transactional', 'global-lock'):
         raise ValueError('Unknown backup consistency mode')
+    if selected_tenant is not None and (not selected_tenant or not require_mariadb or full_server):
+        raise ValueError('Selected tenant backups require a tenant dump and exclude full-server SQL')
     reserved = {'manifest.json', 'manifest.pending', 'full-server.sql.gz'}
     for name in config_roots:
         if Path(name).name != name or name in ('.', '..') or name in control_databases or name in reserved:
@@ -174,6 +188,8 @@ def create_backup(destination, control_databases, config_roots, source_dir,
                 'control_databases': {},
                 'mariadb_required': require_mariadb, 'consistency': consistency,
                 'verification': 'incomplete'}
+    if selected_tenant is not None:
+        manifest['selected_tenant'] = selected_tenant
     published = False
     try:
         revision = subprocess.run(['git', '-C', str(source_dir), 'rev-parse', 'HEAD'],
@@ -213,9 +229,16 @@ def create_backup(destination, control_databases, config_roots, source_dir,
             client = shutil.which('mariadb') or shutil.which('mysql')
             if not dump_tool or not client:
                 raise RuntimeError('Required MariaDB backup tool unavailable')
-            manifest['database_version'] = run_query(client, 'SELECT VERSION()')
+            local = selected_tenant is not None
+            def query(sql):
+                if local:
+                    return run_query(client, sql, local=True)
+                return run_query(client, sql)
+
+            manifest['database_version'] = query('SELECT VERSION()')
             seen_domains, seen_databases = set(), set()
             seen_controls = set()
+            selected_bytes = 0
             for name, source in control_databases.items():
                 metadata = Path(source).stat()
                 identity = (metadata.st_dev, metadata.st_ino)
@@ -229,17 +252,22 @@ def create_backup(destination, control_databases, config_roots, source_dir,
                         raise RuntimeError('Empty or duplicate tenant database inventory')
                     seen_domains.add(domain)
                     seen_databases.add(database)
+                    if local and domain != selected_tenant:
+                        continue
                     expression = 'CONVERT(0x' + database.encode().hex() + ' USING utf8mb4)'
-                    tables = [json.loads(line) for line in run_query(client,
+                    tables = [json.loads(line) for line in query(
                         "SELECT JSON_OBJECT('name', TABLE_NAME, 'engine', ENGINE, 'type', TABLE_TYPE) "
                         'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression + ' ORDER BY TABLE_NAME').splitlines()]
                     if consistency == 'transactional' and any(table['engine'] not in (None, 'InnoDB') for table in tables):
                         raise RuntimeError('Nontransactional tables require explicit global-lock backup mode')
                     manifest['tenants'].append({'domain': domain, 'database': database, 'tables': tables,
                                                 'artifact': f'tenant-{len(manifest["tenants"]):04d}.sql.gz'})
+                    if local:
+                        selected_bytes = int(query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) '
+                                                   'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression))
             if not manifest['tenants']:
                 raise RuntimeError('Required tenant database inventory is empty')
-            size = run_query(client, 'SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES')
+            size = selected_bytes if local else query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES')
             estimated += 4 * int(size)
             inode_count += len(manifest['tenants']) + 3
 
@@ -268,7 +296,8 @@ def create_backup(destination, control_databases, config_roots, source_dir,
                 item['target'] = os.readlink(entry)
             manifest['configuration'].append(item)
         for tenant in manifest['tenants']:
-            dump_sql(dump_tool, folder / tenant['artifact'], [tenant['database']], consistency == 'global-lock')
+            options = {'local': True} if selected_tenant is not None else {}
+            dump_sql(dump_tool, folder / tenant['artifact'], [tenant['database']], consistency == 'global-lock', **options)
             manifest['artifacts'].append(artifact_record(folder, folder / tenant['artifact'], 'tenant_sql'))
         if require_mariadb and full_server:
             path = folder / 'full-server.sql.gz'

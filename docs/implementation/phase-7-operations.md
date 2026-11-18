@@ -8,11 +8,45 @@ Focused CLI checks cover values below and at the threshold, an exhausted or unsu
 
 ## P7.2 — Rotate ordinary logs
 
-A busy shop can fill its filesystem with access or error logs. The watcher and updater also append to ordinary files outside the journal. Use the platform logrotate scheduler. Inventory the host writers and registered tenant logs, including Angie and PHP-FPM. Preserve file ownership, account for open descriptors, and verify the replacement file is receiving new writes.
+**Proposed outcome.** During a sale, Shop A generates enough access or error logs to consume space needed for orders on both shops. Rotate ordinary logs automatically with Ubuntu's existing logrotate job. Operators keep recent diagnostics and can see current entries in WordPress after rotation.
 
-Check the installed policy on fresh and upgraded hosts. Run logrotate in debug mode, then force successive rotations on a disposable host. Verify archive limits, compression, continued writes from two tenants and preservation of unrelated files. Record the scheduler interval when interpreting size limits.
+### Defaults and coverage
 
-A local feasibility check with logrotate 3.22.0 forced four rotations on two temporary files opened per write, matching the watcher and updater. Each accepted the next write, retained the configured two compressed archives, and preserved a neighboring file. The archive count was a test setting. Tenant daemon reopen and installed scheduling still need verification.
+Use weekly rotation with an early rotation above **16 MiB** at a scheduler check. Keep **four archives per file**, compress older archives, and leave the newest uncompressed for outstanding readers. Skip empty and absent files. These are proposed defaults. On a daily schedule, a busy log can grow beyond 16 MiB between checks, and four archives can represent fewer than four weeks. A separate `/home` or `/var/log` mount has its own free space. Inspect that mount when sizing headroom.
+
+| Writer | Proposed handling |
+|---|---|
+| Host watcher and updater | Rotate the two named files under `/var/log/lsctl`. Both scripts open the file on each write. Resolve the historical `cpctl` location once. |
+| Tenant WordPress debug, LeanStack mail and msmtp | Rotate the managed `wp-debug.log`, `mail.log` and `msmtp.log` as the registered site user. Keep optional logs absent until the writer creates them. Preserve private modes, including on archives. Operator-selected destinations remain operator-owned. |
+| Tenant Angie access/error and PHP-FPM slow logs | Angie holds buffered files open. Use rename, create and the native log-reopen operation. Test PHP-FPM with real slow requests to establish whether it opens the file on each event or requires a version-specific reopen. Group any signals by service so cost is independent of tenant count. |
+| Shared service logs | Honor the effective distribution rules for Angie and PHP-FPM. Check Valkey separately. LeanStack renders `/var/log/valkey/valkey.log`, while one inspected package covers `valkey-server*.log`. Cover that exact file only where it is active and unclaimed. Preserve local overrides. |
+
+### Implementation order
+
+1. **Install one policy using the existing schedule.** Declare the logrotate package on fresh installs. On upgrade, check the effective includes and scheduler. Preserve operator rules and deliberately disabled schedules. Report any conflict or inactive schedule with the path and next action. Use exact host filenames and root-owned configuration. Publish changes atomically after validating the candidate alongside existing rules. A repeat installation should produce the same policy.
+2. **Keep rotation scoped to each shop.** Generate application-log rules from the validated site registry with logrotate's `su` directive. Create and retire those rules through the existing site lifecycle. The tenant currently owns both its home and its `logs` directory. For daemon files opened by a privileged service, use a root-controlled per-site path such as `/var/log/lsctl/sites/<user>/`. Give the tenant access to its own files and Angie workers the traversal they need. Keep WordPress log tail and download working through the existing viewer. Restrict PHP access to that site's directory and expose clear only when the operation succeeds. Rotation adds no work to storefront requests.
+3. **Roll existing sites forward without losing diagnostics.** Convert only known managed vhost and pool templates. Validate Angie and each affected FPM version before switching writers. Leave existing log contents readable and report their locations. A custom path or conflicting policy gets a named operator action. If activation fails, preserve the previous working configuration and logs. Site deletion retires only owned rules and files at the successful teardown boundary. Reusing an account name must not expose the previous shop's history.
+
+### Acceptance checks
+
+| Scenario | Passing observation |
+|---|---|
+| Fresh host, upgrade, repeat upgrade | Effective configuration parses, each active path has one owner, and the existing schedule runs it. Offline/dry-run paths leave the live host alone. A disabled scheduler is reported accurately. |
+| Small, oversized, absent and empty files | A small file waits for its time interval. An oversized file rotates at the next check. Repeated runs retain four archives. Optional logs stay absent. An unrelated file is byte-identical. |
+| Two shops under traffic | Send numbered HTTP requests before, during and after rotation. Flush buffered access logs and reconcile the markers across active and archived files. Generate an Angie error and an FPM slow request after rotation. Check the current file, continued HTTP service, unchanged master PIDs and each shop's WordPress viewer. |
+| Tenant permissions and failures | Exercise create, delete, recreate, a customized legacy site and an interrupted rollout. Confirm another site's content is inaccessible. Simulate a failed reopen across a second scheduler run. Keep the inode still receiving writes, report the affected service and retry the reopen before further archival. |
+
+**Planning evidence.** In an unprivileged local fixture, logrotate 3.22.0 left a small log alone. Six unforced checks with files one byte above 16 MiB rotated six times, retained the newest four archives, compressed three, and accepted the next live write. Empty, absent and unrelated files were preserved. This proves the proposed rule semantics for files opened per write. Installed scheduling, ownership across different accounts and live daemon reopen remain implementation acceptance checks. Run the focused fixtures, then full Python discovery, all ten shell checks and the changed-language syntax checks.
+
+### Proposed implementation files
+
+| Files | Reason |
+|---|---|
+| `installer/provision.py`, `installer/tui.py`, `core/bin/ls-upgrade` | Package, deploy and verify the host policy. Reconcile existing sites through the ordered updater, including the `update.sh` entry point. |
+| `core/lib/log_rotation.py` (new), `core/lib/deployment.py`, `core/bin/lsctl` | Share rule rendering, validation and publication across install, upgrade and site lifecycle. Ship the helper and keep the installed pool's PHP path allowance scoped to the site. |
+| `core/templates/vhost.conf.tpl`, `core/templates/pool.conf.tpl`, `core/templates/leanstack-bridge.php.tpl` | Route daemon output to the managed location and preserve tenant dashboard access. |
+| `tests/test_reliability_log_rotation.py`, `tests/integration/phase7_log_rotation.py` (new), relevant cases in `tests/test_cli_and_templates.py` and `tests/test_upgrade_and_migration.py` | Exercise policy, packaging, compatibility and lifecycle through normal entry points. Run the native two-shop case on a disposable host using private logrotate state. |
+| `docs/OPERATIONS_MANUAL.md`, this phase plan and `plan.md` | Document effective cadence, archive locations, operator overrides, failed-reopen diagnosis and measured results. |
 
 ## Coming soon — Backup and restore
 

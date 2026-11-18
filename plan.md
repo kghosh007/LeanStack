@@ -38,6 +38,8 @@ P3.3c4 is further split into c4a–c4i after the remaining writer inventory: req
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
 
+**P7.2 proposal.** Use the existing logrotate schedule for ordinary host and tenant logs. Proposed defaults are weekly rotation, an early rotation above 16 MiB at a check, and four archives per file. Verify continued logging and dashboard access for two shops during rotation. The local policy experiment passed. The implementation scope and live checks are ready for review. [P7.2 implementation plan](docs/implementation/phase-7-operations.md#defaults-and-coverage)
+
 ## Finding-to-step coverage
 
 | Finding | Implementation | Required live closure |

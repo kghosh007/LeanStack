@@ -588,9 +588,8 @@ fastcgi_cache_use_stale error timeout updating;`
     title: 'Layer 4: Universal SSI Hole-Punching Engine',
     badge: 'Dynamic Hole-Punch',
     latency: '12 ms TTFB',
-    desc: 'Angie native SSI hole-punches dynamic cart counts, user greetings, and CSRF nonces into cached shells. Bypassed automatically during visual page builder canvas editing (Bricks, Elementor, Divi).',
+    desc: 'Angie native SSI renders explicit dynamic fragments into cached shells. WordPress preserves the nonce created for each form action. Bypassed automatically during visual page builder canvas editing (Bricks, Elementor, Divi).',
     code: `<!--# include virtual="/leanstack-esi/?action=cart_count" -->
-<!--# include virtual="/leanstack-esi/?action=nonce" -->
 <!--# include virtual="/leanstack-esi/?action=batch_price&ids=10,20" -->`
   },
   php: {

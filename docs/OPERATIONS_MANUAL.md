@@ -285,12 +285,13 @@ New sites request a 1 MiB metadata zone and a 64 MiB disk target for about 4,096
   - Background Cache Updates (`fastcgi_cache_background_update on;`): Serves stale response while refreshing cache in background.
   - Automatic Bypass: Bypasses cache on `POST` requests, query parameters, logged-in cookies (`wordpress_logged_in_*`), WooCommerce cart cookies (`woocommerce_items_in_cart`), and checkout/admin URLs.
 
-#### Managing FastCGI Cache from WordPress Admin:
-Navigate to **Tools > LeanStack Cache**:
-1. **Enable / Disable Cache**: Toggle caching On or Off instantly without server reload.
-2. **TTL Selector**: Set default cache lifetime (60s, 300s, 1800s, 3600s, 86400s, 7 days).
-3. **Surgical URL Invalidation**: Enter a URL (e.g. `https://example.com/products/item-1`) to calculate its MD5 `levels=1:2` path and delete only that cache entry.
-4. **Flush Domain Cache**: Purge all cached files for the current site.
+#### Managing FastCGI cache from WordPress
+
+In **Tools > LeanStack Cache**, save the enable switch and default TTL. The setting takes effect when Gatekeeper confirms the revision for this site's cache configuration. The existing presets range from one minute to seven days. The host accepts positive durations from one second through seven days. Use the enable switch to disable caching.
+
+The default TTL applies when Angie stores a new response. If a product price must change immediately, use the existing single-URL purge after updating the product. Lowering the TTL leaves already stored entries with their original expiry. With background refresh enabled, the first request after expiry may still see the old response while Angie refreshes it.
+
+The managed stack honors an upstream `X-Accel-Expires` override. Its private-response check prevents storage when the application sends `Cache-Control: private`, `no-cache` or `no-store`. The global FastCGI policy ignores ordinary upstream `Cache-Control` and `Expires` as TTL sources. Browser or CDN caching has its own policy.
 
 #### Automatic Invalidation Triggers:
 The Must-Use plugin automatically purges the single-URL cache, homepage, and blog archives whenever a post or page is published, updated, or trashed (`save_post`, `deleted_post`, `wp_trash_post`).
@@ -312,15 +313,10 @@ The Must-Use plugin automatically purges the single-URL cache, homepage, and blo
 ---
 
 ### 4.4 Universal Server-Side Includes (SSI) Hole-Punching
-Dynamic elements on cached pages (e.g., nonces, customer names, cart counts) are refreshed on the server side using Angie's native `ssi on;` engine.
+Angie resolves fragments that a template explicitly marks for SSI. The MU-plugin lives at `wp-content/mu-plugins/leanstack-holepunch.php`. Builder previews render their editor content directly.
 
-* **Engine:** `wp-content/mu-plugins/leanstack-holepunch.php`.
-* **Page Builder Canvas Protection:** SSI tags are automatically bypassed when an editor is active (`?bricks=run`, `?elementor-preview=`, `?et_fb=`, `?fl_builder=`), preventing raw SSI tags from breaking visual builders.
-* **Automatic Form Nonce Protection:** Automatically replaces WordPress `_wpnonce` hidden inputs with:
-  ```html
-  <!--# include virtual="/leanstack-esi/?action=nonce" -->
-  ```
-  Prevents "Session Expired" errors on cached contact forms and search bars.
+WordPress generates a form nonce for a specific action and session. LeanStack preserves that field. A form that contains private data, a guest-specific token or a token that can expire sooner than the page should bypass full-page caching. For a custom form page, the owning plugin can call `nocache_headers()` before output. Purge any previously cached copy of that URL. Keep WordPress's normal action-specific verification in the form handler.
+
 * **Batched SSI Queries:** To prevent subrequest storms on product carousels (e.g., 20 cards per page), use the batched endpoint:
   ```html
   <!--# include virtual="/leanstack-esi/?action=batch_price&ids=101,102,103" -->
@@ -458,12 +454,11 @@ Configured via WordPress Admin under **Settings > Security Headers**:
 * **Cross-Origin Policies (COOP & COEP):** Supports `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for multi-threaded WebAssembly `SharedArrayBuffer`.
 
 ### 5.3 Automated Syntax Gatekeeper
-When a tenant edits rules in WordPress:
-1. File is saved to `/home/<user>/nginx/`.
-2. Status is set to `"pending"` in `.status.json`.
-3. Background service `cp-gatekeeper.service` detects change and runs `cp-nginx-linter`.
-4. If syntax is valid: atomic copy to `/etc/angie/tenant-custom/<domain>/` and graceful `angie -t && systemctl reload angie`.
-5. If syntax is invalid: rejected immediately, production remains untouched, and error is displayed in WordPress Admin banner. 100% server uptime guaranteed.
+WordPress saves a candidate and returns immediately. The settings tab shows the status for that artifact. **Pending** means the host has yet to confirm those exact bytes. A pending save can wait while another maintenance operation holds the host lock. Logs for the existing service are available through `journalctl -u ls-gatekeeper.service`.
+
+Gatekeeper validates the candidate, publishes the managed include and checks the running service before acknowledging its revision. If a second edit arrives, its status stays pending until the host checks it. An unsuccessful edit shows its own failure. If the host reports recovery required, inspect the service and recovery record before submitting another edit.
+
+Headers and PHP hardening belong to different services. Check both results when a security settings submission changes both. A time-limited PHP setting returns to strict mode when its window expires.
 
 ---
 

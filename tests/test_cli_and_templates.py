@@ -73,8 +73,8 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("security-headers.conf", content)
         self.assertIn("avif", content)
         self.assertIn("wasm", content)
-        # Check valid literal time on fastcgi_cache_valid (only 200 cached, 404 and 301/302 excluded to prevent cache bloat)
-        self.assertIn("fastcgi_cache_valid 200 60m;", content)
+        self.assertIn("include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/cache-ttl.conf;", content)
+        self.assertIn('fastcgi_cache_key "ls-v2:$scheme$request_method$host$request_uri";', content)
         self.assertNotIn("fastcgi_cache_valid 404", content)
         self.assertIn("/wp-json/", content)
         self.assertNotIn("$site_cache_ttl", content)
@@ -90,6 +90,8 @@ class TestProfilesAndTemplates(unittest.TestCase):
 
         self.assertIn("php_admin_value[open_basedir]", content)
         self.assertIn("php_admin_value[open_basedir] = /home/{{USER_NAME}}/:/var/cache/angie/sites/{{DOMAIN}}/", content)
+        self.assertIn("env[LEANSTACK_PRIMARY_DOMAIN] = {{DOMAIN}}", content)
+        self.assertIn(":/etc/angie/tenant-custom/{{DOMAIN}}/.leanstack-status/", content)
         self.assertNotIn(":/tmp", content)  # Global /tmp must not be in open_basedir
         self.assertIn("php_admin_value[disable_functions]", content)
         self.assertIn("dl,opcache_reset", content)
@@ -468,12 +470,12 @@ class TestProfilesAndTemplates(unittest.TestCase):
 
     def test_db_path_harmonization(self):
         """Verify gatekeeper and cron queue check LEANSTACK_DB and /var/lib/lsctl/sites.db."""
-        gk_path = os.path.join(BASE_DIR, "core", "bin", "ls-gatekeeper")
+        gk_path = os.path.join(BASE_DIR, "core", "lib", "tenant_config.py")
         with open(gk_path, "r") as f:
             gk = f.read()
         self.assertIn("LEANSTACK_DB", gk)
-        self.assertIn("/var/lib/lsctl/sites.db", gk)
-        self.assertIn("/var/lib/cpctl/sites.db", gk)
+        self.assertIn('root / "var/lib/lsctl/sites.db"', gk)
+        self.assertIn('root / "var/lib/cpctl/sites.db"', gk)
 
         cron_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
         with open(cron_path, "r") as f:
@@ -928,18 +930,18 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn('for sub in plugins themes uploads mu-plugins; do', watcher_content)
 
     def test_php_hardening_gatekeeper_and_watcher_lockdown_toggle(self):
-        """Verify ls-gatekeeper and ls-watcher properly toggle strict lockdown vs benchmark window."""
-        gk_path = os.path.join(BASE_DIR, "core", "bin", "ls-gatekeeper")
+        """The watcher uses the checked hardening workflow and never writes shared status."""
+        gk_path = os.path.join(BASE_DIR, "core", "lib", "tenant_config.py")
         with open(gk_path, "r") as f:
             gk_content = f.read()
-        self.assertIn('local df_val="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"', gk_content)
-        self.assertIn('if [ "$mode" == "benchmark" ]; then', gk_content)
-        self.assertIn('df_val="exec,passthru,shell_exec,system,proc_open,popen,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"', gk_content)
+        self.assertIn('toggles = {"curl_multi_exec", "parse_ini_file"}', gk_content)
+        self.assertIn('rollback_on_activation_failure=not expiring', gk_content)
 
         watcher_path = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
         with open(watcher_path, "r") as f:
             watcher_content = f.read()
-        self.assertIn('local df_strict="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"', watcher_content)
+        self.assertIn('command "$gatekeeper" --expire-hardening', watcher_content)
+        self.assertNotIn('.status.json', watcher_content)
 
     def test_ls_cron_queue_sudo_arguments(self):
         """Verify the queue uses native versioned PHP and the common WordPress runner."""
@@ -1354,12 +1356,12 @@ exit 0
         self.assertIn("llms.txt", up)
 
     def test_security_headers_and_gatekeeper_validation(self):
-        """Verify HSTS, CSP with worker-src blob:, X-Frame-Options, gatekeeper debounce 0.1s, and synchronous verification wait."""
+        """Verify headers and revision-specific settings confirmation."""
         bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
         with open(bridge_tpl, "r") as f:
             bridge = f.read()
 
-        self.assertIn("wait_for_gatekeeper_verification", bridge)
+        self.assertNotIn("wait_for_gatekeeper_verification", bridge)
         self.assertIn("enable_hsts", bridge)
         self.assertIn("force_https", bridge)
         self.assertIn("upgrade-insecure-requests", bridge)
@@ -1374,15 +1376,9 @@ exit 0
         self.assertNotIn("render_status_banner()", crawlers_block)
         self.assertIn("write_failed", crawlers_block)
 
-        # Confirm stale pending auto-heal in get_status()
-        self.assertIn("Auto-heal stale pending status", bridge)
-
-        # Confirm gatekeeper debounce is reduced to 0.1s
-        gatekeeper_bin = os.path.join(BASE_DIR, "core", "bin", "ls-gatekeeper")
-        with open(gatekeeper_bin, "r") as f:
-            gk = f.read()
-        self.assertIn("sleep 0.1", gk)
-        self.assertNotIn("sleep 1.5", gk)
+        self.assertIn("hash( 'sha256', $candidate )", bridge)
+        self.assertIn("$receipt['applied_revision']", bridge)
+        self.assertIn("render_status_banner( 'php-hardening.json'", bridge)
 
     def test_optimizations_default_theme_and_db_tuner_bridge(self):
         """Verify Optimizations, Default Theme Selector, and DB & Autoload Tuner methods exist in leanstack-bridge.php.tpl."""

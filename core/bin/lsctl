@@ -1714,13 +1714,23 @@ except Exception:
             exit 0
         fi
 
-        CREATE_STAGE="managed cron template preflight for $DOMAIN"
-        for cron_template in leanstack-cron.php.tpl leanstack-bridge.php.tpl; do
-            if [[ ! -s "${TEMPLATE_DIR}/${cron_template}" || ! -r "${TEMPLATE_DIR}/${cron_template}" ]]; then
-                echo "ERROR: Managed cron rollout for $DOMAIN requires ${cron_template}. Restore the installed templates and retry." >&2
+        CREATE_STAGE="managed tenant template preflight for $DOMAIN"
+        for required_template in leanstack-cron.php.tpl leanstack-bridge.php.tpl leanstack-holepunch.php.tpl; do
+            if [[ ! -s "${TEMPLATE_DIR}/${required_template}" || ! -r "${TEMPLATE_DIR}/${required_template}" ]]; then
+                echo "ERROR: Managed tenant rollout for $DOMAIN requires ${required_template}. Restore the installed templates and retry." >&2
                 exit 1
             fi
         done
+        leanstack_maintenance_external python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deployment import require_site_settings_templates
+try:
+    require_site_settings_templates(Path(sys.argv[2]))
+except (OSError, ValueError) as error:
+    sys.exit("ERROR: " + str(error))
+' "$LIB_DIR" "$TEMPLATE_DIR"
 
         RAND_PREFIX=$(openssl rand -hex 3)
         TABLE_PREFIX="wp_${RAND_PREFIX}_"
@@ -1886,11 +1896,12 @@ EOF
         chmod 640 "${LOG_DIR}/msmtp.log"
 
         # Deploy LeanStack MU-Plugins Suite
-        CREATE_STAGE="managed cron plugin publication for $DOMAIN"
+        CREATE_STAGE="managed tenant plugin publication for $DOMAIN"
         mkdir -p "${WEB_ROOT}/wp-content/mu-plugins"
         cp "${TEMPLATE_DIR}/leanstack-cron.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-cron.php"
+        cp "${TEMPLATE_DIR}/leanstack-holepunch.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php"
         cp "${TEMPLATE_DIR}/leanstack-bridge.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-bridge.php"
-        for tpl in leanstack-shield.php leanstack-holepunch.php leanstack-apcu.php leanstack-smtp.php; do
+        for tpl in leanstack-shield.php leanstack-apcu.php leanstack-smtp.php; do
             if [ -f "${TEMPLATE_DIR}/${tpl}.tpl" ]; then
                 cp "${TEMPLATE_DIR}/${tpl}.tpl" "${WEB_ROOT}/wp-content/mu-plugins/${tpl}"
             fi
@@ -1942,18 +1953,18 @@ add_header Content-Security-Policy "default-src 'self' https: data: 'unsafe-inli
 add_header Alt-Svc 'h3=":443"; ma=86400';
 EOF
 
-        cat > "${TENANT_NGINX}/.status.json" << EOF
-{
-  "status": "active",
-  "message": "Baseline configuration verified and active.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-
         cp "${TENANT_NGINX}/custom-early.conf" "${PROD_CUSTOM}/custom-early.conf"
         cp "${TENANT_NGINX}/custom-rules.conf" "${PROD_CUSTOM}/custom-rules.conf"
         cp "${TENANT_NGINX}/cache-config.conf" "${PROD_CUSTOM}/cache-config.conf"
         cp "${TENANT_NGINX}/security-headers.conf" "${PROD_CUSTOM}/security-headers.conf"
+        leanstack_maintenance_external python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from tenant_config import parse_cache_config, render_cache_ttl
+from pathlib import Path
+print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end="")
+' "$LIB_DIR" "${PROD_CUSTOM}/cache-config.conf" > "${PROD_CUSTOM}/cache-ttl.conf"
+        mkdir -m 750 "${PROD_CUSTOM}/.leanstack-status"
 
         # Scaffold Per-Site Dedicated FastCGI Cache Directory & Angie Zone
         ZONE_KEY=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
@@ -1978,8 +1989,8 @@ EOF
 
         chown -R "${USER_NAME}:www-data" "$TENANT_NGINX"
         chmod 750 "$TENANT_NGINX"
-        chmod 644 "${TENANT_NGINX}"/*.conf "${TENANT_NGINX}/.status.json"
-        chown -R root:www-data "$PROD_CUSTOM"
+        chmod 644 "${TENANT_NGINX}"/*.conf
+        chown -R "root:${USER_NAME}" "$PROD_CUSTOM"
         chmod 750 "$PROD_CUSTOM"
         chmod 644 "${PROD_CUSTOM}"/*.conf "/etc/angie/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
 
@@ -2039,6 +2050,16 @@ EOF
         fi
 
         # Angie Virtual Host Generation
+        CREATE_STAGE="managed PHP runtime verification for $DOMAIN"
+        if [[ -z "${LEANSTACK_ROOT:-}" || -S "$SOCKET_PATH" ]]; then
+            leanstack_maintenance_external python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deployment import verify_fpm_revision
+verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5]))
+' "$LIB_DIR" "$SOCKET_PATH" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php" "$DOMAIN" "${PROD_CUSTOM}/.leanstack-status"
+        fi
         CREATE_STAGE="Angie vhost publication for $DOMAIN"
         ensure_ssl_fallback
         mkdir -p "$(dirname "$VHOST_FILE")"
@@ -2053,7 +2074,7 @@ EOF
         sed -i "s|{{ZONE_KEY}}|${ZONE_KEY}|g" "$VHOST_FILE"
 
         if [ -f /etc/angie/modules.d/cache-purge.conf ] && { [ -f /usr/lib/angie/modules/ngx_http_cache_purge_module.so ] || [ -f /etc/angie/modules/ngx_http_cache_purge_module.so ]; }; then
-            PURGE_DIRECTIVE="fastcgi_cache_purge CACHE_${ZONE_KEY} \"httpsGET\$host\$1\";"
+            PURGE_DIRECTIVE="fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\$host\$1\";"
         else
             PURGE_DIRECTIVE="return 204;"
         fi
@@ -2061,7 +2082,7 @@ EOF
 
         if type -P angie &>/dev/null; then
             if ! angie -t &>/dev/null; then
-                sed -i "s|fastcgi_cache_purge CACHE_${ZONE_KEY} \"httpsGET\\\$host\\\$1\";|return 204;|g" "$VHOST_FILE"
+                sed -i "s|fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";|return 204;|g" "$VHOST_FILE"
             fi
             CREATE_STAGE="Angie validation for $DOMAIN"
             angie -t

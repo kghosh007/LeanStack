@@ -11,6 +11,14 @@ import json
 import argparse
 import ipaddress
 import socket
+from pathlib import Path
+
+for directory in (Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
+    if (directory / 'tenant_config.py').is_file():
+        sys.path.insert(0, str(directory))
+        break
+
+from tenant_config import MAX_BYTES, parse_cache_config
 
 PROHIBITED_DIRECTIVES = {
     "user", "include", "ssi", "alias", "listen", "server_name", "ssl_certificate",
@@ -422,31 +430,17 @@ def lint_rules(filepath, tenant_user=None):
 
 
 def lint_cache(filepath):
-    """Lints cache-config.conf to ensure only safe set $site_cache_enabled and set $site_cache_ttl directives exist."""
-    if not os.path.exists(filepath):
-        return {"valid": False, "error": f"File not found: {filepath}", "line": 0}
-
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
-
-    for idx, raw_line in enumerate(lines, 1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-
-        if not line.endswith(";"):
-            return {"valid": False, "error": f"Line {idx}: Missing terminating semicolon ';'.", "line": idx}
-
-        # Validate allowed variables
-        m_enabled = re.match(r"^set\s+\$site_cache_enabled\s+[01];$", line)
-        m_ttl = re.match(r"^set\s+\$site_cache_ttl\s+[0-9]+[smhd]?;$", line)
-        if not m_enabled and not m_ttl:
-            return {
-                "valid": False,
-                "error": f"Line {idx}: Unauthorized directive in cache-config.conf. Only 'set $site_cache_enabled 0|1;' and 'set $site_cache_ttl <duration>;' are allowed.",
-                "line": idx
-            }
-
+    """Use the same bounded cache parser that drives the actual TTL include."""
+    try:
+        with open(filepath, "rb") as stream:
+            body = stream.read(MAX_BYTES + 1)
+        if len(body) > MAX_BYTES:
+            raise ValueError("Cache configuration exceeds the supported size")
+        parse_cache_config(body)
+    except OSError:
+        return {"valid": False, "error": "Cache configuration unavailable", "line": 0}
+    except ValueError as error:
+        return {"valid": False, "error": str(error), "line": 0}
     return {"valid": True, "message": "Cache configuration verified successfully."}
 
 

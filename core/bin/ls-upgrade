@@ -205,7 +205,8 @@ class LeanStackUpgrader:
             self.recovery_operation.add_configuration(transaction.directory)
         return transaction
 
-    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None, metadata=None):
+    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None, metadata=None,
+                                   *, completed=None, includes=(), reload_check=None):
         """Publish only validated recorded paths; retain artifacts after failure."""
         deployment_helper()
         from recovery import validate_angie_candidates
@@ -227,7 +228,8 @@ class LeanStackUpgrader:
             def validate(candidates):
                 if not native:
                     return True
-                result = validate_angie_candidates(directory, candidates, transaction.directory)
+                result = (validate_angie_candidates(directory, candidates, transaction.directory, includes=includes)
+                          if includes else validate_angie_candidates(directory, candidates, transaction.directory))
                 results.append(result)
                 return result.returncode == 0
             try:
@@ -242,7 +244,9 @@ class LeanStackUpgrader:
                 self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
             transaction.publish_checked(
                 lambda: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
-                lambda: not live or self._verify_angie_service())
+                lambda: not live or (reload_check(transaction) if reload_check else self._verify_angie_service()))
+            if completed is not None:
+                completed.append(transaction)
             if not live:
                 self.log(f'Offline Angie files updated; native validation={"checked" if native else "unchecked"}; runtime=unchecked.', Colors.YELLOW)
             return True
@@ -650,7 +654,8 @@ class LeanStackUpgrader:
                 raise RuntimeError('Template destination symlink requires operator review')
             original = signature(path)
             content = source.read_bytes(); digest = hashlib.sha256(content).hexdigest()
-            accepted = (digest, previous.get(source.name), deployment.CRON_LEGACY_TEMPLATES.get(source.name))
+            accepted = (digest, previous.get(source.name), deployment.CRON_LEGACY_TEMPLATES.get(source.name),
+                        deployment.SETTINGS_LEGACY_TEMPLATES.get(source.name))
             if original is not None and original['sha256'] not in accepted:
                 raise RuntimeError('Template provenance is unknown or changed; preserve operator edits and review before updating')
             sources[str(source)] = digest
@@ -1158,6 +1163,9 @@ class LeanStackUpgrader:
         http_d_dir = os.path.join(angie_dir, "http.d")
         opt_conf = os.path.join(http_d_dir, "00-optimization.conf")
         readiness_conf = os.path.join(http_d_dir, "00-leanstack-readiness.conf")
+        deployment_helper()
+        from tenant_config import MARKER_FILE
+        revision_conf = os.path.join(http_d_dir, MARKER_FILE)
         sites_avail_dir = os.path.join(angie_dir, "sites-available")
         sites_enabled_dir = os.path.join(angie_dir, "sites-enabled")
 
@@ -1228,8 +1236,9 @@ class LeanStackUpgrader:
                     modified_files[angie_conf] = stripped_angie
 
         # 4. Reconcile tenant vhosts in sites-available/*.conf and http.d/*.conf
+        infrastructure = {os.path.realpath(path) for path in (angie_conf, opt_conf, readiness_conf, revision_conf)}
         for fp in tracked_files:
-            if fp in (angie_conf, opt_conf, readiness_conf):
+            if os.path.realpath(fp) in infrastructure:
                 continue
             curr = modified_files.get(fp, original_contents[fp])
             new_vhost, v_changed = self._reconcile_vhost_http2_content(curr)
@@ -2109,7 +2118,7 @@ www-data hard nofile 65535
         p_changed = False
         p_content = content
 
-        # 1. open_basedir is the home, this site's cache, and the socket files.
+        # 1. The checked settings rollout already owns the migrated sandbox.
         safe_domain = ""
         if domain and re.fullmatch(r"[A-Za-z0-9.-]+", domain):
             safe_domain = domain
@@ -2120,7 +2129,7 @@ www-data hard nofile 65535
         new_ob_line = f"php_admin_value[open_basedir] = {':'.join(ob_parts)}"
         ob_match = re.search(r"php_admin_value\[open_basedir\]\s*=\s*([^\n]+)", p_content)
         if ob_match:
-            if ob_match.group(0) != new_ob_line:
+            if '/.leanstack-status/' not in ob_match[1] and ob_match.group(0) != new_ob_line:
                 p_content = p_content.replace(ob_match.group(0), new_ob_line)
                 p_changed = True
         else:
@@ -2300,26 +2309,35 @@ www-data hard nofile 65535
 
     def _plan_tenant_cron(self, root, sites):
         """Preflight every registered site before publishing the shared runner or its callers."""
+        import grp
         import pwd
         from pathlib import Path
         deployment = deployment_helper()
+        deployment.require_site_settings_templates(Path(self.templates_dir))
         sources, accepted = deployment.cron_sources(Path(self.templates_dir), root)
-        files, vhosts = {}, {}
-        for domain, user, site_path, _ in sites:
+        files, vhosts, settings, groups = {}, {}, [], set()
+        for domain, user, site_path, version in sites:
             try:
                 planned, vhost, contents = deployment.cron_site_plan(root, domain, user, site_path, sources, accepted)
                 account = pwd.getpwnam(user)
                 if not account.pw_uid:
                     raise ValueError('Registered WordPress site cannot run as root')
+                group = grp.getgrgid(account.pw_gid)
+                if group.gr_gid in groups or set(group.gr_mem) - {user}:
+                    raise ValueError('Tenant receipt access requires a private primary group')
                 if vhost in vhosts or files.keys() & planned.keys():
                     raise ValueError('Registered sites share a cron rollout destination')
+                vhost_after, site_settings = deployment.site_settings_plan(
+                    root, domain, user, site_path, version, (account.pw_uid, account.pw_gid), vhost, contents[1])
             except (OSError, ValueError, KeyError) as error:
                 detail = str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError) else type(error).__name__
                 raise RuntimeError(f'Managed cron rollout for {domain}: {detail}') from None
             for path, (before, after) in planned.items():
                 files[path] = (before, after, (account.pw_uid, account.pw_gid), domain)
-            vhosts[vhost] = contents
-        return files, vhosts
+            vhosts[vhost] = (contents[0], vhost_after)
+            settings.append(site_settings)
+            groups.add(account.pw_gid)
+        return files, vhosts, settings
 
     def _restore_tenant_cron_files(self, entries):
         deployment = deployment_helper()
@@ -2337,7 +2355,7 @@ www-data hard nofile 65535
     def _publish_tenant_cron_files(self, files):
         """Publish every runner before changing any dashboard caller."""
         deployment = deployment_helper()
-        order = {'leanstack-cron.php': 0, 'wp-config.php': 1, 'leanstack-bridge.php': 2}
+        order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'wp-config.php': 2, 'leanstack-bridge.php': 3}
         updated = []
         for path, (before, after, owner, domain) in sorted(files.items(), key=lambda entry: order[entry[0].name]):
             if before == after:
@@ -2367,30 +2385,97 @@ www-data hard nofile 65535
                     ['systemctl', '--no-ask-password', 'reload', service], timeout=30).returncode:
                 raise RuntimeError(f'Failed to refresh {service} for managed cron rollout')
 
-    def _activate_cron_rollout(self, root, files, vhosts, sites):
-        """Keep the batch excluded while changing tenant callers and the host queue."""
+    def _validate_settings_php(self, root, versions):
+        if str(root) != '/':
+            return True
+        for version in sorted(versions):
+            binary = shutil.which(f'php-fpm{version}') or f'/usr/sbin/php-fpm{version}'
+            if subprocess.run([binary, '-t'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=15).returncode:
+                return False
+        return True
+
+    def _publish_settings_pools(self, root, settings):
+        deployment = deployment_helper()
+        changed = [site for site in settings if site.pool_text[0] != site.pool_text[1]]
+        if not changed:
+            return None
+        versions = {site.version for site in changed}
+        live = str(root) == '/'
+        transaction = self._configuration_transaction('tenant-php-settings', 'managed-tenant-pools',
+                                                      [f'php{version}-fpm' for version in sorted(versions)] if live else [], live)
+        for site in changed:
+            before, after = site.pool_text
+            if deployment._cron_read(site.pool) != before.encode():
+                raise RuntimeError(f'{site.domain}: PHP pool changed during rollout')
+            transaction.stage(site.pool, after)
+        transaction.validate(lambda _: True)
+        transaction.publish_checked(lambda: self._validate_settings_php(root, versions),
+                                    lambda: self._validate_settings_php(root, versions))
+        return transaction
+
+    def _restore_settings_rollout(self, root, updated, versions, angie_change, pool_change, activation):
+        from recovery import validate_angie_candidates
+        live = str(root) == '/'
+        if angie_change and not angie_change.rollback(
+                lambda _: not live or validate_angie_candidates(str(root / 'etc/angie'), {}, angie_change.directory).returncode == 0,
+                lambda _: not live or (activation(angie_change) if activation else self._verify_angie_service())):
+            raise RuntimeError('Tenant Angie configuration recovery required; retain rollout artifacts')
+        self._restore_tenant_cron_files(updated)
+        if pool_change and not pool_change.rollback(lambda _: self._validate_settings_php(root, versions), lambda _: True):
+            raise RuntimeError('Tenant PHP pool recovery required; retain rollout artifacts')
+        self._reload_cron_php(root, versions)
+
+    def _activate_cron_rollout(self, root, files, vhosts, settings):
+        """Verify new PHP code and receipt access before switching a site's cache key."""
+        deployment = deployment_helper()
         angie = str(root / 'etc/angie')
-        changes = {str(path): after for path, (before, after) in vhosts.items() if before != after}
+        ttl = {str(site.ttl): site.ttl_text[1] for site in settings if site.ttl_text[0] != site.ttl_text[1]}
+        changes = {**ttl, **{str(path): after for path, (before, after) in vhosts.items() if before != after}}
+        includes, activation = (), None
+        if changes and str(root) == '/':
+            from pathlib import Path
+            import uuid
+            from tenant_config import (MARKER_FILE, active_angie_revision, read_angie_revision,
+                                       reload_angie_revision, render_angie_revision)
+            marker = Path(angie) / 'http.d' / MARKER_FILE
+            prior = read_angie_revision(root, marker)
+            if not active_angie_revision(prior):
+                raise RuntimeError('Active Angie configuration revision could not be confirmed before rollout')
+            token = uuid.uuid4().hex
+            changes[str(marker)] = render_angie_revision(token)
+            includes = (marker, *vhosts, *(site.ttl for site in settings))
+            switches_key = any(site.switches_key for site in settings)
+
+            def activation(transaction):
+                forward = transaction.record['phase'] == 'activating'
+                return reload_angie_revision(root, marker, token.encode() if forward else prior,
+                                             require_retirement=forward and switches_key)
         updated = self._publish_tenant_cron_files(files)
         changed_sites = {entry[4] for entry in updated}
-        php_versions = {version for domain, _, _, version in sites if domain in changed_sites}
-        vhosts_active = False
+        proof = [site for site in settings if (site.switches_key or site.domain in changed_sites
+                                               or site.pool_text[0] != site.pool_text[1])]
+        versions = {site.version for site in proof}
+        completed, pool_change = [], None
         try:
+            for site in settings:
+                deployment.prepare_receipt_access(site)
+            pool_change = self._publish_settings_pools(root, settings)
+            self._reload_cron_php(root, versions)
+            for site in proof:
+                if str(root) == '/' or site.socket.is_socket():
+                    deployment.verify_fpm_revision(site.socket, site.plugin, site.domain, site.status)
             if changes:
                 if any(path.read_bytes() != before.encode() for path, (before, _) in vhosts.items()):
-                    raise RuntimeError('A tenant vhost changed during cron rollout')
-                if not self._apply_angie_configuration(angie, changes):
-                    raise RuntimeError('Could not validate or activate tenant wp-cron blockers')
-                vhosts_active = True
-            self._reload_cron_php(root, php_versions)
+                    raise RuntimeError('A tenant vhost changed during rollout')
+                if not self._apply_angie_configuration(angie, changes, completed=completed,
+                                                       includes=includes, reload_check=activation):
+                    raise RuntimeError('Could not validate or activate tenant cache and cron configuration')
             if self._sync_control_payload() is False:
                 raise RuntimeError('Could not publish managed host cron queue')
         except Exception:
-            self._restore_tenant_cron_files(updated)
-            if vhosts_active and not self._apply_angie_configuration(
-                    angie, {str(path): vhosts[path][0] for path in vhosts if str(path) in changes}):
-                raise RuntimeError('Tenant wp-cron vhost recovery required; retain rollout artifacts') from None
-            self._reload_cron_php(root, php_versions)
+            self._restore_settings_rollout(root, updated, versions, completed[0] if completed else None, pool_change,
+                                           activation)
             raise
 
     def sync_binaries(self):
@@ -2410,8 +2495,8 @@ www-data hard nofile 65535
         domains = ', '.join(site[0] for site in sites)
         try:
             with host_lock(root):
-                files, vhosts = self._plan_tenant_cron(root, sites)
-                self._activate_cron_rollout(root, files, vhosts, sites)
+                files, vhosts, settings = self._plan_tenant_cron(root, sites)
+                self._activate_cron_rollout(root, files, vhosts, settings)
         except QueueBusy:
             raise RuntimeError('Managed cron batch is active; wait for it to finish and retry rollout') from None
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -2486,7 +2571,6 @@ www-data hard nofile 65535
         synced_count = 0
         php_reloaded_needed = False
         mu_plugins = [
-            ("leanstack-holepunch.php.tpl", "leanstack-holepunch.php"),
             ("leanstack-apcu.php.tpl", "leanstack-apcu.php"),
             ("leanstack-shield.php.tpl", "leanstack-shield.php"),
             ("leanstack-smtp.php.tpl", "leanstack-smtp.php"),

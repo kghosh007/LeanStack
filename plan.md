@@ -28,7 +28,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [3 — Upgrade and restore](docs/implementation/phase-3-recovery.md) | P3.1, P3.2a–P3.2b, P3.3a–P3.3b, P3.3c1–P3.3c2, P3.3c3a–P3.3c3e, P3.3c4, P3.3d, P3.4 | Verified backup artifacts, upgrade failure handling, configuration recovery, selected restore | Through P3.3c3c CODE VERIFIED; P3.3c3d–P3.4 TODO; integration/live validation pending |
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c5, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.1–P4.4 code and native component checks passed. Full-host, crash and workload validation remain in Phase 8. |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | DONE |
-| [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | TODO |
+| [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | DONE |
 | [7 — Operating recovery](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Configurable backups, providers, PITR, retention and operations | TODO |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Runtime matrix, destructive recovery drills, capacity and staged rollout | TODO |
 
@@ -76,6 +76,9 @@ Copy this prompt and replace the step ID:
 Do not load all phase documents or the entire audit into every session. Read the relevant audit section only if the step's evidence is insufficient. Function names are authoritative; baseline line numbers may move.
 
 ## Handoff record
+
+### Phase 6 — Live WordPress settings, per-site cache expiry and form actions
+Dashboard status now follows exact configuration revisions. Site TTL governs new cache fills, and cached forms retain their action-specific WordPress nonces. Verified with WordPress, PHP-FPM, MariaDB and Angie, including a separate HTTP/3 cutover. Full discovery passed 835 tests with no skips. Ten shell pillars passed. Release-host and sustained-load checks remain in Phase 8. [Phase 6 plan and evidence](docs/implementation/phase-6-wordpress.md)
 
 ### Phase 5 — Scheduled WordPress jobs
 The host and dashboard share one site lock. Uncertain callbacks remain available for an administrator to review. The scheduler rotates through registered sites within a bounded batch. Native WordPress, MariaDB, PHP-FPM and Angie checks passed. Full discovery passed 811 tests with no skips, and all ten shell checks passed. Supported-host systemd kill behavior and production lateness remain Phase 8 release checks. [Plan and evidence](docs/implementation/phase-5-cron.md)

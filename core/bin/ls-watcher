@@ -546,50 +546,15 @@ check_cron_queue() {
     fi
 }
 
-# 11. PHP Hardening Auto-Revert Guardrail
+# 11. Expire confirmed PHP benchmark windows through the checked Gatekeeper path.
 check_php_hardening_revert() {
-    local now_ts
-    now_ts=$(date +%s)
-    for active_file in /home/*/nginx/.php-hardening-active.json; do
-        [ -f "$active_file" ] || continue
-        local revert_at=0
-        if type -P python3 &>/dev/null; then
-            revert_at=$(leanstack_maintenance_external python3 -c "import json; print(json.load(open('$active_file')).get('revert_at', 0))" 2>/dev/null || echo "0")
-        fi
-        if [ "$revert_at" -gt 0 ] && [ "$now_ts" -ge "$revert_at" ]; then
-            local user_dir
-            user_dir=$(dirname "$(dirname "$active_file")")
-            local tenant_user
-            tenant_user=$(basename "$user_dir")
-            log "[AUTOREVERT] Reverting expired benchmark window for tenant '${tenant_user}' to Strict Lockdown..."
-            rm -f "$active_file" 2>/dev/null || true
-            local df_strict="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
-            for v in 8.1 8.2 8.3 8.4 8.5; do
-                local pconf="/etc/php/${v}/fpm/pool.d/${tenant_user}.conf"
-                if [ -f "$pconf" ]; then
-                    sed -i "s|^php_admin_value\[disable_functions\].*|php_admin_value[disable_functions] = ${df_strict}|" "$pconf"
-                fi
-            done
-            for v in 8.1 8.2 8.3 8.4 8.5; do
-                if type -P "php-fpm${v}" &>/dev/null && leanstack_maintenance_external "php-fpm${v}" -t 2>/dev/null; then
-                    systemctl reload "php${v}-fpm" 2>/dev/null || true
-                fi
-            done
-            local status_file="${user_dir}/nginx/.status.json"
-            if [ -d "$(dirname "$status_file")" ]; then
-                cat > "$status_file" << EOF
-{
-  "status": "active",
-  "file": "php-hardening.json",
-  "message": "Auto-reverted benchmark window to Strict Lockdown.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-                chmod 644 "$status_file" 2>/dev/null || true
-                chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            fi
-        fi
-    done
+    local gatekeeper="${SCRIPT_DIR}/ls-gatekeeper"
+    [ -x "$gatekeeper" ] || gatekeeper="/usr/local/bin/ls-gatekeeper"
+    if [ ! -x "$gatekeeper" ]; then
+        log "[WARN] PHP hardening expiry is unconfirmed. Gatekeeper is unavailable."
+    elif ! command "$gatekeeper" --expire-hardening; then
+        log "[WARN] PHP hardening expiry could not be confirmed. Check Gatekeeper status."
+    fi
 }
 
 main() {

@@ -1,16 +1,32 @@
 <?php
 /**
  * Plugin Name: LeanStack Universal SSI Hole-Punch Engine
- * Description: High-performance hole-punching for Elementor, Bricks Builder, Gutenberg, Nonces & Batched Product Cards.
+ * Description: Explicit hole-punching for WordPress builders and dynamic fragments.
  * Version: 1.0.0
  * Author: LeanStack
  */
+
+defined( 'LEANSTACK_HOLEPUNCH_REVISION' ) || define( 'LEANSTACK_HOLEPUNCH_REVISION', 'ls-v2:' );
 
 if ( ! defined( 'ABSPATH' ) ) {
     // Micro-endpoint execution directly hit by Angie SSI subrequest (/leanstack-esi/)
     if ( ! isset( $_SERVER['LEANSTACK_ESI_INTERNAL'] ) || '1' !== (string) $_SERVER['LEANSTACK_ESI_INTERNAL'] ) {
         http_response_code( 403 );
         exit( 'Access denied' );
+    }
+
+    if ( '1' === ( $_SERVER['LEANSTACK_FPM_REVISION_PROBE'] ?? null ) ) {
+        $domain = $_SERVER['LEANSTACK_EXPECTED_DOMAIN'] ?? '';
+        $status_dir = $_SERVER['LEANSTACK_EXPECTED_STATUS_DIR'] ?? '';
+        $allowed = array_map( static function ( $path ) { return rtrim( $path, '/' ); },
+            explode( PATH_SEPARATOR, (string) ini_get( 'open_basedir' ) ) );
+        if ( '' === $domain || $domain !== getenv( 'LEANSTACK_PRIMARY_DOMAIN', true ) || '' === $status_dir
+            || ! in_array( rtrim( $status_dir, '/' ), $allowed, true ) || ! is_dir( $status_dir ) || ! is_readable( $status_dir ) ) {
+            http_response_code( 503 );
+            exit;
+        }
+        echo LEANSTACK_HOLEPUNCH_REVISION;
+        exit;
     }
     require_once dirname( __DIR__, 2 ) . '/wp-load.php';
     leanstack_handle_esi_subrequest();
@@ -20,6 +36,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 class LeanStackHolePunch {
 
     private static $instance = null;
+    private $fragments = array();
+    private $buffering = false;
 
     public static function get_instance() {
         if ( null === self::$instance ) {
@@ -30,7 +48,7 @@ class LeanStackHolePunch {
 
     private function __construct() {
         // Only run buffer on frontend GET requests
-        if ( ! is_admin() && ! wp_doing_ajax() && ! wp_doing_cron() && 'GET' === $_SERVER['REQUEST_METHOD'] ) {
+        if ( ! is_admin() && ! wp_doing_ajax() && ! wp_doing_cron() && 'GET' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
             add_action( 'template_redirect', array( $this, 'start_buffer' ), -9999 );
         }
 
@@ -53,10 +71,13 @@ class LeanStackHolePunch {
         if ( $this->is_editor_active() ) {
             return;
         }
-        ob_start( array( $this, 'filter_output_for_ssi' ) );
+        $this->buffering = ob_start( array( $this, 'filter_output_for_ssi' ) );
     }
 
-    public function filter_output_for_ssi( $html ) {
+    public function filter_output_for_ssi( $html, $phase = 0 ) {
+        if ( $phase & PHP_OUTPUT_HANDLER_FINAL ) {
+            $this->buffering = false;
+        }
         if ( empty( $html ) || $this->is_editor_active() ) {
             return $html;
         }
@@ -64,17 +85,7 @@ class LeanStackHolePunch {
         // Neutralize any pre-existing / user-injected SSI directives before generating trusted ESI include tags
         $html = str_replace( '<!--#', '&lt;!--#', $html );
 
-        // 1. Automatic Form Nonce Hole-Punching (Prevents "Session Expired" on cached forms)
-        // Matches <input type="hidden" id="_wpnonce" name="_wpnonce" value="abc123xyz" />
-        $html = preg_replace_callback(
-            '/<input([^>]+)name=[\'"]_wpnonce[\'"]([^>]+)value=[\'"]([^\'"]+)[\'"]([^>]*)>/i',
-            function( $m ) {
-                return '<!--# include virtual="/leanstack-esi/?action=nonce" -->';
-            },
-            $html
-        );
-
-        // 2. Class-based Hole-Punching (<div class="... leanstack-dynamic ...">...</div>)
+        // Class-based Hole-Punching (<div class="... leanstack-dynamic ...">...</div>)
         // Replaces elements marked with class leanstack-dynamic and data-ssi-id="..."
         $html = preg_replace_callback(
             '/<([a-zA-Z0-9]+)([^>]+class=[\'"][^\'"]*leanstack-dynamic[^\'"]*[\'"][^>]*)>(.*?)<\/\1>/is',
@@ -89,11 +100,11 @@ class LeanStackHolePunch {
             $html
         );
 
-        return $html;
+        return strtr( $html, $this->fragments );
     }
 
     public function render_ssi_shortcode( $atts, $content = '' ) {
-        if ( $this->is_editor_active() ) {
+        if ( ! $this->buffering || $this->is_editor_active() ) {
             return do_shortcode( $content );
         }
 
@@ -103,7 +114,10 @@ class LeanStackHolePunch {
         ), $atts );
 
         $tag_id = sanitize_key( $a['id'] );
-        return '<!--# include virtual="/leanstack-esi/?action=shortcode&id=' . urlencode( $tag_id ) . '" -->';
+        // Restore only shortcode markers minted during this response after escaping raw SSI.
+        $marker = '<!--leanstack-fragment-' . bin2hex( random_bytes( 16 ) ) . '-->';
+        $this->fragments[ $marker ] = '<!--# include virtual="/leanstack-esi/?action=shortcode&id=' . urlencode( $tag_id ) . '" -->';
+        return $marker;
     }
 }
 
@@ -123,8 +137,7 @@ function leanstack_handle_esi_subrequest() {
 
     switch ( $action ) {
         case 'nonce':
-            $nonce = wp_create_nonce();
-            echo '<input type="hidden" name="_wpnonce" value="' . esc_attr( $nonce ) . '" />';
+            http_response_code( 410 );
             return;
 
         case 'batch_price':

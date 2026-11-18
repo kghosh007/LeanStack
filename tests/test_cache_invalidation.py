@@ -227,10 +227,11 @@ class TestSSIHolePunchingEngine(unittest.TestCase):
         self.assertIn("elementor-preview", self.content)
         self.assertIn("is_editor_active", self.content)
 
-    def test_form_nonce_replacement_logic(self):
-        """Verify auto form nonce hole-punching replacement exists."""
-        self.assertIn("_wpnonce", self.content)
-        self.assertIn("action=nonce", self.content)
+    def test_legacy_generic_nonce_route_is_retired(self):
+        """Verify generated SSI is limited to explicit fragments."""
+        self.assertNotIn("wp_create_nonce(", self.content)
+        self.assertNotIn("action=nonce", self.content)
+        self.assertIn("http_response_code( 410 );", self.content)
         self.assertIn("<!--# include virtual=", self.content)
 
     def test_batched_ssi_resolution(self):

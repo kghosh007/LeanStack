@@ -142,9 +142,8 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(mock_home, "tmp")).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(mock_home, "logs")).st_mode), 0o750)
 
-        # 3. The cron runner and bridge are covered by checked rollout fixtures.
+        # 3. The cron runner, bridge and SSI helper are covered by checked rollout fixtures.
         expected_plugins = [
-            "leanstack-holepunch.php",
             "leanstack-apcu.php",
             "leanstack-shield.php"
         ]
@@ -283,11 +282,9 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
             os.symlink(target, os.path.join(fake_bin_dir, alias))
         with mock.patch.dict(os.environ, LEANSTACK_ROOT=self.test_dir):
             self.assertTrue(self.upgrader.sync_binaries())
-        for name, marker in (("lsctl", "LeanStack Control Plane Engine (lsctl)"),
-                             ("ls-watcher", "LeanStack Autonomous Watcher"),
-                             ("ls-gatekeeper", "LeanStack Background Config Watcher")):
-            with open(os.path.join(fake_bin_dir, name)) as stream:
-                self.assertIn(marker, stream.read())
+        from pathlib import Path
+        for name in ("lsctl", "ls-watcher", "ls-gatekeeper"):
+            self.assertEqual((Path(fake_bin_dir) / name).read_bytes(), (Path(BASE_DIR) / "core/bin" / name).read_bytes())
         self.assertEqual(os.readlink(os.path.join(fake_bin_dir, "cpctl")), "lsctl")
 
 

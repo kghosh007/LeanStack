@@ -150,15 +150,9 @@ The user wants everything cached except **sale price** and **stock quantity**.
          return $content; // Return live dynamic content directly, no SSI
      }
      ```
-2. **Automatic Form Nonce Hole-Punching (Eliminates "Expired Nonce" Errors):**
-   * Contact forms in Elementor, Bricks, Fluent Forms, and Gravity Forms include hidden nonces:
-     `<input type="hidden" name="_wpnonce" value="a1b2c3d4e5">`
-   * On cached pages, nonces expire after 12–24 hours, causing visitor form submissions to fail with "Session Expired".
-   * **LeanStack Universal Filter:** Output buffer scans for form nonces and swaps them with:
-     ```html
-     <!--# include virtual="/leanstack-esi/?action=nonce&name=my_action" -->
-     ```
-   * Angie injects a fresh, live nonce on every page view. Cached forms **never fail**.
+2. **Form Nonces (updated in Phase 6):**
+   * WordPress form nonce markup and action-specific values pass through the SSI filter unchanged.
+   * Exclude custom form routes that need private or short-lived tokens from both page and edge caches.
 3. **Universal Shortcode: `[leanstack_ssi]`:**
    Works seamlessly inside text blocks, rich text elements, and code modules across Bricks, Elementor, and Gutenberg:
    ```html

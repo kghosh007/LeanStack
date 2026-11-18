@@ -229,9 +229,10 @@ server {
 
         # FastCGI Dedicated Cache Tier with Anti-Thundering Locks & Background Update
         fastcgi_cache CACHE_{{ZONE_KEY}};
+        fastcgi_cache_key "ls-v2:$scheme$request_method$host$request_uri";
         fastcgi_cache_bypass $skip_cache;
         fastcgi_no_cache $skip_cache $nocache_response;
-        fastcgi_cache_valid 200 60m;
+        include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/cache-ttl.conf;
         fastcgi_cache_use_stale error timeout updating invalid_header http_500 http_503;
         fastcgi_cache_background_update on;
         fastcgi_cache_lock on;

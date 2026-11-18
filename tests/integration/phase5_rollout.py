@@ -6,11 +6,14 @@ from pathlib import Path
 import pwd
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -46,6 +49,9 @@ class InstalledCronRollout(unittest.TestCase):
         self.original_config = b"<?php\n// Preserved operator setting.\nrequire_once ABSPATH . 'wp-settings.php';\n"
         self.config.write_bytes(self.original_config)
         (self.site / 'wp-load.php').write_text('<?php\n')
+        (self.site.parent / 'nginx').mkdir()
+        self.draft = self.site.parent / 'nginx/cache-config.conf'
+        self.draft.write_text('set $site_cache_enabled 0;\nset $site_cache_ttl 1s;\n')
         for path in (self.site.parent, *self.site.parent.rglob('*')):
             if os.geteuid() == 0:
                 os.chown(path, self.account.pw_uid, self.account.pw_gid)
@@ -62,15 +68,34 @@ server {{
     listen 443 ssl;
     server_name {self.domain};
     root {self.site};
-    location ~ \\.php$ {{ fastcgi_pass unix:/run/php/site.sock; }}
+    include /etc/angie/tenant-custom/{self.domain}/cache-config.conf;
+    location ~ \\.php$ {{
+        fastcgi_cache CACHE_cron_rollout_example_test;
+        fastcgi_cache_valid 200 60m;
+        fastcgi_pass unix:/run/php/php8.5-{self.account.pw_name}.sock;
+    }}
 }}
 '''
         self.vhost.write_text(self.original_vhost)
+        self.host_cache = self.root / 'etc/angie/tenant-custom' / self.domain
+        self.host_cache.mkdir(mode=0o750, parents=True)
+        self.applied_cache = b'set $site_cache_enabled 1;\nset $site_cache_ttl 2m;\n'
+        (self.host_cache / 'cache-config.conf').write_bytes(self.applied_cache)
+        zone = self.root / 'etc/angie/cache-zones' / (self.domain + '.conf')
+        zone.parent.mkdir()
+        zone.write_text(f'fastcgi_cache_path /var/cache/angie/sites/{self.domain} levels=1:2 '
+                        'keys_zone=CACHE_cron_rollout_example_test:8m inactive=60m max_size=256m use_temp_path=off;\n')
+        self.pool = self.root / f'etc/php/8.5/fpm/pool.d/{self.account.pw_name}.conf'
+        self.pool.parent.mkdir(parents=True)
+        self.original_pool = (f'[{self.account.pw_name}]\nuser = {self.account.pw_name}\n'
+                              f'listen = /run/php/php8.5-{self.account.pw_name}.sock\n'
+                              f'php_admin_value[open_basedir] = {self.site.parent}/\n')
+        self.pool.write_text(self.original_pool)
         self.link = self.root / 'etc/angie/sites-enabled' / self.domain
         self.link.parent.mkdir()
         self.link.symlink_to(self.vhost)
         self.database = self.root / 'sites.db'
-        with sqlite3.connect(self.database) as connection:
+        with closing(sqlite3.connect(self.database)) as connection, connection:
             connection.execute('CREATE TABLE sites(id INTEGER PRIMARY KEY, domain, user, site_path, php_version)')
             connection.execute('INSERT INTO sites VALUES (1,?,?,?,?)', (self.domain, self.account.pw_name, str(self.site), '8.5'))
         environment = mock.patch.dict(os.environ, {'LEANSTACK_ROOT': str(self.root)})
@@ -87,6 +112,8 @@ server {{
         self.assertEqual(self.vhost.read_text(), self.original_vhost)
         self.assertTrue(self.link.is_symlink())
         self.assertFalse((self.plugins / 'leanstack-cron.php').exists())
+        self.assertFalse((self.host_cache / 'cache-ttl.conf').exists())
+        self.assertEqual(self.pool.read_text(), self.original_pool)
 
     def test_legacy_installs_helper_before_bridge_and_keeps_host_lock_through_switch(self):
         calls, writer = [], deployment.publish_cron_tenant_file
@@ -99,7 +126,7 @@ server {{
             with self.assertRaises(cron.QueueBusy):
                 with cron.host_lock(self.root):
                     pass
-            self.assertEqual(calls, ['leanstack-cron.php', 'wp-config.php', 'leanstack-bridge.php'])
+            self.assertEqual(calls, ['leanstack-cron.php', 'leanstack-holepunch.php', 'wp-config.php', 'leanstack-bridge.php'])
             return True
 
         with mock.patch.object(deployment, 'publish_cron_tenant_file', side_effect=publish), \
@@ -108,8 +135,13 @@ server {{
         self.assertEqual(self.vhost.read_text().count('location = /wp-cron.php { return 403; }'), 2)
         self.assertIn(b"define( 'DISABLE_WP_CRON', true );", self.config.read_bytes())
         self.assertIn(b'Preserved operator setting', self.config.read_bytes())
+        self.assertIn('fastcgi_cache_key "ls-v2:', self.vhost.read_text())
+        self.assertEqual((self.host_cache / 'cache-ttl.conf').read_text(), 'fastcgi_cache_valid 200 120s;\n')
+        self.assertIn(f'env[LEANSTACK_PRIMARY_DOMAIN] = {self.domain}', self.pool.read_text())
+        self.assertEqual((self.host_cache / 'cache-config.conf').read_bytes(), self.applied_cache)
+        self.assertIn('$site_cache_ttl 1s', self.draft.read_text())
         self.assertTrue(self.link.is_symlink())
-        for name in deployment.CRON_PLUGINS:
+        for name in deployment.MANAGED_SITE_PLUGINS:
             self.assertEqual((self.plugins / name).read_bytes(), (ROOT / 'core/templates' / (name + '.tpl')).read_bytes())
             self.assertEqual((self.plugins / name).stat().st_uid, self.account.pw_uid)
         with mock.patch.object(deployment, 'publish_cron_tenant_file') as unchanged, \
@@ -119,7 +151,7 @@ server {{
 
     def test_conflicting_custom_route_and_known_alternate_trigger_stay_untouched(self):
         custom = self.root / 'etc/angie/tenant-custom' / self.domain / 'custom-rules.conf'
-        custom.parent.mkdir(parents=True)
+        custom.parent.mkdir(parents=True, exist_ok=True)
         custom.write_text('location = /wp-cron.php { proxy_pass http://127.0.0.1:8081; }\n')
         with self.assertRaisesRegex(RuntimeError, 'Custom wp-cron route'):
             self.upgrader.sync_binaries()
@@ -159,7 +191,6 @@ server {{
 
     def test_untrusted_custom_includes_are_rejected_before_publication(self):
         directory = self.site.parent / 'nginx'
-        directory.mkdir()
         custom = directory / 'custom-rules.conf'
         other = self.root / 'outside-site.conf'
         other.write_text('location = /wp-cron.php { return 200; }\n')
@@ -193,10 +224,89 @@ server {{
         target = self.root / 'etc/lsctl/templates/vhost.conf.tpl'
         target.parent.mkdir(parents=True)
         desired = (ROOT / 'core/templates/vhost.conf.tpl').read_text()
-        original = desired.replace(deployment._CRON_BLOCK + '\n', '', 1).replace(deployment._CRON_BLOCK, '', 1)
+        original = desired.replace('        fastcgi_cache_key "ls-v2:$scheme$request_method$host$request_uri";\n', '')
+        original = original.replace('include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/cache-ttl.conf;',
+                                    'fastcgi_cache_valid 200 60m;')
         target.write_text(original)
         self.assertTrue(self.upgrader._sync_template_files())
         self.assertEqual(target.read_text(), desired)
+
+    def test_cache_namespace_waits_for_updated_fpm_then_retries(self):
+        socket_path = self.root / f'run/php/php8.5-{self.account.pw_name}.sock'
+        socket_path.parent.mkdir()
+        with socket.socket(socket.AF_UNIX) as endpoint:
+            endpoint.bind(str(socket_path))
+
+            def proof(address, plugin, domain, status):
+                self.assertEqual((address, domain), (socket_path, self.domain))
+                self.assertIn(b'LEANSTACK_FPM_REVISION_PROBE', plugin.read_bytes())
+                self.assertTrue(status.is_dir())
+                self.assertIn(str(status), self.pool.read_text())
+                self.assertEqual(self.vhost.read_text(), self.original_vhost)
+                raise RuntimeError('old PHP-FPM worker')
+
+            with mock.patch.object(deployment, 'verify_fpm_revision', side_effect=proof), \
+                    mock.patch.object(self.upgrader, '_sync_control_payload') as publish:
+                with self.assertRaisesRegex(RuntimeError, 'old PHP-FPM worker'):
+                    self.upgrader.sync_binaries()
+                publish.assert_not_called()
+            self.assert_unpublished()
+            with mock.patch.object(deployment, 'verify_fpm_revision', return_value=True) as confirmed, \
+                    mock.patch.object(self.upgrader, '_sync_control_payload', return_value=True):
+                self.assertTrue(self.upgrader.sync_binaries())
+            confirmed.assert_called_once()
+        self.assertIn('fastcgi_cache_key "ls-v2:', self.vhost.read_text())
+
+    def test_cache_namespace_refuses_unknown_live_acceptors(self):
+        import tenant_config
+        files, vhosts, settings = self.upgrader._plan_tenant_cron(self.root, [
+            (self.domain, self.account.pw_name, str(self.site), '8.5'),
+        ])
+        prior = b'a' * 32
+
+        def apply_angie(directory, changes, *, completed, includes, reload_check):
+            transaction = SimpleNamespace(record={'phase': 'activating'})
+            self.assertFalse(reload_check(transaction))
+            service.assert_not_called()
+            transaction.record['phase'] = 'restoring_configuration'
+            self.assertTrue(reload_check(transaction))
+            return False
+
+        with (mock.patch.object(tenant_config, 'read_angie_revision', return_value=prior),
+              mock.patch.object(tenant_config, 'active_angie_revision', return_value=True),
+              mock.patch.object(tenant_config, '_old_angie_workers', return_value=None),
+              mock.patch.object(tenant_config, '_service_call', return_value=True) as service,
+              mock.patch.object(deployment, 'verify_fpm_revision', return_value=True),
+              mock.patch.object(self.upgrader, '_reload_cron_php'),
+              mock.patch.object(self.upgrader, '_validate_settings_php', return_value=True),
+              mock.patch.object(self.upgrader, '_apply_angie_configuration', side_effect=apply_angie),
+              mock.patch.object(self.upgrader, '_sync_control_payload') as publish):
+            with self.assertRaisesRegex(RuntimeError, 'Could not validate or activate tenant cache'):
+                self.upgrader._activate_cron_rollout(Path('/'), files, vhosts, settings)
+            publish.assert_not_called()
+        self.assert_unpublished()
+
+    def test_cache_migration_preserves_custom_ttl_and_foreign_pool_route(self):
+        for source, target, expected in (
+                ('200 60m', '200 90m', 'Custom cache validity'),
+                (f'php8.5-{self.account.pw_name}.sock', 'other-pool.sock', 'another PHP-FPM socket')):
+            custom = self.original_vhost.replace(source, target)
+            self.vhost.write_text(custom)
+            with self.assertRaisesRegex(RuntimeError, expected):
+                self.upgrader.sync_binaries()
+            self.assertEqual(self.vhost.read_text(), custom)
+            self.vhost.write_text(self.original_vhost)
+            self.assert_unpublished()
+
+    def test_generic_vhost_reconciliation_preserves_exact_generation_marker(self):
+        from tenant_config import MARKER_FILE, render_angie_revision
+        angie = self.root / 'etc/angie'
+        marker = angie / 'http.d' / MARKER_FILE
+        marker.parent.mkdir()
+        before = render_angie_revision('a' * 32)
+        marker.write_bytes(before)
+        self.assertTrue(self.upgrader.reconcile_angie_tls(str(angie)))
+        self.assertEqual(marker.read_bytes(), before)
 
 
 class FreshCronRollout(unittest.TestCase):
@@ -218,11 +328,14 @@ class FreshCronRollout(unittest.TestCase):
         fixture.fixture.assert_ok(fixture.fixture.create('cron-create.example.test'))
         user = fixture.rows()[0][1]
         docroot = fixture.host / 'home' / user / 'htdocs'
-        for name in deployment.CRON_PLUGINS:
+        for name in deployment.MANAGED_SITE_PLUGINS:
             self.assertTrue((docroot / 'wp-content/mu-plugins' / name).is_file(), name)
         self.assertIn("define( 'DISABLE_WP_CRON', true );", (docroot / 'wp-config.php').read_text())
         vhost = fixture.host / 'etc/angie/http.d/cron-create.example.test.conf'
         self.assertEqual(vhost.read_text().count('location = /wp-cron.php { return 403; }'), 2)
+        self.assertIn('fastcgi_cache_key "ls-v2:', vhost.read_text())
+        ttl = fixture.host / 'etc/angie/tenant-custom/cron-create.example.test/cache-ttl.conf'
+        self.assertEqual(ttl.read_text(), 'fastcgi_cache_valid 200 3600s;\n')
 
     def test_installed_payload_requires_cron_templates(self):
         with tempfile.TemporaryDirectory(prefix='ls-cron-package-') as work:
@@ -246,24 +359,32 @@ class BootstrapCronRollout(unittest.TestCase):
         repo, host, stubs = (work / name for name in ('repo', 'host', 'stubs'))
         managed = {
             'core/bin/ls-cron-queue': 'usr/local/bin/ls-cron-queue',
+            **{f'core/bin/{name}': f'usr/local/bin/{name}' for name in ('lsctl', 'ls-gatekeeper', 'ls-nginx-linter', 'ls-watcher')},
             'systemd/cp-cron.service': 'etc/systemd/system/cp-cron.service',
             'systemd/cp-cron.timer': 'etc/systemd/system/cp-cron.timer',
+            **{f'systemd/{name}': f'etc/systemd/system/{name}' for name in
+               ('ls-gatekeeper.service', 'ls-watcher.service', 'ls-watcher.timer')},
             **{f'core/templates/{name}': f'etc/lsctl/templates/{name}' for name in (
-                'leanstack-cron.php.tpl', 'leanstack-bridge.php.tpl', 'wp-config.php.tpl', 'vhost.conf.tpl')},
+                'leanstack-cron.php.tpl', 'leanstack-bridge.php.tpl', 'leanstack-holepunch.php.tpl',
+                'wp-config.php.tpl', 'vhost.conf.tpl', 'pool.conf.tpl')},
         }
         for source, target in managed.items():
             (repo / source).parent.mkdir(parents=True, exist_ok=True)
             (repo / source).write_text('new payload\n')
             (host / target).parent.mkdir(parents=True, exist_ok=True)
             (host / target).write_text('existing payload\n')
-        (repo / 'core/bin/lsctl').write_text('unrelated update\n')
+        (repo / 'core/bin/ls-cf-sync').write_text('unrelated update\n')
         (repo / 'core/bin/ls-upgrade').touch()
-        alias = host / 'usr/local/bin/cp-cron-queue'
-        alias.symlink_to('ls-cron-queue')
-        alias_inode = alias.lstat().st_ino
+        aliases = {}
+        for name in ('cron-queue', 'gatekeeper', 'nginx-linter', 'watcher'):
+            alias = host / 'usr/local/bin' / ('cp-' + name)
+            alias.symlink_to('ls-' + name)
+            aliases[alias] = alias.lstat().st_ino
         stubs.mkdir()
         marker = work / 'delegated'
-        for name, body in (('pkill', 'exit 0'), ('systemctl', 'exit 0'),
+        premature_stop = work / 'premature-service-mutation'
+        service_call = f'[[ "$1" == daemon-reload ]] || touch {shlex.quote(str(premature_stop))}'
+        for name, body in (('pkill', f'touch {shlex.quote(str(premature_stop))}'), ('systemctl', service_call),
                            ('python3', 'printf "%s\\n" "$*" > ' + shlex.quote(str(marker)))):
             stub = stubs / name
             stub.write_text('#!/usr/bin/env bash\n' + body + '\n')
@@ -277,8 +398,10 @@ class BootstrapCronRollout(unittest.TestCase):
                                 env=dict(os.environ, PATH=str(stubs) + os.pathsep + os.environ['PATH']), timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(str(repo / 'core/bin/ls-upgrade'), marker.read_text())
-        self.assertEqual(alias.lstat().st_ino, alias_inode)
-        self.assertEqual((host / 'usr/local/bin/lsctl').read_text(), 'unrelated update\n')
+        self.assertFalse(premature_stop.exists())
+        for alias, inode in aliases.items():
+            self.assertEqual(alias.lstat().st_ino, inode)
+        self.assertEqual((host / 'usr/local/bin/ls-cf-sync').read_text(), 'unrelated update\n')
         for target in managed.values():
             self.assertEqual((host / target).read_text(), 'existing payload\n', target)
 

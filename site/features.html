@@ -330,25 +330,19 @@
             Traditional hosting disables microcaching the second a customer puts an item into a cart or logs in. LeanStack provisions an isolated zone (<code class="text-[#F7F3F2] font-mono">CACHE_domain</code>) per tenant and computes the MD5 <code class="text-[#F7F3F2] font-mono">levels=1:2</code> path to surgically unlink single URLs on post publish.
           </p>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
-            Dynamic fragments (cart counts, customer greetings, form nonces, dynamic stock) are punch-holed via Angie's native <strong class="text-[#F7F3F2]">Server-Side Includes (SSI)</strong>, with automatic canvas protection for Bricks Builder, Elementor, Divi, and Breakdance.
+            Dynamic fragments (cart counts, customer greetings, dynamic stock) are punch-holed via Angie's native <strong class="text-[#F7F3F2]">Server-Side Includes (SSI)</strong>, with automatic canvas protection for Bricks Builder, Elementor, Divi, and Breakdance.
           </p>
 <div class="p-3.5 rounded-xl bg-[#1E1B19] border border-[#FF6900]/30 text-xs text-[#FFA04D]">
 <strong>Batched SSI Subrequests:</strong> Eliminates subrequest explosion by aggregating product carousel prices into a single batched payload.
           </div>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs text-[#F7F3F2]">
-<div class="text-[#9E9A98] mb-2">// Universal SSI &amp; Nonce Protection Directives</div>
+<div class="text-[#9E9A98] mb-2">// Explicit SSI Fragments</div>
 <pre class="overflow-x-auto text-[#A9A6A5]">
 <span class="text-[#9E9A98]">&lt;!-- Dynamic Cart Count Hole-Punched at Wire Speed --&gt;</span>
 &lt;div class="cart-badge"&gt;
   <span class="text-[#FF6900]">&lt;!--# include virtual="/leanstack-esi/?action=cart_count" --&gt;</span>
 &lt;/div&gt;
-
-<span class="text-[#9E9A98]">&lt;!-- Form Nonce Injection (Zero Session Expiry on Forms) --&gt;</span>
-&lt;form action="/submit" method="POST"&gt;
-  <span class="text-[#FF6900]">&lt;!--# include virtual="/leanstack-esi/?action=nonce" --&gt;</span>
-  &lt;input type="text" name="comment"&gt;
-&lt;/form&gt;
 
 <span class="text-[#9E9A98]">&lt;!-- Batched Carousel Pricing (1 Subrequest for 10 Items) --&gt;</span>
 <span class="text-[#FF6900]">&lt;!--# include virtual="/leanstack-esi/?action=batch_price&amp;ids=401,402,403" --&gt;</span></pre>

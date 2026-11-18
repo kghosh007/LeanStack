@@ -94,18 +94,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/.git" ]; then
     git -C "$INSTALL_DIR" pull --ff-only 2>/dev/null || true
 fi
 
-# 2. Terminate any hung or looping background processes from previous corrupted installations
-if [ "$DRY_RUN" -eq 0 ]; then
-    echo -e "${CYAN}🧹 Clearing any hung watcher or gatekeeper processes...${NC}"
-    if command -v systemctl &>/dev/null && [ -d "/run/systemd/system" ]; then
-        systemctl stop ls-watcher.service cp-gatekeeper.service ls-gatekeeper.service 2>/dev/null || true
-        systemctl reset-failed ls-watcher.service 2>/dev/null || true
-    fi
-    # Terminate any hung looping processes running stale recursive wrappers
-    pkill -9 -f "(/usr/local/bin|/opt/leanstack/core/bin)/(ls-watcher|cp-watcher|ls-gatekeeper|cp-gatekeeper|lsctl|cpctl)" 2>/dev/null || true
-fi
-
-# 3. Deploy/Sync Control Plane Binaries & Templates directly to ensure freshest executables
+# 2. Refresh unrelated bootstrap assets. The upgrader owns managed tenant rollout and activation.
 if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
     mkdir -p /usr/local/bin /etc/lsctl/templates /var/log/lsctl
     if [ -d "/var/log/cpctl" ] && [ ! -L "/var/log/cpctl" ]; then
@@ -120,7 +109,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
             b_name=$(basename "$b")
             # Do not copy legacy wrappers as files to /usr/local/bin; they must strictly be symlinks
             case "$b_name" in
-                cpctl|cp-*|ls-cron-queue) continue ;;
+                cpctl|cp-*|lsctl|ls-cron-queue|ls-gatekeeper|ls-nginx-linter|ls-watcher) continue ;;
             esac
             rm -f "/usr/local/bin/${b_name}"
             cp -f "$b" "/usr/local/bin/${b_name}"
@@ -128,9 +117,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
         fi
     done
     # Legacy compatibility links: safely unlink before creating fresh symlinks
-    for leg in cpctl:lsctl cp-upgrade:ls-upgrade cp-gatekeeper:ls-gatekeeper \
-               cp-nginx-linter:ls-nginx-linter \
-               cp-cf-sync:ls-cf-sync cp-watcher:ls-watcher cp-autoupdate:ls-autoupdate \
+    for leg in cp-upgrade:ls-upgrade cp-cf-sync:ls-cf-sync cp-autoupdate:ls-autoupdate \
                cp-db-tune:ls-db-tune; do
         leg_name="${leg%%:*}"
         target_name="${leg##*:}"
@@ -140,9 +127,9 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
 
     if [ -d "${INSTALL_DIR}/core/templates" ]; then
         for template in "${INSTALL_DIR}/core/templates/"*; do
-            # Keep managed cron callers and template provenance for the checked rollout.
+            # Keep managed tenant callers and template provenance for the checked rollout.
             case "${template##*/}" in
-                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|wp-config.php.tpl|vhost.conf.tpl) continue ;;
+                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|leanstack-holepunch.php.tpl|wp-config.php.tpl|vhost.conf.tpl|pool.conf.tpl) continue ;;
             esac
             cp -a "$template" /etc/lsctl/templates/ 2>/dev/null || true
         done
@@ -156,13 +143,11 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
             [ -f "$u" ] || continue
             u_name=$(basename "$u")
             case "$u_name" in
-                cp-gatekeeper.service|cp-cron.service|cp-cron.timer|ls-cron.service|ls-cron.timer) continue ;;
+                cp-gatekeeper.service|ls-gatekeeper.service|ls-watcher.service|ls-watcher.timer|cp-cron.service|cp-cron.timer|ls-cron.service|ls-cron.timer) continue ;;
             esac
             rm -f "/etc/systemd/system/${u_name}"
             cp -f "$u" "/etc/systemd/system/${u_name}"
         done
-        rm -f /etc/systemd/system/cp-gatekeeper.service
-        ln -sf ls-gatekeeper.service /etc/systemd/system/cp-gatekeeper.service 2>/dev/null || true
         systemctl daemon-reload 2>/dev/null || true
     fi
 fi

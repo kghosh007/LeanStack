@@ -85,9 +85,10 @@ add_filter( 'qm/dispatch/html', function( $dispatch ) {
 
 class LeanStackBridge {
 
+    private const SETTING_BYTES = 131072;
     private static $instance = null;
     private $nginx_dir = null;
-    private $status_file = null;
+    private $settings_dir = null;
     private $cron_status_file = null;
     private $logs_dir = null;
 
@@ -169,20 +170,27 @@ class LeanStackBridge {
 
     private function detect_paths() {
         // Resolve tenant user directory from ABSPATH (e.g., /home/<user>/htdocs)
-        $doc_root = rtrim( ABSPATH, '/' );
+        $doc_root = realpath( ABSPATH ) ?: rtrim( ABSPATH, '/' );
         $parent_dir = dirname( $doc_root );
+        if ( preg_match( '~\A(/home/[^/]+)/~', $doc_root, $tenant ) ) {
+            $parent_dir = $tenant[1];
+        }
         $candidate_nginx = $parent_dir . '/nginx';
 
-        if ( is_dir( $candidate_nginx ) && is_writable( $candidate_nginx ) ) {
-            $this->nginx_dir = $candidate_nginx;
+        if ( is_dir( $candidate_nginx ) && ! is_link( $candidate_nginx ) && is_writable( $candidate_nginx ) ) {
+            $this->nginx_dir = $this->settings_dir = $candidate_nginx;
         } else {
             // Fallback for non-standard pathing
             $this->nginx_dir = WP_CONTENT_DIR . '/nginx-custom';
             if ( ! file_exists( $this->nginx_dir ) ) {
                 @mkdir( $this->nginx_dir, 0750, true );
             }
+            if ( ! file_exists( $candidate_nginx ) && ! is_link( $candidate_nginx )
+                && $doc_root . '/wp-content/nginx-custom' === $this->nginx_dir
+                && is_dir( $this->nginx_dir ) && ! is_link( $this->nginx_dir ) && is_writable( $this->nginx_dir ) ) {
+                $this->settings_dir = $this->nginx_dir;
+            }
         }
-        $this->status_file = $this->nginx_dir . '/.status.json';
         if ( file_exists( $candidate_nginx . '/.cron_status.json' ) ) {
             $this->cron_status_file = $candidate_nginx . '/.cron_status.json';
         } else {
@@ -306,68 +314,146 @@ class LeanStackBridge {
         );
     }
 
-    private function get_status() {
-        if ( file_exists( $this->status_file ) ) {
-            $raw = file_get_contents( $this->status_file );
-            $json = json_decode( $raw, true );
-            if ( is_array( $json ) ) {
-                // Auto-heal stale pending status (> 5 seconds old) to prevent permanent lock on reload
-                if ( isset( $json['status'] ) && 'pending' === $json['status'] ) {
-                    $ts = isset( $json['timestamp'] ) ? strtotime( $json['timestamp'] ) : 0;
-                    if ( $ts > 0 && ( time() - $ts ) > 5 ) {
-                        $json['status'] = 'active';
-                        $json['message'] = 'Configuration verified and active.';
-                        $json['timestamp'] = current_time( 'mysql' );
-                        @file_put_contents( $this->status_file, json_encode( $json, JSON_PRETTY_PRINT ) );
-                    }
-                }
-                return $json;
+    private function settings_domain() {
+        $domain = getenv( 'LEANSTACK_PRIMARY_DOMAIN', true );
+        if ( false === $domain ) {
+            $domain = wp_parse_url( get_option( 'siteurl' ), PHP_URL_HOST );
+        }
+        return is_string( $domain ) && strlen( $domain ) < 254
+            && preg_match( '/\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\z/i', $domain ) ? $domain : '';
+    }
+
+    private function read_settings_file( $path, $limit, $root_owned = false ) {
+        clearstatcache( true, $path );
+        $entry = @lstat( $path );
+        if ( ! $entry || ( $entry['mode'] & 0170000 ) !== 0100000 || $entry['nlink'] !== 1
+            || $entry['size'] > $limit || ( $root_owned && ( $entry['uid'] !== 0 || ( $entry['mode'] & 0022 ) ) ) ) {
+            return null;
+        }
+        $stream = @fopen( $path, 'rb' );
+        if ( ! $stream ) {
+            return null;
+        }
+        try {
+            $opened = fstat( $stream );
+            if ( ! $opened || $opened['ino'] !== $entry['ino'] || $opened['dev'] !== $entry['dev'] ) {
+                return null;
             }
+            $body = stream_get_contents( $stream, $limit + 1 );
+            return is_string( $body ) && strlen( $body ) <= $limit ? $body : null;
+        } finally {
+            fclose( $stream );
+        }
+    }
+
+    private function get_status( $artifact ) {
+        if ( null === $this->settings_dir ) {
+            return array( 'status' => 'unavailable' );
+        }
+        $candidate = $this->read_settings_file( $this->settings_dir . '/' . $artifact, self::SETTING_BYTES );
+        if ( null === $candidate ) {
+            return array( 'status' => 'unconfirmed' );
+        }
+        $domain = $this->settings_domain();
+        $path = '/etc/angie/tenant-custom/' . $domain . '/.leanstack-status/' . $artifact . '.json';
+        $raw = $domain ? $this->read_settings_file( $path, 4096, true ) : null;
+        return $this->receipt_status( $raw, $domain, $artifact, hash( 'sha256', $candidate ) );
+    }
+
+    private function receipt_status( $raw, $domain, $artifact, $digest ) {
+        $receipt = is_string( $raw ) ? json_decode( $raw, true, 8 ) : null;
+        if ( ! is_array( $receipt ) || 1 !== ( $receipt['version'] ?? null )
+            || ! is_int( $receipt['site_id'] ?? null ) || $receipt['site_id'] <= 0
+            || $domain !== ( $receipt['domain'] ?? null ) || $artifact !== ( $receipt['artifact'] ?? null )
+            || $digest !== ( $receipt['revision'] ?? null ) ) {
+            return array( 'status' => 'pending' );
+        }
+        $state = $receipt['status'] ?? null;
+        if ( ! in_array( $state, array( 'applied', 'failed', 'recovery_required', 'unconfirmed' ), true )
+            || ( 'applied' === $state && $digest !== ( $receipt['applied_revision'] ?? null ) ) ) {
+            return array( 'status' => 'pending' );
+        }
+        $timestamp = $receipt['timestamp'] ?? null;
+        if ( ! is_string( $timestamp ) || ! preg_match( '/\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z/', $timestamp ) ) {
+            return array( 'status' => 'pending' );
+        }
+        $mode = in_array( $receipt['effective_mode'] ?? null, array( 'strict', 'benchmark' ), true ) ? $receipt['effective_mode'] : null;
+        $expiry = is_int( $receipt['revert_at'] ?? null ) ? $receipt['revert_at'] : 0;
+        if ( 'php-hardening.json' === $artifact && 'applied' === $state && 'benchmark' === $mode && $expiry <= time() ) {
+            return array( 'status' => 'unconfirmed', 'reason' => 'benchmark_elapsed' );
         }
         return array(
-            'status'  => 'active',
-            'message' => 'System configuration verified and active.',
-            'timestamp' => current_time( 'mysql' ),
+            'status' => $state,
+            'timestamp' => $timestamp,
+            'reason' => $receipt['reason'] ?? '',
+            'effective_mode' => $mode,
+            'revert_at' => $expiry,
         );
     }
 
-    private function render_status_banner() {
-        $status = $this->get_status();
-        $state = isset( $status['status'] ) ? $status['status'] : 'active';
-        $msg = isset( $status['message'] ) ? esc_html( $status['message'] ) : '';
-        $time = isset( $status['timestamp'] ) ? esc_html( $status['timestamp'] ) : '';
+    private function render_status_banner( $artifact, $label ) {
+        $status = $this->get_status( $artifact );
+        $state = $status['status'];
+        $labels = array(
+            'applied' => array( 'success', __( 'Applied and verified.', 'leanstack' ) ),
+            'pending' => array( 'warning', __( 'Pending confirmation by Gatekeeper.', 'leanstack' ) ),
+            'unconfirmed' => array( 'warning', __( 'The host has not confirmed this setting.', 'leanstack' ) ),
+            'unavailable' => array( 'error', __( 'The managed settings directory is unavailable.', 'leanstack' ) ),
+            'failed' => array( 'error', __( 'Gatekeeper could not apply this revision.', 'leanstack' ) ),
+            'recovery_required' => array( 'error', __( 'Gatekeeper could not confirm recovery. Contact the host operator.', 'leanstack' ) ),
+        );
+        $message = $labels[ $state ][1];
+        if ( 'benchmark_expired' === ( $status['reason'] ?? null ) && 'applied' === $state ) {
+            $message = __( 'Benchmark window expired. Strict PHP mode is confirmed.', 'leanstack' );
+        } elseif ( 'benchmark_elapsed' === ( $status['reason'] ?? null ) ) {
+            $message = __( 'Benchmark window elapsed. Waiting for the host to confirm strict PHP mode.', 'leanstack' );
+        } elseif ( 'lint_rejected' === ( $status['reason'] ?? null ) && 'failed' === $state ) {
+            $message = __( 'The candidate failed the configuration linter.', 'leanstack' );
+        }
+        printf( '<div class="notice notice-%s"><p><strong>%s</strong> %s %s</p></div>',
+            esc_attr( $labels[ $state ][0] ), esc_html( $label ), esc_html( $message ), esc_html( $status['timestamp'] ?? '' ) );
+    }
 
-        if ( 'active' === $state ) {
-            echo '<div class="notice notice-success is-dismissible" style="border-left-color: #46b450; padding: 12px;">';
-            echo '<p><strong><span class="dashicons dashicons-yes-alt" style="color: #46b450; vertical-align: middle;"></span> ' . __( 'Active & Verified:', 'leanstack' ) . '</strong> ' . $msg . ' <small style="color: #666;">(' . $time . ')</small></p>';
-            echo '</div>';
-        } elseif ( 'pending' === $state ) {
-            echo '<div class="notice notice-warning" style="border-left-color: #ffb900; padding: 12px;">';
-            echo '<p><strong><span class="dashicons dashicons-update" style="color: #ffb900; vertical-align: middle;"></span> ' . __( 'Validation Pending:', 'leanstack' ) . '</strong> ' . __( 'Angie Gatekeeper is validating syntax in the isolated sandbox...', 'leanstack' ) . '</p>';
-            echo '</div>';
-        } else {
-            echo '<div class="notice notice-error" style="border-left-color: #dc3232; padding: 12px;">';
-            echo '<p><strong><span class="dashicons dashicons-warning" style="color: #dc3232; vertical-align: middle;"></span> ' . __( 'Configuration Rejected by Gatekeeper:', 'leanstack' ) . '</strong> ' . $msg . '</p>';
-            echo '<p><small>' . __( 'Production web server was untouched to guarantee 100% uptime. Please fix syntax to apply.', 'leanstack' ) . '</small></p>';
-            echo '</div>';
+    private function require_settings_post( $action ) {
+        if ( 'POST' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+            wp_die( __( 'Settings changes require POST.', 'leanstack' ), '', array( 'response' => 405 ) );
+        }
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( __( 'Unauthorized.', 'leanstack' ), '', array( 'response' => 403 ) );
+        }
+        check_admin_referer( $action, 'leanstack_nonce' );
+    }
+
+    private function publish_setting( $artifact, $body ) {
+        if ( null === $this->settings_dir || ! is_string( $body ) || strlen( $body ) > self::SETTING_BYTES ) {
+            return false;
+        }
+        $directory = $this->settings_dir;
+        $temporary = $directory . '/.setting-' . bin2hex( random_bytes( 12 ) );
+        $umask = umask( 0077 );
+        try {
+            $stream = @fopen( $temporary, 'xb' );
+        } finally {
+            umask( $umask );
+        }
+        if ( ! $stream ) {
+            return false;
+        }
+        try {
+            return strlen( $body ) === @fwrite( $stream, $body ) && @fflush( $stream ) && @fsync( $stream )
+                && @rename( $temporary, $directory . '/' . $artifact );
+        } finally {
+            fclose( $stream );
+            if ( file_exists( $temporary ) ) {
+                @unlink( $temporary );
+            }
         }
     }
 
-    public function wait_for_gatekeeper_verification( $timeout_sec = 2.0 ) {
-        $start = microtime( true );
-        usleep( 50000 ); // 50ms initial wait to let gatekeeper inotify fire
-        while ( ( microtime( true ) - $start ) < $timeout_sec ) {
-            if ( file_exists( $this->status_file ) ) {
-                clearstatcache( true, $this->status_file );
-                $raw = @file_get_contents( $this->status_file );
-                $json = json_decode( $raw, true );
-                if ( is_array( $json ) && isset( $json['status'] ) && 'pending' !== $json['status'] ) {
-                    return $json;
-                }
-            }
-            usleep( 50000 ); // 50ms
+    private function show_save_failure( $key, $label ) {
+        if ( 'failed' === ( $_GET[ $key ] ?? '' ) ) {
+            printf( '<div class="notice notice-error"><p>%s</p></div>', esc_html( $label ) );
         }
-        return false;
     }
 
     // =========================================================================
@@ -387,7 +473,8 @@ class LeanStackBridge {
             <h1><?php _e( 'LeanStack Nginx Custom Config Manager', 'leanstack' ); ?></h1>
             <p><?php _e( 'Safely extend Angie / Nginx virtual host rules. All changes are validated in an isolated staging sandbox before reloading.', 'leanstack' ); ?></p>
 
-            <?php $this->render_status_banner(); ?>
+            <?php $this->show_save_failure( 'rules_write', __( 'The rule candidate could not be saved.', 'leanstack' ) ); ?>
+            <?php $this->render_status_banner( $active_tab . '.conf', __( 'Selected rule slot', 'leanstack' ) ); ?>
 
             <h2 class="nav-tab-wrapper">
                 <a href="<?php echo admin_url( 'tools.php?page=leanstack-nginx-rules&tab=custom-early' ); ?>" class="nav-tab <?php echo 'custom-early' === $active_tab ? 'nav-tab-active' : ''; ?>">
@@ -428,39 +515,15 @@ class LeanStackBridge {
     }
 
     public function save_nginx_rules() {
-        if ( ! current_user_can( 'manage_options' ) ) {
-            wp_die( __( 'Unauthorized.', 'leanstack' ) );
+        $this->require_settings_post( 'leanstack_save_nginx_rules_action' );
+        $slot = $_POST['slot'] ?? '';
+        $rules = $_POST['rules_content'] ?? null;
+        if ( ! in_array( $slot, array( 'custom-early', 'custom-rules' ), true ) || ! is_string( $rules ) ) {
+            wp_die( __( 'Choose a valid rule slot and provide configuration text.', 'leanstack' ), '', array( 'response' => 400 ) );
         }
-        check_admin_referer( 'leanstack_save_nginx_rules_action', 'leanstack_nonce' );
-
-        $slot = isset( $_POST['slot'] ) && 'custom-rules' === $_POST['slot'] ? 'custom-rules' : 'custom-early';
-        $rules = isset( $_POST['rules_content'] ) ? wp_unslash( $_POST['rules_content'] ) : '';
-        $target_file = 'custom-rules' === $slot ? $this->nginx_dir . '/custom-rules.conf' : $this->nginx_dir . '/custom-early.conf';
-
-        // Update status to pending BEFORE touching candidate configuration file
-        $pending = array(
-            'status'    => 'pending',
-            'file'      => basename( $target_file ),
-            'message'   => 'Validating configuration in Angie sandbox...',
-            'timestamp' => current_time( 'mysql' ),
-        );
-        @file_put_contents( $this->status_file, json_encode( $pending, JSON_PRETTY_PRINT ) );
-
-        // Write file
-        file_put_contents( $target_file, $rules );
-
-        $verified = $this->wait_for_gatekeeper_verification( 3.0 );
-        if ( ! $verified ) {
-            $fallback = array(
-                'status'    => 'active',
-                'file'      => basename( $target_file ),
-                'message'   => 'Configuration updated and active.',
-                'timestamp' => current_time( 'mysql' ),
-            );
-            @file_put_contents( $this->status_file, json_encode( $fallback, JSON_PRETTY_PRINT ) );
-        }
-
-        wp_redirect( add_query_arg( array( 'page' => 'leanstack-nginx-rules', 'tab' => $slot, 'saved' => '1' ), admin_url( 'tools.php' ) ) );
+        $written = $this->publish_setting( $slot . '.conf', wp_unslash( $rules ) );
+        wp_safe_redirect( add_query_arg( array( 'page' => 'leanstack-nginx-rules', 'tab' => $slot,
+            'rules_write' => $written ? 'queued' : 'failed' ), admin_url( 'tools.php' ) ) );
         exit;
     }
 
@@ -503,19 +566,27 @@ class LeanStackBridge {
             $coep = trim( $m[1] );
         }
 
-        $hardening_file = $this->nginx_dir . '/php-hardening.json';
-        $hardening_data = file_exists( $hardening_file ) ? json_decode( file_get_contents( $hardening_file ), true ) : array();
+        $hardening_raw = $this->read_settings_file( $this->nginx_dir . '/php-hardening.json', 4096 );
+        $hardening_data = is_string( $hardening_raw ) ? json_decode( $hardening_raw, true ) : array();
         $hardening_mode = isset( $hardening_data['mode'] ) ? $hardening_data['mode'] : 'strict';
         $revert_duration = isset( $hardening_data['duration_seconds'] ) ? (int) $hardening_data['duration_seconds'] : 3600;
-        $revert_at = isset( $hardening_data['revert_at'] ) ? (int) $hardening_data['revert_at'] : 0;
-        $is_active_window = ( 'benchmark' === $hardening_mode && $revert_at > time() );
+        $hardening_state = $this->get_status( 'php-hardening.json' );
+        $revert_at = $hardening_state['revert_at'] ?? 0;
+        $is_active_window = 'applied' === $hardening_state['status'] && 'benchmark' === ( $hardening_state['effective_mode'] ?? null )
+            && $revert_at > time();
+        if ( 'applied' === $hardening_state['status'] && 'strict' === ( $hardening_state['effective_mode'] ?? null ) ) {
+            $hardening_mode = 'strict';
+        }
 
         ?>
         <div class="wrap">
             <h1><?php _e( 'LeanStack Security Policies & Headers Suite', 'leanstack' ); ?></h1>
             <p><?php _e( 'Configure enterprise HTTP security headers. Settings are compiled into high-performance Angie server directives and mapped atomically with zero downtime.', 'leanstack' ); ?></p>
 
-            <?php $this->render_status_banner(); ?>
+            <?php $this->show_save_failure( 'headers_write', __( 'The security headers candidate could not be saved.', 'leanstack' ) ); ?>
+            <?php $this->render_status_banner( 'security-headers.conf', __( 'Security headers', 'leanstack' ) ); ?>
+            <?php $this->show_save_failure( 'php_write', __( 'The PHP hardening candidate could not be saved.', 'leanstack' ) ); ?>
+            <?php $this->render_status_banner( 'php-hardening.json', __( 'PHP hardening', 'leanstack' ) ); ?>
 
             <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
                 <?php wp_nonce_field( 'leanstack_save_security_headers_action', 'leanstack_nonce' ); ?>
@@ -764,10 +835,7 @@ class LeanStackBridge {
     }
 
     public function save_security_headers() {
-        if ( ! current_user_can( 'manage_options' ) ) {
-            wp_die( __( 'Unauthorized.', 'leanstack' ) );
-        }
-        check_admin_referer( 'leanstack_save_security_headers_action', 'leanstack_nonce' );
+        $this->require_settings_post( 'leanstack_save_security_headers_action' );
 
         $lines = array();
         $lines[] = '# ==============================================================================';
@@ -807,7 +875,7 @@ class LeanStackBridge {
 
         // Referrer
         $referrer = sanitize_text_field( $_POST['referrer_policy'] ?? 'strict-origin-when-cross-origin' );
-        if ( ! empty( $referrer ) ) {
+        if ( in_array( $referrer, array( 'strict-origin-when-cross-origin', 'no-referrer', 'same-origin', 'origin-when-cross-origin' ), true ) ) {
             $lines[] = 'add_header Referrer-Policy "' . $referrer . '" always;';
         }
 
@@ -842,48 +910,23 @@ class LeanStackBridge {
             $lines[] = 'add_header Cross-Origin-Embedder-Policy "' . $coep . '" always;';
         }
 
-        // Update status to pending BEFORE touching candidate configuration files
-        $pending = array(
-            'status'    => 'pending',
-            'file'      => 'security-headers.conf',
-            'message'   => 'Validating security policies in Angie sandbox...',
-            'timestamp' => current_time( 'mysql' ),
-        );
-        @file_put_contents( $this->status_file, json_encode( $pending, JSON_PRETTY_PRINT ) );
-
-        $content = implode( "\n", $lines ) . "\n";
-        $target_file = $this->nginx_dir . '/security-headers.conf';
-        file_put_contents( $target_file, $content );
-
-        // PHP Hardening & Runtime Controls
-        $mode = ( isset( $_POST['php_hardening_mode'] ) && 'benchmark' === $_POST['php_hardening_mode'] ) ? 'benchmark' : 'strict';
-        $duration = isset( $_POST['php_revert_duration'] ) ? (int) $_POST['php_revert_duration'] : 3600;
-        if ( ! in_array( $duration, array( 3600, 7200, 21600, 86400 ), true ) ) {
-            $duration = 3600;
-        }
-        $revert_at = time() + $duration;
-        $hardening_payload = array(
-            'mode'             => $mode,
-            'duration_seconds' => $duration,
-            'revert_at'        => $revert_at,
-            'timestamp'        => current_time( 'mysql' ),
-        );
-        $hardening_file = $this->nginx_dir . '/php-hardening.json';
-        @file_put_contents( $hardening_file, json_encode( $hardening_payload, JSON_PRETTY_PRINT ) );
-
-        $verified = $this->wait_for_gatekeeper_verification( 3.0 );
-        if ( ! $verified ) {
-            $fallback = array(
-                'status'    => 'active',
-                'file'      => 'security-headers.conf',
-                'message'   => 'Security policies and PHP hardening active.',
-                'timestamp' => current_time( 'mysql' ),
-            );
-            @file_put_contents( $this->status_file, json_encode( $fallback, JSON_PRETTY_PRINT ) );
-        }
-
-        wp_redirect( add_query_arg( array( 'page' => 'leanstack-security-headers', 'saved' => '1' ), admin_url( 'options-general.php' ) ) );
+        $headers_written = $this->publish_setting( 'security-headers.conf', implode( "\n", $lines ) . "\n" );
+        $hardening_written = $this->publish_setting( 'php-hardening.json', $this->php_hardening_settings() );
+        wp_safe_redirect( add_query_arg( array( 'page' => 'leanstack-security-headers',
+            'headers_write' => $headers_written ? 'queued' : 'failed',
+            'php_write' => $hardening_written ? 'queued' : 'failed' ), admin_url( 'options-general.php' ) ) );
         exit;
+    }
+
+    private function php_hardening_settings() {
+        $mode = 'benchmark' === ( $_POST['php_hardening_mode'] ?? '' ) ? 'benchmark' : 'strict';
+        if ( 'strict' === $mode ) {
+            return wp_json_encode( array( 'mode' => 'strict' ) );
+        }
+        $input = $_POST['php_revert_duration'] ?? '';
+        $duration = in_array( $input, array( '3600', '7200', '21600', '86400' ), true ) ? (int) $input : 3600;
+        return wp_json_encode( array( 'mode' => $mode, 'duration_seconds' => $duration,
+            'revert_at' => time() + $duration, 'timestamp' => gmdate( 'Y-m-d\TH:i:s\Z' ) ), JSON_PRETTY_PRINT );
     }
 
     // =========================================================================
@@ -938,123 +981,83 @@ class LeanStackBridge {
         return $this->nginx_dir . '/cache-config.conf';
     }
 
-    public function get_cache_config() {
-        $file = $this->get_cache_config_file();
-        $enabled = 1;
-        $ttl = '3600s';
-        if ( file_exists( $file ) ) {
-            $content = file_get_contents( $file );
-            if ( preg_match( '/set\s+\$site_cache_enabled\s+([01]);/i', $content, $m ) ) {
-                $enabled = (int) $m[1];
-            }
-            if ( preg_match( '/set\s+\$site_cache_ttl\s+([0-9]+[smhd]?);/i', $content, $m ) ) {
-                $ttl = trim( $m[1] );
-            }
+    private function normalize_cache_ttl( $value ) {
+        if ( ! is_string( $value ) || ! preg_match( '/\A([0-9]{1,9})([smhd]?)\z/', $value, $parts ) ) {
+            return null;
         }
-        return array(
-            'enabled' => $enabled,
-            'ttl'     => $ttl,
-        );
+        $units = array( '' => 1, 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400 );
+        $seconds = (int) $parts[1] * $units[ $parts[2] ];
+        return 1 <= $seconds && $seconds <= 604800 ? $seconds . 's' : null;
+    }
+
+    public function get_cache_config() {
+        $path = $this->get_cache_config_file();
+        $body = $this->read_settings_file( $path, self::SETTING_BYTES );
+        $defaults = array( 'enabled' => 1, 'ttl' => '3600s', 'valid' => ! file_exists( $path ) && ! is_link( $path ) );
+        if ( null === $body ) {
+            return $defaults;
+        }
+        $fields = array();
+        foreach ( explode( "\n", $body ) as $line ) {
+            $line = trim( $line );
+            if ( '' === $line || '#' === $line[0] ) {
+                continue;
+            }
+            if ( ! preg_match( '/\Aset[ \t]+\$site_cache_(enabled|ttl)[ \t]+([^;\s]+);\z/', $line, $parts ) || isset( $fields[ $parts[1] ] ) ) {
+                return $defaults;
+            }
+            $fields[ $parts[1] ] = $parts[2];
+        }
+        $ttl = $this->normalize_cache_ttl( $fields['ttl'] ?? null );
+        return $ttl && in_array( $fields['enabled'] ?? null, array( '0', '1' ), true )
+            ? array( 'enabled' => (int) $fields['enabled'], 'ttl' => $ttl, 'valid' => true ) : $defaults;
     }
 
     public function save_cache_config() {
-        if ( ! current_user_can( 'manage_options' ) ) {
-            wp_die( __( 'Unauthorized.', 'leanstack' ) );
+        $this->require_settings_post( 'leanstack_save_cache_config_action' );
+        $enabled = $_POST['site_cache_enabled'] ?? '0';
+        $ttl = $this->normalize_cache_ttl( $_POST['site_cache_ttl'] ?? null );
+        if ( ! $ttl || ! in_array( $enabled, array( '0', '1' ), true ) ) {
+            wp_die( __( 'Enter a cache lifetime from one second through seven days.', 'leanstack' ), '', array( 'response' => 400 ) );
         }
-        check_admin_referer( 'leanstack_save_cache_config_action', 'leanstack_nonce' );
-
-        $enabled = ! empty( $_POST['site_cache_enabled'] ) ? 1 : 0;
-        $ttl = isset( $_POST['site_cache_ttl'] ) ? sanitize_text_field( $_POST['site_cache_ttl'] ) : '3600s';
-        if ( ! preg_match( '/^[0-9]+[smhd]?$/', $ttl ) ) {
-            $ttl = '3600s';
-        }
-
-        $lines = array();
-        $lines[] = '# ==============================================================================';
-        $lines[] = '# Tenant FastCGI Cache Configuration (Managed via WordPress Tools > LeanStack Cache)';
-        $lines[] = '# ==============================================================================';
-        $lines[] = 'set $site_cache_enabled ' . $enabled . ';';
-        $lines[] = 'set $site_cache_ttl ' . $ttl . ';';
-
-        $content = implode( "\n", $lines ) . "\n";
-        $target_file = $this->get_cache_config_file();
-
-        // Update status to pending for cp-gatekeeper validation BEFORE writing target file
-        $pending = array(
-            'status'    => 'pending',
-            'file'      => 'cache-config.conf',
-            'message'   => 'Validating FastCGI cache configuration in Angie sandbox...',
-            'timestamp' => current_time( 'mysql' ),
-        );
-        @file_put_contents( $this->status_file, json_encode( $pending, JSON_PRETTY_PRINT ) );
-
-        file_put_contents( $target_file, $content );
-
-        $verified = $this->wait_for_gatekeeper_verification( 3.0 );
-        if ( ! $verified ) {
-            $fallback = array(
-                'status'    => 'active',
-                'file'      => 'cache-config.conf',
-                'message'   => 'Cache configuration updated and active.',
-                'timestamp' => current_time( 'mysql' ),
-            );
-            @file_put_contents( $this->status_file, json_encode( $fallback, JSON_PRETTY_PRINT ) );
-        }
-
-        wp_redirect( add_query_arg( array( 'page' => 'leanstack-cache', 'tab' => 'config', 'saved' => '1' ), admin_url( 'tools.php' ) ) );
+        $body = "# Tenant FastCGI Cache Configuration\nset \$site_cache_enabled {$enabled};\nset \$site_cache_ttl {$ttl};\n";
+        $written = $this->publish_setting( 'cache-config.conf', $body );
+        wp_safe_redirect( add_query_arg( array( 'page' => 'leanstack-cache', 'tab' => 'config',
+            'cache_write' => $written ? 'queued' : 'failed' ), admin_url( 'tools.php' ) ) );
         exit;
     }
 
     public function purge_fastcgi_url( $url ) {
-        if ( empty( $url ) ) {
+        $parsed = wp_parse_url( $url );
+        $primary = $this->settings_domain();
+        $primary_host = strtolower( $primary );
+        $domain = strtolower( $parsed['host'] ?? $primary );
+        if ( ! $parsed || ! $primary || ! in_array( $domain, array( $primary_host, 'www.' . $primary_host ), true ) ) {
             return false;
         }
 
-        $parsed = parse_url( $url );
-        $host = ! empty( $parsed['host'] ) ? $parsed['host'] : $this->get_domain();
         $path = ! empty( $parsed['path'] ) ? $parsed['path'] : '/';
         if ( ! empty( $parsed['query'] ) ) {
             $path .= '?' . $parsed['query'];
         }
 
-        $domain = strtolower( $host );
-        $cache_dir = '/var/cache/angie/sites/' . $domain;
-        if ( ! is_dir( $cache_dir ) ) {
-            $cache_dir = $this->get_cache_dir();
-        }
-
-        $schemes = array( 'https', 'http' );
-        $variants = array( $path );
-        if ( substr( $path, -1 ) === '/' ) {
-            $variants[] = rtrim( $path, '/' );
-        } else {
-            $variants[] = $path . '/';
-        }
-
-        $purged_files = 0;
-        if ( is_dir( $cache_dir ) && is_writable( $cache_dir ) ) {
-            foreach ( $schemes as $scheme ) {
-                foreach ( $variants as $var_path ) {
-                    $key = $scheme . 'GET' . $domain . $var_path;
-                    $hash = md5( $key );
-                    // levels=1:2 -> subdir1 = last char, subdir2 = 2 chars before last
-                    $file_path = $cache_dir . '/' . substr( $hash, -1 ) . '/' . substr( $hash, -3, 2 ) . '/' . $hash;
-                    if ( file_exists( $file_path ) ) {
-                        if ( @unlink( $file_path ) ) {
-                            $purged_files++;
-                        }
-                    }
-                }
+        $cache_dir = '/var/cache/angie/sites/' . $primary;
+        foreach ( $this->purge_cache_hashes( $domain, $path ) as $hash ) {
+            // levels=1:2 -> subdir1 = last char, subdir2 = 2 chars before last
+            $file = $cache_dir . '/' . substr( $hash, -1 ) . '/' . substr( $hash, -3, 2 ) . '/' . $hash;
+            if ( is_file( $file ) ) {
+                @unlink( $file );
             }
         }
 
         // Loopback internal Angie purge call
         $purge_endpoint = 'http://127.0.0.1/leanstack-purge' . ( substr( $path, 0, 1 ) === '/' ? $path : '/' . $path );
-        if ( function_exists( 'wp_remote_get' ) ) {
+        if ( $domain === $primary_host && $primary === getenv( 'LEANSTACK_PRIMARY_DOMAIN', true ) && function_exists( 'wp_remote_get' ) ) {
             @wp_remote_get( $purge_endpoint, array(
                 'headers' => array( 'Host' => $domain ),
                 'timeout' => 2,
                 'sslverify' => false,
+                'redirection' => 0,
             ) );
         }
 
@@ -1067,6 +1070,16 @@ class LeanStackBridge {
         }
 
         return true;
+    }
+
+    private function purge_cache_hashes( $domain, $path ) {
+        $variants = array_unique( array_filter( array( $path, rtrim( $path, '/' ), rtrim( $path, '/' ) . '/' ) ) );
+        foreach ( $variants as $variant ) {
+            foreach ( array( 'https', 'http' ) as $scheme ) {
+                yield md5( 'ls-v2:' . $scheme . 'GET' . $domain . $variant );
+                yield md5( $scheme . 'GET' . $domain . $variant );
+            }
+        }
     }
 
     public function purge_fastcgi_all() {
@@ -1269,10 +1282,9 @@ class LeanStackBridge {
         }
         check_admin_referer( 'leanstack_purge_url_action', 'leanstack_nonce' );
         $url = isset( $_POST['purge_url'] ) ? esc_url_raw( wp_unslash( $_POST['purge_url'] ) ) : '';
-        if ( ! empty( $url ) ) {
-            $this->purge_fastcgi_url( $url );
-        }
-        wp_redirect( add_query_arg( array( 'page' => 'leanstack-cache', 'tab' => 'config', 'purged_url' => '1' ), admin_url( 'tools.php' ) ) );
+        $purged = ! empty( $url ) && $this->purge_fastcgi_url( $url );
+        wp_safe_redirect( add_query_arg( array( 'page' => 'leanstack-cache', 'tab' => 'config',
+            'purged_url' => $purged ? '1' : '0' ), admin_url( 'tools.php' ) ) );
         exit;
     }
 
@@ -1577,7 +1589,6 @@ class LeanStackBridge {
         <div class="wrap">
             <h1><?php _e( 'LeanStack Centralized WP-Cron Queue Manager', 'leanstack' ); ?></h1>
             <p><?php _e( 'Server-level anti-thundering task queue powered by Linux systemd, zero visitor overhead, and live queue inspector.', 'leanstack' ); ?></p>
-            <?php $this->render_status_banner(); ?>
             <p>
                 <a href="<?php echo esc_url( admin_url( 'tools.php?page=leanstack-cache' ) ); ?>" class="button button-secondary">
                     <span class="dashicons dashicons-performance" style="vertical-align: text-bottom;"></span> <?php _e( 'Open LeanStack Cache Center', 'leanstack' ); ?>
@@ -1958,13 +1969,14 @@ class LeanStackBridge {
             <h1><?php _e( 'LeanStack Cache & Performance Center', 'leanstack' ); ?></h1>
             <p><?php _e( 'Enterprise caching tier, surgical invalidation controls, multi-tenant OPcache/APCu isolation, and real-time server telemetry.', 'leanstack' ); ?></p>
 
-            <?php $this->render_status_banner(); ?>
-
-            <?php if ( isset( $_GET['saved'] ) ) : ?>
-                <div class="notice notice-success is-dismissible"><p><?php _e( 'Cache configuration saved and queued for Angie Gatekeeper verification.', 'leanstack' ); ?></p></div>
+            <?php if ( 'config' === $active_tab ) : ?>
+                <?php $this->show_save_failure( 'cache_write', __( 'The cache candidate could not be saved.', 'leanstack' ) ); ?>
+                <?php $this->render_status_banner( 'cache-config.conf', __( 'FastCGI cache settings', 'leanstack' ) ); ?>
             <?php endif; ?>
-            <?php if ( isset( $_GET['purged_url'] ) ) : ?>
-                <div class="notice notice-success is-dismissible"><p><?php _e( 'Target URL FastCGI cache surgically invalidated on Angie web tier.', 'leanstack' ); ?></p></div>
+            <?php if ( '1' === ( $_GET['purged_url'] ?? '' ) ) : ?>
+                <div class="notice notice-success is-dismissible"><p><?php _e( 'Target URL cache invalidation requested.', 'leanstack' ); ?></p></div>
+            <?php elseif ( '0' === ( $_GET['purged_url'] ?? '' ) ) : ?>
+                <div class="notice notice-error"><p><?php _e( 'Enter a URL on this managed site.', 'leanstack' ); ?></p></div>
             <?php endif; ?>
             <?php if ( isset( $_GET['purged_all'] ) ) : ?>
                 <div class="notice notice-success is-dismissible"><p><?php printf( __( 'Entire FastCGI cache for this site purged successfully (%d files unlinked).', 'leanstack' ), (int) $_GET['count'] ); ?></p></div>
@@ -2108,11 +2120,14 @@ class LeanStackBridge {
             <?php elseif ( 'config' === $active_tab ) : ?>
                 <div style="background: #fff; border: 1px solid #ccd0d4; padding: 20px; margin-top: 20px; border-radius: 4px;">
                     <h3><span class="dashicons dashicons-admin-generic" style="color: #2271b1;"></span> <?php _e( '1. FastCGI Domain Cache Configuration', 'leanstack' ); ?></h3>
-                    <p class="description"><?php _e( 'Manage caching for this domain. Updates are applied instantly to Angie server directives without restarts.', 'leanstack' ); ?></p>
+                    <p class="description"><?php _e( 'Gatekeeper applies these settings after validation. The lifetime applies to new cache fills. Purge a URL to refresh an existing cached response.', 'leanstack' ); ?></p>
 
                     <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
                         <?php wp_nonce_field( 'leanstack_save_cache_config_action', 'leanstack_nonce' ); ?>
                         <input type="hidden" name="action" value="leanstack_save_cache_config">
+                        <?php if ( ! $cfg['valid'] ) : ?>
+                            <p class="description"><?php _e( 'The existing draft needs review. Saving will replace it with the selected settings.', 'leanstack' ); ?></p>
+                        <?php endif; ?>
 
                         <table class="form-table">
                             <tr>
@@ -2128,6 +2143,9 @@ class LeanStackBridge {
                                 <th scope="row"><?php _e( 'Default Cache TTL', 'leanstack' ); ?></th>
                                 <td>
                                     <select name="site_cache_ttl">
+                                        <?php if ( ! in_array( $cfg['ttl'], array( '60s', '300s', '1800s', '3600s', '86400s', '604800s' ), true ) ) : ?>
+                                            <option value="<?php echo esc_attr( $cfg['ttl'] ); ?>" selected><?php echo esc_html( $cfg['ttl'] ); ?></option>
+                                        <?php endif; ?>
                                         <option value="60s" <?php selected( $cfg['ttl'], '60s' ); ?>>60s (1 Minute)</option>
                                         <option value="300s" <?php selected( $cfg['ttl'], '300s' ); ?>>300s (5 Minutes)</option>
                                         <option value="1800s" <?php selected( $cfg['ttl'], '1800s' ); ?>>1800s (30 Minutes)</option>

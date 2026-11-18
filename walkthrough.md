@@ -40,7 +40,7 @@ All **10 Pillars** of the LeanStack Master Automated Verification Suite passed w
 ### D. Universal SSI Dynamic Hole-Punching
 * **Engine**: [leanstack-holepunch.php](file:///home/kuntal-ghosh/Desktop/LeanStack/core/templates/leanstack-holepunch.php.tpl) operates with Angie's `ssi on;` directive.
 * **Canvas Protection**: Automatically bypassed when visual page builders are active (`?bricks=run`, `?elementor-preview=`, `?et_fb=`, `?fl_builder=`) to prevent breaking React/Vue DOM parsers.
-* **Automatic Form Nonce Protection**: Forms with `_wpnonce` have their nonce fields replaced with `<!--# include virtual="/leanstack-esi/?action=nonce" -->`, preventing "Session Expired" errors on cached pages.
+* **Action-Specific Form Nonces**: LeanStack preserves the nonce WordPress generated for each form. Exclude custom forms with private or short-lived tokens from page and edge caches.
 * **Batched SSI Queries**: High-efficiency batched endpoint `/leanstack-esi/?action=batch_price&ids=101,102...` pulls dynamic metadata in a single query, preventing N+1 subrequest storms on product grids and carousels.
 
 ### E. Cloudflare Edge CDN Integration

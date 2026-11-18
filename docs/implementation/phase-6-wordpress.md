@@ -1,68 +1,74 @@
-# Phase 6 — Apply tenant configuration accurately
+# Phase 6 — Make WordPress settings match the live site
 
-## P6.1 — Acknowledge the exact applied revision
+## Delivered and verified
 
-**Effort:** High. **Depends on:** P2.2, P1.4, P3.3. **Addresses:** R10.
+All three milestones completed locally on 19 November 2026. GPT-6.2 Sol High implemented the approved scope. Full Python discovery passed 835 tests with zero skips, including 20 cases in the dedicated host and WordPress settings suite. All ten shell pillars passed. Changed PHP files passed lint on PHP 8.5.4; changed Bash and JavaScript passed syntax checks and changed Python parsed with Python 3.10 grammar.
 
-**Read:** gatekeeper event loop, fallback and candidate processing; bridge `get_status`, `wait_for_gatekeeper_verification`, all config save methods; linter; status rendering/tests.
+| Milestone | Observed outcome |
+| --- | --- |
+| [P6.1 — Actual service revision](evidence/P6.1.md) | Real WordPress changed from pending to applied after Gatekeeper confirmed the exact revision on native Angie. A timed PHP benchmark setting reverted to strict. Failed expiry remained visible. |
+| [P6.2 — Effective cache TTL](evidence/P6.2.md) | Lowering the default from 17 seconds to one preserved a previously filled response and refreshed a new response under the shorter lifetime. The other site remained a HIT. |
+| [P6.3 — Forms and SSI](evidence/P6.3.md) | Two WordPress form actions verified only their own nonce on warm HTML. Both explicit fragments rendered. Seven fresh HTTP/3 connections saw the new response after a separate strict native cutover. |
 
-**Allowed changes:** gatekeeper, bridge template, relevant linter interface only if necessary, `tests/test_reliability_config.py`, affected existing tests.
+The existing installer picked up the new packaging checks through its shared deployment functions. A single local change keeps the receipt format, FPM settings, host consumers, vhost generation and purge key compatible. Native checks used isolated Linux namespaces and disposable services. Release-host systemd behavior and production load remain Phase 8 verification.
 
-**Implement:**
-1. Keep inotify as the required primary listener. At startup and periodically, reconcile outstanding candidates so edits during downtime or event loss are not stranded. Use a bounded scan of registered sites/artifacts with content fingerprints; do not repeatedly reload unchanged files.
-2. If the listener executable is missing or dies, either use that same real bounded reconciliation loop or exit degraded for systemd/operator recovery. The existing fallback that only tests active configuration is not an apply path.
-3. Attach a revision/digest to each submitted artifact. Persist pending/applied/failed status per artifact and revision, including sanitized error and timestamps. Concurrent edits to different artifacts must not overwrite each other's status.
-4. Under maintenance ownership, copy candidate bytes once into a private staging path; lint and validate those bytes and publish exactly them. Recheck revision before acknowledging. A newer edit stays pending.
-5. Set applied only after config validation, successful reload and confirmation of the active revision. If reload fails, use P3.3 recovery and record failed/recovery-required status.
-6. Remove stale-pending and timeout-to-active conversions from all bridge save paths. Timeout returns pending. Preserve explicit error results, which already propagate when returned as truthy JSON.
-7. Deploy gatekeeper and bridge protocol compatibly: recognize legacy status as unknown/pending until a revision is confirmed. Do not interpret old generic active as acknowledgement of a new revision.
+## Outcome and baseline
 
-**Verify:** V; edits while daemon is down, listener unavailable, rapid A→B saves, same bytes saved twice, separate artifact edits, invalid candidate, lint success/reload failure, stale status and timeout. Assert the applied digest matches exact promoted bytes. PHP/real Angie end-to-end cases run in P8.1.
+A merchant should be able to save a setting, tell when it is serving traffic, and verify its effect. The host should apply a tenant's setting once, preserve the last working configuration on failure and leave other sites alone. Phase 6 reuses Gatekeeper, the maintenance lease, Angie's configuration transaction, the existing PHP pools and per-site FastCGI zones. It adds no daemon, external queue, frontend polling or database schema.
 
-**If failure:** inspect revision comparison and publication order. Do not extend UI sleep time to hide a missing listener or synthesize active status after a deadline.
+At local commit `e423bc8` the bridge shares one status file across settings. A missing file defaults to active. Pending older than five seconds becomes active, and several saves declare success after a three-second timeout. Gatekeeper lints a tenant path and later copies it again, ignores Angie reload errors, and its fallback only checks active configuration. The cache dashboard writes a TTL variable while the actual cached PHP location uses a literal 60 minutes. The SSI output filter rewrites a form field into a generic nonce request. A PHP 8.5 baseline check also confirmed that the filter escapes the output of its own explicit shortcode.
 
-**Finish:** evidence then C: `fix: acknowledge applied configuration revisions accurately`.
+## P6.1 — Confirm the revision that serves traffic
 
-## P6.2 — Render cache TTL where Angie consumes it
+**User problem.** A merchant submits a header change while a host update holds the maintenance lock. The dashboard currently claims it is live. Two administrators saving different settings can also see each other's result. A longer browser wait cannot establish either fact.
 
-**Effort:** Medium. **Depends on:** P6.1. **Addresses:** R09.
+**Implementation decisions**
 
-**Read:** bridge `save_cache_config`; `vhost.conf.tpl` cache includes and `fastcgi_cache_valid`; gatekeeper cache processing; linter `test_valid_cache_config`; lsctl/upgrader initial cache config generation.
+1. Use one small receipt per registered site and supported artifact. Bind it to site, artifact, SHA-256 of the exact submitted bytes, last confirmed revision, result and UTC time. Expose stable, sanitized failure reasons. Keep the trusted record in a host-controlled location. Give the tenant dashboard read access only to its own status. Legacy generic success, missing receipts and mismatches show pending or unconfirmed.
+2. Make the authenticated WordPress save validate input and publish a complete candidate with same-directory atomic rename. Redirect immediately. Render the status on the applicable settings tab. A write failure is visible. Independent rule slots, headers, PHP hardening and cache use independent results. When one form saves headers and hardening, show both results, including a partial save. Retain POST, capability and action-specific nonce checks.
+3. Keep Linux inotify as the normal trigger. At startup and at bounded intervals, reconcile registered settings, including supported legacy inboxes. Visit an allowlist of files in bounded batches. Coalesce duplicate hints, rotate fairly and check fingerprints before doing expensive work. A busy lease leaves work pending. Do not hold the lease while waiting for filesystem events. If the listener dies or is unavailable, expose degraded operation and either run the same bounded reconciliation or exit for the existing systemd restart. Preserve the one-shot process entry point and its busy exit 75.
+4. Read bounded regular tenant inputs safely. Capture one immutable snapshot, lint that snapshot with the correct artifact type, and validate the effective configuration using the existing maintenance and recovery facilities. A vanished candidate is not authority to delete a live include. Support an explicit valid empty rules file where clearing rules is meaningful. Never place raw candidate content or diagnostic output into notices.
+5. Require a successful reload and evidence from the new Angie worker generation. Use a host-only loopback revision response, observed with a fresh connection, and verify the managed vhost consumes the intended include. Keep the existing readiness response compatible. A static 200 or a successful parse alone cannot distinguish the old configuration. If B replaces A during validation, report B pending until B is actually confirmed. On reload/probe failure restore and check the previous configuration, then record failure or recovery required.
+6. Treat PHP hardening as a separate service outcome. Verify the applicable site's FPM pool settings and checked reload before confirming its revision. Preserve the existing timed return to strict mode. Expired benchmark requests must not reactivate on restart. Preserve safe status when a backend cannot be confirmed. The watcher must not overwrite the Angie receipt or claim a PHP change that failed.
 
-**Allowed changes:** bridge, gatekeeper, vhost template, linter, lsctl/upgrader cache writers, configuration/cache tests.
+**Acceptance cases.** Submit while Gatekeeper is stopped, restart it, and observe pending followed by the correct receipt. Hold maintenance, submit two sites and verify release makes progress. Replace A with B during lint and during reload. Save identical bytes twice, then submit A/B/A. Compare submitted, staged, installed and acknowledged digests. Exercise two simultaneous tabs, a malformed candidate, missing input, a missing linter/listener, a dead listener, a failed reload, a healthy old worker, rollback failure and a later successful correction. Check that repeat scans cause no reloads. Verify legacy status and fallback inbox handling. Exercise the PHP timeout/revert separately with an unrelated header save outstanding.
 
-**Implement:**
-1. Retain the existing user-facing TTL setting, validate its numeric/unit range consistently and normalize to seconds. Define zero explicitly as cache disabled or reject it; do not rely on accidental directive behavior.
-2. Parse the accepted cache configuration as data; never execute it as shell. Generate a root-managed location-level include, for example `/etc/angie/tenant-custom/<domain>/cache-ttl.conf`, containing a literal `fastcgi_cache_valid 200 <seconds>s;`.
-3. Replace the hardcoded 60-minute directive with that include in the actual cached PHP location. Do not insert `$site_cache_ttl` into a directive that requires a literal.
-4. Publish accepted cache flags and TTL include in the same P6.1 transaction. Ensure every vhost creation/upgrade path creates the include before loading a referencing vhost.
-5. Preserve bypass rules for logged-in users, cookies, query strings and private responses. Preserve existing upstream expiry/header handling; document when upstream headers legitimately override the configured default.
-6. Define effect on existing cached objects. If a TTL decrease must take immediate effect, invalidate only that site's FastCGI cache after successful promotion. Do not flush all tenants or shared object cache.
+## P6.2 — Make the configured TTL govern new cached responses
 
-**Verify:** V; default/custom/min/max/invalid TTL rendering and missing-include handling. In P8.1, use a controlled no-expiry-header fixture: first MISS, subsequent HIT, wait beyond a short TTL, then MISS/refresh. Separately verify private/upstream-expiry behavior and another site's cache remains warm.
+**User problem.** A shop chooses one minute for a frequently changing public catalog. The dashboard accepts it while Angie can cache a new response for one hour. Seeing the selected value in a file does not show what a visitor receives.
 
-**If failure:** inspect the effective rendered location with Angie configuration output, upstream headers, cache key and stale-response settings. A valid variable declaration alone does not prove effective TTL.
+**Implementation decisions**
 
-**Finish:** evidence then C: `fix: render effective per-site FastCGI cache TTL`.
+1. Retain the six dashboard presets, one-hour default and explicit enable switch. Accept positive integer seconds and the established s/m/h/d input notation. Normalize to seconds. The proposed supported setting range is one second through seven days, matching the current UI. Reject zero, malformed input, duplicate or missing fields and out-of-range values explicitly. Preserve unrecognized or out-of-range existing operator configurations for review during migration.
+2. Parse the two permitted cache settings as data. Stage the server-level cache flags and a host-generated location include containing literal `fastcgi_cache_valid 200 <seconds>s;` together. Install the include before a vhost can refer to it. On upgrade derive it from the *applied* configuration. A newer tenant draft remains pending. Modify only recognized managed locations and preserve custom settings at a reported conflict.
+3. Apply a successful TTL change to **new cache fills**. Existing responses retain their original expiry. The existing single-URL purge is the operator action for a price change that must appear immediately. Preserve query, cookie, WooCommerce and private-response bypass. Document the actual upstream policy, including `X-Accel-Expires` and background refresh. A stale response can be served during a configured refresh.
 
-## P6.3 — Stop automatic nonce rewriting that loses its action
+**Acceptance cases.** Test one second, all existing presets, a custom duration, unit equivalence, seven days, zero, malformed/oversized input, duplicate fields and an absent generated include. Change the TTL while an older response is warm. On native Angie and PHP-FPM, use a counter response without upstream expiry headers and prove MISS, HIT, expiry and refreshed content within a bound. Separately test an upstream expiry override, no-store/private responses, logged-in and WooCommerce cookies, query strings and a targeted purge. Keep a second tenant warm during the first tenant's change. Verify fresh create, existing-site migration, rerun and failure rollback.
 
-**Effort:** Medium. **Depends on:** P6.2. **Addresses:** R17.
+## P6.3 — Preserve action-specific form nonces on cached sites
 
-**Read:** `leanstack-holepunch.php.tpl`: buffer registration, `filter_output_for_ssi`, nonce handler, explicit shortcode/element fragments, editor detection; vhost internal SSI endpoint and cache bypass; template deployment tests.
+**User problem.** A guest submits a valid form, but WordPress rejects it because the host replaced its action-specific field with a nonce generated for another action. Preserving the original field fixes this substitution. A form with a private or short-lived token still needs an appropriate cache policy.
 
-**Allowed changes:** holepunch template, directly affected tests, `tests/integration/wordpress-nonce.php`, documentation of supported fragments.
+**Implementation decisions**
 
-**Implement:**
-1. Remove automatic regex replacement of arbitrary `_wpnonce` inputs. Preserve the original action-specific nonce and form markup.
-2. Search all callers of the generic `action=nonce` SSI route. Retire its automatic use; do not emit a default-action nonce for an action whose identity is unknown. Preserve explicit element/shortcode fragments and internal-only routing.
-3. Do not add a generic “recover nonce action from HTML” feature. If a real use case needs a new action-aware fragment, add a separately scoped future step with a known action contract.
-4. Invalidate affected cached HTML on deployment so old generated SSI requests do not survive the change; use only per-site FastCGI invalidation.
-5. Verify pages containing private or action-sensitive forms use appropriate existing cache bypass. If an anonymous form cannot safely use the normal cache lifetime, document/configure that route's bypass until an explicit fragment is implemented.
-6. Preserve builder/editor detection and unrelated output sanitization.
+1. Preserve arbitrary nonce field markup and retire generic nonce generation in the internal SSI handler. Keep the endpoint internal. Preserve sanitization of untrusted SSI, builder/editor behavior, explicit marked elements and the registered shortcode. Let only fragments actually generated by the plugin survive the output filter. Keep admin, private and WooCommerce routes on the existing bypass rules. Document how to keep a custom sensitive form out of the page cache. Do not infer the nonce action from HTML.
+2. Retire old cached HTML once per migrated site. Prefer a fixed new namespace for that site's managed FastCGI key, synchronized with its single-URL purge calculation and optional Angie purge directive. Publish the new MU-plugin and verify FPM is serving the updated code before switching the managed location. Old responses with the legacy key then age out naturally; no directory-wide scan or Valkey flush is necessary. Validate the actual key and purge together on the installed route. Repeated syncs and normal TTL saves must keep the same namespace.
+3. Ship compatible host helpers and templates through actual installer, site creation, tenant sync, upgrader and standalone updater paths. Ensure an early-copy bootstrap cannot activate a caller or vhost before its dependency. Preserve custom MU-plugins and vhosts. A partial upgrade names the affected site and can be resumed. Already executing requests may finish under their old configuration.
 
-**Verify:** V, rendered PHP lint and WordPress fixture: generate nonces for two distinct actions, render a form through the plugin, then verify each nonce only against its original action. Test quote/attribute order, editor mode, logged-in bypass and existing explicit fragment rendering. P8.1 repeats through actual Angie SSI.
+**Acceptance cases.** Use real WordPress to render two different actions. Each nonce must verify for its own action and fail for the other. Test reordered attributes, single/double quotes, additional fields and normal editor output. Render an explicit shortcode and element through the whole output filter and through native Angie SSI. Verify a direct external SSI request is refused and no generic nonce is produced. Warm old HTML and a second tenant's page before upgrading one site. The migrated site must serve fresh markup and the other tenant must still HIT. Exercise single-URL purge after migration, a repeated upgrade and an interruption before switching cache keys.
 
-**If failure:** inspect whether cached old HTML or a generic endpoint is still in use before changing WordPress nonce verification. Never “fix” the form by accepting a different action or weakening the nonce check.
+## Files and owners for approval
 
-**Finish:** evidence then C: `fix: preserve action-specific WordPress form nonces`.
+GPT-6.2 Sol High implements the three milestones. The lead owns integration decisions and independent verification. Group changes by delivered workflow; combine dependent rollout changes when an intermediate commit would leave installed callers incompatible.
+
+| Area | Affected paths and purpose |
+| --- | --- |
+| Host apply and recovery | `core/bin/ls-gatekeeper`, `core/bin/ls-nginx-linter`, `core/bin/ls-watcher`; a small stdlib helper `core/lib/tenant_config.py` if needed for state, bounded reconciliation and cache parsing. Reuse `core/lib/maintenance.py`, `core/lib/maintenance.sh`, `core/lib/recovery.py` and the upgrader's existing configuration transaction. Extend existing verification interfaces only when required for the new worker proof. |
+| Settings and rendered configuration | `core/templates/leanstack-bridge.php.tpl`, `core/templates/leanstack-holepunch.php.tpl`, `core/templates/vhost.conf.tpl` and, if needed for narrow host-owned receipt access, `core/templates/pool.conf.tpl`. |
+| Creation, migration and packaging | `core/bin/lsctl`, `core/bin/ls-upgrade`, `core/lib/deployment.py`, `installer/tui.py`, `installer/provision.py`, `update.sh`. Update only the relevant template, helper, vhost, cache-key/purge, FPM and readiness wiring. Preserve the existing systemd units. |
+| Verification | New `tests/test_reliability_config.py` and scoped fixtures under `tests/integration/`, including `wordpress-nonce.php`. Update relevant cases in `tests/test_nginx_linter.py`, `tests/test_cache_invalidation.py`, `tests/test_cli_and_templates.py`, `tests/test_reliability_locking.py`, `tests/test_upgrade_and_migration.py`, `tests/test_reliability_deploy.py`, `tests/test_reliability_install.py`, `tests/test_reliability_recovery.py`, `tests/test_reliability_upgrade.py`, `tests/test_invariants.py`, `tests/test_tuning.py`, `tests/integration/phase5_rollout.py` and `tests/run_tests.sh` only where their assertions or fixture payloads embed a superseded contract. |
+| Operator guidance and evidence | This plan, Phase 6 entries in `plan.md`, `docs/implementation/evidence/P6.{1,2,3}.md`, `docs/OPERATIONS_MANUAL.md`. Correct the retired nonce examples in `site/docs.html`, `site/features.html`, `site/assets/js/main.js` and `walkthrough.md`; identify outdated advice in `cache_architecture_and_invalidation_plan.md`. |
+
+## Verification and handoff
+
+Record focused regression commands and runtime versions for each milestone. Exercise the actual WordPress save action, Gatekeeper entry point, native Angie worker response and installed vhost/SSI route in disposable local roots. Distinguish simulated service faults from real worker observations. The release gate is full Python discovery, the shell pillar suite, PHP lint, changed Bash/Python syntax and whitespace checks. Preserve unrelated worktree edits and commit verified Phase 6 work locally. Record any unavailable privileged or supported-host test explicitly. Phase 8 retains production-load and supported-host release drills.

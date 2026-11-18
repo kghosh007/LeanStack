@@ -208,12 +208,35 @@ class UpgradeOperation:
         self.record = record
 
 
-def validate_angie_candidates(directory, candidates, operation, timeout=30):
+def validate_angie_candidates(directory, candidates, operation, timeout=30, *, includes=()):
+    """Check native config and, when requested, confirm exact files reached by Angie."""
     binary = shutil.which('angie')
     if not binary:
         raise RuntimeError('Angie candidate validation requires angie')
+    command = [binary, '-T' if includes else '-t', '-c', str(Path(directory).resolve() / 'angie.conf')]
+    if includes:
+        expected = {Path(path).resolve() for path in includes}
+        return validate_native_candidates(directory, candidates, operation, command, timeout,
+                                          confirm_stdout=lambda stream: _angie_includes(stream, expected))
     return validate_native_candidates(directory, candidates, operation,
-                                      [binary, '-t', '-c', str(Path(directory).resolve() / 'angie.conf')], timeout)
+                                      command, timeout)
+
+
+def _angie_includes(stream, expected):
+    prefix = b'# configuration file '
+    while expected:
+        line = stream.readline(8192)
+        if not line:
+            return False
+        if line.startswith(prefix) and line.endswith(b':\n'):
+            try:
+                expected.discard(Path(os.fsdecode(line[len(prefix):-2])).resolve())
+            except (OSError, RuntimeError, ValueError):
+                pass
+        else:
+            while line and not line.endswith(b'\n'):
+                line = stream.readline(8192)
+    return True
 
 
 def validate_mariadb_candidates(directory, candidates, operation):
@@ -261,7 +284,7 @@ def validate_php_candidates(directory, version, candidates, operation):
     return result
 
 
-def validate_native_candidates(directory, candidates, operation, command, timeout=30):
+def validate_native_candidates(directory, candidates, operation, command, timeout=30, *, confirm_stdout=None):
     """Test an unchanged include namespace in a private, read-only mount view."""
     directory = Path(directory).resolve()
     if Path(operation).resolve().is_relative_to(directory):
@@ -297,7 +320,12 @@ def validate_native_candidates(directory, candidates, operation, command, timeou
                     process.wait()
                     raise
                 streams = []
+                if not process.returncode and confirm_stdout is not None:
+                    output.seek(0)
+                    if confirm_stdout(output) is not True:
+                        return subprocess.CompletedProcess(command, 1, '', 'Required configuration include unconfirmed')
                 for stream in (output, errors):
+                    stream.seek(0, os.SEEK_END)
                     stream.seek(max(0, stream.tell() - 8192))
                     streams.append(stream.read().decode('utf-8', errors='replace'))
                 return subprocess.CompletedProcess(command, process.returncode, *streams)
@@ -635,6 +663,8 @@ class ConfigTransaction:
         try:
             self._validate_links()
             self._verify_native_scope()
+            if any(signature(path) != before for path, before in self.record.get('unchanged_files', {}).items()):
+                raise RuntimeError('Unchanged managed file changed before publication')
             for entry in self.record.get('links', []):
                 if link_signature(entry['path']) != entry['before']:
                     raise RuntimeError('Managed link changed after validation')
@@ -675,7 +705,8 @@ class ConfigTransaction:
             self._write_record()
             raise
 
-    def publish_checked(self, validate_restored, check_services):
+    def publish_checked(self, validate_restored, check_services, *, rollback_on_activation_failure=True):
+        """Check activation and restore the preimage when it is safe to reactivate it."""
         try:
             self.publish()
             self.record['phase'] = 'activating'
@@ -686,6 +717,10 @@ class ConfigTransaction:
             self._write_record()
         except Exception as error:
             if self.publication_attempted():
+                if not rollback_on_activation_failure:
+                    self.record['phase'] = 'recovery_required'
+                    self._write_record()
+                    raise RecoveryRequired('Configuration published without confirmed activation') from error
                 try:
                     restored = self.rollback(lambda paths: validate_restored(), lambda paths: check_services())
                 except Exception:

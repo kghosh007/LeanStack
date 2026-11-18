@@ -215,19 +215,21 @@ class TestNginxLinter(unittest.TestCase):
     def _sites_db(self, rows):
         db_path = os.path.join(self.test_dir, "sites.db")
         conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE sites (domain TEXT, user TEXT)")
-        conn.executemany("INSERT INTO sites (domain, user) VALUES (?, ?)", rows)
+        conn.execute("CREATE TABLE sites (id INTEGER PRIMARY KEY, domain TEXT, user TEXT, site_path TEXT, php_version TEXT)")
+        conn.executemany("INSERT INTO sites (domain,user,site_path,php_version) VALUES (?,?,?,'8.5')",
+                         [(domain, user, f'/home/{user}/htdocs') for domain, user in rows])
         conn.commit()
         conn.close()
         return db_path
 
     def _gate_env(self, db_path):
-        custom = os.path.join(self.test_dir, "tenant-custom")
+        custom = os.path.join(self.test_dir, "etc", "angie", "tenant-custom")
         os.makedirs(custom, exist_ok=True)
+        for directory in (os.path.dirname(os.path.dirname(custom)), os.path.dirname(custom), custom):
+            os.chmod(directory, 0o755)
         env = os.environ.copy()
         env["LEANSTACK_DB"] = db_path
         env["LEANSTACK_ROOT"] = self.test_dir
-        env["LEANSTACK_TENANT_CUSTOM"] = custom
         return env, custom
 
     def _write_tenant_conf(self, user, body):
@@ -248,7 +250,7 @@ class TestNginxLinter(unittest.TestCase):
         )
 
     def test_gatekeeper_requires_registered_site(self):
-        """A missing sites row writes an error and leaves tenant-custom untouched."""
+        """Unregistered inboxes receive no receipt and cannot change registered includes."""
         db_path = self._sites_db([("other.example", "other_usr")])
         env, custom = self._gate_env(db_path)
         sentinel_dir = os.path.join(custom, "other.example")
@@ -266,17 +268,14 @@ class TestNginxLinter(unittest.TestCase):
         res = self._run_gate(conf_file, env)
         self.assertNotEqual(res.returncode, 0, res.stderr)
 
-        status_file = os.path.join(os.path.dirname(conf_file), ".status.json")
-        with open(status_file, "r") as handle:
-            status = json.load(handle)
-        self.assertEqual(status.get("status"), "error")
-        self.assertEqual(status.get("message"), "No site is registered for this user.")
+        self.assertIn("Candidate does not match a registered tenant artifact", res.stderr)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(conf_file), ".status.json")))
         with open(sentinel, "rb") as handle:
             self.assertEqual(handle.read(), before)
         self.assertEqual(sorted(os.listdir(custom)), ["other.example"])
 
     def test_gatekeeper_process_mode(self):
-        """A registered site is copied only into that domain, and a second run keeps the bytes."""
+        """One-shot processing refuses an unreferenced artifact without copying it live."""
         db_path = self._sites_db([
             ("shop.example", "demo_usr"),
             ("other.example", "other_usr"),
@@ -288,29 +287,21 @@ class TestNginxLinter(unittest.TestCase):
             handle.write("SENTINEL\n")
 
         body = "# Valid rule\nlocation /valid { try_files $uri =404; }\n"
-        _user_dir, conf_file = self._write_tenant_conf("demo_usr", body)
+        user_dir, conf_file = self._write_tenant_conf("demo_usr", body)
+        prod = os.path.join(custom, "shop.example")
+        os.mkdir(prod, 0o750)
         res = self._run_gate(conf_file, env)
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-
-        status_file = os.path.join(os.path.dirname(conf_file), ".status.json")
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(user_dir, '.status.json')))
+        status_file = os.path.join(prod, '.leanstack-status', 'custom-early.conf.json')
         with open(status_file, "r") as handle:
             status = json.load(handle)
-        self.assertEqual(status.get("status"), "active")
-
-        prod = os.path.join(custom, "shop.example", "custom-early.conf")
-        self.assertTrue(os.path.isfile(prod))
-        with open(prod, "rb") as handle:
-            first = handle.read()
-        self.assertEqual(first, body.encode())
+        self.assertEqual(status['status'], 'failed')
+        self.assertEqual(status['revision'], hashlib.sha256(body.encode()).hexdigest())
+        self.assertIsNone(status['applied_revision'])
+        self.assertFalse(os.path.exists(os.path.join(prod, 'custom-early.conf')))
         with open(sentinel, "rb") as handle:
             self.assertEqual(handle.read(), b"SENTINEL\n")
-
-        res = self._run_gate(conf_file, env)
-        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-        with open(prod, "rb") as handle:
-            second = handle.read()
-        self.assertEqual(second, first)
-        self.assertEqual(hashlib.sha256(second).hexdigest(), hashlib.sha256(first).hexdigest())
 
     def test_multiline_split_directives(self):
         """Directives split across lines are tokenized and inspected correctly."""

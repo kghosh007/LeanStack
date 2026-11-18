@@ -1,434 +1,309 @@
-#!/usr/bin/env bash
-# ==============================================================================
-# LeanStack Background Config Watcher & Syntax Gatekeeper (cp-gatekeeper)
-# Multi-Tenant Nginx Sandboxing, Linter Inspection, and Zero-Downtime Reloads
-# ==============================================================================
-set -euo pipefail
+#!/usr/bin/env python3
+"""Reconcile registered tenant candidates under the host maintenance lease."""
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Resolve the shared helper alongside the payload, with installed-library fallbacks.
-MAINTENANCE_LIB="${SCRIPT_DIR}/../lib"
-[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/opt/leanstack/core/lib"
-[ -f "$MAINTENANCE_LIB/maintenance.sh" ] || MAINTENANCE_LIB="/etc/lsctl/lib"
-if [ ! -f "$MAINTENANCE_LIB/maintenance.sh" ]; then
-    echo 'ERROR: maintenance.sh/maintenance.py must be installed before mutation.' >&2
-    exit 1
-fi
-source "$MAINTENANCE_LIB/maintenance.sh"
-# Ordinary executables close the lock FD; known control dispatch uses command/exec.
-# Presence/path probes use type -P so aliases never pretend a tool is installed.
-shopt -s expand_aliases
-for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
-    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
-done
-unset maintenance_command
+import argparse
+import os
+import selectors
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 
-LINTER_BIN="${SCRIPT_DIR}/ls-nginx-linter"
-[ ! -x "$LINTER_BIN" ] && LINTER_BIN="${SCRIPT_DIR}/cp-nginx-linter"
-[ ! -x "$LINTER_BIN" ] && LINTER_BIN="/usr/local/bin/ls-nginx-linter"
-[ ! -x "$LINTER_BIN" ] && LINTER_BIN="/usr/local/bin/cp-nginx-linter"
+HERE = Path(__file__).resolve().parent
+for directory in (HERE.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
+    if (directory / 'tenant_config.py').is_file():
+        sys.path.insert(0, str(directory))
+        break
+
+from maintenance import BUSY_EXIT, FD_ENV, MaintenanceBusy, MaintenanceLock
+from tenant_config import (ARTIFACTS, MARKER_FILE, GateError, expire_hardening, read_registry,
+                           reconcile_artifact, reload_system_vhosts, selected_inbox, site_inboxes, vhost_fingerprint)
+
+SCAN_SECONDS = 2
+SCAN_LIMIT = 24
+RESCAN_SECONDS = 15
+RESTART_DELAYS = (0.5, 1, 2)
 
 
-LOG_FILE="/var/log/cpctl/gatekeeper.log"
-TENANT_CUSTOM="${LEANSTACK_TENANT_CUSTOM:-/etc/angie/tenant-custom}"
-mkdir -p /var/log/cpctl 2>/dev/null || true
+class Shutdown(Exception):
+    """Stop after an interrupted mutation has run its normal failure cleanup."""
 
-log() {
-    if [ -d "/var/log/cpctl" ] && [ -w "/var/log/cpctl" ]; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE" 2>/dev/null || true
-    fi
-}
 
-get_domain_for_user() {
-    if [ -n "${LEANSTACK_DB:-}" ]; then
-        DB_FILE="$LEANSTACK_DB"
-    elif [ -f "/var/lib/lsctl/sites.db" ]; then
-        DB_FILE="/var/lib/lsctl/sites.db"
-    elif [ -f "/var/lib/cpctl/sites.db" ]; then
-        DB_FILE="/var/lib/cpctl/sites.db"
-    else
-        DB_FILE="/var/lib/lsctl/sites.db"
-    fi
-    local u="$1"
-    if [[ ! "$u" =~ ^[A-Za-z0-9_-]+$ ]] || [ ! -f "$DB_FILE" ]; then
-        echo ""
-        return 0
-    fi
-    leanstack_maintenance_external python3 - "$DB_FILE" "$u" << 'PY'
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-try:
-    row = conn.execute("SELECT domain FROM sites WHERE user=? LIMIT 1", (sys.argv[2],)).fetchone()
-finally:
-    conn.close()
-print(row[0] if row and row[0] else "")
-PY
-}
+def _shutdown(_signal, _frame):
+    raise Shutdown()
 
-process_php_hardening() {
-    local filepath="$1"
-    local tenant_user="$2"
-    local status_file="$3"
-    local active_marker="$(dirname "$filepath")/.php-hardening-active.json"
 
-    log "PHP hardening configuration change detected for user '${tenant_user}'"
-    if [ ! -f "$filepath" ]; then
-        return 0
-    fi
+def _log(message):
+    print(message, file=sys.stderr, flush=True)
 
-    local mode="strict"
-    local revert_at=0
-    if type -P python3 &>/dev/null; then
-        mode=$(leanstack_maintenance_external python3 -c "import json; d=json.load(open('$filepath')); print(d.get('mode', 'strict'))" 2>/dev/null || echo "strict")
-        revert_at=$(leanstack_maintenance_external python3 -c "import json; d=json.load(open('$filepath')); print(d.get('revert_at', 0))" 2>/dev/null || echo "0")
-    fi
 
-    local df_val="exec,passthru,shell_exec,system,proc_open,popen,curl_multi_exec,parse_ini_file,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
-    if [ "$mode" == "benchmark" ]; then
-        df_val="exec,passthru,shell_exec,system,proc_open,popen,show_source,dl,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
-        cp -f "$filepath" "$active_marker" 2>/dev/null || true
-        chmod 644 "$active_marker" 2>/dev/null || true
-        chown "${tenant_user}:www-data" "$active_marker" 2>/dev/null || true
-    else
-        rm -f "$active_marker" 2>/dev/null || true
-    fi
+def _root_path():
+    root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve(strict=True)
+    temporary = Path(tempfile.gettempdir()).resolve()
+    if root != Path('/') and (root == temporary or not root.is_relative_to(temporary)):
+        raise ValueError('Gatekeeper fixture root must be a dedicated temporary directory')
+    if root == Path('/') and os.geteuid() != 0:
+        raise ValueError('Gatekeeper requires root')
+    return root
 
-    local pool_updated=0
-    for v in 8.1 8.2 8.3 8.4 8.5; do
-        local pconf="/etc/php/${v}/fpm/pool.d/${tenant_user}.conf"
-        if [ -f "$pconf" ]; then
-            local bak="${pconf}.bak"
-            cp "$pconf" "$bak"
-            if grep -q "php_admin_value\[disable_functions\]" "$pconf"; then
-                sed -i "s|^php_admin_value\[disable_functions\].*|php_admin_value[disable_functions] = ${df_val}|" "$pconf"
-            else
-                echo "php_admin_value[disable_functions] = ${df_val}" >> "$pconf"
-            fi
-            pool_updated=1
-        fi
-    done
 
-    if [ "$pool_updated" -eq 1 ]; then
-        local php_err=""
-        local test_ok=1
-        for v in 8.1 8.2 8.3 8.4 8.5; do
-            if type -P "php-fpm${v}" &>/dev/null; then
-                if ! leanstack_maintenance_external "php-fpm${v}" -t 2>/dev/null; then
-                    test_ok=0
-                    php_err="PHP-FPM ${v} syntax check failed"
-                    break
-                fi
-            fi
-        done
+def _linter():
+    for name in (HERE / 'ls-nginx-linter', HERE / 'cp-nginx-linter', Path('/usr/local/bin/ls-nginx-linter')):
+        if name.is_file() and os.access(name, os.X_OK):
+            return name
+    return HERE / 'ls-nginx-linter'
 
-        if [ "$test_ok" -eq 1 ]; then
-            for v in 8.1 8.2 8.3 8.4 8.5; do
-                if type -P "php-fpm${v}" &>/dev/null; then
-                    systemctl reload "php${v}-fpm" 2>/dev/null || true
-                fi
-            done
-            for v in 8.1 8.2 8.3 8.4 8.5; do
-                rm -f "/etc/php/${v}/fpm/pool.d/${tenant_user}.conf.bak" 2>/dev/null || true
-            done
-            cat > "$status_file" << EOF
-{
-  "status": "active",
-  "file": "php-hardening.json",
-  "message": "PHP hardening profile '${mode}' applied successfully.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-            chmod 644 "$status_file" 2>/dev/null || true
-            chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            return 0
-        else
-            for v in 8.1 8.2 8.3 8.4 8.5; do
-                local pconf="/etc/php/${v}/fpm/pool.d/${tenant_user}.conf"
-                [ -f "${pconf}.bak" ] && mv "${pconf}.bak" "$pconf"
-            done
-            cat > "$status_file" << EOF
-{
-  "status": "error",
-  "file": "php-hardening.json",
-  "message": "${php_err}",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-            chmod 644 "$status_file" 2>/dev/null || true
-            chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            return 1
-        fi
-    else
-        cat > "$status_file" << EOF
-{
-  "status": "active",
-  "file": "php-hardening.json",
-  "message": "PHP hardening profile '${mode}' recorded.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-        chmod 644 "$status_file" 2>/dev/null || true
-        chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-        return 0
-    fi
-}
 
-_process_tenant_config() {
-    local filepath="$1"
-    local filename
-    filename=$(basename "$filepath")
-    
-    # Ignore dotfiles and backups
-    if [[ "$filename" == .* ]] || [[ "$filename" == *.bak ]] || [[ "$filename" == *.staged ]]; then
-        return 0
-    fi
+def _emit_result(site, artifact, record):
+    if record and record['status'] != 'applied':
+        _log(f'{site.domain} {artifact}: {record["status"]} ({record["reason"]})')
 
-    # Target files only: custom-early.conf, custom-rules.conf, security-headers.conf, cache-config.conf, php-hardening.json
-    if [[ "$filename" != "custom-early.conf" && "$filename" != "custom-rules.conf" && "$filename" != "security-headers.conf" && "$filename" != "cache-config.conf" && "$filename" != "php-hardening.json" ]]; then
-        return 0
-    fi
 
-    # Extract user from path /home/<user>/nginx/<filename>
-    local user_dir
-    user_dir=$(dirname "$(dirname "$filepath")")
-    local tenant_user
-    tenant_user=$(basename "$user_dir")
-    local status_file="$(dirname "$filepath")/.status.json"
+def process_candidate(root, angie, path, linter):
+    """Resolve a one-shot candidate through the registry under live lease ownership."""
+    with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
+        for site in read_registry(root):
+            try:
+                match = path.name in ARTIFACTS and path.parent in site_inboxes(root, site)
+            except GateError:
+                continue
+            if not match or path.parent != selected_inbox(root, site):
+                continue
+            record = reconcile_artifact(root, angie, site, path.name, lock, linter, retry=True)
+            _emit_result(site, path.name, record)
+            return 0 if record and record['status'] == 'applied' else 1
+    _log('Candidate does not match a registered tenant artifact')
+    return 1
 
-    if [[ "$filename" == "php-hardening.json" ]]; then
-        process_php_hardening "$filepath" "$tenant_user" "$status_file"
-        return $?
-    fi
 
-    log "Tenant config change detected: ${filename} for user '${tenant_user}'"
+def _scan(root, angie, linter, cursor=None, remaining=None, *, expiry_only=False):
+    with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
+        sites = read_registry(root)
+        artifacts = ('php-hardening.json',) if expiry_only else tuple(ARTIFACTS)
+        work = [((site.id, index), site, name) for site in sites for index, name in enumerate(artifacts)]
+        if cursor is not None:
+            work = [job for job in work if job[0] > cursor] + [job for job in work if job[0] <= cursor]
+        count = len(work) if remaining is None else min(remaining, len(work))
+        deadline, visited, errors = time.monotonic() + SCAN_SECONDS, 0, 0
+        for key, site, artifact in work[:min(count, SCAN_LIMIT)]:
+            if visited and time.monotonic() >= deadline:
+                break
+            try:
+                record = (expire_hardening(root, angie, site, lock) if expiry_only
+                          else reconcile_artifact(root, angie, site, artifact, lock, linter))
+                _emit_result(site, artifact, record)
+                errors += bool(record and record['status'] != 'applied')
+            except (GateError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                _log(f'{site.domain} {artifact}: {str(error) if isinstance(error, GateError) else "status_unavailable"}')
+                errors += 1
+            cursor, visited = key, visited + 1
+        return cursor, count - visited, errors
 
-    local domain
-    domain=$(get_domain_for_user "$tenant_user")
-    if [ -z "$domain" ] || [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
-        log "No registered site for user '${tenant_user}'. Refusing to copy ${filename}."
-        cat > "$status_file" << EOF
-{
-  "status": "error",
-  "file": "${filename}",
-  "message": "No site is registered for this user.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-        chmod 644 "$status_file" 2>/dev/null || true
-        chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
+
+def _watches(root, angie):
+    watches = [angie / 'http.d']
+    for site in read_registry(root):
+        try:
+            watches.append(selected_inbox(root, site))
+        except (GateError, OSError, ValueError):
+            continue
+    return tuple(str(path) for path in watches if path.is_dir() and not path.is_symlink())
+
+
+class Listener:
+    """Own one inotifywait process and coalesce its bytes into scan hints."""
+
+    def __init__(self):
+        self.child = None
+        self.inventory = None
+        self.paths = ()
+        self.started = 0
+        self.selector = selectors.DefaultSelector()
+        self.partial = b''
+
+    def start(self, paths):
+        self.stop()
+        executable = shutil.which('inotifywait')
+        if not executable:
+            raise OSError('inotifywait is unavailable')
+        self.paths = paths
+        if not paths:
+            return
+        self.inventory = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8')
+        try:
+            self.inventory.write('\n'.join(paths) + '\n')
+            self.inventory.flush()
+            self.child = subprocess.Popen([executable, '-mqP', '--format', '%w%f',
+                                           '-e', 'close_write,moved_to,delete,move_self,delete_self',
+                                           '--fromfile', self.inventory.name], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+            # inotifywait opens the watch list after exec, so retain it until stop.
+            self.selector.register(self.child.stdout, selectors.EVENT_READ)
+            self.started = time.monotonic()
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self):
+        if self.inventory is not None:
+            self.inventory.close()
+            self.inventory = None
+        if self.child is None:
+            return
+        if self.child.stdout in (key.fileobj for key in self.selector.get_map().values()):
+            self.selector.unregister(self.child.stdout)
+        try:
+            os.killpg(self.child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if self.child.poll() is None:
+            try:
+                self.child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.child.wait()
+        self.child.stdout.close()
+        self.child = None
+
+    def wait(self, delay):
+        if self.child is None:
+            time.sleep(delay)
+            return ()
+        if self.child.poll() is not None:
+            raise OSError('inotifywait exited')
+        if not self.selector.select(delay):
+            return ()
+        data = os.read(self.child.stdout.fileno(), 32768)
+        if not data:
+            raise OSError('inotifywait closed its event stream')
+        *events, self.partial = (self.partial + data).split(b'\n')
+        if len(self.partial) > 4096:
+            self.partial = b''
+        return tuple(Path(os.fsdecode(path)) for path in events)
+
+
+def run_listener(root, angie, linter):
+    """Watch normally, reconcile periodically, and retry a failed listener with bounded backoff."""
+    if FD_ENV in os.environ:
+        raise ValueError('Start the gatekeeper listener without an inherited maintenance descriptor')
+    watcher = Listener()
+    cursor = remaining = None
+    scan_at, watch_at, attempted = 0, 0, 0
+    system = vhost_fingerprint(root, angie)
+    try:
+        while True:
+            try:
+                now = time.monotonic()
+                if now >= watch_at:
+                    paths = _watches(root, angie)
+                    if paths != watcher.paths or watcher.child is None:
+                        watcher.start(paths)
+                    watch_at = now + RESCAN_SECONDS
+                if now >= scan_at:
+                    try:
+                        system = _reconcile_system(root, angie, system)
+                        cursor, remaining, _ = _scan(root, angie, linter, cursor, remaining)
+                        scan_at = time.monotonic() + (0.1 if remaining else RESCAN_SECONDS)
+                        remaining = remaining or None
+                    except MaintenanceBusy:
+                        scan_at = time.monotonic() + 0.5
+                delay = max(0.05, min(1, min(scan_at, watch_at) - time.monotonic()))
+                scan_at, watch_at = _handle_hints(watcher, watcher.wait(delay), angie, scan_at, watch_at)
+                if watcher.child is not None and now - watcher.started > 5:
+                    attempted = 0
+            except (OSError, sqlite3.Error, ValueError) as error:
+                cursor, remaining = _recover_listener(watcher, root, angie, linter, cursor, remaining, error)
+                if attempted >= len(RESTART_DELAYS):
+                    return 1
+                time.sleep(RESTART_DELAYS[attempted])
+                attempted += 1
+                watch_at = 0
+    finally:
+        watcher.stop()
+        watcher.selector.close()
+
+
+def _handle_hints(watcher, hints, angie, scan_at, watch_at):
+    if any(path.name in ARTIFACTS or (path.parent == angie / 'http.d'
+           and path.suffix == '.conf' and path.name != MARKER_FILE) for path in hints):
+        scan_at = min(scan_at, time.monotonic() + 0.1)
+    if any(str(path) in watcher.paths for path in hints):
+        watcher.stop()
+        watch_at = 0
+    return scan_at, watch_at
+
+
+def _recover_listener(watcher, root, angie, linter, cursor, remaining, error):
+    watcher.stop()
+    _log(f'Gatekeeper listener degraded ({type(error).__name__}); reconciling pending candidates')
+    try:
+        cursor, remaining, _ = _scan(root, angie, linter, cursor, remaining)
+    except (MaintenanceBusy, OSError, sqlite3.Error, ValueError):
+        pass
+    return cursor, remaining
+
+
+def _reconcile_system(root, angie, previous):
+    current = vhost_fingerprint(root, angie)
+    if current == previous:
+        return previous
+    with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
+        current = vhost_fingerprint(root, angie)
+        if current == previous:
+            return previous
+        try:
+            reload_system_vhosts(root, angie, lock)
+        except (GateError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            _log(f'Unconfirmed root-managed Angie edit ({type(error).__name__}); inspect native syntax and live generation')
+        return current
+
+
+def _scan_until_done(root, angie, linter, expiry_only):
+    failures, cursor, remaining = 0, None, None
+    while True:
+        cursor, remaining, errors = _scan(root, angie, linter, cursor, remaining, expiry_only=expiry_only)
+        failures += errors
+        if not remaining:
+            return int(bool(failures))
+
+
+def main(argv=None):
+    """Dispatch the production listener and checked one-shot control commands."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--process', type=Path)
+    actions.add_argument('--scan-once', action='store_true')
+    actions.add_argument('--expire-hardening', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        root = _root_path()
+        angie = Path(os.environ.get('LEANSTACK_ANGIE_DIR') or root / 'etc/angie')
+        if not angie.is_absolute() or not angie.is_relative_to(root) or '..' in angie.parts:
+            raise ValueError('Angie directory escaped the selected root')
+        linter = _linter()
+        if args.process:
+            return process_candidate(root, angie, args.process.absolute(), linter)
+        if args.scan_once or args.expire_hardening:
+            return _scan_until_done(root, angie, linter, args.expire_hardening)
+        return run_listener(root, angie, linter)
+    except MaintenanceBusy:
+        _log('Gatekeeper maintenance lock busy; candidate stays pending')
+        return BUSY_EXIT
+    except (GateError, OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        _log(str(error) if isinstance(error, GateError) else f'Gatekeeper failed ({type(error).__name__})')
         return 1
-    fi
 
-    local prod_dir="${TENANT_CUSTOM}/${domain}"
-    mkdir -p "$prod_dir" 2>/dev/null || true
-    local prod_file="${prod_dir}/${filename}"
 
-    if [ ! -f "$filepath" ]; then
-        if [ -f "$prod_file" ]; then
-            rm -f "$prod_file"
-            validate_and_reload_angie
-        fi
-        cat > "$status_file" << EOF
-{
-  "status": "removed",
-  "file": "${filename}",
-  "message": "Configuration removed.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-        chmod 644 "$status_file" 2>/dev/null || true
-        chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-        return 0
-    fi
-
-    # 1. Run Security Linter
-    if [ -x "$LINTER_BIN" ]; then
-        local lint_out
-        local lint_code=0
-        lint_out=$(leanstack_maintenance_external "$LINTER_BIN" "$filepath" --user="$tenant_user" 2>&1) || lint_code=$?
-        if [ $lint_code -ne 0 ]; then
-            local err_msg
-            err_msg=$(echo "$lint_out" | grep -o '"error": "[^"]*"' | cut -d'"' -f4 || echo "Security validation failed")
-            [ -z "$err_msg" ] && err_msg="Security linter rejected candidate configuration."
-            log "LINTER REJECT: ${filepath} -> ${err_msg}"
-            
-            cat > "$status_file" << EOF
-{
-  "status": "error",
-  "file": "${filename}",
-  "message": "${err_msg}",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-            chmod 644 "$status_file" 2>/dev/null || true
-            chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            return 1
-        fi
-    fi
-
-    # 2. Sandbox Verification with Angie
-    if type -P angie &>/dev/null && [ -n "$domain" ]; then
-        local bak_file="${prod_file}.bak"
-        [ -f "$prod_file" ] && cp "$prod_file" "$bak_file"
-
-        cp "$filepath" "$prod_file"
-
-        local test_err
-        if test_err=$(angie -t 2>&1); then
-            [ -f "$bak_file" ] && rm -f "$bak_file"
-            log "Angie syntax test PASSED for ${filename} (${domain}). Reloading Angie..."
-            systemctl reload angie 2>/dev/null || true
-
-            cat > "$status_file" << EOF
-{
-  "status": "active",
-  "file": "${filename}",
-  "message": "Configuration verified and active.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-            chmod 644 "$status_file" 2>/dev/null || true
-            chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            return 0
-        else
-            # Rollback immediately to protect production
-            if [ -f "$bak_file" ]; then
-                mv "$bak_file" "$prod_file"
-            else
-                rm -f "$prod_file"
-            fi
-            
-            local angie_err
-            angie_err=$(echo "$test_err" | grep -E "syntax error|emerg|directive" | head -n 1 | sed 's/"/\\"/g' || echo "Syntax check failed in Angie")
-            log "ANGIE REJECT: ${filename} (${domain}) -> ${angie_err}"
-
-            cat > "$status_file" << EOF
-{
-  "status": "error",
-  "file": "${filename}",
-  "message": "${angie_err}",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-            chmod 644 "$status_file" 2>/dev/null || true
-            chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-            return 1
-        fi
-    else
-        # If angie binary is not available (mock/testing environment)
-        if [ -n "$domain" ]; then
-            cp "$filepath" "$prod_file" 2>/dev/null || true
-        fi
-        cat > "$status_file" << EOF
-{
-  "status": "active",
-  "file": "${filename}",
-  "message": "Configuration verified and active.",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-        chmod 644 "$status_file" 2>/dev/null || true
-        chown "${tenant_user}:www-data" "$status_file" 2>/dev/null || true
-        return 0
-    fi
-}
-
-validate_and_reload_angie() {
-    if type -P angie &>/dev/null; then
-        if angie -t 2>/dev/null; then
-            log "Angie syntax test PASSED. Reloading Angie..."
-            systemctl reload angie 2>/dev/null || true
-        else
-            log "CRITICAL ALERT: Angie syntax test FAILED! Reload aborted to prevent downtime."
-        fi
-    fi
-}
-
-validate_and_reload_php() {
-    for ver in 8.1 8.2 8.3 8.4 8.5; do
-        if type -P "php-fpm${ver}" &>/dev/null; then
-            if leanstack_maintenance_external "php-fpm${ver}" -t 2>/dev/null; then
-                systemctl reload "php${ver}-fpm" 2>/dev/null || true
-            else
-                log "CRITICAL ALERT: PHP ${ver} pool syntax error detected! Reload aborted."
-            fi
-        fi
-    done
-}
-
-# Each candidate/reload owns a fresh process scope; the event listener owns none.
-process_tenant_config() (
-    if leanstack_maintenance_acquire 0; then
-        trap leanstack_maintenance_release EXIT
-    else
-        result=$?
-        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
-        exit "$result"
-    fi
-    _process_tenant_config "$@"
-)
-
-process_system_config() (
-    if leanstack_maintenance_acquire 0; then
-        trap leanstack_maintenance_release EXIT
-    else
-        result=$?
-        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
-        exit "$result"
-    fi
-    validate_and_reload_angie
-    validate_and_reload_php
-)
-
-# CLI Test Mode: Direct processing of a single file
-if [ "${1:-}" == "--process" ] && [ -n "${2:-}" ]; then
-    process_tenant_config "$2"
-    exit $?
-fi
-
-# A long-lived event loop must never retain an ancestor's transaction FD.
-if [[ -v LEANSTACK_MAINTENANCE_FD ]]; then
-    echo 'ERROR: Start the gatekeeper event loop without an inherited maintenance FD.' >&2
-    exit 1
-fi
-
-log "Starting LeanStack Syntax Gatekeeper..."
-
-PREV_WATCH_DIRS=""
-while true; do
-    # Dynamically discover watch directories on each cycle
-    WATCH_DIRS=""
-    [ -d "/etc/angie/http.d" ] && WATCH_DIRS="$WATCH_DIRS /etc/angie/http.d"
-    for user_nginx in /home/*/nginx; do
-        [ -d "$user_nginx" ] && WATCH_DIRS="$WATCH_DIRS $user_nginx"
-    done
-
-    if [ -n "$WATCH_DIRS" ] && type -P inotifywait &>/dev/null; then
-        if [ "$WATCH_DIRS" != "$PREV_WATCH_DIRS" ]; then
-            log "Using inotifywait event listener on: $WATCH_DIRS"
-            PREV_WATCH_DIRS="$WATCH_DIRS"
-        fi
-        # inotifywait -t 60 times out every 60s so new tenant directories can be discovered
-        inotifywait -t 60 -m -r -e close_write,moved_to,delete $WATCH_DIRS 2>/dev/null | while read -r directory events filename; do
-            [ -z "$filename" ] && continue
-            log "Configuration file event: $events on ${directory}${filename}"
-            if [[ "$directory" =~ /home/.*/nginx/ ]]; then
-                sleep 0.1  # Fast debouncing for snappy response
-                # Keep this candidate pending while maintenance is busy.
-                while true; do
-                    if process_tenant_config "${directory}${filename}"; then break; else result=$?; fi
-                    [ "$result" -eq 75 ] || break
-                    log "Maintenance busy; retrying ${directory}${filename}"
-                    sleep 2
-                done
-            else
-                process_system_config || true
-            fi
-        done || true
-    else
-        log "Running periodic syntax and tenant audit loop..."
-        process_system_config || true
-        sleep 30
-    fi
-    sleep 2
-done
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _shutdown)
+    try:
+        sys.exit(main())
+    except Shutdown:
+        sys.exit(143)

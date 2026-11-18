@@ -378,15 +378,13 @@ sudo lsctl site:info shop.example.com --json</code>
 <span class="text-[#9E9A98]">&lt;!-- Dynamic Cart Count Hole-Punched at Wire Speed --&gt;</span>
 &lt;!--# include virtual="/leanstack-esi/?action=cart_count" --&gt;
 
-<span class="text-[#9E9A98]">&lt;!-- Nonce Injection (Prevents Expired Form Nonces on Cached Pages) --&gt;</span>
-&lt;!--# include virtual="/leanstack-esi/?action=nonce" --&gt;
-
 <span class="text-[#9E9A98]">&lt;!-- Batched Carousel Prices (1 Subrequest for Multiple Product Cards) --&gt;</span>
 &lt;!--# include virtual="/leanstack-esi/?action=batch_price&amp;ids=10,20,30" --&gt;</pre>
 <div class="callout callout-success">
 <strong class="text-[#00D084]">Visual Page Builder Immunity:</strong>
             SSI tags are automatically disabled whenever a page builder editor session is active (e.g. <code class="text-[#F7F3F2] font-mono">?bricks=run</code>, <code class="text-[#F7F3F2] font-mono">?elementor-preview=</code>, <code class="text-[#F7F3F2] font-mono">?et_fb=</code>), ensuring visual canvases are never corrupted.
           </div>
+<p>WordPress keeps each form's action-specific nonce. Exclude custom forms with private or short-lived tokens from page and edge caches.</p>
 <h3>5.3 Non-Conflicting APCu Application Cache</h3>
 <p>
             LeanStack deploys APCu memory caching via <code class="text-[#F7F3F2] font-mono">wp-content/mu-plugins/leanstack-apcu.php</code> rather than dropping an <code class="text-[#F7F3F2] font-mono">object-cache.php</code> file. This preserves 100% compatibility with Valkey/Redis Object Cache Pro plugins without collisions. Keys are cryptographically isolated per tenant using <code class="text-[#F7F3F2] font-mono">ls_&lt;md5&gt;:</code> prefixes.

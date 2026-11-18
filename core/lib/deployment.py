@@ -8,10 +8,11 @@ import stat
 import re
 import secrets
 import tempfile
+from dataclasses import dataclass
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
-           "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py")
+           "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
@@ -40,10 +41,17 @@ _CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
 _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
 CRON_PLUGINS = ('leanstack-cron.php', 'leanstack-bridge.php')
+MANAGED_SITE_PLUGINS = (*CRON_PLUGINS, 'leanstack-holepunch.php')
 # Exact generated assets shipped before the shared cron runner (c4c10cc).
 CRON_LEGACY_TEMPLATES = {
     'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',
     'vhost.conf.tpl': '93faf6e0663096a553c664b2890917f111b6b32a76c8fbdd72025a245294fc16',
+}
+SETTINGS_LEGACY_TEMPLATES = {
+    'leanstack-bridge.php.tpl': '1ca48c47658d953e0bee19b5beaa0543a2f9545e43a30bdec05fde8b22537846',
+    'leanstack-holepunch.php.tpl': '548d881be2f317ecc9be9d7d4a360f1299b97b453f43242c80b92d027b76842e',
+    'vhost.conf.tpl': 'b97b2d55f33405068bfd2afb8d829221e8752585c7bed8e61e92a0f54981671e',
+    'pool.conf.tpl': 'fc6b7b85279e67690614bfb41710212033a9d0d14a6cf59fcef3337a734bcdcd',
 }
 
 
@@ -135,28 +143,50 @@ def _cron_read(path, limit=1024 * 1024):
 
 def cron_sources(templates, root=None):
     """Read required package templates and previous managed digests before rollout."""
-    content = {name: _cron_read(templates / (name + '.tpl')) for name in CRON_PLUGINS}
+    content = {name: _cron_read(templates / (name + '.tpl')) for name in MANAGED_SITE_PLUGINS}
     if any(not value.startswith(b'<?php') for value in content.values()):
         raise ValueError('Incomplete cron MU-plugin templates')
     if any(b'function ' + name + b'(' not in content[CRON_PLUGINS[0]] for name in (
             b'leanstack_run_due_cron', b'leanstack_cron_status', b'leanstack_cron_retry', b'leanstack_cron_acknowledge')):
         raise ValueError('Shared cron helper is incomplete')
+    if b'LEANSTACK_FPM_REVISION_PROBE' not in content['leanstack-holepunch.php']:
+        raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
     accepted[CRON_PLUGINS[1]].add(CRON_LEGACY_TEMPLATES['leanstack-bridge.php.tpl'])
+    for name in MANAGED_SITE_PLUGINS:
+        previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
+        if previous_digest:
+            accepted[name].add(previous_digest)
     record = root / 'etc/lsctl/template-state.json' if root is not None else None
     if record is not None and os.path.lexists(record):
         info = record.lstat()
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError('Cron template provenance is not private and owned')
         previous = json.loads(_cron_read(record)).get('templates', {})
-        for name in CRON_PLUGINS:
+        for name in MANAGED_SITE_PLUGINS:
             digest = previous.get(name + '.tpl')
             if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
                 accepted[name].add(digest)
     return content, accepted
 
 
-def _cron_site_vhost(angie, domain, site_path):
+def require_site_settings_templates(templates):
+    """Refuse a partial template payload before installing tenant callers."""
+    from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR
+    cron_sources(templates)
+    vhost = _cron_read(templates / 'vhost.conf.tpl').decode()
+    pool = _cron_read(templates / 'pool.conf.tpl').decode()
+    if (f'fastcgi_cache_key "{CACHE_NAMESPACE}$scheme$request_method$host$request_uri";' not in vhost
+            or 'include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/cache-ttl.conf;' not in vhost
+            or 'env[LEANSTACK_PRIMARY_DOMAIN] = {{DOMAIN}}' not in pool
+            or ':/etc/angie/tenant-custom/{{DOMAIN}}/' + RECEIPT_DIR + '/' not in pool):
+        raise ValueError('Managed tenant vhost or PHP pool template is incomplete')
+
+
+def resolve_managed_vhost(angie, domain):
+    """Resolve one registered site's installed Angie file without following an outside target."""
+    if not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', domain):
+        raise ValueError('Invalid registered site identity')
     paths = {entry.resolve(strict=True) for directory in ('http.d', 'sites-available', 'sites-enabled')
              for name in (domain, domain + '.conf') if os.path.lexists(entry := angie / directory / name)}
     if len(paths) != 1:
@@ -164,6 +194,11 @@ def _cron_site_vhost(angie, domain, site_path):
     path = paths.pop()
     if not path.is_relative_to(angie):
         raise ValueError('Tenant vhost points outside Angie configuration')
+    return path
+
+
+def _cron_site_vhost(angie, domain, site_path):
+    path = resolve_managed_vhost(angie, domain)
     before = _cron_read(path).decode('utf-8')
     return path, (before, managed_cron_vhost(before, domain, site_path))
 
@@ -195,13 +230,182 @@ def cron_site_plan(root, domain, user, site_path, sources, accepted):
         wp_config = site_path.parent / 'wp-config.php'
     before = _cron_read(wp_config)
     files = {wp_config: (before, managed_cron_wp_config(before.decode('utf-8')).encode())}
-    for name in CRON_PLUGINS:
+    for name in MANAGED_SITE_PLUGINS:
         target = mu / name
         previous = _cron_read(target) if os.path.lexists(target) else None
         if previous is not None and hashlib.sha256(previous).hexdigest() not in accepted[name]:
             raise ValueError(f'Unknown customized MU-plugin {target}; preserve and reconcile it before rollout')
         files[target] = (previous, sources[name])
     return files, vhost, vhost_content
+
+
+def managed_cache_vhost(content, domain, zone, socket):
+    """Switch only the recognized tenant's cached PHP location and native purge key."""
+    from tenant_config import CACHE_NAMESPACE
+    block = re.compile(r'(?ms)^([ \t]+)location[ \t]+~[ \t]+\\\.php\$[ \t]*\{\n.*?^\1\}')
+    selected = [item for item in block.finditer(content)
+                if re.search(r'(?m)^[ \t]*fastcgi_cache[ \t]+' + re.escape(zone) + r';[ \t]*$', item[0])]
+    flags = f'include /etc/angie/tenant-custom/{domain}/cache-config.conf;'
+    uses = re.findall(r'(?m)^[ \t]*fastcgi_cache[ \t]+' + re.escape(zone) + r';[ \t]*$', content)
+    if len(selected) != 1 or len(uses) != 1 or content.count(flags) != 1:
+        raise ValueError('Cache location or server flags are not the recognized managed configuration')
+    location = selected[0]
+    old = location[0]
+    ttl_line = f'include /etc/angie/tenant-custom/{domain}/cache-ttl.conf;'
+    key_line = f'fastcgi_cache_key "{CACHE_NAMESPACE}$scheme$request_method$host$request_uri";'
+    legacy_key = 'fastcgi_cache_key "$scheme$request_method$host$request_uri";'
+    actual_socket = re.findall(r'(?m)^[ \t]*fastcgi_pass[ \t]+([^;\n]+);', old)
+    if len(actual_socket) != 1 or actual_socket[0] not in (f'unix:{socket}', f'unix:/run/php/{socket.name}'):
+        raise ValueError('Managed cache location references another PHP-FPM socket')
+    allowed_includes = {'/etc/angie/fastcgi_params', f'/etc/angie/tenant-custom/{domain}/security-headers.conf',
+                        f'/etc/angie/tenant-custom/{domain}/cache-ttl.conf'}
+    if any(path not in allowed_includes for path in re.findall(r'(?m)^[ \t]*include[ \t]+([^;\n]+);', old)):
+        raise ValueError('Custom cached PHP include requires operator review')
+    ttl = re.compile(r'(?m)^([ \t]*)fastcgi_cache_valid[ \t]+200(?:[ \t]+301[ \t]+302)?[ \t]+60m;[ \t]*$')
+    if old.count(ttl_line) == 1 and 'fastcgi_cache_valid' not in old:
+        updated = old
+    elif old.count('fastcgi_cache_valid') == 1 and ttl.search(old) and ttl_line not in old:
+        updated = ttl.sub(lambda match: match[1] + ttl_line, old)
+    else:
+        raise ValueError('Custom cache validity or TTL include requires operator review')
+    keys = [line.strip() for line in updated.splitlines() if line.lstrip().startswith('fastcgi_cache_key')]
+    if keys == [legacy_key]:
+        updated = updated.replace(legacy_key, key_line)
+    elif not keys:
+        anchor = f'fastcgi_cache {zone};'
+        updated = updated.replace(anchor, anchor + '\n' + location[1] * 2 + key_line, 1)
+    elif keys != [key_line]:
+        raise ValueError('Custom cache key requires operator review')
+    after = content[:location.start()] + updated + content[location.end():]
+    old_purge = f'fastcgi_cache_purge {zone} "httpsGET$host$1";'
+    new_purge = f'fastcgi_cache_purge {zone} "{CACHE_NAMESPACE}httpsGET$host$1";'
+    if any(line.strip() not in (old_purge, new_purge) for line in after.splitlines()
+           if line.lstrip().startswith('fastcgi_cache_purge')):
+        raise ValueError('Custom cache purge directive requires operator review')
+    return after.replace(old_purge, new_purge)
+
+
+def tenant_receipt_pool(content, user, domain, status_dir, socket):
+    """Add only the site receipt directory and pinned primary domain to a managed pool."""
+    settings = lambda name: list(re.finditer(r'(?m)^[ \t]*' + re.escape(name) + r'[ \t]*=[ \t]*([^\n;]+)[ \t]*$', content))
+    values = {name: settings(name) for name in ('user', 'listen', 'php_admin_value[open_basedir]',
+                                               'env[LEANSTACK_PRIMARY_DOMAIN]')}
+    if (re.findall(r'(?m)^[ \t]*\[([^]\n]+)\]', content) != [user]
+            or any(len(values[key]) != 1 for key in ('user', 'listen', 'php_admin_value[open_basedir]'))
+            or values['user'][0][1].strip() != user or values['listen'][0][1].strip() not in
+            (str(socket), f'/run/php/{socket.name}')):
+        raise ValueError('Unrecognized tenant PHP-FPM pool identity')
+    basedir = values['php_admin_value[open_basedir]'][0]
+    paths = [value.strip() for value in basedir[1].split(':')]
+    if any(not Path(path).is_absolute() or not path or Path(path).name == '..' for path in paths):
+        raise ValueError('Custom PHP-FPM open_basedir requires operator review')
+    for permitted in paths:
+        if status_dir.is_relative_to(Path(permitted)) and Path(permitted) != status_dir:
+            raise ValueError('PHP-FPM open_basedir already includes a broader revision directory')
+    prefix = ''
+    configured = values['env[LEANSTACK_PRIMARY_DOMAIN]']
+    if not configured:
+        prefix = f'env[LEANSTACK_PRIMARY_DOMAIN] = {domain}\n'
+    elif len(configured) != 1 or configured[0][1].strip() != domain:
+        raise ValueError('Custom primary domain environment requires operator review')
+    if status_dir not in [Path(path) for path in paths]:
+        paths.append(str(status_dir) + '/')
+    return content[:basedir.start()] + prefix + 'php_admin_value[open_basedir] = ' + ':'.join(paths) + content[basedir.end():]
+
+
+@dataclass(frozen=True)
+class SiteSettings:
+    """Read-only plan for one registered site's cache and PHP receipt wiring."""
+    domain: str
+    version: str
+    owner: tuple
+    plugin: Path
+    socket: Path
+    status: Path
+    pool: Path
+    pool_text: tuple
+    ttl: Path
+    ttl_text: tuple
+    switches_key: bool
+
+
+def site_settings_plan(root, domain, user, site_path, version, owner, vhost, content):
+    """Compile the applied flags and plan a registry-bound cache namespace migration."""
+    from capacity import site_cache
+    from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR, parse_cache_config, render_cache_ttl
+    if not re.fullmatch(r'8\.[1-5]', version):
+        raise ValueError('Unrecognized registered PHP version')
+    angie = root / 'etc/angie'
+    tenant = angie / 'tenant-custom' / domain
+    status = tenant / RECEIPT_DIR
+    flags = parse_cache_config(_cron_read(tenant / 'cache-config.conf'))
+    ttl = tenant / 'cache-ttl.conf'
+    ttl_before = _cron_read(ttl).decode() if os.path.lexists(ttl) else None
+    ttl_after = render_cache_ttl(flags)
+    if ttl_before is not None and ttl_before != ttl_after:
+        raise ValueError('Generated cache TTL conflicts with the applied cache settings')
+    zone_file = angie / 'cache-zones' / (domain + '.conf')
+    cache_path = root / 'var/cache/angie/sites' / domain
+    zone = site_cache(domain, cache_path, zone_file).name
+    zone_content = _cron_read(zone_file).decode()
+    expected_paths = (str(cache_path), f'/var/cache/angie/sites/{domain}')
+    zone_lines = [line.split() for line in zone_content.splitlines()
+                  if line.strip() and not line.lstrip().startswith('#')]
+    if (len(zone_lines) != 1 or len(zone_lines[0]) < 4 or zone_lines[0][:1] != ['fastcgi_cache_path']
+            or zone_lines[0][1] not in expected_paths or 'levels=1:2' not in zone_lines[0]
+            or not any(value.startswith('keys_zone=' + zone + ':') for value in zone_lines[0])):
+        raise ValueError('Unrecognized tenant FastCGI cache zone')
+    if tenant.resolve() != tenant or not vhost.is_relative_to(angie):
+        raise ValueError('Tenant cache configuration path was redirected')
+    socket = root / f'run/php/php{version}-{user}.sock'
+    pool = root / f'etc/php/{version}/fpm/pool.d/{user}.conf'
+    pool_before = _cron_read(pool).decode()
+    pool_after = tenant_receipt_pool(pool_before, user, domain, status, socket)
+    desired = managed_cache_vhost(content, domain, zone, socket)
+    return desired, SiteSettings(domain, version, owner, Path(site_path) / 'wp-content/mu-plugins/leanstack-holepunch.php',
+                                 socket, status, pool, (pool_before, pool_after), ttl, (ttl_before, ttl_after),
+                                 f'fastcgi_cache_key "{CACHE_NAMESPACE}' not in content)
+
+
+def prepare_receipt_access(settings):
+    """Expose receipts to the registered PHP group without exposing sibling sites."""
+    import grp
+    allowed = {settings.owner[1], os.getegid()}
+    try:
+        allowed.add(grp.getgrnam('www-data').gr_gid)
+    except KeyError:
+        pass
+    for path in (settings.status.parent, settings.status):
+        if path == settings.status:
+            path.mkdir(mode=0o750, exist_ok=True)
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(descriptor)
+            if info.st_uid != os.geteuid() or info.st_gid not in allowed or info.st_mode & 0o022:
+                raise ValueError(f'{settings.domain}: unsupported host receipt directory ownership')
+            if info.st_gid != settings.owner[1]:
+                os.fchown(descriptor, -1, settings.owner[1])
+            if stat.S_IMODE(info.st_mode) != 0o750:
+                os.fchmod(descriptor, 0o750)
+        finally:
+            os.close(descriptor)
+
+
+def verify_fpm_revision(address, plugin, domain, status_dir, *, timeout=12):
+    """Verify the fixed managed SSI revision on the site's private FPM socket."""
+    import time
+    from tenant_config import CACHE_NAMESPACE, read_fpm_response
+    params = {'LEANSTACK_ESI_INTERNAL': 1, 'LEANSTACK_FPM_REVISION_PROBE': 1,
+              'LEANSTACK_EXPECTED_DOMAIN': domain, 'LEANSTACK_EXPECTED_STATUS_DIR': status_dir}
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if address.is_socket() and not address.is_symlink():
+            response = read_fpm_response(address, plugin, parameters=params,
+                                         timeout=min(2, until - time.monotonic()))
+            if response == CACHE_NAMESPACE.encode():
+                return True
+        time.sleep(0.1)
+    raise RuntimeError(f'{domain}: PHP-FPM did not serve the managed SSI revision and receipt sandbox')
 
 
 def preflight_cron_install(core, root):
@@ -215,7 +419,7 @@ def preflight_cron_install(core, root):
         for database in sorted(databases):
             with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE name='sites' AND type='table'").fetchone():
-                    sites.extend(connection.execute('SELECT domain,user,site_path FROM sites'))
+                    sites.extend(connection.execute('SELECT domain,user,site_path,php_version FROM sites'))
         if not sites:
             return False
         sources, accepted = cron_sources(core / 'templates')
@@ -224,9 +428,11 @@ def preflight_cron_install(core, root):
         if (_cron_read(queue) != _cron_read(core / 'bin/ls-cron-queue') or not alias.is_symlink()
                 or alias.resolve() != queue):
             raise ValueError('Registered host needs its cron queue migrated')
-        for domain, user, site_path in sites:
-            files, _, vhost = cron_site_plan(root, domain, user, site_path, sources, accepted)
-            if any(before != after for before, after in files.values()) or vhost[0] != vhost[1]:
+        for domain, user, site_path, version in sites:
+            files, path, vhost = cron_site_plan(root, domain, user, site_path, sources, accepted)
+            after, settings = site_settings_plan(root, domain, user, site_path, version, (0, 0), path, vhost[1])
+            if (any(before != candidate for before, candidate in files.values()) or vhost[0] != after
+                    or settings.ttl_text[0] != settings.ttl_text[1] or settings.pool_text[0] != settings.pool_text[1]):
                 raise ValueError(f'{domain} still needs its managed cron rollout')
     except (OSError, sqlite3.Error, ValueError) as error:
         raise RuntimeError('Use ls-upgrade to safely reconcile cron on this registered host: ' + str(error)) from None
@@ -365,8 +571,8 @@ def verify_payload(core, binary_target, helper_target, *, template_target=None):
         if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(destination.read_bytes()).digest():
             raise OSError(f"Installed payload does not match source: {source.name}")
     if template_target is not None:
-        plugins, _ = cron_sources(core / 'templates')
-        for name in (*(plugin + '.tpl' for plugin in plugins), 'wp-config.php.tpl', 'vhost.conf.tpl'):
+        require_site_settings_templates(core / 'templates')
+        for name in (*(plugin + '.tpl' for plugin in MANAGED_SITE_PLUGINS), 'wp-config.php.tpl', 'vhost.conf.tpl', 'pool.conf.tpl'):
             if _cron_read(core / 'templates' / name) != _cron_read(Path(template_target) / name):
                 raise OSError(f'Installed managed cron template does not match source: {name}')
 

@@ -1,0 +1,362 @@
+"""Revision-specific tenant configuration, native handoff, and failure regressions."""
+
+import hashlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'core/lib'))
+from maintenance import MaintenanceLock
+import tenant_config as config
+
+
+def digest(body):
+    return hashlib.sha256(body).hexdigest()
+
+
+class CacheContractTests(unittest.TestCase):
+    def test_ttl_parser_uses_bounded_positive_durations_and_exact_fields(self):
+        for duration, seconds in [('1', 1), ('60s', 60), ('1m', 60), ('1h', 3600), ('1d', 86400), ('7d', 604800)]:
+            with self.subTest(duration=duration):
+                self.assertEqual(config.parse_cache_config(self.cache(duration)).seconds, seconds)
+                self.assertEqual(config.render_cache_ttl(seconds), f'fastcgi_cache_valid 200 {seconds}s;\n')
+        for duration in ('0', '8d', '-1s', '1.5m', '12345678901234s', '604801', '60S'):
+            with self.subTest(duration=duration), self.assertRaises(ValueError):
+                config.parse_cache_config(self.cache(duration))
+        exact = self.cache('60s')
+        for body in (exact + exact, '# absent fields\n', exact + 'set $unexpected 1;\n', exact.replace('enabled 1', 'enabled 2')):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                config.parse_cache_config(body)
+
+    @staticmethod
+    def cache(ttl):
+        return f'set $site_cache_enabled 1;\nset $site_cache_ttl {ttl};\n'
+
+    def test_fastcgi_reserved_end_request_bytes_do_not_encode_failure(self):
+        for application, protocol, expected in ((0, 0, b'proof'), (1, 0, None), (0, 2, None)):
+            sender, recipient = socket.socketpair()
+            with self.subTest(application=application, protocol=protocol), sender, recipient:
+                # PHP 8.5 can leave the reserved bytes populated after SIGUSR2.
+                frame = config._fcgi_record(6, b'Content-Type: text/plain\r\n\r\nproof')
+                frame += config._fcgi_record(3, struct.pack('!IB3s', application, protocol, b'_so'))
+                sender.sendall(frame)
+                self.assertEqual(config._fcgi_output(recipient, config.time.monotonic() + 1), expected)
+
+
+class GatekeeperTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='p6-gate-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.angie = self.root / 'etc/angie'
+        self.site = config.Site(6, 'shop.example', 'sample', '/home/sample/htdocs', '8.5')
+        self.inbox = self.root / 'home/sample/nginx'
+        self.live = self.angie / 'tenant-custom/shop.example'
+        self.root_vhost = self.angie / 'http.d/shop.example.conf'
+        self.operations = self.root / 'var/backups/lsctl/operations/tenant-config'
+        self.marker = self.root_vhost.parent / config.MARKER_FILE
+        for path in (self.inbox, self.live, self.root_vhost.parent, self.operations):
+            path.mkdir(parents=True)
+            for parent in (path, *path.parents):
+                if parent == self.root:
+                    break
+                parent.chmod(0o755)
+        self.root_vhost.write_text('server {\n' + ''.join(f'    include {self.live / name};\n' for name in (
+            'custom-early.conf', 'custom-rules.conf', 'security-headers.conf')) + '}\n')
+        self.root_vhost.chmod(0o644)
+        self.reloads = []
+        self.running = None
+        self.addCleanup(mock.patch.stopall)
+        self.native = mock.patch.object(config, 'validate_angie_candidates', return_value=self.result()).start()
+        self.lint = mock.patch.object(config, '_check_lint').start()
+        self.probe = mock.patch.object(config, 'active_angie_revision', side_effect=lambda token: token == self.running).start()
+        self.manager = mock.patch.object(config, '_service_call', side_effect=self.manager_effect).start()
+        mock.patch.object(config, '_await_probe', side_effect=lambda probe: probe()).start()
+
+    @staticmethod
+    def result(code=0):
+        return subprocess.CompletedProcess([], code, '', '')
+
+    def manager_effect(self, *args):
+        if args == ('reload', 'angie'):
+            self.reloads.append(config.read_angie_revision(self.root, self.marker))
+            self.running = self.reloads[-1]
+        return True
+
+    def apply(self, name='custom-rules.conf', *, retry=False):
+        with MaintenanceLock(test_root=self.root) as lock:
+            return config.reconcile_artifact(self.root, self.angie, self.site, name, lock, Path('/no-linter'), retry=retry)
+
+    def test_snapshot_race_on_lint_reload_and_a_b_a(self):
+        name = 'custom-rules.conf'
+        draft = self.inbox / name
+        a, b, c = b'# first\n', b'# during lint\n', b'# during reload\n'
+        draft.write_bytes(a)
+
+        def replace_during_lint(path, *_):
+            self.assertEqual(path.read_bytes(), a)
+            draft.write_bytes(b)
+
+        def replace_during_reload(*args):
+            if args == ('reload', 'angie'):
+                draft.write_bytes(c)
+            return self.manager_effect(*args)
+
+        self.lint.side_effect = replace_during_lint
+        self.manager.side_effect = replace_during_reload
+        ack = self.apply()
+        self.assertEqual((ack['revision'], ack['applied_revision']), (digest(a), digest(a)))
+        self.assertEqual(draft.read_bytes(), c)
+        self.assertEqual((self.live / name).read_bytes(), a)
+        self.lint.side_effect = None
+        self.manager.side_effect = self.manager_effect
+        confirmed = self.apply()
+        self.assertEqual(confirmed['revision'], digest(c))
+        self.assertEqual(self.apply(), confirmed)
+        self.assertEqual(len(self.reloads), 2)
+        draft.write_bytes(a)
+        self.assertEqual(self.apply()['revision'], digest(a))
+        self.assertEqual(len(self.reloads), 3)
+        self.assertEqual(list(self.operations.iterdir()), [])
+
+    def test_validated_generation_failure_keeps_last_proven_bytes(self):
+        target = self.inbox / 'custom-rules.conf'
+        target.write_bytes(b'# active\n')
+        prior = self.apply()
+        previous_marker = self.marker.read_bytes()
+        target.write_bytes(b'# different\n')
+        before = self.running
+
+        def keep_old(*args):
+            if args == ('reload', 'angie'):
+                self.reloads.append(before)
+            return True
+
+        self.manager.side_effect = keep_old
+        result = self.apply()
+        self.assertEqual((result['status'], result['reason']), ('failed', 'activation_failed'))
+        self.assertEqual(result['applied_revision'], prior['revision'])
+        self.assertEqual(self.marker.read_bytes(), previous_marker)
+        self.assertEqual((self.live / target.name).read_bytes(), b'# active\n')
+        self.assertEqual(list(self.operations.iterdir()), [])
+        self.manager.side_effect = self.manager_effect
+        self.assertEqual(self.apply()['status'], 'applied')
+
+    def test_rollback_failure_retains_workspace_and_does_not_claim_applied(self):
+        (self.inbox / 'custom-rules.conf').write_bytes(b'# desired\n')
+        self.manager.side_effect = lambda *_: False
+        result = self.apply()
+        self.assertEqual(result['status'], 'recovery_required')
+        self.assertIsNone(result['applied_revision'])
+        operation, = self.operations.iterdir()
+        self.assertEqual(json.loads((operation / 'operation.json').read_bytes())['phase'], 'recovery_required')
+        self.assertEqual(self.apply(), result)
+
+    def test_seeded_linter_missing_native_rejection_missing_candidate_and_empty_clear(self):
+        draft = self.inbox / 'custom-rules.conf'
+        draft.write_text('# private diagnostic content\n')
+        self.lint.side_effect = config.GateError('linter_unavailable')
+        result = self.apply()
+        self.assertEqual(result['reason'], 'linter_unavailable')
+        self.assertNotIn('private diagnostic', json.dumps(result))
+        self.lint.side_effect = None
+        self.native.return_value = self.result(1)
+        self.assertEqual(self.apply()['reason'], 'native_validation_failed')
+        self.assertEqual(self.reloads, [])
+        self.native.return_value = self.result()
+        draft.write_bytes(b'')
+        self.assertEqual(self.apply()['status'], 'applied')
+        draft.unlink()
+        self.assertIsNone(self.apply())
+        self.assertEqual((self.live / draft.name).read_bytes(), b'')
+
+    def test_safe_legacy_inbox_and_privileged_status_are_independent(self):
+        self.inbox.rmdir()
+        fallback = self.root / 'home/sample/htdocs/wp-content/nginx-custom'
+        fallback.mkdir(parents=True)
+        (fallback / 'custom-rules.conf').write_text('# fallback\n')
+        (fallback / 'custom-early.conf').write_text('# separate\n')
+        (fallback / '.status.json').write_text('{"status":"active"}')
+        rules = self.apply()
+        early = self.apply('custom-early.conf')
+        self.assertNotEqual(rules['revision'], early['revision'])
+        self.assertEqual(len(list((self.live / config.RECEIPT_DIR).iterdir())), 2)
+        (fallback / 'custom-rules.conf').unlink()
+        (fallback / 'custom-rules.conf').symlink_to(fallback / 'custom-early.conf')
+        with self.assertRaisesRegex(config.GateError, 'candidate_invalid'):
+            self.apply()
+        self.assertEqual(len(self.reloads), 2)
+
+    def test_cache_flags_and_literal_ttl_activate_in_one_operation(self):
+        flags = self.live / 'cache-config.conf'
+        ttl = self.live / 'cache-ttl.conf'
+        self.root_vhost.write_text(f'''server {{
+    include {flags};
+    location ~ \\.php$ {{
+        fastcgi_pass unix:/run/php/php8.5-sample.sock;
+        fastcgi_cache CACHE_shop_example;
+        fastcgi_cache_key "ls-v2:$scheme$request_method$host$request_uri";
+        include {ttl};
+    }}
+}}
+''')
+        draft = self.inbox / flags.name
+        draft.write_text(CacheContractTests.cache('480s'))
+        snapshots = []
+
+        def verify(_angie, candidates, _operation, **_):
+            snapshots.append({Path(target).name: Path(staged).read_bytes() for target, staged in candidates.items()})
+            return self.result()
+
+        self.native.side_effect = verify
+        result = self.apply(flags.name)
+        self.assertEqual(result['revision'], digest(draft.read_bytes()))
+        self.assertEqual(snapshots[0][flags.name], draft.read_bytes())
+        self.assertEqual(snapshots[0][ttl.name], b'fastcgi_cache_valid 200 480s;\n')
+        self.assertEqual(ttl.read_bytes(), snapshots[0][ttl.name])
+        self.assertEqual(len(self.reloads), 1)
+
+    def test_expired_hardening_failure_leaves_strict_candidate_and_other_receipt(self):
+        pool = self.root / 'etc/php/8.5/fpm/pool.d/sample.conf'
+        address = self.root / 'run/php/php8.5-sample.sock'
+        for directory in (pool.parent, address.parent):
+            directory.mkdir(parents=True)
+            for parent in (directory, *directory.parents):
+                if parent == self.root:
+                    break
+                parent.chmod(0o755)
+        pool.write_text(f'[sample]\nuser=sample\nlisten={address}\nphp_admin_value[disable_functions] = {config.DISABLED_STRICT}\n')
+        pool.chmod(0o640)
+        (self.inbox / 'custom-rules.conf').write_text('# active other setting\n')
+        previous = self.apply()
+        artifact = 'php-hardening.json'
+        (self.inbox / artifact).write_text('{"mode":"benchmark","revert_at":1200}')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as worker:
+            worker.bind(str(address))
+            with mock.patch.object(config, '_fpm_revision', return_value=True), mock.patch.object(config, '_fpm_syntax', return_value=True):
+                with mock.patch.object(config.time, 'time', return_value=1000):
+                    self.assertEqual(self.apply(artifact)['effective_mode'], 'benchmark')
+                self.assertNotIn('parse_ini_file', pool.read_text())
+                with mock.patch.object(config.time, 'time', return_value=1201):
+                    self.manager.side_effect = lambda *_: False
+                    self.assertEqual(self.apply(artifact)['status'], 'recovery_required')
+                self.assertIn('parse_ini_file', pool.read_text())
+        receipt = self.live / config.RECEIPT_DIR / 'custom-rules.conf.json'
+        self.assertEqual(json.loads(receipt.read_bytes()), previous)
+
+    def test_worker_proof_waits_for_old_acceptor_retirement(self):
+        token = b'a' * 32
+        self.marker.write_bytes(config.render_angie_revision(token.decode()))
+        self.marker.chmod(0o644)
+        self.manager.side_effect = lambda *_: True
+        self.probe.side_effect = lambda _: True
+        with mock.patch.object(config, '_old_angie_workers', return_value=((11,), {'socket:[20]'})), \
+                mock.patch.object(config, '_stopped_accepting', return_value=False):
+            self.assertFalse(config.reload_angie_revision(self.root, self.marker, token))
+        with mock.patch.object(config, '_old_angie_workers', return_value=((11,), {'socket:[20]'})), \
+                mock.patch.object(config, '_stopped_accepting', return_value=True):
+            self.assertTrue(config.reload_angie_revision(self.root, self.marker, token))
+        with mock.patch.object(config, '_old_angie_workers', return_value=None):
+            self.assertFalse(config.reload_angie_revision(self.root, self.marker, token, require_retirement=True))
+
+    def test_strict_worker_proof_waits_for_old_udp_listener(self):
+        token = b'b' * 32
+        self.marker.write_bytes(config.render_angie_revision(token.decode()))
+        self.marker.chmod(0o644)
+        self.manager.side_effect = lambda *_: True
+        self.probe.side_effect = lambda _: True
+        pid = os.getpid()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            inode = os.readlink(f'/proc/{pid}/fd/{listener.fileno()}')
+            old_listeners = config._listener_sockets(include_udp=True)
+            self.assertIn(inode, old_listeners)
+            self.assertNotIn(inode, config._listener_sockets())
+            with mock.patch.object(config, '_old_angie_workers', return_value=((pid,), old_listeners)) as snapshot, \
+                    mock.patch.object(config, '_worker_title', return_value=b'angie: worker process is shutting down #1'):
+                self.assertFalse(config.reload_angie_revision(self.root, self.marker, token, require_retirement=True))
+                snapshot.assert_called_once_with(include_udp=True)
+                listener.close()
+                self.assertTrue(config.reload_angie_revision(self.root, self.marker, token, require_retirement=True))
+
+    def test_root_vhost_edit_activates_without_a_fpm_reload_or_marker_loop(self):
+        first = config.vhost_fingerprint(self.root, self.angie)
+        self.root_vhost.write_bytes(self.root_vhost.read_bytes() + b'# operator edit\n')
+        second = config.vhost_fingerprint(self.root, self.angie)
+        self.assertNotEqual(first, second)
+        with MaintenanceLock(test_root=self.root) as lock:
+            config.reload_system_vhosts(self.root, self.angie, lock)
+        self.assertEqual(config.vhost_fingerprint(self.root, self.angie), second)
+        self.assertEqual(self.manager.call_args_list, [mock.call('reload', 'angie'), mock.call('is-active', '--quiet', 'angie')])
+        self.assertEqual(list(self.operations.iterdir()), [])
+
+
+class ListenerTests(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory(prefix='phase6-listener-')
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        payload = self.root / 'payload'
+        self.helper = payload / 'bin/ls-gatekeeper'
+        self.helper.parent.mkdir(parents=True)
+        (payload / 'lib').symlink_to(ROOT / 'core/lib')
+        self.source = (ROOT / 'core/bin/ls-gatekeeper').read_text()
+        self.report = self.root / 'visited'
+        self.bin = self.root / 'external'
+        self.bin.mkdir()
+        (self.bin / 'python3').symlink_to(sys.executable)
+        self.env = dict(os.environ, LEANSTACK_ROOT=str(self.root), PATH=str(self.bin))
+        self.env.pop('LEANSTACK_DB', None)
+
+    def run_with(self, injected, *args):
+        source = self.source.replace('if __name__ == "__main__":', injected + '\nif __name__ == "__main__":')
+        self.helper.write_text(source)
+        return subprocess.run([sys.executable, self.helper, *args], env=self.env, capture_output=True,
+                              text=True, timeout=10)
+
+    def test_expiry_one_shot_visits_more_than_one_chunk(self):
+        injected = f'''from tenant_config import Site
+def visit(root, angie, site, lock):
+    with Path({str(self.report)!r}).open('a') as stream:
+        print(site.id, file=stream)
+read_registry = lambda root: [Site(idx, f'site-{{idx}}.example', 'sample', '/home/sample/htdocs', '8.5')
+                             for idx in range(1, 28)]
+expire_hardening = visit
+'''
+        result = self.run_with(injected, '--expire-hardening')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.report.read_text().splitlines(), [str(idx) for idx in range(1, 28)])
+
+    def test_missing_or_dead_listener_scans_then_exits_degraded(self):
+        for has_listener in (False, True):
+            with self.subTest(has_listener=has_listener):
+                self.report.unlink(missing_ok=True)
+                if has_listener:
+                    listener = self.bin / 'inotifywait'
+                    listener.write_text('#!/bin/sh\nexit 23\n')
+                    listener.chmod(0o755)
+                injected = f'''RESTART_DELAYS = (0.01, 0.01)
+_watches = lambda *args: ({str(self.root)!r},)
+def scan(*args):
+    with Path({str(self.report)!r}).open('a') as stream:
+        print('scan', file=stream)
+    return None, 0, 0
+_scan = scan
+'''
+                result = self.run_with(injected)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.count('listener degraded'), 3)
+                self.assertGreaterEqual(self.report.read_text().count('scan'), 3)
+
+
+sys.path.insert(0, str(ROOT / 'tests/integration'))
+from phase6_wordpress import WordPressTenantConfigTests

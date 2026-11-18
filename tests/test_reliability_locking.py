@@ -801,25 +801,33 @@ LeanStackUpgrader.sync_templates_and_profiles = lambda self: None
         candidate = self.host / "home" / user / "nginx/custom-rules.conf"
         candidate.parent.mkdir(parents=True)
         candidate.write_text("# fixture candidate\n")
+        target = self.host / 'etc/angie/tenant-custom/client.example.test'
+        target.mkdir(mode=0o755, parents=True)
+        for parent in (target, *target.parents):
+            if parent == self.host:
+                break
+            parent.chmod(0o755)
+        receipt = target / '.leanstack-status/custom-rules.conf.json'
+        self.inject_python('ls-gatekeeper', 'import tenant_config\ntenant_config._apply_angie = lambda *args: None')
         listening = self.root / "listening"
         self.stub("inotifywait", f'''touch {shlex.quote(str(listening))}
-printf '%s CLOSE_WRITE custom-rules.conf\\n' {shlex.quote(str(candidate.parent) + '/')}
+printf '%s\\n' {shlex.quote(str(candidate))}
 sleep 20''')
         owner = self.hold_maintenance()
         event_loop = self.start_control("ls-gatekeeper")
         self.wait_file(listening)
         time.sleep(0.15)
-        self.assertFalse((candidate.parent / ".status.json").exists())
+        self.assertFalse(receipt.exists())
         owner.communicate("done\n", timeout=5)
         deadline = time.monotonic() + 5
         while True:
             try:
-                status = json.loads((candidate.parent / ".status.json").read_text())
+                status = json.loads(receipt.read_text())
                 break
             except (FileNotFoundError, json.JSONDecodeError):
                 self.assertLess(time.monotonic(), deadline, "candidate was not acknowledged")
                 time.sleep(0.02)
-        self.assertEqual(status["status"], "active")
+        self.assertEqual(status["status"], "applied")
         self.assert_ok(self.contender(2))
         self.assertIsNone(event_loop.poll())  # Event wait retains no ownership.
 
@@ -847,7 +855,8 @@ read -r release'''
                   '        echo ready\n        read -r release\n        init_db\n\n        PROFILE=')
         self.edit("ls-watcher", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
         self.edit("ls-autoupdate", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
-        self.edit("ls-gatekeeper", '_process_tenant_config() {', '_process_tenant_config() {\n' + stall + '\n')
+        self.inject_python('ls-gatekeeper', 'def fixture_registry(root):\n    print("ready", flush=True)\n'
+                           '    input()\n    return []\nread_registry = fixture_registry')
         self.fake_upgrade_work('print("ready", flush=True)\ninput()\nreturn True')
         self.inject_python("ls-db-tune", 'def fixture_analysis(args, lock=None):\n    print("ready", flush=True)\n    input()\nrun_analysis = fixture_analysis\n')
         candidate = self.host / "home/client/nginx/custom-rules.conf"

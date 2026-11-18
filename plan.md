@@ -1,7 +1,7 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
-Current priority, 19 November 2026. **Phase 7 host operations.** On-demand service and filesystem status is implemented. Ordinary log rotation is next. Phase 3 delivered scoped update recovery and on-demand single-site database restore. Upcoming backup and restore work is **Coming soon**.
+Current priority, 19 November 2026. **Phase 7 host operations.** Host status and ordinary log rotation are implemented and locally verified. Supported-host validation remains in Phase 8. Phase 3 delivered scoped update recovery and on-demand single-site database restore. Upcoming backup and restore work is **Coming soon**.
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 
 This plan implements the operational findings in [the audit](docs/audits/2026-11-15/REPORT.md). It covers reliability, capacity, performance, data integrity, recovery, configuration correctness, and operations. Cybersecurity remediation remains outside this plan. Separate client sites still require isolation; completing this plan alone does not establish that isolation or certify an enterprise-ready service.
@@ -29,7 +29,7 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 | [4 — Resource and service policy](docs/implementation/phase-4-resources.md) | P4.1–P4.2, P4.3a–P4.3c5, P4.4 | Weighted budgets, cache capacity, live ACL updates, durable MariaDB policy | P4.1–P4.4 code and native component checks passed. Full-host, crash and workload validation remain in Phase 8. |
 | [5 — Cron](docs/implementation/phase-5-cron.md) | P5.1–P5.3 | Shared ownership, failure records, fair bounded scheduling | DONE |
 | [6 — WordPress configuration](docs/implementation/phase-6-wordpress.md) | P6.1–P6.3 | Revision acknowledgements, effective TTL, correct nonces | DONE |
-| [7 — Host operations](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Operator status and ordinary log rotation | Host status locally verified. Log rotation next. Backup providers, PITR, backup retention and restore procedures **Coming soon**. |
+| [7 — Host operations](docs/implementation/phase-7-operations.md) | P7.1a–P7.1g, P7.2–P7.3 | Operator status and ordinary log rotation | Host status and log rotation locally verified. Ubuntu matrix checks remain in Phase 8. Backup providers, PITR, backup retention and restore procedures **Coming soon**. |
 | [8 — Release evidence](docs/implementation/phase-8-validation.md) | P8.1–P8.3 | Installed lifecycle, interruption, capacity and staged rollout | Independent checks open. Backup and restore drills **Coming soon**. |
 
 **Total: 9 phases, 89 steps, 89 intended step commits.** P2.4–P2.6 address newly found installer ownership, bootstrap preservation and timer-busy policy gaps. P3.2 is split into P3.2a (database permission handling) and P3.2b (upgrade orchestration). P3.3 is split into P3.3a–P3.3d (file primitives, SQLite restoration, writer integration, autoupdate recovery) to bound review context. P7.1 is an umbrella replaced by seven bounded steps, P7.1a–P7.1g, after the requested multi-provider scope. The P0.2 policy-confirmation commit is additional to these step commits. Unexpected defects require a documented extra step and its own verification/commit. Do not conceal them in an unrelated change.
@@ -37,8 +37,6 @@ All entries start `TODO`. Replace status only with evidence. Dependencies are de
 P3.3c4 is further split into c4a–c4i after the remaining writer inventory: required follow-up failures, specialized recovery boundaries, payloads, global configuration, tenant text files, owned deletions/metadata, repository/version files, installer publication and installer kernel activation. See [the execution map](docs/implementation/MANAGED_WRITER_INVENTORY.md).
 
 Default execution is sequential. This minimizes context and overlapping edits; the dependency list permits resuming independent work when a decision is pending. Do not deploy the intermediate sequence as a finished release.
-
-**P7.2 proposal.** Use the existing logrotate schedule for ordinary host and tenant logs. Proposed defaults are weekly rotation, an early rotation above 16 MiB at a check, and four archives per file. Verify continued logging and dashboard access for two shops during rotation. The local policy experiment passed. The implementation scope and live checks are ready for review. [P7.2 implementation plan](docs/implementation/phase-7-operations.md#defaults-and-coverage)
 
 ## Finding-to-step coverage
 
@@ -78,6 +76,10 @@ Copy this prompt and replace the step ID:
 Do not load all phase documents or the entire audit into every session. Read the relevant audit section only if the step's evidence is insufficient. Function names are authoritative; baseline line numbers may move.
 
 ## Handoff record
+
+### Phase 7 — Ordinary log rotation
+
+Host and tenant logs use the existing logrotate schedule with a 16 MiB early threshold and four archives. Two separate live tenant accounts retained 128 requests through rotation. The lab verified new live logs, the viewer, tenant isolation and a failed-reopen retry. Full discovery passed 844 tests with zero skips. Ten shell checks passed. Run the supported Ubuntu installer, upgrader and scheduler checks in Phase 8. [P7.2 verification](docs/implementation/phase-7-operations.md#verification-results)
 
 ### Phase 7 — On-demand host status
 

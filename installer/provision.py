@@ -678,7 +678,7 @@ def install_packages(php_versions):
     env["DEBIAN_FRONTEND"] = "noninteractive"
     dpkg_opts = ["-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
     base = [
-        "curl", "ca-certificates", "gnupg", "lsb-release", "sqlite3", "git", "inotify-tools",
+        "curl", "ca-certificates", "gnupg", "lsb-release", "sqlite3", "git", "inotify-tools", "logrotate", "acl",
         "msmtp", "msmtp-mta", "mysqltuner", "zram-tools", "cpufrequtils",
         "htop", "iotop", "iftop", "net-tools", "unattended-upgrades",
     ]

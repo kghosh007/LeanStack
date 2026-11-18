@@ -21,12 +21,13 @@ pm.max_requests = 1000
 
 request_terminate_timeout = 300s
 request_slowlog_timeout = 10s
-slowlog = /home/{{USER_NAME}}/logs/php-slow.log
+slowlog = {{FPM_LOG_DIR}}/php-slow.log
+{{FPM_LOG_ENV}}
 catch_workers_output = yes
 
 ; Security Hardening & Tenant Sandboxing
 env[LEANSTACK_PRIMARY_DOMAIN] = {{DOMAIN}}
-php_admin_value[open_basedir] = /home/{{USER_NAME}}/:/var/cache/angie/sites/{{DOMAIN}}/:/run/mysqld/mysqld.sock:/run/valkey/valkey.sock:/etc/angie/tenant-custom/{{DOMAIN}}/.leanstack-status/
+php_admin_value[open_basedir] = /home/{{USER_NAME}}/:/var/cache/angie/sites/{{DOMAIN}}/:/run/mysqld/mysqld.sock:/run/valkey/valkey.sock:/etc/angie/tenant-custom/{{DOMAIN}}/.leanstack-status/{{FPM_LOG_ACCESS}}
 php_admin_value[upload_tmp_dir] = /home/{{USER_NAME}}/tmp
 php_admin_value[sys_temp_dir] = /home/{{USER_NAME}}/tmp
 php_admin_value[session.save_path] = /home/{{USER_NAME}}/tmp

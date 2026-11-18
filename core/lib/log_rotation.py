@@ -1,0 +1,421 @@
+"""Publish LeanStack logrotate rules and verify Angie has released rotated logs."""
+
+import argparse
+import grp
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+from deployment import install_file
+
+LOG_ROOT = Path('/var/log/lsctl')
+CONFIG = Path('etc/logrotate.conf')
+RULES = CONFIG.with_suffix('.d')
+HOST_RULE = 'leanstack'
+SITE_PREFIX = 'leanstack-site-'
+HEADER = '# Managed by LeanStack log rotation.\n'
+SEAL = '# Managed policy SHA256: '
+ANGIE_FILES = ('access.log', 'error.log')
+APP_FILES = ('wp-debug.log', 'mail.log', 'msmtp.log')
+POLICY = """    weekly
+    maxsize 16M
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    nodateext
+    noolddir
+    nocopytruncate
+    nocopy
+    nomail
+"""
+
+
+def block(paths, settings):
+    """Render one native logrotate stanza."""
+    return ' '.join(map(str, paths)) + ' {\n' + POLICY + settings + '}\n'
+
+
+def host_rule(root, *, valkey=False):
+    """Cover host writers and root-owned daemon log paths."""
+    log_dir = root / LOG_ROOT.relative_to('/')
+    sites = log_dir / 'sites/*'
+    helper = root / 'etc/lsctl/lib/log_rotation.py'
+    controls = block((log_dir / name for name in ('watcher.log', 'autoupdate.log')), '    su root root\n    create 0640 root root\n')
+    fpm = block([sites / 'php-slow.log'], '    su root root\n    create 0640\n')
+    angie = block((sites / name for name in ANGIE_FILES), f"""    su root root
+    create 0640
+    sharedscripts
+    firstaction
+        /usr/bin/python3 {helper} angie-before "{log_dir / 'sites'}"
+    endscript
+    postrotate
+        /usr/bin/python3 {helper} angie-reopen "{log_dir / 'sites'}"
+    endscript
+""")
+    cache = block([root / 'var/log/valkey/valkey.log'], '    su valkey valkey\n    create 0640 valkey valkey\n') if valkey else ''
+    return HEADER + controls + fpm + angie + cache
+
+
+def account_identity(user):
+    """Resolve a registered site account and its private group."""
+    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', user):
+        raise ValueError(f'Invalid site account: {user!r}')
+    account = pwd.getpwnam(user)
+    group = grp.getgrgid(account.pw_gid)
+    if (account.pw_uid < 1000 or account.pw_dir != f'/home/{user}'
+            or group.gr_name != user or set(group.gr_mem) - {user}):
+        raise ValueError(f'Site {user} requires a private account and primary group')
+    return account
+
+
+def site_rule(root, user):
+    """Run rotation of application logs under the site's own identity."""
+    home = root / 'home' / user / 'logs'
+    return HEADER + block((home / name for name in APP_FILES), f'    su {user} {user}\n    create 0640 {user} {user}\n')
+
+
+def _debug(config):
+    if not shutil.which('logrotate'):
+        raise ValueError('Install the Ubuntu logrotate package and retry')
+    run = subprocess.run(['logrotate', '--debug', '--state', '/dev/null', str(config)],
+                         text=True, capture_output=True, timeout=30)
+    return run.returncode, run.stderr
+
+
+def _validate(root, changes, temporary):
+    config = root / CONFIG
+    # Keep operator includes and ordering. Replace only the standard include in the parser view.
+    canonical = root / RULES
+    text = config.read_text()
+    include = r'(?m)^([ \t]*include[ \t]+)' + re.escape(str(canonical)) + r'([ \t]*(?:#.*)?$)'
+    shadow = temporary / 'rules'
+    shadow.mkdir()
+    altered, count = re.subn(include, lambda match: match[1] + str(shadow) + match[2], text)
+    if count != 1:
+        raise ValueError(f'Expected one include for {canonical} in {config}')
+    for path in canonical.iterdir():
+        if path.name not in changes:
+            (shadow / path.name).symlink_to(path)
+    for name, content in changes.items():
+        if content is not None:
+            (shadow / name).write_text(content)
+    candidate = temporary / 'logrotate.conf'
+    candidate.write_text(altered)
+    code, detail = _debug(candidate)
+    if code:
+        errors = '\n'.join(line for line in detail.splitlines() if 'error:' in line.lower())
+        raise ValueError(f'logrotate rejected the policy alongside {config}: {errors or detail[-500:]}')
+    for name, content in changes.items():
+        if content is not None and f'reading config file {name}' not in detail:
+            raise ValueError(f'logrotate skipped {name}. Check include rules in {config}')
+
+
+def _owned_rule(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022):
+        raise ValueError(f'Preserve operator rule {path}. Review the overlapping log policy')
+    content = path.read_text()
+    body, separator, _ = content.rpartition(SEAL)
+    if not separator or not body.startswith(HEADER) or _seal(body) != content:
+        raise ValueError(f'Preserve edited rule {path}. Review the overlapping log policy')
+    return content
+
+
+def _seal(body):
+    return body + SEAL + hashlib.sha256(body.encode()).hexdigest() + '\n'
+
+
+def _replace_rules(directory, pending, before, temporary):
+    applied = []
+    try:
+        for name, content in pending.items():
+            path = directory / name
+            current = _owned_rule(path) if os.path.lexists(path) else None
+            if current != before[name]:
+                raise ValueError(f'Logrotate policy changed during publication: {path}')
+            applied.append(name)
+            if content is None:
+                path.unlink()
+            else:
+                install_file(temporary / 'rules' / name, path, mode=0o644)
+    except Exception:
+        for name in reversed(applied):
+            path = directory / name
+            current = _owned_rule(path) if os.path.lexists(path) else None
+            if current == before[name]:
+                continue
+            if current != pending[name]:
+                raise ValueError(f'Logrotate policy changed during recovery: {path}')
+            if before[name] is None:
+                path.unlink()
+            else:
+                original = temporary / 'original'
+                original.write_text(before[name])
+                install_file(original, path, mode=0o644)
+        raise
+
+
+def publish(root, changes, *, check=False):
+    """Validate the effective parser view, then install only owned policy files."""
+    directory = root / RULES
+    if directory.resolve() != directory:
+        raise ValueError(f'Redirected logrotate policy directory: {directory}')
+    changes = {name: _seal(content) if content is not None else None for name, content in changes.items()}
+    pending, before = {}, {}
+    for name, content in changes.items():
+        path = directory / name
+        current = _owned_rule(path) if os.path.lexists(path) else None
+        if current == content:
+            continue
+        pending[name] = content
+        before[name] = current
+    with tempfile.TemporaryDirectory(prefix='leanstack-logrotate-') as work:
+        temporary = Path(work)
+        _validate(root, pending or changes, temporary)
+        if pending and not check:
+            _replace_rules(directory, pending, before, temporary)
+
+
+def _directory(path, mode, group=None):
+    path.mkdir(mode=mode, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or (group is not None and info.st_gid not in (os.getegid(), group))):
+        raise ValueError(f'Unexpected owner or permissions on {path}')
+    if group is not None and info.st_gid != group:
+        os.chown(path, -1, group)
+    path.chmod(mode)
+
+
+def _site_marker(path, domain, uid, create):
+    marker = path / '.leanstack-owner'
+    content = f'{uid} {domain}\n'
+    if create and not os.path.lexists(marker):
+        with marker.open('x') as stream:
+            stream.write(content)
+        marker.chmod(0o600)
+    info = marker.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            or marker.read_text() != content):
+        raise ValueError(f'Unrecognized site log owner for {domain}: {path}')
+
+
+def prepare_site(root, domain, account):
+    """Create a site-bound directory safe for root daemon reopen and private reads."""
+    base = root / LOG_ROOT.relative_to('/')
+    site = base / 'sites' / account.pw_name
+    if base.parent.resolve() != base.parent:
+        raise ValueError(f'Redirected log directory: {base.parent}')
+    _directory(base, 0o755)
+    _directory(site.parent, 0o711)
+    created = not os.path.lexists(site)
+    if not created:
+        if site.resolve() != site or site.stat().st_uid != os.geteuid():
+            raise ValueError(f'Unexpected site log directory: {site}')
+        _site_marker(site, domain, account.pw_uid, False)
+    _directory(site, 0o2750, account.pw_gid)
+    try:
+        _site_marker(site, domain, account.pw_uid, created)
+        subprocess.run(['setfacl', '-m', 'u:www-data:--x', str(site)], check=True, timeout=10)
+        for name in (*ANGIE_FILES, 'php-slow.log'):
+            path = site / name
+            if not os.path.lexists(path):
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640))
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_gid != account.pw_gid:
+                raise ValueError(f'Unexpected managed daemon log: {path}')
+    except Exception:
+        if created:
+            shutil.rmtree(site)
+        raise
+    return site
+
+
+def migrate_site_logs(vhost, pool, user):
+    """Replace exact managed daemon directives and retain neighboring settings."""
+    old = f'/home/{user}/logs'
+    new = str(LOG_ROOT / 'sites' / user)
+    access = re.compile(r'(?m)^(\s*access_log\s+)(\S+)( combined buffer=32k flush=1m;)$')
+    error = re.compile(r'(?m)^(\s*error_log\s+)(\S+)( warn;)$')
+    slow = re.compile(r'(?m)^(slowlog[ \t]*=[ \t]*)(\S+)$')
+    for pattern, name, source in ((access, 'access.log', vhost), (error, 'error.log', vhost),
+                                  (slow, 'php-slow.log', pool)):
+        matches = list(pattern.finditer(source))
+        if len(matches) != 1 or matches[0][2] not in (f'{old}/{name}', f'{new}/{name}'):
+            raise ValueError(f'Custom {name} directive requires operator review')
+    for pattern, name in ((access, 'access.log'), (error, 'error.log')):
+        vhost = pattern.sub(lambda match: f'{match[1]}{new}/{name}{match[3]}', vhost)
+    pool = slow.sub(lambda match: f'{match[1]}{new}/php-slow.log', pool)
+    basedir = re.compile(r'(?m)^(php_admin_value\[open_basedir\][ \t]*=[ \t]*)([^\n]+)$')
+    match = basedir.search(pool)
+    if match is None:
+        raise ValueError('Missing managed PHP open_basedir')
+    if new + '/' not in match[2].split(':'):
+        pool = basedir.sub(lambda match: f'{match[0]}:{new}/', pool, count=1)
+    env = f'env[LEANSTACK_DAEMON_LOG_DIR] = {new}'
+    present = re.findall(r'(?m)^env\[LEANSTACK_DAEMON_LOG_DIR\].*$', pool)
+    if present and present != [env]:
+        raise ValueError('Custom daemon log environment requires operator review')
+    if not present:
+        pool = pool.rstrip('\n') + '\n' + env + '\n'
+    return vhost, pool
+
+
+def retire_site(root, domain, account):
+    """Remove the owned site's application rule and daemon logs after teardown."""
+    directory = root / LOG_ROOT.relative_to('/') / 'sites' / account.pw_name
+    if os.path.lexists(directory):
+        if directory.resolve() != directory or directory.stat().st_uid != os.geteuid():
+            raise ValueError(f'Unexpected site log directory: {directory}')
+        _site_marker(directory, domain, account.pw_uid, False)
+        if root == Path('/'):
+            deadline = time.monotonic() + 10
+            while any(_writer_fds(_angie_master(), directory)):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'Angie still has logs open for {domain}. Check the reload and retry')
+                time.sleep(0.1)
+    publish(root, {SITE_PREFIX + account.pw_name: None})
+    if directory.exists():
+        shutil.rmtree(directory)
+
+
+def publish_site(root, domain, user):
+    """Create one site's log directory and add its named policy under the host lease."""
+    account = account_identity(user)
+    site = root / LOG_ROOT.relative_to('/') / 'sites' / user
+    if os.path.lexists(site):
+        raise ValueError(f'Unclaimed site log directory already exists: {site}')
+    prepare_site(root, domain, account)
+    try:
+        publish(root, {HOST_RULE: effective_host_rule(root), SITE_PREFIX + user: site_rule(root, user)})
+    except Exception:
+        shutil.rmtree(site)
+        raise
+
+
+def _systemctl(*args):
+    return subprocess.check_output(['systemctl', '--no-ask-password', *args], text=True, timeout=10).strip()
+
+
+def _angie_master():
+    properties = dict(line.split('=', 1) for line in
+                      _systemctl('show', '-p', 'ActiveState', '-p', 'MainPID', 'angie.service').splitlines())
+    state, pid = properties.get('ActiveState'), int(properties.get('MainPID', -1))
+    if state == 'inactive' and pid == 0:
+        return 0
+    if state != 'active' or pid <= 1:
+        raise ValueError('Angie service state is uncertain. Check systemctl status angie')
+    return pid
+
+
+def _writer_fds(master, directory):
+    if not master:
+        return
+    children = Path(f'/proc/{master}/task/{master}/children').read_text().split()
+    for pid in (str(master), *children):
+        try:
+            for fd in Path(f'/proc/{pid}/fd').iterdir():
+                try:
+                    target = Path(os.readlink(fd))
+                    if target.is_relative_to(directory) and target.name.startswith(('access.log', 'error.log')):
+                        yield target
+                except FileNotFoundError:
+                    continue
+        except FileNotFoundError:
+            if pid == str(master):
+                raise
+
+
+def _has_archive(master, directory):
+    return any(path.name.startswith(('access.log.', 'error.log.')) or path.name.endswith(' (deleted)')
+               for path in _writer_fds(master, directory))
+
+
+def angie_reopen(directory, *, only_if_needed=False):
+    """Reopen once and wait for the running master and workers to release archived logs."""
+    master = _angie_master()
+    if not master or (only_if_needed and not _has_archive(master, directory)):
+        return
+    _systemctl('kill', '--kill-who=main', '--signal=USR1', 'angie.service')
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not _has_archive(master, directory):
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f'Angie still writes to a rotated log under {directory}. Check Angie and retry the reopen')
+
+
+def effective_host_rule(root):
+    """Cover the exact Valkey path when LeanStack configured it and no other rule owns it."""
+    path = root / 'var/log/valkey/valkey.log'
+    config = root / 'etc/valkey/valkey.conf'
+    if not path.is_file() or not config.is_file():
+        return host_rule(root)
+    directives = re.findall(r'(?m)^\s*(logfile|include)\s+([^#\n]+)', config.read_text())
+    if [(key, value.strip().strip('"')) for key, value in directives] != [('logfile', '/var/log/valkey/valkey.log')]:
+        return host_rule(root)
+    previous = root / RULES / HOST_RULE
+    if previous.is_file() and str(path) in previous.read_text():
+        return host_rule(root, valkey=True)
+    _, details = _debug(root / CONFIG)
+    return host_rule(root, valkey=f'considering log {path}' not in details)
+
+
+def install_host(root):
+    """Install the host rule and report a deliberately inactive native scheduler."""
+    log_dir = root / LOG_ROOT.relative_to('/')
+    if log_dir.parent.resolve() != log_dir.parent:
+        raise ValueError(f'Redirected log directory: {log_dir.parent}')
+    _directory(log_dir, 0o755)
+    publish(root, {HOST_RULE: effective_host_rule(root)})
+    if root == Path('/'):
+        report_schedule()
+
+
+def report_schedule():
+    """Report missing or disabled native scheduling without changing operator policy."""
+    try:
+        state = _systemctl('is-active', 'logrotate.timer')
+    except subprocess.CalledProcessError as error:
+        state = error.output.strip() or 'unknown'
+    except (OSError, subprocess.SubprocessError):
+        state = 'unknown'
+    if state != 'active':
+        print(f'WARNING: logrotate.timer is {state}. Check the effective rotation schedule.', file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('install', 'create', 'retire', 'angie-before', 'angie-reopen'))
+    parser.add_argument('values', nargs='*')
+    args = parser.parse_args()
+    root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
+    try:
+        if args.action == 'install' and not args.values:
+            install_host(root)
+        elif args.action == 'create' and len(args.values) == 2:
+            publish_site(root, *args.values)
+        elif args.action == 'retire' and len(args.values) == 2:
+            domain, user = args.values
+            retire_site(root, domain, account_identity(user))
+        elif args.action.startswith('angie-') and len(args.values) == 1:
+            angie_reopen(Path(args.values[0]), only_if_needed=args.action == 'angie-before')
+        else:
+            parser.error('Incorrect arguments for log rotation action')
+    except (KeyError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f'Log rotation: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

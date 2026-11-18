@@ -368,6 +368,8 @@ class LeanStackInstaller:
                 shutil.copy2(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
         verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib",
                        template_target="/etc/lsctl/templates")
+        _run([sys.executable, "/etc/lsctl/lib/log_rotation.py", "install"],
+             phase="host log rotation", maintenance_lock=self.maintenance_lock)
 
         prof_src = os.path.join(self.base_dir, "core", "config", "profiles.yaml")
         if os.path.exists(prof_src) and not os.path.exists("/etc/lsctl/profiles.yaml"):

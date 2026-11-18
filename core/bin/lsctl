@@ -184,6 +184,15 @@ write_pool_file() {
     sed -i "s|{{MAX_CHILDREN}}|${maxc}|g" "$staged"
     sed -i "s|{{WEB_ROOT}}|${web}|g" "$staged"
     sed -i "s|{{MEMORY_LIMIT}}|${mem}|g" "$staged"
+    local log_root="/home/${user}/logs" log_allowance="" log_env=""
+    local daemon_dir="/var/log/lsctl/sites/${user}"
+    if [[ -z "${LEANSTACK_ROOT:-}" && -f "${daemon_dir}/.leanstack-owner" ]]; then
+        log_root="$daemon_dir"
+        log_allowance=":${daemon_dir}/"
+        log_env="env[LEANSTACK_DAEMON_LOG_DIR] = ${daemon_dir}"
+    fi
+    sed -i -e "s|{{FPM_LOG_DIR}}|${log_root}|g" -e "s|{{FPM_LOG_ACCESS}}|${log_allowance}|g" \
+        -e "s|{{FPM_LOG_ENV}}|${log_env}|g" "$staged"
     local spare=""
     if [ "$mode" = "dynamic" ]; then
         fill_spare_servers "$maxc"
@@ -279,13 +288,17 @@ create_finish() {
         else
             create_cleanup_paths
             create_cleanup_databases
-            create_cleanup_user
             if [[ "$CREATE_FPM_RELOADED" == 1 ]]; then
                 systemctl reload "php${PHP_VER}-fpm" || echo "ERROR: Rollback could not reload php${PHP_VER}-fpm." >&2
             fi
             if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
                 angie -t && systemctl reload angie || echo "ERROR: Rollback could not validate or reload Angie." >&2
             fi
+            if [[ "${CREATE_LOGS:-0}" == 1 ]]; then
+                leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" retire "$DOMAIN" "$USER_NAME" ||
+                    echo "ERROR: Rollback could not retire log policy for $DOMAIN." >&2
+            fi
+            create_cleanup_user
         fi
     fi
     leanstack_maintenance_release
@@ -1569,6 +1582,9 @@ EOF
         fi
 
         # 6. Tenant User Filesystem Removal
+        if [[ -z "${LEANSTACK_ROOT:-}" && -f "/var/log/lsctl/sites/${USER_NAME}/.leanstack-owner" ]]; then
+            leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" retire "$DOMAIN" "$USER_NAME"
+        fi
         sed -i "/ ${DOMAIN}$/d" /etc/hosts 2>/dev/null || true
         crontab -u "$USER_NAME" -r 2>/dev/null || true
         if [ -n "$USER_NAME" ] && ! is_system_user "$USER_NAME"; then
@@ -1833,6 +1849,13 @@ except (OSError, ValueError) as error:
         fi
 
         mkdir -p "$WEB_ROOT" "$LOG_DIR" "/home/${USER_NAME}/tmp"
+        DAEMON_LOG_DIR="$LOG_DIR"
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+            CREATE_STAGE="log rotation setup for $DOMAIN"
+            leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME"
+            CREATE_LOGS=1
+            DAEMON_LOG_DIR="/var/log/lsctl/sites/${USER_NAME}"
+        fi
 
         # Resolve PHP and WP-CLI binaries
         PHP_BIN="/usr/bin/php${PHP_VER}"
@@ -2133,7 +2156,7 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         sed -i "s|{{DOMAIN}}|${SERVER_NAMES}|g" "$VHOST_FILE"
         sed -i "s|{{PRIMARY_DOMAIN}}|${DOMAIN}|g" "$VHOST_FILE"
         sed -i "s|{{WEB_ROOT}}|${WEB_ROOT}|g" "$VHOST_FILE"
-        sed -i "s|{{LOG_DIR}}|${LOG_DIR}|g" "$VHOST_FILE"
+        sed -i "s|{{LOG_DIR}}|${DAEMON_LOG_DIR}|g" "$VHOST_FILE"
         sed -i "s|{{TARGET_SOCKET}}|${TARGET_SOCKET}|g" "$VHOST_FILE"
         sed -i "s|{{USER_NAME}}|${USER_NAME}|g" "$VHOST_FILE"
         sed -i "s|{{ZONE_KEY}}|${ZONE_KEY}|g" "$VHOST_FILE"

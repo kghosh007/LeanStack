@@ -2925,12 +2925,23 @@ class LeanStackBridge {
         // Strict sandboxing verification: must reside inside tenant parent_dir (/home/<user>/) or WP_CONTENT_DIR
         $real = realpath( $path );
         $check_path = $real ? $real : $path;
+        $daemon_dir = $this->get_daemon_logs_dir();
+        if ( $daemon_dir && in_array( $check_path, array(
+            $daemon_dir . '/access.log', $daemon_dir . '/error.log', $daemon_dir . '/php-slow.log',
+        ), true ) ) {
+            return true;
+        }
 
         if ( 0 === strpos( $check_path, $parent_dir . '/' ) || 0 === strpos( $check_path, WP_CONTENT_DIR . '/' ) || $check_path === ( WP_CONTENT_DIR . '/debug.log' ) ) {
             return true;
         }
 
         return false;
+    }
+
+    private function get_daemon_logs_dir() {
+        $expected = '/var/log/lsctl/sites/' . basename( dirname( rtrim( ABSPATH, '/' ) ) );
+        return getenv( 'LEANSTACK_DAEMON_LOG_DIR' ) === $expected && is_dir( $expected ) ? $expected : false;
     }
 
     public function get_logs_dir() {
@@ -2976,6 +2987,7 @@ class LeanStackBridge {
 
     public function get_available_logs() {
         $logs_dir = $this->get_logs_dir();
+        $daemon_dir = $this->get_daemon_logs_dir() ?: $logs_dir;
         $logs = array();
 
         // 1. WordPress Debug Log
@@ -3005,7 +3017,7 @@ class LeanStackBridge {
         }
 
         // 2. PHP Slow Log
-        $php_slow_path = $logs_dir . '/php-slow.log';
+        $php_slow_path = $daemon_dir . '/php-slow.log';
         if ( $this->is_valid_log_path( $php_slow_path ) ) {
             $logs['php-slow'] = array(
                 'id'          => 'php-slow',
@@ -3023,7 +3035,7 @@ class LeanStackBridge {
         }
 
         // 3. Angie Web Error Log
-        $angie_err_path = $logs_dir . '/error.log';
+        $angie_err_path = $daemon_dir . '/error.log';
         if ( $this->is_valid_log_path( $angie_err_path ) ) {
             $logs['angie-error'] = array(
                 'id'          => 'angie-error',
@@ -3041,7 +3053,7 @@ class LeanStackBridge {
         }
 
         // 4. Angie Web Access Log
-        $angie_acc_path = $logs_dir . '/access.log';
+        $angie_acc_path = $daemon_dir . '/access.log';
         if ( $this->is_valid_log_path( $angie_acc_path ) ) {
             $logs['angie-access'] = array(
                 'id'          => 'angie-access',
@@ -3288,8 +3300,8 @@ class LeanStackBridge {
             wp_die( __( 'Access denied to target log path.', 'leanstack' ) );
         }
 
-        if ( file_exists( $target ) ) {
-            @file_put_contents( $target, '' );
+        if ( file_exists( $target ) && ( ! is_writable( $target ) || false === @file_put_contents( $target, '' ) ) ) {
+            wp_die( __( 'This log cannot be cleared.', 'leanstack' ), '', array( 'response' => 403 ) );
         }
 
         wp_redirect( add_query_arg( array( 'page' => 'leanstack-logs', 'tab' => 'viewer', 'log_id' => $log_id, 'cleared' => '1' ), admin_url( 'tools.php' ) ) );

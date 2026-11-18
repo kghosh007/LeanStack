@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
-           "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py")
+           "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
@@ -153,6 +153,8 @@ def cron_sources(templates, root=None):
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
     accepted[CRON_PLUGINS[1]].add(CRON_LEGACY_TEMPLATES['leanstack-bridge.php.tpl'])
+    # The Phase 6 dashboard predates the host-owned log path.
+    accepted[CRON_PLUGINS[1]].add('c08fc0cc036db24e7455b0c8f8997e1ae1d8718d824cda369dbb011b6da2923c')
     for name in MANAGED_SITE_PLUGINS:
         previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
         if previous_digest:

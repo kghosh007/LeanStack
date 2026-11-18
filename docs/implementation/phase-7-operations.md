@@ -8,17 +8,17 @@ Focused CLI checks cover values below and at the threshold, an exhausted or unsu
 
 ## P7.2 — Rotate ordinary logs
 
-**Proposed outcome.** During a sale, Shop A generates enough access or error logs to consume space needed for orders on both shops. Rotate ordinary logs automatically with Ubuntu's existing logrotate job. Operators keep recent diagnostics and can see current entries in WordPress after rotation.
+During a sale, Shop A can generate enough access or error logs to consume space needed for orders on both shops. LeanStack installs ordinary file rules for Ubuntu's existing logrotate job. Operators keep recent diagnostics and can see current entries in WordPress after rotation.
 
 ### Defaults and coverage
 
-Use weekly rotation with an early rotation above **16 MiB** at a scheduler check. Keep **four archives per file**, compress older archives, and leave the newest uncompressed for outstanding readers. Skip empty and absent files. These are proposed defaults. On a daily schedule, a busy log can grow beyond 16 MiB between checks, and four archives can represent fewer than four weeks. A separate `/home` or `/var/log` mount has its own free space. Inspect that mount when sizing headroom.
+Use weekly rotation with an early rotation above **16 MiB** at a scheduler check. Keep **four archives per file**, compress older archives, and leave the newest uncompressed for outstanding readers. Skip empty and absent files. On a daily schedule, a busy log can grow beyond 16 MiB between checks, and four archives can represent fewer than four weeks. A separate `/home` or `/var/log` mount has its own free space. Inspect that mount when sizing headroom.
 
-| Writer | Proposed handling |
+| Writer | Handling |
 |---|---|
 | Host watcher and updater | Rotate the two named files under `/var/log/lsctl`. Both scripts open the file on each write. Resolve the historical `cpctl` location once. |
 | Tenant WordPress debug, LeanStack mail and msmtp | Rotate the managed `wp-debug.log`, `mail.log` and `msmtp.log` as the registered site user. Keep optional logs absent until the writer creates them. Preserve private modes, including on archives. Operator-selected destinations remain operator-owned. |
-| Tenant Angie access/error and PHP-FPM slow logs | Angie holds buffered files open. Use rename, create and the native log-reopen operation. Test PHP-FPM with real slow requests to establish whether it opens the file on each event or requires a version-specific reopen. Group any signals by service so cost is independent of tenant count. |
+| Tenant Angie access/error and PHP-FPM slow logs | Angie holds buffered files open. Rename and recreate files, then send one reopen signal and wait for the archived descriptors to close. PHP-FPM 8.5 opened the slow log on each event in the native check, so its policy rotates without signaling PHP-FPM. |
 | Shared service logs | Honor the effective distribution rules for Angie and PHP-FPM. Check Valkey separately. LeanStack renders `/var/log/valkey/valkey.log`, while one inspected package covers `valkey-server*.log`. Cover that exact file only where it is active and unclaimed. Preserve local overrides. |
 
 ### Implementation order
@@ -38,11 +38,21 @@ Use weekly rotation with an early rotation above **16 MiB** at a scheduler check
 
 **Planning evidence.** In an unprivileged local fixture, logrotate 3.22.0 left a small log alone. Six unforced checks with files one byte above 16 MiB rotated six times, retained the newest four archives, compressed three, and accepted the next live write. Empty, absent and unrelated files were preserved. This proves the proposed rule semantics for files opened per write. Installed scheduling, ownership across different accounts and live daemon reopen remain implementation acceptance checks. Run the focused fixtures, then full Python discovery, all ten shell checks and the changed-language syntax checks.
 
-### Proposed implementation files
+### Verification results
+
+All 844 Python tests and ten shell checks passed. The new tests cover parser validation, repeat publication, edited rules, conflicting operator paths, partial publication, retention, the Valkey filename and managed path migration. PHP 8.5 parsed the dashboard template. Bash and Python 3.10 syntax checks passed.
+
+A network-isolated lab ran the real Angie, PHP-FPM 8.5 and logrotate binaries with two distinct tenant accounts. It matched all 128 numbered requests across live and archived files, retained both masters, and recorded new error and slow-request entries after rotation. Each account could read its log and was denied the other site's log. Retiring one site preserved the other's files. The PHP viewer tailed and downloaded the current tenant's file and returned a refusal when asked to clear a read-only daemon file.
+
+The installed policy helper passed native parsing, repeat publication with identical bytes, disabled-timer reporting and cleanup for a selected site. A separate legacy log file stayed readable.
+
+With the Angie signal withheld, logrotate reported a reopen failure and kept the archived inode that was still receiving writes. An idle check preserved it, and a subsequent eligible rotation refused archival until the reopen was retried. The retry resumed writes to the live file with no forced rotation. The lab exercised the hooks against a real Angie process via a local service-manager fixture. Full installation, scheduler activation and repeat upgrade on the supported Ubuntu VM matrix remain Phase 8 checks.
+
+### Implementation files
 
 | Files | Reason |
 |---|---|
-| `installer/provision.py`, `installer/tui.py`, `core/bin/ls-upgrade` | Package, deploy and verify the host policy. Reconcile existing sites through the ordered updater, including the `update.sh` entry point. |
+| `installer/provision.py`, `installer/tui.py`, `core/bin/ls-upgrade`, `update.sh` | Package, deploy and verify the host policy. Reconcile existing sites through the ordered updater. Preserve a separate legacy log directory on both upgrade paths. |
 | `core/lib/log_rotation.py` (new), `core/lib/deployment.py`, `core/bin/lsctl` | Share rule rendering, validation and publication across install, upgrade and site lifecycle. Ship the helper and keep the installed pool's PHP path allowance scoped to the site. |
 | `core/templates/vhost.conf.tpl`, `core/templates/pool.conf.tpl`, `core/templates/leanstack-bridge.php.tpl` | Route daemon output to the managed location and preserve tenant dashboard access. |
 | `tests/test_reliability_log_rotation.py`, `tests/integration/phase7_log_rotation.py` (new), relevant cases in `tests/test_cli_and_templates.py` and `tests/test_upgrade_and_migration.py` | Exercise policy, packaging, compatibility and lifecycle through normal entry points. Run the native two-shop case on a disposable host using private logrotate state. |

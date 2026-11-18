@@ -412,6 +412,28 @@ Keep the provenance file and selected templates in verified private configuratio
 
 File publication verifies byte integrity and selected-file recovery. It does not certify unrendered templates or strict YAML/profile semantics. Offline roots publish selected files and skip remaining host reconciliation; dry-run changes nothing. Other global host effects and full rendered/runtime recovery remain separate release gates.
 
+### Ordinary log rotation
+
+LeanStack uses the host's `logrotate.timer`. Each managed file rotates weekly or at the next scheduler check after it grows beyond 16 MiB. Four archives are retained. The newest archive is uncompressed, and older archives are compressed. The threshold is checked on the host's schedule. Measure peak growth between checks when reserving disk space.
+
+- Watcher and updater logs live under `/var/log/lsctl`. An existing separate `/var/log/cpctl` directory retains its historical entries.
+- Managed Angie access/error logs and PHP-FPM slow logs live in `/var/log/lsctl/sites/<user>/`. The site's WordPress dashboard can view and download these logs. Clear applies to writable site logs. Logs from before a site's migration remain in `/home/<user>/logs`.
+- Managed WordPress debug and mail logs in `/home/<user>/logs` rotate as the site account. Operator-selected destinations retain their own policy. The installer reports overlapping rules and preserves existing operator files.
+
+Inspect the actual schedule, parser output and last run with these commands.
+
+```bash
+systemctl list-timers logrotate.timer
+sudo logrotate --debug /etc/logrotate.conf
+sudo journalctl -u logrotate.service -n 50
+```
+
+If Angie still has an archived log open, the rotation reports a failure and retains that archive. Inspect Angie and its file permissions, then retry only the reopen. The next eligible rotation also retries stale descriptors before archiving. Keep the archived file available until Angie releases it.
+
+```bash
+sudo python3 /etc/lsctl/lib/log_rotation.py angie-before /var/log/lsctl/sites
+```
+
 ### 4.12 MariaDB commit policy and binary logs
 
 Fresh installs use `innodb_flush_log_at_trx_commit=1`. MariaDB requests a redo-log flush when it acknowledges a commit. The storage device and filesystem must honor that flush. An operator who accepts a larger loss window can set `innodb_flush_log_at_trx_commit=2` in an operator-owned MariaDB server drop-in. A host failure can then lose acknowledged writes since the last flush.

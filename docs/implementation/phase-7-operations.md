@@ -1,8 +1,26 @@
-# Phase 7 — Provide a complete operating recovery path
+# Phase 7 — Host operations
 
-## P7.1 — Configurable backups and storage providers
+## P7.3 — On-demand host status
 
-P7.1 is now an umbrella, not one implementation commit. Execute P7.1a–P7.1g in order. This split replaces the earlier single-destination instruction and keeps each provider in a bounded session. See [CONFIGURABLE_BACKUP_POLICY.md](CONFIGURABLE_BACKUP_POLICY.md).
+When a shop stops accepting writes, `lsctl watcher:status` now reports disk bytes and inodes available on the root filesystem. It flags each resource at 90% usage, matching the existing watcher. It samples only when asked. The text view reports unreadable measurements as unknown. The `--json` view adds a `filesystem` object and uses `null` for unavailable measurements. Unavailable systemd unit readings appear as `unknown` in both views.
+
+Focused CLI checks cover values below and at the threshold, an exhausted or unsupported resource, a failed probe, a stopped timer, a failed unit and an unavailable system manager. Percentages matched native filesystem readings on two local mounts. Further P7.3 work covers cron lateness, unapplied configuration, service readiness, capacity headroom and their troubleshooting procedures.
+
+## P7.2 — Rotate ordinary logs
+
+A busy shop can fill its filesystem with access or error logs. The watcher and updater also append to ordinary files outside the journal. Use the platform logrotate scheduler. Inventory the host writers and registered tenant logs, including Angie and PHP-FPM. Preserve file ownership, account for open descriptors, and verify the replacement file is receiving new writes.
+
+Check the installed policy on fresh and upgraded hosts. Run logrotate in debug mode, then force successive rotations on a disposable host. Verify archive limits, compression, continued writes from two tenants and preservation of unrelated files. Record the scheduler interval when interpreting size limits.
+
+A local feasibility check with logrotate 3.22.0 forced four rotations on two temporary files opened per write, matching the watcher and updater. Each accepted the next write, retained the configured two compressed archives, and preserved a neighboring file. The archive count was a test setting. Tenant daemon reopen and installed scheduling still need verification.
+
+## Coming soon — Backup and restore
+
+The following items are deferred. The existing Phase 3 local single-site restore and scoped update recovery are documented in the [Phase 3 plan](phase-3-recovery.md). The [backup policy](CONFIGURABLE_BACKUP_POLICY.md) records the design for future work.
+
+- **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. The specifications below apply when this work resumes.
+- **P7.2 backup retention** covers scheduled copies, upgrade and deletion dumps, incomplete runs and binlogs. Preview pruning by owner and time window. Protect the last verified point, active restores and required binlog chains. Leave legacy unlabelled artifacts for operator review. When work resumes, test incomplete provider listings, corrupt manifests, low space, UTC boundaries and cadence changes against the retention policy.
+- **P7.3 recovery operations** covers verified local and off-host backup age, drill age and operator procedures for failed upgrades, selected restore and clean-host recovery. Associated Phase 8 restore and provider drills are also deferred.
 
 ### P7.1a — Core backup policy, capture and schedule
 
@@ -150,48 +168,3 @@ P7.1 is now an umbrella, not one implementation commit. Execute P7.1a–P7.1g in
 **If failure:** preserve the base and complete chain, block claiming the tighter RPO and report the last recoverable point. Never purge logs to mask a broken chain.
 
 **Finish:** evidence then C: `feat: verify optional PITR backup chains`.
-
-## P7.2 — Bound log and backup growth without deleting recovery points
-
-**Effort:** Medium. **Depends on:** P7.1a–P7.1g; confirmed configurable retention policy. **Addresses:** R18.
-
-**Read:** tenant/control log paths in vhost/FPM templates and scripts; watcher `cleanup_disk_and_inodes`; autoupdate age cleanup; major-upgrade and deletion backup writers; manifest verification state.
-
-**Allowed changes:** logrotate configuration under `systemd/` or an existing packaging directory, installer/upgrader deployment, backup retention helper, lsctl/upgrader backup metadata writers, watcher/autoupdate cleanup calls, `tests/test_reliability_retention.py`, operating docs.
-
-**Implement:**
-1. Inventory actual custom logs and all backup families: pre-update snapshots, stack upgrades, tenant deletion dumps, scheduled backups, failed-operation artifacts and binlogs.
-2. Use logrotate for ordinary file logs with bounded size/age/count and compression. Use correct Angie/FPM log reopen behavior. For scripts opening logs per write, document why rotation needs no daemon restart.
-3. Avoid `copytruncate` when proper reopen is available. Test directory ownership and which users create replacement files.
-4. Replace overlapping ad hoc deletion with manifest-aware backup retention. Add metadata to future deletion/upgrade dumps as well as scheduled backups. Protect the last verified recovery point, active operation, required binlog chain and unresolved recovery incident. Keep incomplete-artifact cleanup separate. Inventory legacy unlabelled backups for explicit adoption/review; never fabricate a verified status for them.
-5. Prune only recognized owned artifacts under explicit backup roots; dry-run/list the deletion set first. Missing/corrupt manifests must not cause broad recursive deletion.
-6. Apply daily default 7d/minimum 3d and hourly 72h/minimum-maximum 3d. Use time windows and restore-chain dependencies, not only file counts. No automatic weekly/monthly tiers or pruning of independent plugin backups. Preview mode/provider changes before deletion; report protected exceptions.
-7. Alert before disk/inode exhaustion and record why cleanup could not safely reclaim space. Retention is not a guarantee that storage can never fill.
-
-**Verify:** V; fixture clock/age/count tests, protected last backup, incomplete new backup, corrupt manifest, active restore, broken binlog chain and off-host upload failure. Include UTC boundary/timezone tests, cadence changes, less than 3d retention rejection, hourly greater than 3d rejection, per-provider prefix ownership and incomplete listings. Run `logrotate --debug <installed-config>` and a forced rotation on the disposable VM; prove logs continue and unrelated files remain.
-
-**If failure:** inspect file descriptors, reopen command and artifact ownership metadata. Do not delete the only restore point to satisfy a free-space check. Escalate storage shortage with exact reclaimable/protected sizes.
-
-**Finish:** evidence then C: `feat: bound operational logs and backup retention`.
-
-## P7.3 — Expose actionable state and recovery runbooks
-
-**Effort:** Medium. **Depends on:** P7.2, P5.3, P6.3. **Addresses:** operability of all findings.
-
-**Read:** current lsctl health/status JSON, watcher reports, cron status, backup/upgrade operation records, `docs/OPERATIONS_MANUAL.md`.
-
-**Allowed changes:** existing health/status commands, watcher reporting, operations manual, focused status tests. Reuse existing output/integration surfaces; no new monitoring platform.
-
-**Implement:**
-1. Expose bounded fields for service readiness, last successful cron per site/oldest lateness, pending config revisions, last verified local/off-host backup, restore-drill age, disk/inode reserve and capacity headroom.
-2. Distinguish healthy, degraded, busy, failed and unknown. Missing telemetry is unknown; it must not default to healthy.
-3. Preserve compatibility for existing consumers. Add fields predictably and update their tests; keep secrets/customer payloads out of JSON/logs.
-4. Document exact diagnostic paths and recovery sequence for failed install, upgrade failure, selected restore, full-host replacement, cron timeout, listener outage, budget refusal and low disk.
-5. Define thresholds from DECISIONS and show how existing monitoring invokes/consumes the checks. External notification setup remains explicit; do not silently send messages.
-6. Include escalation conditions and operator ownership. Record known security items separately and keep release claims limited to measured operational evidence.
-
-**Verify:** V; fixture statuses for normal, stale, absent, malformed and partial records. Walk each runbook against a disposable failure scenario or label it unverified pending P8. Compare every command with current CLI help and verify no command reveals credentials by default.
-
-**If failure:** inspect data freshness and status precedence. Do not mask a failing component with an aggregate green result or require the entire host lock merely to display status.
-
-**Finish:** evidence then C: `docs: add operational health and recovery procedures`.

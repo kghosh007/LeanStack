@@ -561,7 +561,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
 
     def test_watcher_cli_commands(self):
         """Verify lsctl watcher:status returns structured output and JSON."""
-        import subprocess, json
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         res = subprocess.run([lsctl_path, "watcher:status", "--json"], stdout=subprocess.PIPE, text=True, check=True)
         data = json.loads(res.stdout)
@@ -570,6 +569,7 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("autoupdate_timer", data)
         self.assertIn("autoupdate_service", data)
         self.assertIn("maintenance_locked", data)
+        self.assertRegex(data["timestamp"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
         res_txt = subprocess.run([lsctl_path, "watcher:status"], stdout=subprocess.PIPE, text=True, check=True)
         self.assertIn("LeanStack Autonomous Watcher & Resilience Status", res_txt.stdout)
@@ -579,6 +579,79 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("watcher:status", res_help.stdout)
         self.assertIn("watcher:run", res_help.stdout)
         self.assertIn("update:auto", res_help.stdout)
+
+    def test_watcher_filesystem_status(self):
+        """Report both resources at or above 90%, with unknown readings kept distinct."""
+        command = [os.path.join(BASE_DIR, "core", "bin", "lsctl"), "watcher:status"]
+        keys = ("available_bytes", "disk_usage_percent", "disk_pressure",
+                "available_inodes", "inode_usage_percent", "inode_pressure")
+        cases = (
+            ("1000 110 89% 100 11 89%", 0, (110, 89, False, 11, 89, False), "normal", "normal"),
+            ("1000 90 90% 100 0 100%", 0, (90, 90, True, 0, 100, True), "pressure", "pressure"),
+            ("1000 -10 102% - - -", 0, (0, 102, True, None, None, None), "pressure", "unknown"),
+            ("0 0 - 100 10 90%", 0, (None, None, None, 10, 90, True), "unknown", "pressure"),
+            ("1000 110 89% 100 11 89%", 1, (None,) * 6, "unknown", "unknown"),
+        )
+        with tempfile.TemporaryDirectory(prefix="ls-watcher root ") as root:
+            df = os.path.join(root, "df")
+            with open(df, "w") as script:
+                script.write("""#!/usr/bin/env bash
+[[ "$1" == --block-size=1 && "${@: -1}" == "$LEANSTACK_ROOT" && "$LC_ALL" == C ]] || exit 2
+printf 'Size Avail Use%% Inodes IFree IUse%%\\n%s\\n' "$TEST_DF_ROW"
+exit "$TEST_DF_EXIT"
+""")
+            os.chmod(df, 0o755)
+            for row, exit_code, expected, disk_state, inode_state in cases:
+                with self.subTest(row=row, exit_code=exit_code):
+                    env = dict(os.environ, LEANSTACK_ROOT=root, PATH=f"{root}:{os.environ['PATH']}",
+                               TEST_DF_ROW=row, TEST_DF_EXIT=str(exit_code))
+                    result = subprocess.run(command + ["--json"], env=env, capture_output=True, text=True,
+                                            check=True, timeout=5)
+                    filesystem = json.loads(result.stdout)["filesystem"]
+                    self.assertEqual(filesystem["path"], root)
+                    self.assertEqual(filesystem["pressure_threshold_percent"], 90)
+                    self.assertEqual(tuple(filesystem[key] for key in keys), expected)
+                    result = subprocess.run(command, env=env, capture_output=True, text=True,
+                                            check=True, timeout=5)
+                    self.assertIn(root, result.stdout)
+                    self.assertRegex(result.stdout, rf"(?m)^  Disk:[^\n]*\b{disk_state}$")
+                    self.assertRegex(result.stdout, rf"(?m)^  Inodes:[^\n]*\b{inode_state}$")
+
+    def test_watcher_systemd_status(self):
+        """Preserve stopped and failed units and show missing or unreadable units as unknown."""
+        command = [os.path.join(BASE_DIR, "core", "bin", "lsctl"), "watcher:status"]
+        with tempfile.TemporaryDirectory() as root:
+            systemctl = os.path.join(root, "systemctl")
+            with open(systemctl, "w") as script:
+                script.write("""#!/usr/bin/env bash
+[[ "$1" == is-active ]] || exit 1
+case "$2" in
+    ls-watcher.timer) printf 'inactive\\n'; exit 3 ;;
+    ls-watcher.service) printf 'failed\\n'; exit 3 ;;
+    ls-autoupdate.timer) printf 'inactive\\n'; exit 4 ;;
+    ls-autoupdate.service) printf 'Failed to connect to bus\\n' >&2; exit 1 ;;
+esac
+""")
+            os.chmod(systemctl, 0o755)
+            log_dir = os.path.join(root, "var", "log", "cpctl")
+            os.makedirs(log_dir)
+            with open(os.path.join(log_dir, "watcher.log"), "w") as log:
+                log.writelines(f"Watcher event {index}\n" for index in range(6))
+            env = dict(os.environ, LEANSTACK_ROOT=root, PATH=f"{root}:{os.environ['PATH']}")
+            result = subprocess.run(command + ["--json"], env=env, capture_output=True, text=True,
+                                    check=True, timeout=5)
+            data = json.loads(result.stdout)
+            expected = {"watcher_timer": "inactive", "watcher_service": "failed",
+                        "autoupdate_timer": "unknown", "autoupdate_service": "unknown"}
+            self.assertEqual({key: data[key] for key in expected}, expected)
+            self.assertEqual(result.stderr, "")
+            result = subprocess.run(command, env=env, capture_output=True, text=True, check=True, timeout=5)
+            self.assertRegex(result.stdout, r"Health Watcher Timer:\s+inactive\b")
+            self.assertRegex(result.stdout, r"Health Watcher Service:\s+failed\b")
+            self.assertRegex(result.stdout, r"Auto-Update Timer:\s+unknown\b")
+            self.assertRegex(result.stdout, r"Auto-Update Service:\s+unknown\b")
+            self.assertNotIn("Watcher event 0", result.stdout)
+            self.assertIn("  Watcher event 5", result.stdout)
 
     def test_watcher_flock_concurrency(self):
         """Watcher reports busy while read-only status remains available."""

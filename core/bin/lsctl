@@ -540,7 +540,7 @@ Commands:
   cf:sync         Synchronize Cloudflare IP ranges into Angie
   cron:run        Execute anti-thundering background cron queue
   cron:status     Display background cron timer & execution status (--json supported)
-  watcher:status  Check background health watcher service & timer status (--json supported)
+  watcher:status  Check watcher and updater units, maintenance lock, and root filesystem (--json supported)
   watcher:run     Run autonomous health recovery checks immediately
   update:auto     Trigger autonomous software & security update run
   doctor          Comprehensive system health & diagnostic check
@@ -674,14 +674,27 @@ case "$COMMAND" in
             [ "$arg" == "--json" ] && JSON_OUT=1
         done
 
-        WATCHER_TIMER=$(systemctl is-active ls-watcher.timer 2>/dev/null | tr -d '\r\n' || true)
-        [ -z "$WATCHER_TIMER" ] && WATCHER_TIMER="inactive"
-        WATCHER_SVC=$(systemctl is-active ls-watcher.service 2>/dev/null | tr -d '\r\n' || true)
-        [ -z "$WATCHER_SVC" ] && WATCHER_SVC="inactive"
-        AUTOUPDATE_TIMER=$(systemctl is-active ls-autoupdate.timer 2>/dev/null | tr -d '\r\n' || true)
-        [ -z "$AUTOUPDATE_TIMER" ] && AUTOUPDATE_TIMER="inactive"
-        AUTOUPDATE_SVC=$(systemctl is-active ls-autoupdate.service 2>/dev/null | tr -d '\r\n' || true)
-        [ -z "$AUTOUPDATE_SVC" ] && AUTOUPDATE_SVC="inactive"
+        watcher_unit_state() {
+            local state result=0
+            state=$(LC_ALL=C systemctl is-active "$1" 2>/dev/null) || result=$?
+            # systemctl returns 3 for known non-active states and 4 for missing units.
+            if [[ "$result" == 0 || "$result" == 3 ]]; then
+                case "${state%$'\r'}" in
+                    active|reloading|inactive|failed|activating|deactivating|maintenance|refreshing)
+                        printf '%s\n' "${state%$'\r'}"
+                        return
+                        ;;
+                esac
+            fi
+            printf '%s\n' unknown
+        }
+
+        WATCHER_TIMER=$(watcher_unit_state ls-watcher.timer)
+        WATCHER_SVC=$(watcher_unit_state ls-watcher.service)
+        AUTOUPDATE_TIMER=$(watcher_unit_state ls-autoupdate.timer)
+        AUTOUPDATE_SVC=$(watcher_unit_state ls-autoupdate.service)
+        ROOT_PATH="${LEANSTACK_ROOT:-/}"
+        FILESYSTEM_SAMPLE=$(LC_ALL=C df --block-size=1 --output=size,avail,pcent,itotal,iavail,ipcent -- "$ROOT_PATH" 2>/dev/null) || FILESYSTEM_SAMPLE=""
 
         LOCK_HELD="false"
         for lf in "${LEANSTACK_ROOT:-}/run/ls-maintenance.lock"; do
@@ -693,33 +706,85 @@ case "$COMMAND" in
             fi
         done
 
-        if [ "$JSON_OUT" -eq 1 ]; then
-            leanstack_maintenance_external python3 - "$WATCHER_TIMER" "$WATCHER_SVC" "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" << 'PY'
-import sys, json, datetime
-wt, ws, ut, us, lh = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-print(json.dumps({
-    "watcher_timer": wt,
-    "watcher_service": ws,
-    "autoupdate_timer": ut,
-    "autoupdate_service": us,
-    "maintenance_locked": (lh == "true"),
-    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-}, indent=2))
+        leanstack_maintenance_external python3 - "$JSON_OUT" "$WATCHER_TIMER" "$WATCHER_SVC" \
+            "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" << 'PY'
+import datetime
+import json
+import sys
+
+# Match ls-watcher cleanup_disk_and_inodes, including df's rounded percentages.
+PRESSURE_THRESHOLD = 90
+
+
+def filesystem_metric(total, available, usage):
+    """Return available units, usage percent, and pressure from three df fields."""
+    if not total.isdecimal() or int(total) == 0:
+        return None, None, None
+    free = max(0, int(available)) if available.removeprefix("-").isdecimal() else None
+    percent = int(usage[:-1]) if usage.endswith("%") and usage[:-1].isdecimal() else None
+    return free, percent, None if percent is None else percent >= PRESSURE_THRESHOLD
+
+
+def print_metric(label, unit, metric):
+    """Display the measured counts and mark any unavailable readings."""
+    available, percent, pressure = metric
+    if available is None and percent is None:
+        print(f"  {label:<26}unknown")
+        return
+    free = "availability unknown" if available is None else f"{available:,} {unit} available"
+    state = "pressure" if pressure else "normal"
+    usage = "usage unknown" if percent is None else f"{percent}% used, {state}"
+    print(f"  {label:<26}{free}, {usage}")
+
+
+json_out, watcher_timer, watcher_service, updater_timer, updater_service, locked, root, sample = sys.argv[1:]
+rows = sample.splitlines()
+fields = rows[1].split() if len(rows) == 2 else []
+if len(fields) != 6:
+    fields = ["-"] * 6
+disk = filesystem_metric(*fields[:3])
+inodes = filesystem_metric(*fields[3:])
+
+if json_out == "1":
+    print(json.dumps({
+        "watcher_timer": watcher_timer,
+        "watcher_service": watcher_service,
+        "autoupdate_timer": updater_timer,
+        "autoupdate_service": updater_service,
+        "maintenance_locked": locked == "true",
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "filesystem": {
+            "path": root,
+            "available_bytes": disk[0],
+            "available_inodes": inodes[0],
+            "disk_usage_percent": disk[1],
+            "inode_usage_percent": inodes[1],
+            "disk_pressure": disk[2],
+            "inode_pressure": inodes[2],
+            "pressure_threshold_percent": PRESSURE_THRESHOLD,
+        },
+    }, indent=2))
+else:
+    print("=" * 58)
+    print("🛡️ LeanStack Autonomous Watcher & Resilience Status")
+    print("=" * 58)
+    print(f"  Health Watcher Timer:     {watcher_timer} (Every 60s)")
+    print(f"  Health Watcher Service:   {watcher_service}")
+    print(f"  Auto-Update Timer:        {updater_timer} (Nightly 03:30)")
+    print(f"  Auto-Update Service:      {updater_service}")
+    lock_state = "Active (Locked)" if locked == "true" else "Idle (Unlocked)"
+    print(f"  Maintenance Lock State:   {lock_state}")
+    print(f"  Root Filesystem:          {root} (pressure at {PRESSURE_THRESHOLD}% used)")
+    print_metric("Disk:", "bytes", disk)
+    print_metric("Inodes:", "inodes", inodes)
+    print("=" * 58)
 PY
+        if [ "$JSON_OUT" -eq 1 ]; then
             exit 0
         fi
 
-        echo "=========================================================="
-        echo "🛡️ LeanStack Autonomous Watcher & Resilience Status"
-        echo "=========================================================="
-        echo "  Health Watcher Timer:     ${WATCHER_TIMER} (Every 60s)"
-        echo "  Health Watcher Service:   ${WATCHER_SVC}"
-        echo "  Auto-Update Timer:        ${AUTOUPDATE_TIMER} (Nightly 03:30)"
-        echo "  Auto-Update Service:      ${AUTOUPDATE_SVC}"
-        echo "  Maintenance Lock State:   $([ "$LOCK_HELD" == "true" ] && echo "Active (Locked)" || echo "Idle (Unlocked)")"
-        echo "=========================================================="
-        LOG_PATH="/var/log/lsctl/watcher.log"
-        [ ! -f "$LOG_PATH" ] && [ -f "/var/log/cpctl/watcher.log" ] && LOG_PATH="/var/log/cpctl/watcher.log"
+        LOG_PATH="${LEANSTACK_ROOT:-}/var/log/lsctl/watcher.log"
+        [ -f "$LOG_PATH" ] || LOG_PATH="${LEANSTACK_ROOT:-}/var/log/cpctl/watcher.log"
         if [ -f "$LOG_PATH" ]; then
             echo "Recent Watcher Activity:"
             tail -n 5 "$LOG_PATH" | sed 's/^/  /'

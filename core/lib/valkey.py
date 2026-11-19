@@ -267,25 +267,103 @@ def cache_preflight(acl_path, credential_path, config_path, desired, socket, loc
     return state
 
 
-@contextmanager
-def package_start_policy(policy_path, operation, lock):
-    from recovery import ConfigTransaction, require_lock
-    require_lock(lock)
-    if os.path.lexists(policy_path):
-        raise AdminUnavailable('Existing operator package-start policy is preserved; install cache packages under that policy before retrying')
+def _pending_package_policy(record, path):
+    """Identify an unfinished journal that only published a previously absent policy."""
+    files = record['files']
+    return (record['role'] == 'temporary-cache-package-start-policy'
+            and record['runtime_scope'] == 'package-policy'
+            and record['phase'] in ('publishing', 'published', 'restoring_configuration')
+            and not any(record.get(key) for key in ('links', 'new_directories', 'unchanged_files'))
+            and len(files) == 1 and files[0]['path'] == str(path)
+            and files[0]['before'] is None and files[0]['publish_attempted'] is True)
+
+
+def _retained_package_policy(path, operation, lock):
+    """Find the single private installer journal that still matches the live policy."""
+    from recovery import ConfigTransaction, signature
+    operation = Path(operation).absolute()
+    if operation.name != 'package-policy' or not operation.parent.name.startswith('valkey-install-'):
+        return None
+    path = Path(path).absolute()
+    matches = []
+    pending = False
+    for directory in operation.parent.parent.glob('valkey-install-*/package-policy'):
+        if directory.resolve() != directory:
+            continue
+        try:
+            transaction = ConfigTransaction.load(directory, lock)
+            if not _pending_package_policy(transaction.record, path):
+                continue
+            pending = True
+            live = signature(path)
+            candidate = transaction.record['files'][0]['candidate']
+            # Publication preserves the candidate timestamp, including on older journals.
+            if (live is not None and live['mtime_ns'] == candidate['mtime_ns']
+                    and path.stat().st_nlink == 1
+                    and transaction.rollback_candidates() == {str(path): None}):
+                matches.append((transaction, live))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            continue
+    if len(matches) == 1:
+        return matches[0]
+    if pending:
+        raise AdminUnavailable('Retained LeanStack package-start policy changed or ownership is ambiguous; review the installer operation before retrying')
+    return None
+
+
+def _audit_retry_packages():
+    """Keep the protective policy in place when dpkg needs operator attention."""
+    message = 'Cannot resume cache package installation; run sudo dpkg --audit and resolve the reported package state before retrying'
+    try:
+        result = subprocess.run(['dpkg', '--audit'], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise AdminUnavailable(message) from None
+    if result.returncode or result.stdout.strip() or result.stderr.strip():
+        raise AdminUnavailable(message)
+
+
+def _stage_package_policy(path, operation, lock):
+    """Stage the temporary service-start policy after confirming the target is absent."""
+    from recovery import ConfigTransaction
     policy = ('#!/bin/sh\ncase "$1" in\n'
               'valkey|valkey.service|valkey-server|valkey-server.service|redis-server|redis-server.service) exit 101 ;;\n'
               'esac\nexit 0\n')
     transaction = ConfigTransaction(operation, lock)
     transaction.record.update(role='temporary-cache-package-start-policy', runtime_scope='package-policy')
-    transaction.stage(policy_path, policy, mode=0o755)
+    transaction.stage(path, policy, mode=0o755)
+    if transaction.record['files'][0]['before'] is not None:
+        raise AdminUnavailable('Package-start policy appeared during staging; inspect it before retrying')
     transaction.validate(lambda candidates: True)
+    return transaction
+
+
+@contextmanager
+def package_start_policy(policy_path, operation, lock):
+    """Protect package installation and resume a verified interrupted installer policy."""
+    from recovery import require_lock, signature
+    require_lock(lock)
+    retained = os.path.lexists(policy_path)
+    if retained:
+        previous = _retained_package_policy(policy_path, operation, lock)
+        if previous is None:
+            raise AdminUnavailable('Existing operator package-start policy is preserved; install cache packages under that policy before retrying')
+        transaction, identity = previous
+        _audit_retry_packages()
+        if signature(policy_path) != identity:
+            raise AdminUnavailable('Retained LeanStack package-start policy changed during package audit')
+        transaction.rollback_candidates()
+    else:
+        transaction = _stage_package_policy(policy_path, operation, lock)
     try:
-        transaction.publish()
+        if not retained:
+            transaction.publish()
         yield
     finally:
         try:
-            restored = transaction.rollback(lambda paths: True, lambda paths: True)
+            if retained and signature(policy_path) not in (None, identity):
+                restored = False
+            else:
+                restored = transaction.rollback(lambda paths: True, lambda paths: True)
         except Exception:
             restored = False
         if not restored:

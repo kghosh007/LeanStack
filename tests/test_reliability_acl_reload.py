@@ -277,6 +277,58 @@ class CacheStartupBoundaryTests(unittest.TestCase):
         self.assertTrue(policy.exists())
         self.assertTrue((operation / 'operation.json').exists())
 
+    def interrupt_policy(self):
+        """Publish the normal policy and lose the lease before cleanup."""
+        policy = self.root / 'policy-rc.d'
+        operation = self.root / 'valkey-install-old' / 'package-policy'
+        operation.parent.mkdir(mode=0o700)
+        with self.assertRaisesRegex(valkey.AdminUnavailable, 'recovery required'):
+            with valkey.package_start_policy(policy, operation, self.lock):
+                self.lock.close()
+        self.lock = MaintenanceLock(test_root=self.root)
+        self.addCleanup(self.lock.close)
+        retry = self.root / 'valkey-install-retry' / 'package-policy'
+        retry.parent.mkdir(mode=0o700)
+        return policy, operation, retry
+
+    def test_retry_reuses_verified_policy_until_packages_finish(self):
+        policy, operation, retry = self.interrupt_policy()
+        before = policy.stat()
+        with mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                ['dpkg', '--audit'], 0, '', '')) as audit:
+            with valkey.package_start_policy(policy, retry, self.lock):
+                self.assertEqual(policy.stat().st_ino, before.st_ino)
+            audit.assert_called_once()
+            self.assertEqual(audit.call_args.args[0], ['dpkg', '--audit'])
+        self.assertFalse(policy.exists())
+        self.assertFalse(retry.exists())
+        self.assertEqual(json.loads((operation / 'operation.json').read_text())['phase'],
+                         'configuration_restored')
+
+    def test_retry_preserves_policy_if_dpkg_reports_unfinished_packages(self):
+        policy, operation, retry = self.interrupt_policy()
+        before = policy.read_bytes()
+        record = (operation / 'operation.json').read_bytes()
+        with mock.patch.object(valkey.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                ['dpkg', '--audit'], 0, 'unconfigured package', '')):
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'dpkg --audit'):
+                with valkey.package_start_policy(policy, retry, self.lock):
+                    self.fail('Unfinished packages must stop the retry')
+        self.assertEqual(policy.read_bytes(), before)
+        self.assertEqual((operation / 'operation.json').read_bytes(), record)
+
+    def test_retry_refuses_changed_policy_even_with_a_pending_journal(self):
+        policy, operation, retry = self.interrupt_policy()
+        policy.write_text('operator edited policy\n')
+        record = (operation / 'operation.json').read_bytes()
+        with mock.patch.object(valkey.subprocess, 'run') as audit:
+            with self.assertRaisesRegex(valkey.AdminUnavailable, 'policy changed'):
+                with valkey.package_start_policy(policy, retry, self.lock):
+                    self.fail('Changed policy must not be adopted')
+            audit.assert_not_called()
+        self.assertEqual(policy.read_text(), 'operator edited policy\n')
+        self.assertEqual((operation / 'operation.json').read_bytes(), record)
+
     def test_repeat_activation_never_starts_or_restarts_cache(self):
         state = {'service':'valkey-server.service', 'active':True, 'pid':123}
         with mock.patch.object(valkey, 'cache_inventory', return_value=state), \

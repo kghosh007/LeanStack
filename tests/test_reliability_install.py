@@ -312,7 +312,7 @@ class InstallerFailureTests(unittest.TestCase):
              mock.patch.object(provision.valkey, 'activate_cache', return_value={}) as cache, \
              mock.patch.object(provision, '_install_database_policy', side_effect=provision.ProvisionError(
                  'database activation', 'MariaDB', 'SQL readback failed')) as sql, \
-             mock.patch.object(provision, "heal_grubenv"), redirect_stderr(output):
+             redirect_stderr(output):
             with self.assertRaises(provision.ProvisionError) as result:
                 provision.host_services(["8.3"], {}, '/fixture/socket', None, self.profile)
         self.assertIn("optional kernel tuning", output.getvalue())
@@ -469,7 +469,7 @@ class InstallerFailureTests(unittest.TestCase):
                  mock.patch.object(tui, "verify_payload"), \
                  mock.patch.object(tui, "_write_text") as version_write, \
                  mock.patch.object(tui.os, "makedirs"), mock.patch.object(tui.os, "symlink"), \
-                 mock.patch.object(tui.os, "remove"), mock.patch.object(tui.shutil, "copy2"), \
+                 mock.patch.object(tui.os, "remove"), \
                  mock.patch("builtins.open", mock.mock_open()) as opened:
                 with self.assertRaisesRegex(RuntimeError, "schema setup failed"):
                     installer._run_phase6({}, mock.Mock())
@@ -599,7 +599,6 @@ class InstallerCacheHandoffTests(unittest.TestCase):
         calls = []
         with maintenance.MaintenanceLock() as lock, \
              mock.patch.object(provision, '_run', side_effect=lambda args, **kwargs: calls.append(args)), \
-             mock.patch.object(provision, 'heal_grubenv'), \
              mock.patch.object(provision.valkey, 'activate_cache', side_effect=provision.valkey.AdminUnavailable('not ready')):
             with self.assertRaisesRegex(provision.valkey.AdminUnavailable, 'not ready'):
                 provision.host_services(['8.3'], self.stopped, '/fixture/socket', lock)

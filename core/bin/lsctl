@@ -7,6 +7,17 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# The recovery runner remains available after its installed CLI has been removed.
+if [ "${1:-}" = uninstall ]; then
+    shift
+    runner=/var/lib/leanstack/install-recovery/recover.pyz
+    if [ ! -f "$runner" ]; then
+        echo "No installer receipt available. This host requires a manual inventory before removal." >&2
+        exit 1
+    fi
+    exec python3 -I "$runner" uninstall "$@"
+fi
+
 # Delegation to installed repo payload if running from stale /usr/local/bin copy
 if [ -z "${_LEANSTACK_LSCTL_DELEGATED:-}" ] && [ -f "/opt/leanstack/core/bin/lsctl" ]; then
     OPT_REAL="$(readlink -f "/opt/leanstack/core/bin/lsctl" 2>/dev/null || echo "/opt/leanstack/core/bin/lsctl")"
@@ -556,6 +567,7 @@ Commands:
   watcher:status  Check watcher and updater units, maintenance lock, and root filesystem (--json supported)
   watcher:run     Run autonomous health recovery checks immediately
   update:auto     Trigger autonomous software & security update run
+  uninstall       Preview or apply recorded installation removal
   doctor          Comprehensive system health & diagnostic check
   update          Autonomous zero-downtime upgrade & migration engine
   migrate         Run database schema migrations only

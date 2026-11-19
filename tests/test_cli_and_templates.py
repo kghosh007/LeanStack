@@ -1699,8 +1699,8 @@ exit 0
         self.assertIn("wc-cart-fragments", items)
         self.assertIn("wp-block-library", items)
 
-    def test_grubenv_and_systemd_boot_self_healing(self):
-        """Verify ls-upgrade and the provisioner self-heal missing /boot/grub/grubenv."""
+    def test_grubenv_repair_stays_outside_fresh_provisioning(self):
+        """Verify the provisioner leaves bootloader repair to the existing upgrade path."""
         upgrade_bin = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
         with open(upgrade_bin, "r") as f:
             up = f.read()
@@ -1711,9 +1711,8 @@ exit 0
         provision_script = os.path.join(BASE_DIR, "installer", "provision.py")
         with open(provision_script, "r") as f:
             p1 = f.read()
-        self.assertIn("grub2-common.service", p1)
-        self.assertIn("grub-editenv", p1)
-        self.assertIn("recordfail", p1)
+        self.assertNotIn("grub2-common.service", p1)
+        self.assertNotIn("grub-editenv", p1)
 
     def test_secret_protection_and_rollback_safety_phase4(self):
         """Verify Phase 4 fixes: secret redaction, safe stdin piping, backup modes, and safe autoupdate rollback."""

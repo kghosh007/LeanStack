@@ -103,7 +103,7 @@ sudo ./install.sh
 sudo ./install.sh --non-interactive --php=8.4
 ```
 
-Choose site profiles through `lsctl` after installation. Bootstrap uses an existing selected checkout unchanged; use `lsctl update` for managed upgrades. Existing APT sources and keys are preserved. Package database or repository errors stop installation for operator review.
+Choose site profiles through `lsctl` after installation. Bootstrap reuses an existing checkout. Use `lsctl update` for managed upgrades. If installation fails, read both the failed phase and the rollback result before retrying.
 
 ### Dry-Run Simulation (Safe testing on any machine without root):
 ```bash
@@ -111,6 +111,24 @@ Choose site profiles through `lsctl` after installation. Bootstrap uses an exist
 ```
 
 Dry-run requires an existing local payload and Python. It does not install prerequisites or fetch source.
+
+### Recover an installation or uninstall LeanStack
+
+The installer records managed changes before applying them. A failed install exits nonzero after attempting rollback. For an interrupted bootstrap, run the same installer with `--recover`. For a failed live provision, follow the recovery command and operation ID printed by the installer. The standalone command also works after removal of `lsctl`.
+
+```bash
+sudo bash ./install.sh --recover
+sudo python3 -I /var/lib/leanstack/install-recovery/recover.pyz recover
+```
+
+Preview removal, review services and retained resources, then apply the displayed plan ID.
+
+```bash
+sudo lsctl uninstall
+sudo lsctl uninstall --apply <plan-id>
+```
+
+Migrate or retire dependent sites first. Removal preserves tenant data, logs, backups and shared packages. Exact restoration of package-script effects and host state requires a consistent external checkpoint taken before install. [Operator and contributor guide](docs/implementation/installer-rollback-and-uninstall.md)
 
 ---
 

@@ -322,6 +322,21 @@ def _audit_retry_packages():
         raise AdminUnavailable(message)
 
 
+def recover_package_start_policy(path, operations, lock):
+    """Remove an interrupted cache startup shim only when its journal proves ownership."""
+    from recovery import require_lock
+    require_lock(lock)
+    if not os.path.lexists(path):
+        return
+    probe = Path(operations) / 'valkey-install-recovery' / 'package-policy'
+    retained = _retained_package_policy(path, probe, lock)
+    if retained is None:
+        return
+    transaction, _ = retained
+    if not transaction.rollback(lambda paths: True, lambda paths: True):
+        raise AdminUnavailable('Could not restore recorded cache package-start policy')
+
+
 def _stage_package_policy(path, operation, lock):
     """Stage the temporary service-start policy after confirming the target is absent."""
     from recovery import ConfigTransaction

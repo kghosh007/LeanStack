@@ -266,12 +266,11 @@ class TestHardwareTuning(unittest.TestCase):
             "angie-module-cache-purge",
             "ngx_http_cache_purge_module.so",
             "os.remove(purge_conf)",
-            "grub-editenv",
-            "recordfail",
-            "grub2-common.service",
             "ssl_ecdh_curve x25519:prime256v1:secp384r1;",
         ):
             self.assertIn(needle, source)
+        self.assertNotIn("grub-editenv", source)
+        self.assertNotIn('["sysctl", "--system"]', source)
 
     def test_cpu_flags_are_stable_across_probes(self):
         a = HardwareProbe(sim_ram_mb=4096, sim_cores=4).probe_all()["cpu"]["flags"]

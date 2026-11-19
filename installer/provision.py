@@ -10,14 +10,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
 from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning
-from deployment import ANGIE_READINESS_CONF
+from deployment import ANGIE_READINESS_CONF, install_file
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
+from install_recovery import installation
 import valkey
 from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
 
@@ -29,8 +31,10 @@ BROTLI_LOADER = 'etc/angie/modules.d/leanstack-brotli.conf'
 
 try:
     from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
+    from installer import install_scope as scope
 except ImportError:
     from probe import HardwareProbe, TuningCalculator, update_php_capacity
+    import install_scope as scope
 
 
 def _load_profile(args):
@@ -517,10 +521,15 @@ class ProvisionError(RuntimeError):
         super().__init__(f"[{phase}] {action}: {sanitized_detail(detail)}")
 
 
-def _run(cmd, *, phase="service activation", required=True, env=None, maintenance_lock=None):
+def _run(cmd, *, phase="service activation", required=True, env=None, maintenance_lock=None, hold_lease=False):
     options = maintenance_lock.child_options(env) if maintenance_lock is not None else {"env": env}
+    invocation = cmd
+    if hold_lease and maintenance_lock is not None:
+        # Keep the lease in the waiting shell only. Package-started services must not inherit it.
+        script = '(exec {LEANSTACK_MAINTENANCE_FD}>&-; exec "$@")\nexit $?'
+        invocation = ['/bin/bash', '-c', script, 'leanstack-package', *cmd]
     try:
-        result = subprocess.run(cmd, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        result = subprocess.run(invocation, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, check=False)
     except OSError as error:
         result = subprocess.CompletedProcess(cmd, 127, "", str(error))
@@ -554,21 +563,6 @@ def _download(url, destination, *, phase, mode=0o644):
 
 def _repo_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def heal_grubenv():
-    """Recreate a missing grubenv so grub2-common.service can leave the failed state."""
-    unit_present = (
-        os.path.exists("/usr/lib/systemd/system/grub2-common.service")
-        or os.path.exists("/lib/systemd/system/grub2-common.service")
-    )
-    if not unit_present:
-        return
-    os.makedirs("/boot/grub", exist_ok=True)
-    if shutil.which("grub-editenv") and not os.path.exists("/boot/grub/grubenv"):
-        _run(["grub-editenv", "/boot/grub/grubenv", "create"], phase="optional GRUB repair", required=False)
-        _run(["grub-editenv", "/boot/grub/grubenv", "unset", "recordfail"], phase="optional GRUB repair", required=False)
-    _run(["systemctl", "reset-failed", "grub2-common.service"], phase="optional GRUB repair", required=False)
 
 
 def _module_present(names):
@@ -652,8 +646,7 @@ def adjust_angie_modules(root):
     probe = _run(["openssl", "list", "-kem-algorithms"], phase="optional PQC probe", required=False)
     if "ML-KEM-768" not in probe.stdout and "X25519MLKEM768" not in probe.stdout:
         text = text.replace(primary, fallback)
-        with open(angie_conf, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        _write_text(angie_conf, text)
 
 
 def configure_sury_php_repo(target_root="/"):
@@ -728,28 +721,43 @@ def configure_angie_repo(target_root="/"):
         raise ProvisionError("repository setup", "repository file update failed", str(error)) from error
 
 
-def install_packages(php_versions):
+def ensure_packages(apt, installed, packages, options, phase):
+    """Install missing dependencies without upgrading or remarking an existing stack."""
+    missing = [package for package in packages if package not in installed]
+    if missing:
+        apt(["apt-get", "install", "-y", "-qq", *options, *missing], phase=phase)
+
+
+def installed_packages():
+    rows = _run(['dpkg-query', '-W', '-f=${binary:Package}\t${db:Status-Status}\n'],
+                phase='package inventory').stdout.splitlines()
+    return {row.split()[0].split(':', 1)[0] for row in rows if row.endswith('\tinstalled')}
+
+
+def install_packages(php_versions, *, lock=None):
     """Install host packages. Runs only when applying onto / as root."""
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
+    apt = partial(_run, env=env, maintenance_lock=lock, hold_lease=True) if lock else partial(_run, env=env)
+    installed = installed_packages() if lock else set()
     dpkg_opts = ["-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
     base = [
         "curl", "ca-certificates", "gnupg", "lsb-release", "sqlite3", "git", "inotify-tools", "logrotate", "acl",
         "msmtp", "msmtp-mta", "mysqltuner", "zram-tools", "cpufrequtils",
         "htop", "iotop", "iftop", "net-tools", "unattended-upgrades",
     ]
-    _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="repository prerequisites", env=env)
-    _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *base], phase="package prerequisites", env=env)
+    apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="repository prerequisites")
+    ensure_packages(apt, installed, base, dpkg_opts, "package prerequisites")
     if not configure_sury_php_repo("/") or not configure_angie_repo("/"):
         raise ProvisionError("repository setup", "required repository", "Repository configuration failed")
-    _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="stack package metadata", env=env)
+    apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="stack package metadata")
     if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
-        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages", env=env)
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages")
     if not shutil.which("mariadbd") or not shutil.which("mariadb"):
-        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages", env=env)
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages")
     if not shutil.which("angie") or _missing_brotli_modules():
-        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
-             phase="web packages", env=env)
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
+            phase="web packages")
     for ver in php_versions:
         pkgs = [
             f"php{ver}-fpm", f"php{ver}-cli", f"php{ver}-common",
@@ -758,7 +766,7 @@ def install_packages(php_versions):
             f"php{ver}-igbinary", f"php{ver}-apcu", f"php{ver}-imagick",
             f"php{ver}-gd", f"php{ver}-intl", f"php{ver}-bcmath", f"php{ver}-soap"
         ]
-        _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, *pkgs, "msmtp", "msmtp-mta"], phase="PHP packages", env=env)
+        ensure_packages(apt, installed, [*pkgs, "msmtp", "msmtp-mta"], dpkg_opts, "PHP packages")
         _run(["phpenmod", "-v", str(ver), "igbinary", "redis", "apcu"], phase="PHP extensions")
     if not shutil.which("wp"):
         dest = "/usr/local/bin/wp"
@@ -779,7 +787,7 @@ def prepare_host():
         os.makedirs("/etc/angie/snippets", exist_ok=True)
         for name in os.listdir(snippets):
             if name.endswith(".conf"):
-                shutil.copy2(os.path.join(snippets, name), os.path.join("/etc/angie/snippets", name))
+                install_file(os.path.join(snippets, name), os.path.join("/etc/angie/snippets", name))
 
 
 def prepare_tls_assets(angie_dir):
@@ -821,16 +829,12 @@ def validate_host(php_versions):
 
 
 def host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile=None):
-    _run(["chown", "-R", "valkey:valkey", "/etc/valkey"])
-    _run(["chown", "valkey:valkey", "/var/lib/valkey"])
+    for path in ("/etc/valkey", "/var/lib/valkey", "/etc/valkey/valkey.conf", "/etc/valkey/users.acl"):
+        _run(["chown", "valkey:valkey", path])
     _run(["chmod", "750", "/etc/valkey"])
-    _run(["sysctl", "--system"], phase="optional kernel tuning", required=False)
+    _run(["sysctl", "-p", "/etc/sysctl.d/99-leanstack.conf"], phase="optional kernel tuning", required=False)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "enable", "--now", "disable-thp.service"], phase="optional THP tuning", required=False)
-    try:
-        heal_grubenv()
-    except OSError as error:
-        print(f"WARNING: [optional GRUB repair] {sanitized_detail(error)}", file=sys.stderr)
     valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)
     if profile is not None:
         _install_database_policy(profile, maintenance_lock)
@@ -864,12 +868,14 @@ def host_maintenance(existing=None, *, dry_run=False):
             os.environ["LEANSTACK_ROOT"] = root
 
 
-def apply_document(profile, php_versions, root, dry_run):
+def apply_document(profile, php_versions, root, dry_run, *, transactional=False):
+    """Render a profile offline, or apply it under the live installer lease."""
     live = os.path.abspath(root) == "/"
     if live and not dry_run and os.geteuid() != 0:
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
     with host_maintenance(dry_run=dry_run) if live else nullcontext() as lock:
-        return _apply_document(profile, php_versions, root, dry_run, lock)
+        with installation(lock) if live and transactional and not dry_run else nullcontext() as receipt:
+            return _apply_document(profile, php_versions, root, dry_run, lock, receipt)
 
 
 def preflight_cache(files, socket, lock):
@@ -909,7 +915,7 @@ def _install_database_policy(profile, lock):
     print('\n'.join(db_policy.status_lines(report)))
 
 
-def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None):
+def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None, receipt=None):
     if "hardware" in profile and "php" in profile:
         update_php_capacity(profile, php_versions)
     policy = db_policy.resolve_policy(root)
@@ -929,6 +935,7 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
     completed = []
     phase = "package setup"
+    units = scope.native_units(php_versions)
     try:
         if live:
             phase = 'capacity preflight'
@@ -948,8 +955,11 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
                 CACHE_OPERATIONS.mkdir(mode=0o700, parents=True, exist_ok=True)
                 operation = Path(tempfile.mkdtemp(prefix='valkey-install-', dir=CACHE_OPERATIONS))
             phase = 'package setup'
-            with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
-                install_packages(php_versions)
+            package_paths = scope.repository_paths(receipt.root) if receipt else set()
+            package_paths.update(scope.php_enablement(php_versions), {'usr/local/bin/wp', 'usr/sbin/policy-rc.d'})
+            with scope.record(receipt, phase, package_paths, units=units, packages=True):
+                with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
+                    install_packages(php_versions, **({'lock': maintenance_lock} if receipt else {}))
             completed.append(phase)
             if BROTLI_LOADER in files:
                 phase = "Angie module setup"
@@ -965,7 +975,8 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
                     or (cache_before['active'] and cache_before['pid'] != current['pid'])):
                 raise valkey.AdminUnavailable('Cache startup boundary changed during package setup; controlled recovery required')
             phase = "host prerequisites"
-            prepare_host()
+            with scope.record(receipt, phase, scope.host_paths(Path(_repo_root())) if receipt else ()):
+                prepare_host()
             completed.append(phase)
         phase = "configuration publication"
         if live:
@@ -977,20 +988,30 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
             phase = "configuration publication"
             db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()
                                                  if path.startswith('etc/mysql/')})
-        write_files(root, files)
+        with scope.record(receipt, phase, files):
+            write_files(root, files)
         completed.append(phase)
         if live:
             if not cache_before['active']:
                 phase = 'cache identity preparation'
-                valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
-                                     operation / 'identity', maintenance_lock)
+                with scope.record(receipt, phase, ('etc/valkey/users.acl', valkey.ADMIN_CREDENTIAL)):
+                    valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+                                         operation / 'identity', maintenance_lock)
                 completed.append(phase)
             phase = "configuration validation"
-            adjust_angie_modules(root)
+            with scope.record(receipt, phase, ('etc/angie/angie.conf', 'etc/angie/modules.d/cache-purge.conf')):
+                adjust_angie_modules(root)
             validate_host(php_versions)
             completed.append(phase)
             phase = "service activation"
-            host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile)
+            activation_paths = scope.unit_links(units, receipt.root) if receipt else set()
+            activation_paths.update({'etc/valkey', 'var/lib/valkey', 'etc/valkey/users.acl', 'etc/valkey/valkey.conf'})
+            activation_paths.update(f'etc/mysql/{directory}/{db_policy.PROFILE_NAME}' for directory in db_policy.PROFILE_DIRS)
+            tunables = tuple('proc/sys/' + line.split('=', 1)[0].strip().replace('.', '/')
+                             for line in _sysctl(profile).splitlines() if '=' in line) if receipt else ()
+            with scope.record(receipt, phase, activation_paths, units=units, tunables=(*tunables, *scope.THP),
+                              database=True):
+                host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile)
             completed.append(phase)
     except (ProvisionError, OSError, RuntimeError, subprocess.TimeoutExpired, db_policy.PolicyError) as error:
         failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "operation failed", str(error))
@@ -1019,7 +1040,8 @@ def main(argv=None):
             return 2
     try:
         profile = _load_profile(args)
-        apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1")
+        apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1",
+                       transactional=True)
     except MaintenanceBusy as error:
         print(f"BUSY: {error}", file=sys.stderr)
         return 75
@@ -1032,8 +1054,10 @@ def main(argv=None):
     except ProvisionError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         print("Completed phases: " + (", ".join(error.completed) or "none"), file=sys.stderr)
-        print("No automatic retry or rollback. Inspect APT/dpkg state and the failed configuration/service; "
-              "restore known-good files if necessary before retrying. The failed phase may be partially applied.", file=sys.stderr)
+        print("No automatic retry. Review the recovery outcome before retrying.", file=sys.stderr)
+        return 1
+    except (RuntimeError, KeyboardInterrupt, subprocess.SubprocessError) as error:
+        print(f"ERROR: {sanitized_detail(error) or 'Installation interrupted'}", file=sys.stderr)
         return 1
     return 0
 

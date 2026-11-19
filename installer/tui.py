@@ -11,11 +11,10 @@ import os
 import time
 import argparse
 import subprocess
-import shutil
 import json
 import glob
 from pathlib import Path
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Dict, Any, List, Optional
 
 from telemetry import (
@@ -24,11 +23,15 @@ from telemetry import (
 )
 from probe import HardwareProbe, TuningCalculator, format_summary_card
 from provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError, MaintenanceBusy
+import install_scope as scope
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
-from deployment import install_file, install_helpers, install_units, activate_units, verify_payload, preflight_cron_install
+from deployment import (BACKGROUND_UNITS, install_file, install_helpers, install_units, activate_units,
+                        verify_payload, preflight_cron_install)
+from install_recovery import JOIN_ENV, installation
 
 class LeanStackInstaller:
-    def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5"):
+    def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
+                 transactional: bool = False):
         self.dry_run = dry_run
         self.non_interactive = non_interactive
         self.selected_php = php_ver
@@ -36,6 +39,8 @@ class LeanStackInstaller:
         self.failed_phase = None
         self.warnings = []
         self.maintenance_lock = None
+        self.transactional = transactional
+        self.receipt = None
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
     def audit_environment(self) -> Dict[str, Any]:
@@ -148,8 +153,7 @@ class LeanStackInstaller:
         if self.dry_run:
             print("Dry-run stopped. No deployment was performed; correct the failed phase before retrying.", file=sys.stderr)
         else:
-            print("Installation stopped; no automatic retry or rollback. Inspect APT/dpkg and the failed "
-                  "configuration/service before retrying; restore known-good files if needed.", file=sys.stderr)
+            print("Installation stopped. Review the recovery outcome before retrying.", file=sys.stderr)
         raise SystemExit(1)
 
     @contextmanager
@@ -174,7 +178,8 @@ class LeanStackInstaller:
             spinner.success("Package preflight simulation; existing host is unchanged.")
             return
         try:
-            _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase=title)
+            options = {'maintenance_lock': self.maintenance_lock, 'hold_lease': True} if self.receipt else {}
+            _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase=title, **options)
         except Exception as error:
             self._fail_phase(title, error, spinner)
         self.completed_phases.append(title)
@@ -221,14 +226,19 @@ class LeanStackInstaller:
             proceed = interactive_confirm("Apply hardware auto-tuning and begin LeanStack deployment?", default=True)
             if not proceed:
                 print(f"\n{Style.YELLOW}Installation aborted by user.{Style.RESET}")
-                sys.exit(0)
+                sys.exit(130)
 
         # Step 4: Execution Pipeline
         print(f"\n{Style.BOLD}{Style.BRIGHT_CYAN}>>> Step 4/4: Executing LeanStack Provisioning Pipeline...{Style.RESET}\n")
-        with self._maintenance():
-            if audit["has_conflicts"] and not self.dry_run:
-                self.sanitize_environment(audit)
-            self.execute_pipeline(profile_data)
+        with self._maintenance() as lock:
+            operation = installation(lock) if self.transactional and not self.dry_run else nullcontext()
+            with operation as receipt:
+                self.receipt = receipt
+                if audit["has_conflicts"] and not self.dry_run:
+                    with scope.record(receipt, 'package metadata preflight', packages=True):
+                        self.sanitize_environment(audit)
+                self.execute_pipeline(profile_data)
+            self.render_completion_card()
 
     def execute_pipeline(self, tuning_data: Dict[str, Any]):
         with self._maintenance():
@@ -260,8 +270,6 @@ class LeanStackInstaller:
             except Exception as e:
                 self._fail_phase(title, e, spinner)
 
-        self.render_completion_card()
-
     def _run_provision(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         with self._maintenance():
             return self._provision_child(tuning, spinner)
@@ -276,20 +284,18 @@ class LeanStackInstaller:
         ]
         if self.dry_run:
             cmd.append("--dry-run")
-        proc = subprocess.run(
-            cmd,
-            input=json.dumps(tuning),
-            text=True,
-            cwd=self.base_dir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **(self.maintenance_lock.child_options() if self.maintenance_lock else {}),
-        )
+        options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
+        if self.receipt:
+            options['env'][JOIN_ENV] = self.receipt.directory.name
+        proc = subprocess.run(cmd, input=json.dumps(tuning), text=True, cwd=self.base_dir,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         if proc.returncode != 0:
             for line in proc.stderr.splitlines():
                 if line.startswith("Completed phases:"):
                     print("Provisioning " + sanitized_detail(line), file=sys.stderr)
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "provision failed")
+        if self.receipt:
+            self.receipt.reload()
         if proc.stderr.strip():
             warning = sanitized_detail(proc.stderr)
             self.warnings.append(warning)
@@ -299,7 +305,9 @@ class LeanStackInstaller:
 
     def _run_phase6(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         with self._maintenance():
-            return self._deploy_control_plane(tuning, spinner)
+            paths = scope.control_paths(Path(self.base_dir)) if self.receipt else ()
+            with scope.record(self.receipt, 'control plane deployment', paths):
+                return self._deploy_control_plane(tuning, spinner)
 
     def _deploy_control_plane(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if self.dry_run:
@@ -365,7 +373,7 @@ class LeanStackInstaller:
         tpl_dir = os.path.join(self.base_dir, "core", "templates")
         if os.path.exists(tpl_dir):
             for t in os.listdir(tpl_dir):
-                shutil.copy2(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
+                install_file(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
         verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib",
                        template_target="/etc/lsctl/templates")
         _run([sys.executable, "/etc/lsctl/lib/log_rotation.py", "install"],
@@ -373,7 +381,7 @@ class LeanStackInstaller:
 
         prof_src = os.path.join(self.base_dir, "core", "config", "profiles.yaml")
         if os.path.exists(prof_src) and not os.path.exists("/etc/lsctl/profiles.yaml"):
-            shutil.copy2(prof_src, "/etc/lsctl/profiles.yaml")
+            install_file(prof_src, "/etc/lsctl/profiles.yaml")
 
         # Load centralized version configuration
         v_file = os.path.join(self.base_dir, "core", "version.json")
@@ -386,8 +394,10 @@ class LeanStackInstaller:
                 pass
 
         # Initialize schema before reporting an installed schema version.
-        _run([sys.executable, os.path.join(bin_dir, "ls-upgrade"), "--migrate-only", "--no-git-pull",
-              "--repo-dir", self.base_dir], phase="control-plane schema", maintenance_lock=self.maintenance_lock)
+        registry = scope.registry_paths(self.receipt.root) if self.receipt else ()
+        with scope.record(self.receipt, 'control-plane schema', registry):
+            _run([sys.executable, os.path.join(bin_dir, "ls-upgrade"), "--migrate-only", "--no-git-pull",
+                  "--repo-dir", self.base_dir], phase="control-plane schema", maintenance_lock=self.maintenance_lock)
 
         # Initialize version record
         version_data = {
@@ -400,7 +410,9 @@ class LeanStackInstaller:
 
     def _run_phase7(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         with self._maintenance():
-            return self._deploy_background_units(tuning, spinner)
+            paths = scope.background_paths(Path(self.base_dir), self.receipt.root) if self.receipt else ()
+            with scope.record(self.receipt, 'background service deployment', paths, units=BACKGROUND_UNITS):
+                return self._deploy_background_units(tuning, spinner)
 
     def _deploy_background_units(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
         if self.dry_run:
@@ -409,6 +421,13 @@ class LeanStackInstaller:
         run = lambda command: _run(command, phase="background service deployment")
         install_units(os.path.join(self.base_dir, "systemd"), "/etc/systemd/system", run)
         activate_units(run)
+        if self.receipt:
+            for unit in BACKGROUND_UNITS:
+                run(["systemctl", "is-active", "--quiet", unit])
+            ready = run(["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
+                         "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])
+            if ready.stdout != "leanstack-angie-ready\n":
+                raise ProvisionError('postcheck', 'Angie readiness', 'Unexpected response body')
 
     def render_completion_card(self):
         title = "LEANSTACK DRY RUN COMPLETE" if self.dry_run else "LEANSTACK DEPLOYMENT COMPLETE"
@@ -444,15 +463,16 @@ def main(argv=None):
     installer = LeanStackInstaller(
         dry_run=args.dry_run,
         non_interactive=args.non_interactive,
-        php_ver=args.php
+        php_ver=args.php,
+        transactional=True,
     )
     try:
         installer.run()
     except MaintenanceBusy as error:
         print(f"BUSY: {error}", file=sys.stderr)
         return 75
-    except (ProvisionError, OSError, ValueError) as error:
-        print(f"ERROR: {sanitized_detail(error)}", file=sys.stderr)
+    except (ProvisionError, RuntimeError, OSError, ValueError, KeyboardInterrupt, subprocess.SubprocessError) as error:
+        print(f"ERROR: {sanitized_detail(error) or 'Installation interrupted'}", file=sys.stderr)
         return 1
     return 0
 

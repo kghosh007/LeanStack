@@ -1,6 +1,9 @@
 # LeanStack reliability implementation plan
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
+
+**Installer recovery, 19 November 2026.** Failed-install rollback and previewable uninstall are implemented under #0186. The Ubuntu 24.04 amd64 pilot exercised fresh install, failed reinstall, tenant-safe removal after reboot, and standalone recovery. Exact host restoration uses an external pre-install checkpoint. Release qualification on the remaining platforms is open. [Installer recovery guide and evidence](docs/implementation/installer-rollback-and-uninstall.md)
+
 Current priority, 19 November 2026. **P8.1 installed lifecycle verification.** The guarded runner and local checks are complete. The first Ubuntu 24.04 amd64 pilot must establish a working fresh install, a seeded upgrade, continued WooCommerce orders and native scheduled rotation. Upcoming backup and restore work is **Coming soon**. [Run instructions and platform evidence](docs/implementation/evidence/P8.1.md) · [Release criteria](docs/implementation/phase-8-validation.md#p81--verify-the-supported-installation-and-lifecycle-matrix)
 Primary executor: GPT-6.1 Sol at medium reasoning for bounded changes; high reasoning for the steps marked High.
 

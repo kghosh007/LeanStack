@@ -135,7 +135,7 @@ def bootstrap_fixture(test):
     root = Path(temporary.name)
     for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git', 'core/bin', 'core/lib'):
         (root / name).mkdir(parents=True)
-    for name in ('tui.py', 'provision.py', 'probe.py', 'telemetry.py'):
+    for name in ('tui.py', 'provision.py', 'probe.py', 'telemetry.py', 'install_scope.py'):
         (root / 'installer' / name).write_text('# fixture')
     (root / 'installer/__init__.py').write_text('# fixture')
     for name in COMMANDS:
@@ -143,6 +143,7 @@ def bootstrap_fixture(test):
     for name in HELPERS:
         (root / 'core/lib' / name).write_text('# fixture')
     shutil.copyfile(ROOT / 'core/lib/deployment.py', root / 'core/lib/deployment.py')
+    shutil.copyfile(ROOT / 'core/lib/install_recovery.py', root / 'core/lib/install_recovery.py')
     (root / 'core/version.json').write_text('{"version":"1.3.2"}')
     (root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nNAME=Ubuntu\n')
     source = (ROOT / 'install.sh').read_text().replace('"$EUID"', '"0"')

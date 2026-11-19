@@ -25,7 +25,8 @@ class BootstrapReliabilityTests(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def restrict_path(self):
-        for command in ('awk', 'nproc', 'ls', 'xargs', 'basename', 'dirname', 'sed', 'cat', 'flock', 'stat', 'mkdir', 'rm', 'find', 'chmod'):
+        for command in ('awk', 'nproc', 'ls', 'xargs', 'basename', 'dirname', 'sed', 'cat', 'flock', 'stat',
+                        'mkdir', 'rm', 'find', 'chmod', 'readlink', 'cp', 'sync', 'cmp', 'mv', 'mktemp'):
             target = self.root / 'bin' / command
             if not target.exists():
                 target.symlink_to(shutil.which(command))
@@ -93,13 +94,16 @@ class BootstrapReliabilityTests(unittest.TestCase):
                 result = self.run_bootstrap(**{name: '1'})
                 self.assertEqual(result.returncode, 19, result.stderr)
                 self.assertFalse((self.root / 'child').exists())
+                self.assertFalse(target.exists())
+                self.assertFalse(list(target.parent.glob('.leanstack-install.*')))
 
     def test_complete_fresh_payload_is_validated_and_launched(self):
         self.fresh_payload()
         result = self.run_bootstrap()
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertTrue((self.root / 'child').exists())
-        self.assertEqual([call['operation'] for call in self.calls() if call['command'] == 'git'], ['clone'])
+        self.assertEqual([call['operation'] for call in self.calls() if call['command'] == 'git'].count('clone'), 1)
+        self.assertFalse((self.root / 'opt/leanstack').exists())
 
     def test_missing_helper_is_fatal_before_child(self):
         for name in ('core/lib/backup.py', 'core/bin/ls-watcher'):
@@ -127,6 +131,20 @@ class BootstrapReliabilityTests(unittest.TestCase):
         self.assertEqual(source.read_text(), 'retain')
         self.assertFalse(self.calls())
         self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
+
+    def test_exact_checkpoint_requires_a_valid_id_before_package_calls(self):
+        result = self.run_bootstrap('--exact-checkpoint=', TEST_MISSING_PACKAGES='sqlite3')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(self.calls())
+
+    def test_interrupted_package_bootstrap_holds_recovery_marker(self):
+        result = self.run_bootstrap('--exact-checkpoint=external-fixture', TEST_MISSING_PACKAGES='sqlite3',
+                                    TEST_APT_FAILURE='install')
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn('external checkpoint external-fixture', result.stderr)
+        retry = self.run_bootstrap()
+        self.assertEqual(retry.returncode, 1, retry.stderr)
+        self.assertIn('recovery is pending', retry.stderr)
 
     def test_dry_run_missing_payload_does_not_fetch(self):
         self.fresh_payload()

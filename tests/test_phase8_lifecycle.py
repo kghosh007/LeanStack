@@ -4,8 +4,10 @@ from copy import deepcopy
 import gzip
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -98,24 +100,84 @@ class TestPhase8Lifecycle(unittest.TestCase):
             logs = Path(directory)
             expected = ["run-a-0", "run-a-1", "run-a-2"]
             (logs / "access.log.1").write_text(logged(expected[0]))
-            (logs / "access.log").write_text(logged(expected[1]))
+            live = logs / "access.log"
+            live.write_text(logged(expected[2]))
             with gzip.open(logs / "access.log.2.gz", "wt") as archive:
-                archive.write(logged(expected[2]))
+                archive.write(logged(expected[1]))
             phase8.verify_markers(logs, expected)
-            for token in (expected[0], "run-b-0", None):
-                (logs / "access.log").write_text(logged(token) if token else "")
+            for contents in (logged(expected[2]) * 2, logged(expected[2]) + logged("run-b-0"), ""):
+                live.write_text(contents)
                 with self.assertRaisesRegex(ValueError, "request markers"):
                     phase8.verify_markers(logs, expected)
+            (logs / "access.log.1").write_text(logged(expected[0]) + logged(expected[2]))
+            with self.assertRaisesRegex(ValueError, "final request"):
+                phase8.verify_markers(logs, expected)
+            (logs / "access.log.1").write_text(logged(expected[2]))
+            live.write_text(logged(expected[0]))
+            with self.assertRaisesRegex(ValueError, "first request"):
+                phase8.verify_markers(logs, expected)
+
+    @unittest.skipUnless(shutil.which("php"), "PHP CLI is required for the snapshot query check")
+    def test_snapshot_queries_the_same_prefixed_table_as_seed(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        body = driver.split("snapshot_site() {", 1)[1].split("<<'PHP'\n", 1)[1].split("\nPHP", 1)[0]
+        php = """
+            $wpdb = new class($argv[1]) {
+                public function __construct(public string $prefix) {}
+                public function get_var($query) {
+                    if ($query !== "SELECT value FROM {$this->prefix}leanstack_phase8 WHERE id=1") {
+                        throw new RuntimeException("Wrong tenant sentinel table");
+                    }
+                    return "fixture-sentinel";
+                }
+            };
+            $args = ["a"];
+            define("WP_REDIS_USERNAME", "fixture");
+            define("WP_REDIS_PASSWORD", "fixture");
+            define("WP_REDIS_PREFIX", "fixture:");
+            function wp_get_upload_dir() { return ["basedir" => $GLOBALS["argv"][2]]; }
+            function wp_json_encode($value) { return json_encode($value); }
+            class Redis {
+                function connect($address) {}
+                function auth($credentials) {}
+                function get($key) { return "fixture-cache"; }
+            }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "leanstack-fixture-a.txt").write_text("fixture-upload")
+            for prefix in ("wp_", "shop_b_"):
+                with self.subTest(prefix=prefix):
+                    result = subprocess.run(["php", "-n", "-r", php + body, prefix, directory],
+                                            text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["database"], "fixture-sentinel")
 
     def test_checkout_requires_real_nonce_and_persistent_distinct_orders(self):
         nonce = '<input value="3a4b5c6d7e" name="woocommerce-process-checkout-nonce">'
         self.assertEqual(phase8.checkout_nonce(nonce), "3a4b5c6d7e")
         with self.assertRaisesRegex(ValueError, "checkout did not serve"):
             phase8.checkout_nonce(nonce + nonce)
-        order = {"id": 42, "total": "10.00", "status": "on-hold", "items": [["P8.1 fixture", 1]]}
+        order = {"id": 42, "currency": "USD", "total": "10.00", "status": "on-hold",
+                 "items": [["P8.1 fixture", 1]]}
         phase8.checkout_orders([order], [order, order | {"id": 43}])
         with self.assertRaisesRegex(ValueError, "reused"):
             phase8.checkout_orders([order], [order, order])
+        with self.assertRaisesRegex(ValueError, "differs"):
+            phase8.checkout_orders([order], [order, order | {"id": 43, "currency": "EUR"}])
+        with self.assertRaisesRegex(ValueError, "additional order"):
+            phase8.checkout_orders([], [order])
+
+    def test_seed_requires_exactly_one_persisted_order(self):
+        order = {"id": 42, "currency": "USD", "total": "10.00", "status": "on-hold",
+                 "items": [["P8.1 fixture", 1]]}
+        with tempfile.TemporaryDirectory() as directory:
+            orders = Path(directory) / "orders.json"
+            for observation, expected in ([], 1), ([order, order], 1), ([order | {"total": "1.00"}], 1), ([order], 0):
+                with self.subTest(observation=observation):
+                    orders.write_text(json.dumps(observation))
+                    result = subprocess.run(["python3", str(INTEGRATION / "phase8_lifecycle.py"), "seed-order",
+                                             str(orders)], capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, expected, result.stderr)
 
 
 if __name__ == "__main__":

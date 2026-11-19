@@ -46,6 +46,7 @@ gate() {
 record_platform() {
     date -u --iso-8601=seconds
     printf '%s %s %s\n' "$PRETTY_NAME" "$(uname -m)" "$(dpkg --print-architecture)"
+    cat /proc/sys/kernel/random/boot_id
     systemd --version
     df -h / /home /var/log
     df -i / /home /var/log
@@ -159,11 +160,14 @@ inventory() {
 
 repeat_install() {
     snapshot "$run/before.json"
+    order_snapshot "$run/before-orders.json"
     inventory > "$run/before-inventory"
     bootstrap "$candidate"
     phase=repeat-install-tenant-state
     snapshot "$run/after.json"
     check compare "$run/before.json" "$run/after.json" both
+    order_snapshot "$run/after-orders.json"
+    cmp "$run/before-orders.json" "$run/after-orders.json"
     inventory | cmp "$run/before-inventory" -
 }
 
@@ -354,13 +358,14 @@ assert json.load(sys.stdin) == {"php": sys.argv[1], "sql": 1}, "unexpected live 
     site_wp "$label" <<'PHP'
 global $wpdb;
 $label = $args[0];
+$table = $wpdb->prefix . 'leanstack_phase8';
 $file = wp_get_upload_dir()['basedir'] . "/leanstack-fixture-$label.txt";
 $cache = new Redis();
 $cache->connect('/run/valkey/valkey.sock');
 $cache->auth([WP_REDIS_USERNAME, WP_REDIS_PASSWORD]);
 echo wp_json_encode([
     'upload' => hash_file('sha256', $file),
-    'database' => $wpdb->get_var("SELECT value FROM ${$wpdb->prefix}leanstack_phase8 WHERE id=1"),
+    'database' => $wpdb->get_var("SELECT value FROM $table WHERE id=1"),
     'cache' => $cache->get(WP_REDIS_PREFIX . 'phase8-sentinel'),
 ]);
 PHP
@@ -412,6 +417,7 @@ $orders = wc_get_orders([
 echo wp_json_encode(array_map(static function ($order) {
     return [
         'id' => $order->get_id(), 'total' => number_format((float) $order->get_total(), 2, '.', ''),
+        'currency' => $order->get_currency(),
         'status' => $order->get_status(), 'items' => array_values(array_map(static function ($item) {
             return [$item->get_name(), (int) $item->get_quantity()];
         }, $order->get_items())),
@@ -487,6 +493,7 @@ seed() {
     phase=seed-checkout
     checkout
     order_snapshot "$run/orders.json"
+    check seed-order "$run/orders.json"
     snapshot "$run/seed.json"
 }
 
@@ -533,6 +540,18 @@ marker() {
     local domain=$1 token=$2 list=$3
     [[ $(http "$domain" "/?phase8_marker=$token" -o /dev/null -w '%{http_code}') == 200 ]]
     printf '%s\n' "$token" >> "$list"
+}
+
+wait_first_markers() {
+    local deadline=$((SECONDS + 75))
+    while (( SECONDS < deadline )); do
+        if grep -Fq "/?phase8_marker=$3-a-0 HTTP/" "$1" &&
+           grep -Fq "/?phase8_marker=$3-b-0 HTTP/" "$2"; then
+            return
+        fi
+        sleep 1
+    done
+    fail 'first requests did not reach both original access logs'
 }
 
 wait_rotation() {
@@ -612,16 +631,19 @@ rotation() {
     old_b=$(stat -c %i "$log_b/access.log")
     marker "$A" "$token-a-0" "$run/a-markers"
     marker "$B" "$token-b-0" "$run/b-markers"
+    wait_first_markers "$log_a/access.log" "$log_b/access.log" "$token"
     oversize_log "$log_a/access.log"
     oversize_log "$log_b/access.log"
     phase=scheduled-rotation
     accelerate_timer
+    systemctl show -p TimersCalendar -p TimersMonotonic -p RandomizedDelayUSec logrotate.timer > "$run/effective-schedule"
     for i in {1..8}; do
         marker "$A" "$token-a-$i" "$run/a-markers"
         marker "$B" "$token-b-$i" "$run/b-markers"
         sleep 4
     done
     wait_rotation "$initial" "$wait"
+    systemctl show -p LastTriggerUSecMonotonic logrotate.timer
     systemctl show -p InvocationID -p ExecMainStatus -p ExecMainStartTimestampMonotonic logrotate.service
     journalctl -b -u logrotate.timer -u logrotate.service -n 40 --no-pager
     marker "$A" "$token-a-9" "$run/a-markers"

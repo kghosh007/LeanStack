@@ -123,36 +123,48 @@ def checkout_nonce(page):
     return form.values[0]
 
 
+def verify_orders(orders):
+    """Require the expected fixture order fields and distinct persisted IDs."""
+    for order in orders:
+        require(isinstance(order, dict) and type(order.get("id")) is int and order["id"] > 0
+                and order["currency"] == "USD" and order["total"] == "10.00"
+                and order["status"] == "on-hold" and order["items"] == [["P8.1 fixture", 1]],
+                "WooCommerce order differs from the submitted fixture")
+    require(len({order["id"] for order in orders}) == len(orders), "checkout reused a prior order")
+
+
 def checkout_orders(before, after):
-    """Require previously acknowledged orders and two distinct new fixture orders."""
+    """Require the existing orders and exactly one additional fixture order."""
     require(isinstance(before, list) and isinstance(after, list), "missing checkout observations")
     require(before and len(after) == len(before) + 1, "expected one additional order")
     require(after[:-1] == before, "previous WooCommerce order changed")
-    for order in after:
-        require(isinstance(order["id"], int) and order["id"] > 0 and order["total"] == "10.00"
-                and order["status"] == "on-hold" and order["items"] == [["P8.1 fixture", 1]],
-                "WooCommerce order differs from the submitted fixture")
-    require(len({order["id"] for order in after}) == len(after), "checkout reused a prior order")
+    verify_orders(after)
 
 
 def verify_markers(directory, expected):
-    """Count every successful fixture request across the live log and archives."""
-    require(expected and len(expected) == len(set(expected)), "invalid request marker manifest")
+    """Require every request once, with the first archived and the last live."""
+    require(len(expected) >= 2 and len(expected) == len(set(expected)), "invalid request marker manifest")
     wanted = {token.encode() for token in expected}
     run_prefix = expected[0].rsplit("-", 2)[0].encode() + b"-"
     require(all(token.startswith(run_prefix) for token in wanted), "mixed request marker runs")
     files = sorted(directory.glob("access.log.*"))
     require(len(files) <= 4, "access log exceeds four archives")
-    require((directory / "access.log.1").is_file(), "latest archive is unavailable")
+    live = directory / "access.log"
+    latest = directory / "access.log.1"
+    require(latest.is_file(), "latest archive is unavailable")
     counts = Counter()
-    for path in (directory / "access.log", *files):
+    locations = {}
+    for path in (live, *files):
         opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rb") as lines:
             for line in lines:
                 match = MARKER.search(line)
                 if match and match[1].startswith(run_prefix):
                     counts[match[1]] += 1
+                    locations[match[1]] = path
     require(counts == Counter(wanted), "request markers are missing, duplicated or routed to the wrong tenant")
+    require(locations[expected[0].encode()] == latest, "first request is missing from the latest archive")
+    require(locations[expected[-1].encode()] == live, "final request is missing from the live log")
 
 
 def main():
@@ -165,6 +177,7 @@ def main():
         "pair": ("path",),
         "compare": ("before", "after", "scope"),
         "nonce": ("page",),
+        "seed-order": ("path",),
         "orders": ("before", "after"),
         "markers": ("directory", "manifest"),
     }.items():
@@ -195,6 +208,10 @@ def dispatch(args):
         compare(load(args.before), load(args.after), DOMAINS if args.scope == "both" else DOMAINS[1:])
     elif args.case == "nonce":
         print(checkout_nonce(Path(args.page).read_text()))
+    elif args.case == "seed-order":
+        orders = load(args.path)
+        require(isinstance(orders, list) and len(orders) == 1, "expected one persisted seed order")
+        verify_orders(orders)
     elif args.case == "orders":
         checkout_orders(load(args.before), load(args.after))
     elif args.case == "markers":

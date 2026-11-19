@@ -14,7 +14,7 @@ from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
-from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, guard_tuning
+from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning
 from deployment import ANGIE_READINESS_CONF
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
@@ -23,6 +23,9 @@ from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
 
 CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
+BROTLI_MODULE_DIR = Path('/usr/lib/angie/modules')
+BROTLI_MODULES = ('ngx_http_brotli_filter_module.so', 'ngx_http_brotli_static_module.so')
+BROTLI_LOADER = 'etc/angie/modules.d/leanstack-brotli.conf'
 
 try:
     from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
@@ -426,6 +429,7 @@ def render_files(profile, php_versions, *, policy=None):
             "UMask=007\n"
         ),
         "etc/angie/angie.conf": _angie_conf(profile),
+        BROTLI_LOADER: _brotli_loader(BROTLI_MODULES),
         "etc/angie/snippets/brotli.conf": (
             "brotli on;\n"
             f"brotli_comp_level {angie['brotli_comp_level']};\n"
@@ -571,6 +575,64 @@ def _module_present(names):
     return any(os.path.exists(path) for path in names)
 
 
+def _missing_brotli_modules():
+    return [module for module in BROTLI_MODULES if not (BROTLI_MODULE_DIR / module).is_file()]
+
+
+def _brotli_loader(modules):
+    return "# Managed by LeanStack.\n" + "".join(
+        f"load_module {BROTLI_MODULE_DIR / module};\n" for module in modules)
+
+
+def _brotli_declarations(root, sources, includes, owned_loader):
+    loaded = {}
+    visited = set()
+    for config in sources:
+        for source, args in _angie_directives(root, config, visited, includes, root / "etc/angie"):
+            if source == owned_loader or len(args) != 2 or args[0] != "load_module":
+                continue
+            module = Path(args[1]).name
+            if module not in BROTLI_MODULES:
+                continue
+            if module in loaded:
+                raise ProvisionError("Angie module setup", "duplicate Brotli declaration", f"{module} in {source}")
+            loaded[module] = source
+    return loaded
+
+
+def reconcile_brotli(root, files):
+    """Adjust the rendered loader to complement declarations in the selected Angie config."""
+    root = Path(root).resolve()
+    loader = root / BROTLI_LOADER
+    includes = set()
+    if "etc/angie/angie.conf" in files:
+        pattern = loader.parent / "*.conf"
+        includes.add(pattern)
+        sources = sorted(loader.parent.glob(pattern.name))
+    else:
+        sources = [root / "etc/angie/angie.conf"]
+
+    present = os.path.lexists(loader)
+    known_content = {_brotli_loader(modules) for modules in
+                     ((), BROTLI_MODULES[:1], BROTLI_MODULES[1:], BROTLI_MODULES)}
+    current = loader.read_text(encoding="utf-8") if not loader.is_symlink() and loader.is_file() else None
+    owned = current in known_content
+    loaded = _brotli_declarations(root, sources, includes, loader if owned else None)
+    missing = [module for module in BROTLI_MODULES if module not in loaded]
+    files.pop(BROTLI_LOADER)
+    for source in loaded.values():
+        if source.relative_to(root).as_posix() in files:
+            raise ProvisionError("Angie module setup", "Brotli declaration conflicts with managed config", str(source))
+    included = any(loader.match(str(pattern)) for pattern in includes)
+    if not missing and (not owned or not included):
+        return
+    if not included or (present and not owned):
+        raise ProvisionError("Angie module setup", "cannot reconcile Brotli loader", str(loader))
+    body = _brotli_loader(missing)
+    if current != body:
+        files[BROTLI_LOADER] = body
+
+
 def adjust_angie_modules(root):
     """Drop module loaders whose shared objects are absent. Fall back the PQC curve when OpenSSL lacks it."""
     purge_so = _module_present([
@@ -580,12 +642,6 @@ def adjust_angie_modules(root):
     purge_conf = os.path.join(root, "etc/angie/modules.d/cache-purge.conf")
     if not purge_so and os.path.exists(purge_conf):
         os.remove(purge_conf)
-    brotli_so = "/usr/lib/angie/modules/ngx_http_brotli_filter_module.so"
-    if not os.path.exists(brotli_so):
-        for rel in ("etc/angie/modules.d/brotli.conf", "etc/angie/snippets/brotli.conf"):
-            path = os.path.join(root, rel)
-            if os.path.exists(path):
-                os.remove(path)
     angie_conf = os.path.join(root, "etc/angie/angie.conf")
     if not os.path.exists(angie_conf):
         return
@@ -691,7 +747,7 @@ def install_packages(php_versions):
         _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages", env=env)
     if not shutil.which("mariadbd") or not shutil.which("mariadb"):
         _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages", env=env)
-    if not shutil.which("angie"):
+    if not shutil.which("angie") or _missing_brotli_modules():
         _run(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
              phase="web packages", env=env)
     for ver in php_versions:
@@ -895,6 +951,13 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
             with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
                 install_packages(php_versions)
             completed.append(phase)
+            if BROTLI_LOADER in files:
+                phase = "Angie module setup"
+                missing = _missing_brotli_modules()
+                if missing:
+                    raise ProvisionError(phase, "required module missing",
+                                         f"{', '.join(missing)} from angie-module-brotli")
+                reconcile_brotli(root, files)
             phase = 'cache startup boundary'
             current = preflight_cache(files, cache_socket, maintenance_lock)
             if ((cache_before['service'] and cache_before['service'] != current['service'])
@@ -908,6 +971,10 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None)
         if live:
             files = {path: content for path, content in files.items() if not path.startswith('etc/mysql/')}
         else:
+            if BROTLI_LOADER in files:
+                phase = "Angie module setup"
+                reconcile_brotli(root, files)
+            phase = "configuration publication"
             db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()
                                                  if path.startswith('etc/mysql/')})
         write_files(root, files)

@@ -107,6 +107,46 @@ class InstallerFailureTests(unittest.TestCase):
                 provision.install_packages(["8.3"])
             self.assertTrue(any(package in argv and "install" in argv for argv in calls))
 
+    def test_web_packages_cover_partial_angie_install(self):
+        for missing in (None, "angie", "filter", "static"):
+            with self.subTest(missing=missing), \
+                 mock.patch.object(provision.shutil, "which", side_effect=lambda name: (
+                     None if name == missing else "/fixture/" + name)), \
+                 mock.patch.object(Path, "is_file", side_effect=lambda path: (
+                     f"brotli_{missing}_module.so" not in path.name), autospec=True), \
+                 mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
+                 mock.patch.object(provision, "configure_angie_repo", return_value=True), \
+                 mock.patch.object(provision, "_run") as run:
+                provision.install_packages(["8.3"])
+                web_calls = [call.args[0] for call in run.call_args_list if "angie-module-brotli" in call.args[0]]
+                self.assertEqual(len(web_calls), int(missing is not None))
+
+    def test_missing_brotli_after_packages_stops_publication_and_activation(self):
+        for missing in ("filter", "static"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as root:
+                modules = Path(root) / "modules"
+                modules.mkdir()
+                present = "static" if missing == "filter" else "filter"
+                (modules / f"ngx_http_brotli_{present}_module.so").touch()
+                files = {"etc/angie/modules.d/leanstack-brotli.conf": "candidate"}
+                with mock.patch.object(provision, "render_files", return_value=files), \
+                     mock.patch.object(provision.os, "geteuid", return_value=0), \
+                     mock.patch.object(provision, "install_packages") as packages, \
+                     mock.patch.object(provision, "BROTLI_MODULE_DIR", modules), \
+                     mock.patch.object(provision, "prepare_host") as prepare, \
+                     mock.patch.object(provision, "write_files") as write, \
+                     mock.patch.object(provision, "adjust_angie_modules") as adjust, \
+                     mock.patch.object(provision, "validate_host") as validate, \
+                     mock.patch.object(provision, "host_services") as activate:
+                    with self.assertRaisesRegex(provision.ProvisionError, f"brotli_{missing}_module.so.*angie-module-brotli"):
+                        provision.apply_document(self.profile, ["8.3"], "/", False)
+                    packages.assert_called_once()
+                    prepare.assert_not_called()
+                    write.assert_not_called()
+                    adjust.assert_not_called()
+                    validate.assert_not_called()
+                    activate.assert_not_called()
+
     def test_offline_root_does_not_download_or_run_host_commands(self):
         with tempfile.TemporaryDirectory() as root, \
              mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
@@ -130,6 +170,102 @@ class InstallerFailureTests(unittest.TestCase):
             path.write_text("user fixture on ~fixture:*\n")
             provision.write_files(root, {"etc/valkey/users.acl": "user default off\n"})
             self.assertEqual(path.read_text(), "user fixture on ~fixture:*\n")
+
+    def test_offline_renderer_loads_both_brotli_modules_before_http(self):
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()), \
+             mock.patch.object(provision, "_run", side_effect=AssertionError("host command")):
+            root = Path(root)
+            profile = provision.TuningCalculator(
+                provision.HardwareProbe(sim_ram_mb=4096, sim_cores=2, root=str(root)).probe_all(),
+                root=str(root)).to_document()
+            provision.apply_document(profile, ["8.3"], str(root), False)
+            main = (root / "etc/angie/angie.conf").read_text()
+            self.assertLess(main.index("include /etc/angie/modules.d/*.conf;"), main.index("http {"))
+            modules = root / "etc/angie/modules.d"
+            loaders = "\n".join(path.read_text() for path in modules.glob("*.conf"))
+            for module in ("brotli_filter", "brotli_static", "cache_purge"):
+                self.assertEqual(loaders.count(f"ngx_http_{module}_module.so"), 1)
+            snippet = (root / "etc/angie/snippets/brotli.conf").read_text()
+            self.assertIn("brotli on;", snippet)
+            self.assertIn("brotli_static on;", snippet)
+
+    def test_brotli_reapply_preserves_operator_loaders_and_adds_only_complement(self):
+        with tempfile.TemporaryDirectory() as root:
+            filter_module, static_module = provision.BROTLI_MODULES
+            module_dir = Path(root) / "etc/angie/modules.d"
+            module_dir.mkdir(parents=True)
+            managed = Path(root) / provision.BROTLI_LOADER
+            operator = module_dir / "20-local.conf"
+            disabled = module_dir / "30-disabled.conf.disabled"
+            disabled.write_text(f"load_module modules/{filter_module};\n")
+            operator_loaders = (f"# load_module modules/{static_module};\n",
+                                f"load_module 'modules/{filter_module}';\n",
+                                f'load_module "/usr/lib/angie/modules/{static_module}";\n')
+            for count in (1, 2, 3, 1):
+                with self.subTest(count=count):
+                    body = "".join(operator_loaders[:count])
+                    operator.write_text(body)
+                    files = {"etc/angie/angie.conf": "", provision.BROTLI_LOADER: "candidate"}
+                    provision.reconcile_brotli(root, files)
+                    provision.write_files(root, files)
+                    self.assertEqual(operator.read_text(), body)
+                    generated = managed.read_text()
+                    self.assertEqual(generated.count(filter_module), int(count == 1))
+                    self.assertEqual(generated.count(static_module), int(count < 3))
+                    files[provision.BROTLI_LOADER] = "candidate"
+                    provision.reconcile_brotli(root, files)
+                    self.assertNotIn(provision.BROTLI_LOADER, files)
+                    self.assertEqual(managed.read_text(), generated)
+
+    def test_brotli_uses_retained_main_config_and_active_operator_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            configuration = Path(root) / "etc/angie"
+            (configuration / "modules.d").mkdir(parents=True)
+            filter_module, static_module = provision.BROTLI_MODULES
+            main = f'include modules.d/*.conf;\nload_module "modules/{filter_module}";\n'
+            (configuration / "angie.conf").write_text(main)
+            operator = configuration / "operator.conf"
+            operator.write_text(f"load_module modules/{static_module};\n")
+            symlink = configuration / "modules.d/local.conf"
+            symlink.symlink_to(operator)
+            files = {provision.BROTLI_LOADER: "candidate"}
+            provision.reconcile_brotli(root, files)
+            self.assertEqual(files, {})
+            self.assertEqual((configuration / "angie.conf").read_text(), main)
+            self.assertEqual(symlink.readlink(), operator)
+            self.assertIn(static_module, operator.read_text())
+
+    def test_brotli_conflicts_keep_operator_files(self):
+        for conflict in ("edited loader", "symlink", "duplicate", "inactive include", "planned overwrite"):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as root:
+                loader = Path(root) / provision.BROTLI_LOADER
+                loader.parent.mkdir(parents=True)
+                main = loader.parent.parent / "angie.conf"
+                operator = loader.parent / "operator.conf"
+                filter_module = provision.BROTLI_MODULES[0]
+                operator.write_text(f"load_module modules/{filter_module};\n")
+                main.write_text("include modules.d/*.conf;\n")
+                if conflict == "edited loader":
+                    loader.write_text("# operator modification\n")
+                elif conflict == "symlink":
+                    target = loader.parent.parent / "local-loader.conf"
+                    target.write_text("# operator loader\n")
+                    loader.symlink_to(target)
+                elif conflict == "duplicate":
+                    main.write_text(operator.read_text() + main.read_text())
+                elif conflict == "inactive include":
+                    main.write_text("# include modules.d/*.conf;\n")
+                before = {path: path.read_bytes() for path in (main, operator, loader) if path.exists()}
+                expected = "duplicate Brotli declaration" if conflict == "duplicate" else "cannot reconcile Brotli loader"
+                files = {provision.BROTLI_LOADER: "candidate"}
+                if conflict == "planned overwrite":
+                    files[str(operator.relative_to(root))] = "# candidate\n"
+                    expected = "Brotli declaration conflicts with managed config"
+                with self.assertRaisesRegex(provision.ProvisionError, expected):
+                    provision.reconcile_brotli(root, files)
+                self.assertEqual({path: path.read_bytes() for path in before}, before)
+                if conflict == "symlink":
+                    self.assertEqual(loader.readlink(), target)
 
     def test_required_write_and_validation_failures_stop_activation(self):
         for failed in ("write", "validate"):

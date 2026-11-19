@@ -152,6 +152,22 @@ class TestPhase8Lifecycle(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["database"], "fixture-sentinel")
 
+    def test_fixture_php_runner_preserves_arguments_and_source(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        runner = "site_wp() {" + driver.split("site_wp() {", 1)[1].split("}", 1)[0] + "}"
+        script = """
+            set -euo pipefail
+            wp() {
+                [[ "$#" == 3 && "$1" == eval-file && "$2" == - && "$3" == "$expected" ]]
+                cmp - <(printf '%s\n' '<?php' 'echo $args[0];')
+            }
+            expected=$1
+        """
+        result = subprocess.run(["bash", "-c", script + "\n" + runner + "\nsite_wp \"$expected\"",
+                                 "fixture", "synthetic-'é-value"], input="echo $args[0];\n",
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_checkout_requires_real_nonce_and_persistent_distinct_orders(self):
         nonce = '<input value="3a4b5c6d7e" name="woocommerce-process-checkout-nonce">'
         self.assertEqual(phase8.checkout_nonce(nonce), "3a4b5c6d7e")

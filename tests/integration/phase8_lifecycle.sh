@@ -248,7 +248,9 @@ site() {
 }
 
 wp() { host_command runuser -u "$account" -- "/usr/bin/php$site_php" /usr/local/bin/wp --path="$webroot" "$@"; }
-site_wp() { wp eval "$(cat)" "$@"; }
+site_wp() {
+    (printf '%s\n' '<?php'; cat) | wp eval-file - "$@"
+}
 
 create() {
     local domain=$1 profile=$2

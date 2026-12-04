@@ -258,9 +258,15 @@ create() {
         --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password"
 }
 
+# Seed site-specific database, upload and object-cache sentinels on a guarded guest.
+# Args: registered fixture domain and its single-letter fixture label.
+# Stdout: private fixture trace.
+# Returns: nonzero if setup, login verification or registry readback fails.
 seed_site() {
     local domain=$1 label=$2 token="fixture-$2-v1"
     site "$domain"
+    # Exercise cacheable article and product paths on both synthetic sites.
+    wp rewrite structure '/%postname%/'
     site_wp "$label" "$token" "$site_password" <<'PHP'
 global $wpdb;
 [$label, $token, $password] = $args;
@@ -315,6 +321,10 @@ foreach (['a', 'b'] as $site) {
 PHP
 }
 
+# Publish the synthetic product and bank-transfer checkout page on shop B.
+# Args: none.
+# Stdout: private fixture trace.
+# Returns: nonzero if WooCommerce or the checkout setup fails.
 seed_checkout() {
     site "$B"
     wp plugin is-active woocommerce
@@ -327,6 +337,8 @@ if (is_wp_error($checkout) || !$checkout) {
     throw new RuntimeException('Fixture checkout page failed');
 }
 update_option('woocommerce_checkout_page_id', $checkout);
+// The public checkout fixture must leave WooCommerce's initial coming-soon mode.
+update_option('woocommerce_coming_soon', 'no');
 update_option('woocommerce_enable_guest_checkout', 'yes');
 update_option('woocommerce_checkout_login_reminder', 'no');
 update_option('woocommerce_default_country', 'US:CA');
@@ -436,8 +448,9 @@ expect_page_cache() {
     local domain=$1 path=$2 token=$3 expected=$4
     [[ "$path" =~ ^/[a-zA-Z0-9/_-]+$ && "$path" != //* ]]
     http "$domain" "$path" -D "$run/cache-headers" -o "$run/cache-body"
-    grep -Fq -- "$token" "$run/cache-body"
-    grep -Eiq "^X-Microcache:[[:blank:]]*$expected[[:space:]]*$" "$run/cache-headers"
+    grep -Fq -- "$token" "$run/cache-body" || fail "$domain missing fixture content on expected $expected"
+    grep -Eiq "^X-Microcache:[[:blank:]]*$expected[[:space:]]*$" "$run/cache-headers" ||
+        fail "$domain expected X-Microcache $expected"
 }
 
 # Verify the replacement MU through actual content saves and subsequent public requests.

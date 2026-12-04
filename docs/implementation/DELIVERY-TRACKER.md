@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Next action — CL-04.** Verify content freshness before switching the bridge off. The archive, read-only inventory and operator disposition are available. The source remains present pending retirement. [Inventory and disposition](bridge-retirement.md) · [Archive receipt](evidence/CL-01.md) · [Retirement procedure and module contracts](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [Current system audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
+**Current milestone — bridge retirement.** The native two-shop origin check passed. Qualify any enabled CDN before switching that installation, and preserve each installed copy before removal. [Origin cutover evidence](evidence/CL-04.md) · [Inventory and disposition](bridge-retirement.md) · [Archive receipt](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [System audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
 
 ## Product commitment
 
@@ -21,7 +21,7 @@ Individual developers, agencies and enterprises choose shared, dedicated or mixe
 | CL-01 | Done | Release engineering | — | Compressed source restored to a fresh temporary directory and compared byte-for-byte. [Verified archive receipt](evidence/CL-01.md) |
 | CL-02 | Done | Deployment | CL-01 | Read-only CLI classifies managed, absent, modified and unresolved paths, including static custom MU locations. [Inventory checks](bridge-retirement.md#verification) |
 | CL-03 | Done | WordPress integration | CL-02 | Published feature disposition, owning schedule and retained operator paths. [Cutover impact](bridge-retirement.md#operator-visible-changes-at-cutover) |
-| CL-04 | Active | Edge and cache | CL-03 | Independent invalidation is implemented. Real PHP tested cache key variants, provider acknowledgement and legacy overlap. Qualify a native two-shop cutover and any enabled CDN before removal. [Cutover checks](bridge-retirement.md#content-freshness-during-cutover) |
+| CL-04 | Partial | Edge and cache | CL-03 | Native origin checks passed for article and product edits, tenant isolation, private bypass and persisted checkout. CDN-enabled sites still require public edge verification. [Two-shop evidence](evidence/CL-04.md) |
 | CL-05 | Planned | Deployment | CL-04 | Remove the active source and required/copy entries from fresh provisioning, manifest, deployment validators and both update paths. Replace positional bridge lookups with named legacy recognition. A clean install and new site work with the archive unavailable. |
 | CL-06 | Planned | Tenant migration | CL-05 | Retire known deployed copies under the maintenance lease after taking private per-install before-images. Once the bridge stops loading, remove its recorded optimization schedule and verify it stays absent. Preserve modified files and ambiguous paths, identify affected sites and provide an operator resolution. Test absent copies, standalone update and retry after interruption. |
 | CL-07 | Planned | WordPress verification | CL-06 | On fresh and populated installations, inspect MU discovery, the legacy class, hooks and schedules in fresh WordPress requests. Verify independent cron runs a due event, SSI renders, retained shield/APCu/SMTP behavior follows site policy, and the second shop keeps its orders. Repeat the upgrade. |

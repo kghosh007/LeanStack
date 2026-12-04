@@ -66,24 +66,62 @@ final class Pending {
     public static array $urls = array();
 }
 
-/** Remove current and historical FastCGI keys inside the selected tenant cache. */
+/** Ask the configured Angie worker to purge one literal HTTPS GET key on loopback. */
+function purge_origin( string $host, string $path ): bool {
+    // Angie decodes the URI. Never pass a wildcard, a traversal segment or an alternate route.
+    $decoded = rawurldecode( $path );
+    if ( '/' !== substr( $path, 0, 1 ) || preg_match( '~[\x00-\x1f\x7f*?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ) {
+        return false;
+    }
+    // The cache key uses the original request_uri. Protect percent escapes from
+    // Angie's single URI decode when it captures the path in the purge location.
+    $wire_path = str_replace( '%2F', '/', rawurlencode( $path ) );
+    $reply = wp_remote_get( 'http://127.0.0.1/leanstack-purge' . $wire_path, array(
+        'headers' => array( 'Host' => $host ), 'timeout' => 2, 'redirection' => 0,
+    ) );
+    // The cache-purge module returns 412 for an absent key. The optional-module
+    // vhost returns 204 without purging and cannot acknowledge this request.
+    return ! is_wp_error( $reply ) && in_array( wp_remote_retrieve_response_code( $reply ), array( 200, 412 ), true );
+}
+
+/** Remove current and historical keys. A private worker directory requires a native purge. */
 function evict( string $directory, string $host, string $path ): bool {
     $ok = true;
     foreach ( array_unique( array( $path, rtrim( $path, '/' ), rtrim( $path, '/' ) . '/' ) ) as $variant ) {
         if ( '' === $variant ) {
             continue;
         }
+        $needs_worker = false;
         foreach ( array( 'http', 'https' ) as $scheme ) {
             foreach ( array( '', 'ls-v2:' ) as $namespace ) {
                 $key = md5( $namespace . $scheme . 'GET' . $host . $variant );
-                $parent = $directory . '/' . substr( $key, -1 ) . '/' . substr( $key, -3, 2 );
+                $prefix = $directory . '/' . substr( $key, -1 );
+                $parent = $prefix . '/' . substr( $key, -3, 2 );
                 $file = $parent . '/' . $key;
+                if ( is_link( $prefix ) || is_link( $parent ) || is_link( $file ) ) {
+                    $ok = false;
+                    continue;
+                }
+                // Angie initially creates hash directories with mode 0700. A tenant's
+                // file_exists() returns false for every child until it can traverse them.
+                if ( ( is_dir( $prefix ) && ! is_executable( $prefix ) ) ||
+                    ( is_dir( $parent ) && ! is_executable( $parent ) ) ) {
+                    $needs_worker = $needs_worker || 'https' === $scheme;
+                    continue;
+                }
                 if ( file_exists( $file ) ) {
-                    if ( realpath( $parent ) !== $parent || is_link( $file ) || ! unlink( $file ) ) {
+                    if ( realpath( $parent ) !== $parent ) {
+                        $ok = false;
+                    } elseif ( ! is_writable( $parent ) && 'https' === $scheme ) {
+                        $needs_worker = true;
+                    } elseif ( ! unlink( $file ) ) {
                         $ok = false;
                     }
                 }
             }
+        }
+        if ( $needs_worker ) {
+            $ok = purge_origin( $host, $variant ) && $ok;
         }
     }
     return $ok;
@@ -136,7 +174,8 @@ function flush(): void {
     // WP-CLI can run as root. Only the tenant owner may unlink cache entries.
     $owns_cache = function_exists( 'posix_geteuid' ) && 0 !== posix_geteuid() &&
         realpath( $directory ) === $directory && fileowner( $directory ) === posix_geteuid();
-    $hosts = array( $primary, 'www.' . $primary );
+    // Site creation publishes the www alias only for a two-label primary name.
+    $hosts = 1 === substr_count( $primary, '.' ) ? array( $primary, 'www.' . $primary ) : array( $primary );
     $edge = array();
     $ok = $owns_cache;
     foreach ( $urls as $url ) {

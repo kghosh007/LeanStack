@@ -51,6 +51,7 @@ CRON_LEGACY_TEMPLATES = {
 SETTINGS_LEGACY_TEMPLATES = {
     'leanstack-bridge.php.tpl': '1ca48c47658d953e0bee19b5beaa0543a2f9545e43a30bdec05fde8b22537846',
     'leanstack-holepunch.php.tpl': '548d881be2f317ecc9be9d7d4a360f1299b97b453f43242c80b92d027b76842e',
+    'leanstack-page-cache.php.tpl': 'a2e760bffb1386760a19e489b238c577f9dd49dafa1a79a1c53c9fcdd782d8f0',
     'vhost.conf.tpl': 'b97b2d55f33405068bfd2afb8d829221e8752585c7bed8e61e92a0f54981671e',
     'pool.conf.tpl': 'fc6b7b85279e67690614bfb41710212033a9d0d14a6cf59fcef3337a734bcdcd',
 }

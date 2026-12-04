@@ -23,7 +23,7 @@ KNOWN = frozenset((CRON_LEGACY_TEMPLATES[TEMPLATE], SETTINGS_LEGACY_TEMPLATES[TE
                    "f898ce02cf87c471841ac029a3c8be593bb38fa6b829360adbe5a6afae1e1fad"))
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
-    "leanstack-page-cache.php": "a2e760bffb1386760a19e489b238c577f9dd49dafa1a79a1c53c9fcdd782d8f0",
+    "leanstack-page-cache.php": "135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc",
     "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
     "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",
     "leanstack-shield.php": "39a64f3ea22abbdd171ffe9ca1588d5a26a8aee1a67b3604cb9d20b1aecceb97",
@@ -149,7 +149,10 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
                     if entry.name not in SIBLINGS:
                         raise ValueError("additional MU loader needs review")
                     sibling = read_candidate(root, path, limit=LIMIT)
-                    if sibling is None or hashlib.sha256(sibling).hexdigest() != SIBLINGS[entry.name]:
+                    accepted = {SIBLINGS[entry.name]}
+                    if entry.name == "leanstack-page-cache.php":
+                        accepted.add(SETTINGS_LEGACY_TEMPLATES["leanstack-page-cache.php.tpl"])
+                    if sibling is None or hashlib.sha256(sibling).hexdigest() not in accepted:
                         raise ValueError("unreviewed MU entry point")
         finally:
             os.close(directory)

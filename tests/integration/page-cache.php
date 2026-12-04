@@ -8,6 +8,8 @@ $zone = '';
 $token = '';
 $calls = array();
 $ack = false;
+$origin_calls = array();
+$origin_status = 200;
 
 /** Capture hook registration without loading a WordPress installation. */
 function add_action( string $name, callable $handler, int $priority = 10, int $args = 1 ): void {
@@ -42,9 +44,19 @@ function is_wp_error( mixed $value ): bool {
     return false;
 }
 
-/** Both accepted and logically rejected fixture requests have HTTP status 200. */
+/** Record only synthetic loopback requests and expose the selected worker status.
+ * @param array<string, mixed> $options WordPress HTTP arguments.
+ * @return array{status: int} Synthetic origin response.
+ */
+function wp_remote_get( string $url, array $options ): array {
+    global $origin_calls, $origin_status;
+    $origin_calls[] = array( $url, $options );
+    return array( 'status' => $origin_status );
+}
+
+/** Return the configured origin status or HTTP 200 for the synthetic CDN. */
 function wp_remote_retrieve_response_code( mixed $response ): int {
-    return 200;
+    return $response['status'] ?? 200;
 }
 
 /** Read the synthetic response body. @param array{body: string} $response Provider response. */
@@ -79,6 +91,28 @@ file_put_contents( $cache . '/neighbor', 'keep' );
 expect( LeanStack\PageCache\evict( $cache, $host, '/post/' ), 'origin purge failed' );
 expect( array() === glob( $cache . '/*/*/*' ), 'a matching stale entry survived' );
 expect( 'keep' === file_get_contents( $cache . '/neighbor' ), 'unrelated file changed' );
+$key = md5( 'ls-v2:httpsGET' . $host . '/post/' );
+$leaf = $cache . '/' . substr( $key, -1 ) . '/' . substr( $key, -3, 2 );
+chmod( $leaf, 0000 );
+try {
+    if ( ! is_executable( $leaf ) ) {
+        expect( LeanStack\PageCache\evict( $cache, $host, '/post/' ), 'worker-owned key purge failed' );
+        expect( 'http://127.0.0.1/leanstack-purge/post/' === $origin_calls[0][0], 'inaccessible entry treated as absent' );
+        expect( array( 'Host' => $host ) === $origin_calls[0][1]['headers'], 'wrong tenant for worker purge' );
+        expect( 0 === $origin_calls[0][1]['redirection'], 'loopback redirect allowed' );
+    }
+} finally {
+    chmod( $leaf, 0700 );
+}
+foreach ( array( 200 => true, 412 => true, 204 => false, 403 => false, 500 => false ) as $origin_status => $expected ) {
+    expect( $expected === LeanStack\PageCache\purge_origin( $host, '/some%20page/' ), 'incorrect native purge acknowledgement' );
+    expect( 'http://127.0.0.1/leanstack-purge/some%2520page/' === end( $origin_calls )[0], 'encoded cache key changed' );
+}
+$count = count( $origin_calls );
+foreach ( array( 'relative', '/%2A', '/one/%2e%2e/other', "/bad\r\nheader" ) as $unsafe ) {
+    expect( ! LeanStack\PageCache\purge_origin( $host, $unsafe ), 'unsafe purge target accepted' );
+}
+expect( count( $origin_calls ) === $count, 'unsafe purge reached origin' );
 $urls = array( 'https://' . $host . '/post/' );
 expect( LeanStack\PageCache\purge_edge( $urls ) && ! $calls, 'disabled CDN sent a request' );
 $zone = str_repeat( 'a', 32 );

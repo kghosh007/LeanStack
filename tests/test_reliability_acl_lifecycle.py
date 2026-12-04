@@ -18,7 +18,8 @@ import test_reliability_locking as locking
 
 
 class SiteAclLifecycleTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
+        """Remap host paths and run each lifecycle test against its own Valkey instance."""
         self.fixture = locking.ControlMutationTests()
         self.fixture.binaries = ('lsctl',)
         self.fixture.setUp()
@@ -33,7 +34,8 @@ class SiteAclLifecycleTests(unittest.TestCase):
         for name in ('groupadd', 'php', 'php-fpm8.5', 'sudo', 'sleep'):
             self.fixture.stub(name, 'exit 0')
         self.fixture.stub('useradd', 'touch ' + shlex.quote(str(self.user_added)))
-        self.fixture.stub('userdel', 'touch ' + shlex.quote(str(self.user_deleted)))
+        self.fixture.stub('userdel', 'touch ' + shlex.quote(str(self.user_deleted)) +
+                          '\nrm -rf -- ' + shlex.quote(str(self.host / 'home')) + '/"${@: -1}"')
         self.fixture.edit('lsctl', 'PHP_BIN="/usr/bin/php${PHP_VER}"', 'PHP_BIN=' + shlex.quote(str(self.fixture.stubs / 'php')))
         self.fixture.edit('lsctl', 'WP_MASTER_TEMPLATE="/opt/templates/wordpress"',
                           'WP_MASTER_TEMPLATE=' + shlex.quote(str(self.host / 'opt/templates/wordpress')))
@@ -147,6 +149,33 @@ exit 0""")
 
     def delete(self):
         return self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
+
+    def test_unix_retirement_failure_retains_registration_and_home(self) -> None:
+        """Keep the identity and home after a busy or partially removed Unix account."""
+        self.fixture.assert_ok(self.fixture.create('selected.example.test'))
+        domain, user = self.rows()[0]
+        home = self.host / 'home' / user
+        marker = home / 'operator-file'
+        marker.write_text('keep until userdel succeeds')
+        self.fixture.stub('userdel', 'exit 8')
+        failed = self.delete()
+        self.assertEqual(failed.returncode, 8, failed.stderr)
+        self.assertEqual(self.rows(), [(domain, user)])
+        self.assertEqual(marker.read_text(), 'keep until userdel succeeds')
+        self.fixture.stub('userdel', 'exit 6')
+        self.assertNotEqual(self.delete().returncode, 0)
+        self.assertEqual(self.rows(), [(domain, user)])
+        self.assertTrue(marker.is_file())
+        shutil.rmtree(home)
+        self.fixture.stub('userdel', 'exit 0')
+        self.fixture.stub('getent', 'if [[ "$1" == passwd ]]; then exit 0; fi\nexec /usr/bin/getent "$@"')
+        self.assertNotEqual(self.delete().returncode, 0)
+        self.assertEqual(self.rows(), [(domain, user)])
+        self.fixture.stub('userdel', 'exit 6')
+        self.fixture.stub('getent', 'exec /usr/bin/getent "$@"')
+        self.fixture.assert_ok(self.delete())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
 
     def inject_helper(self, code):
         entrypoint = self.root / 'valkey-test-entry.py'
@@ -285,7 +314,8 @@ valkey._resp_send = inject
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
-    def test_retry_after_successful_revocation_reuses_verified_cleanup(self):
+    def test_retry_after_successful_revocation_reuses_verified_cleanup(self) -> None:
+        """A retry after account removal verifies the earlier Valkey revocation without wp-config.php."""
         user, password, prefix, config = self.selected()
         self.put_keys(user, password, [prefix + b'sentinel'])
         marker = self.root / 'registry-delete-fault'
@@ -295,7 +325,7 @@ valkey._resp_send = inject
         self.assertEqual(self.delete().returncode, 42)
         self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
         self.assertEqual(len(self.rows()), 1)
-        config.unlink()
+        self.assertFalse(config.exists())
         marker.unlink()
         self.fixture.assert_ok(self.delete())
         self.assertEqual(self.rows(), [])

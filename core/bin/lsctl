@@ -1684,8 +1684,19 @@ EOF
         fi
         sed -i "/ ${DOMAIN}$/d" /etc/hosts 2>/dev/null || true
         crontab -u "$USER_NAME" -r 2>/dev/null || true
-        if [ -n "$USER_NAME" ] && ! is_system_user "$USER_NAME"; then
-            userdel -r "$USER_NAME" 2>/dev/null || rm -rf "/home/${USER_NAME}"
+        # userdel may refuse a busy account. Keep its home and the retirement checkpoint on failure.
+        account_status=0
+        userdel -r "$USER_NAME" || account_status=$?
+        if [[ "$account_status" != 0 && "$account_status" != 6 ]]; then
+            echo "ERROR: Unix account removal failed for $DOMAIN. Registration retained. Resolve userdel's error and retry." >&2
+            exit "$account_status"
+        fi
+        # Exit 6 means the user was already absent. Check the actual identity and home before committing.
+        lookup_status=0
+        getent passwd "$USER_NAME" >/dev/null || lookup_status=$?
+        if [[ "$lookup_status" != 2 || -e "${WEB_ROOT%/htdocs}" || -L "${WEB_ROOT%/htdocs}" ]]; then
+            echo "ERROR: Cannot confirm removal of the Unix account and home for $DOMAIN. Registration retained for review." >&2
+            exit 1
         fi
 
         # 7. Remove from Database

@@ -2153,7 +2153,7 @@ EOF
         # Hardened Multi-Tenant Filesystem Permissions
         chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
         chmod 750 "/home/${USER_NAME}"
-        chown -R "${USER_NAME}:www-data" "$WEB_ROOT"
+        chown -R "${USER_NAME}:www-data" "$WEB_ROOT" "$LOG_DIR"
         chmod 750 "$WEB_ROOT"
         chmod 700 "/home/${USER_NAME}/tmp"
         chown "${USER_NAME}:${USER_NAME}" "$WP_CONFIG" 2>/dev/null || chown "${USER_NAME}:www-data" "$WP_CONFIG" 2>/dev/null || true

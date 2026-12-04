@@ -1768,7 +1768,7 @@ exit 0
         # All 50 should be distinct
         self.assertEqual(len(usernames), 50)
 
-    def test_interactive_and_noninteractive_profile_crud(self):
+    def test_interactive_and_noninteractive_profile_crud(self) -> None:
         """Verify core/lib/profiles.py create, list, show, and delete operations."""
         import tempfile
         import shutil
@@ -1788,6 +1788,7 @@ exit 0
                 "--pool-mode=dynamic",
                 "--cf",
                 "--theme=storefront",
+                "--require-plugin=woocommerce", "--require-theme",
                 "--non-interactive"
             ])
             self.assertEqual(ret, 0)
@@ -1801,6 +1802,9 @@ exit 0
             self.assertEqual(prof["pool_mode"], "dynamic")
             self.assertTrue(prof["cf"])
             self.assertEqual(prof["theme"], "storefront")
+            self.assertEqual(prof["required_plugins"], ["woocommerce"])
+            self.assertIn("woocommerce", prof["plugins"])
+            self.assertIs(prof["require_theme"], True)
             self.assertEqual(prof["admin_user"], "")
 
             # Test duplicate profile creation fails

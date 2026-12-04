@@ -136,6 +136,7 @@ def list_profiles(profiles_path: str, json_mode: bool = False) -> int:
 
 
 def show_profile(profiles_path: str, name: str, json_mode: bool = False) -> int:
+    """Print one profile, including activation requirements, or return nonzero on lookup failure."""
     try:
         profiles = load_profiles(profiles_path)
     except Exception as e:
@@ -169,6 +170,10 @@ def show_profile(profiles_path: str, name: str, json_mode: bool = False) -> int:
             print("Plugins:         " + ", ".join(plugins))
         else:
             print("Plugins:         none")
+        if p.get("required_plugins"):
+            print("Required plugins: " + ", ".join(p["required_plugins"]))
+        if p.get("require_theme"):
+            print("Required theme: " + p["theme"])
         print("==========================================================")
     return 0
 
@@ -354,6 +359,8 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
     admin_u = ""
     admin_e = ""
     non_interactive = False
+    required_plugins: list[str] = []
+    require_theme = False
 
     # Parse command line arguments
     for arg in args:
@@ -378,6 +385,15 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
             cf = arg.split("=", 1)[1].lower() in ("true", "1", "yes", "on")
         elif arg.startswith("--cache="):
             cache = arg.split("=", 1)[1]
+        elif arg.startswith("--require-plugin="):
+            slug = arg.split("=", 1)[1]
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", slug):
+                print("ERROR: --require-plugin needs a WordPress plugin slug.", file=sys.stderr)
+                return 1
+            if slug not in required_plugins:
+                required_plugins.append(slug)
+        elif arg == "--require-theme":
+            require_theme = True
         elif arg.startswith("--theme="):
             theme = arg.split("=", 1)[1]
         elif arg.startswith("--admin-user="):
@@ -550,6 +566,10 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
         if not theme:
             theme = "twentytwentyfour"
 
+    if require_theme and (theme == "none" or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", theme)):
+        print("ERROR: --require-theme needs a selected theme slug.", file=sys.stderr)
+        return 1
+
     # Assemble profile dictionary
     profiles[p_name] = {
         "description": desc,
@@ -561,10 +581,14 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
         "timezone": "UTC",
         "cache": cache,
         "cf": cf if isinstance(cf, bool) else (str(cf).lower() == "true"),
-        "plugins": ["redis-cache"],
+        "plugins": list(dict.fromkeys(["redis-cache", *required_plugins])),
         "theme": theme if theme != "none" else ""
     }
 
+    if required_plugins:
+        profiles[p_name]["required_plugins"] = required_plugins
+    if require_theme:
+        profiles[p_name]["require_theme"] = True
     try:
         save_profiles(profiles_path, profiles)
         print(f"\n✅ Created new operational profile: {p_name}")

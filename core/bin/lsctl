@@ -651,6 +651,10 @@ Commands:
   db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
+Options for profile:create:
+  --require-plugin=<slug>    Install and require an active plugin (repeatable)
+  --theme=<slug> --require-theme    Require the selected theme to be active
+
 Options for wp:create:
   sudo lsctl wp:create --domain=example.com [options]
     --profile=agency_woocommerce (Default: default)
@@ -1763,8 +1767,29 @@ except Exception:
         P_TIMEZONE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('timezone', 'UTC'))" "$PROFILE_DATA")
         P_CACHE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('cache', 'on'))" "$PROFILE_DATA")
         P_CF=$(leanstack_maintenance_external python3 -c "import json, sys; print('1' if json.loads(sys.argv[1]).get('cf', False) else '0')" "$PROFILE_DATA")
-        P_THEME=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('theme', ''))" "$PROFILE_DATA")
-        P_PLUGINS=$(leanstack_maintenance_external python3 -c "import json, sys; pl = json.loads(sys.argv[1]).get('plugins', []); print(' '.join(pl) if isinstance(pl, list) else '')" "$PROFILE_DATA")
+        # Parse component requirements before allocating any tenant resources.
+        COMPONENTS=$(leanstack_maintenance_external python3 -c '
+import json, re, sys
+profile = json.loads(sys.argv[1])
+plugins = profile.get("plugins") or []
+required = profile.get("required_plugins", [])
+theme = profile.get("theme") or ""
+require_theme = profile.get("require_theme", False)
+slug = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+if not isinstance(plugins, list) or not isinstance(required, list) or any(
+        not isinstance(item, str) or not slug.fullmatch(item) for item in [*plugins, *required]):
+    sys.exit("ERROR: Profile plugins and required_plugins must be lists of WordPress slugs.")
+if not set(required) <= set(plugins):
+    sys.exit("ERROR: Every required plugin must also appear in plugins.")
+if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
+        (theme or require_theme) and not slug.fullmatch(theme)):
+    sys.exit("ERROR: Expected a theme slug and a boolean require_theme.")
+for item in dict.fromkeys(plugins):
+    print("plugin", item, int(item in required), sep="\t")
+if theme:
+    print("theme", theme, int(require_theme), sep="\t")
+' "$PROFILE_DATA")
+
 
         ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
         if [ -z "$ADMIN_USER" ]; then
@@ -1814,8 +1839,6 @@ except Exception:
         [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
         CACHE_ARG="$P_CACHE"
         TIMEZONE="$P_TIMEZONE"
-        THEME="$P_THEME"
-        PLUGINS="$P_PLUGINS"
 
         [ -z "$ADMIN_PASS" ] && ADMIN_PASS=$(openssl rand -hex 12)
 
@@ -2192,27 +2215,32 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         # Set Timezone
         sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}" 2>/dev/null || true
 
-        # Install Plugins
-        if [ -n "$PLUGINS" ]; then
-            for PLUG in $PLUGINS; do
-                sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" plugin install "$PLUG" --activate --path="${WEB_ROOT}" 2>/dev/null || true
-            done
-            if [ -d "${WEB_ROOT}/wp-content/plugins/redis-cache" ]; then
+        # A fresh WP-CLI process must see each required activation before registration.
+        while IFS=$'\t' read -r kind slug required; do
+            [[ -n "$kind" ]] || continue
+            CREATE_STAGE="profile $kind $slug for $DOMAIN"
+            # The second command also handles an already installed, inactive package.
+            sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" install "$slug" --activate --path="$WEB_ROOT" ||
+                sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" activate "$slug" --path="$WEB_ROOT" || {
+                    status=$?
+                    if [[ "$required" == 1 ]]; then exit "$status"; fi
+                    echo "WARNING: Optional $kind $slug could not be activated for $DOMAIN." >&2
+                    continue
+                }
+            if [[ "$required" == 1 ]]; then
+                CREATE_STAGE="required profile $kind $slug for $DOMAIN"
+                sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" is-active "$slug" --path="$WEB_ROOT"
+            fi
+            if [[ "$kind" == plugin && "$slug" == redis-cache ]]; then
                 DROPIN_SRC="${WEB_ROOT}/wp-content/plugins/redis-cache/includes/object-cache.php"
-                [ ! -f "$DROPIN_SRC" ] && DROPIN_SRC="${WEB_ROOT}/wp-content/plugins/redis-cache/object-cache.php"
+                [ -f "$DROPIN_SRC" ] || DROPIN_SRC="${WEB_ROOT}/wp-content/plugins/redis-cache/object-cache.php"
                 if [ -f "$DROPIN_SRC" ]; then
                     cp -f "$DROPIN_SRC" "${WEB_ROOT}/wp-content/object-cache.php"
                     chown "${USER_NAME}:www-data" "${WEB_ROOT}/wp-content/object-cache.php"
                     chmod 644 "${WEB_ROOT}/wp-content/object-cache.php"
                 fi
             fi
-        fi
-
-        # Install Theme
-        if [ -n "$THEME" ]; then
-            sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" theme install "$THEME" --activate --path="${WEB_ROOT}" 2>/dev/null || \
-            sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" theme activate "$THEME" --path="${WEB_ROOT}" 2>/dev/null || true
-        fi
+        done <<< "$COMPONENTS"
 
         # Re-enforce tenant web root group permissions after WP-CLI plugins & theme installations
         chown -R "${USER_NAME}:www-data" "$WEB_ROOT"

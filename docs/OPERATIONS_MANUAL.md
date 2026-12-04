@@ -157,6 +157,10 @@ Dry-run needs an existing local payload and Python, with no package installation
 The `cpctl` command-line utility controls all operational tasks. It is installed at `/usr/local/bin/cpctl`.
 
 ### 3.1 Agency Operational Profiles
+
+Each profile lists its plugins and selects one active theme. Add plugin slugs to `required_plugins` to require activation before registration. Set `require_theme: true` to require the selected theme. Unmarked components are optional. The stock shop requires WooCommerce. A failed required activation triggers site-create rollback. Correct the reported cause and repeat the same creation command.
+
+For example, `lsctl profile:create studio --non-interactive --require-plugin=woocommerce --theme=storefront --require-theme` requires both WooCommerce and Storefront. Repeat `--require-plugin` for additional plugins. A stock upgrade recognizes the exact former profile file. An operator-edited profile file keeps its bytes and its existing optional behavior until its author sets the requirements.
 LeanStack includes hardware-fitted profiles defined in `/etc/cpctl/profiles.yaml`:
 
 ```bash

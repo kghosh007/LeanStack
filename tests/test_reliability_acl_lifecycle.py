@@ -101,6 +101,38 @@ exit 0""")
         password, prefix = valkey._tenant_cache_settings(config, user, '')
         return user, password, prefix.encode(), config
 
+    def test_inactive_shop_plugin_aborts_create_and_allows_retry(self) -> None:
+        """Reject a successful installer whose WooCommerce activation did not persist."""
+        create = ('lsctl', 'site:create', '--domain=shop.example.test', '--profile=agency_woocommerce',
+                  '--memory-limit=256M', '--max-children=1')
+        self.fixture.stub('sudo', '[[ "$*" != *"plugin is-active woocommerce"* ]] || exit 43')
+        failed = self.fixture.control(*create)
+        self.assertEqual(failed.returncode, 43, failed.stderr)
+        self.assertIn('woocommerce', failed.stderr)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+        # Old profiles treat unmarked themes and plugins as optional.
+        self.fixture.stub('sudo', 'case "$*" in *" storefront "*|*" redis-cache "*) exit 37;; esac')
+        repaired = self.fixture.control(*create)
+        self.fixture.assert_ok(repaired)
+        self.assertIn('Optional theme storefront', repaired.stderr)
+        self.assertIn('Optional plugin redis-cache', repaired.stderr)
+        self.assertEqual([domain for domain, _ in self.rows()], ['shop.example.test'])
+        self.unchanged_other()
+
+    def test_explicit_required_theme_is_verified_before_registration(self) -> None:
+        """A custom profile can require its theme independently of optional plugins."""
+        profile = self.root / 'profiles.yaml'
+        profile.write_text('studio:\n  theme: storefront\n  require_theme: true\n')
+        assignment = 'PROFILES_FILE="${SCRIPT_DIR}/../config/profiles.yaml"\n    TEMPLATE_DIR='
+        self.fixture.edit('lsctl', assignment, 'PROFILES_FILE=' + shlex.quote(str(profile)) + '\n    TEMPLATE_DIR=')
+        self.fixture.stub('sudo', '[[ "$*" != *"theme is-active storefront"* ]] || exit 36')
+        result = self.fixture.control('lsctl', 'wp:create', '--domain=studio.example.test', '--profile=studio',
+                                      '--max-children=1', '--memory-limit=256M')
+        self.assertEqual(result.returncode, 36, result.stderr)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def delete(self):
         return self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
 

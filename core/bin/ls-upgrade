@@ -671,15 +671,18 @@ class LeanStackUpgrader:
             if original is None or original['sha256'] != digest:
                 planned[path] = content
         profile_action = 'preserved-existing'
-        if not os.path.lexists(profile):
+        # Only the byte-identical, previously shipped profile file has a known upgrade path.
+        previous_stock = "722dc45b46aa17b014f27321fc54e6dc266f88c08a8dfa5f1160b3d0dd1c1316"
+        old = signature(profile) if profile.is_file() and not profile.is_symlink() and profile.stat().st_size == 1471 else None
+        if not os.path.lexists(profile) or (old and old["sha256"] == previous_stock):
             source = Path(self.profiles_src)
             if source.is_symlink() or not source.is_file():
                 raise RuntimeError('Required baseline profile source is unavailable')
             content = source.read_bytes()
             sources[str(source)] = hashlib.sha256(content).hexdigest()
-            path = profile.resolve(); before[path] = None; planned[path] = content
-            modes[path] = stat.S_IMODE(source.stat().st_mode)
-            profile_action = 'installed-baseline'
+            path = profile.resolve(); before[path] = old; planned[path] = content
+            modes[path] = old["mode"] if old else stat.S_IMODE(source.stat().st_mode)
+            profile_action = "updated-stock" if old else "installed-baseline"
         content = (json.dumps({'schema_version':1, 'templates':next_state}, sort_keys=True, indent=2) + '\n').encode()
         if len(content) > 1024**2:
             raise RuntimeError('Generated template provenance exceeds the supported size bound')

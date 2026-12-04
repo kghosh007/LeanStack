@@ -65,6 +65,20 @@ class TemplatePublicationTests(unittest.TestCase):
         self.assertEqual((self.target / 'a.tpl').stat(), before[2])
         self.assertEqual(len(list((self.root / 'backups').glob('templates-*/operation.json'))), 1)
 
+    def test_stock_profile_upgrade_preserves_customized_copies(self) -> None:
+        """Upgrade only the previous release's exact stock file through the existing transaction."""
+        stock = (ROOT / 'core/config/profiles.yaml').read_bytes()
+        previous = stock.replace(b'  required_plugins:\n    - "woocommerce"\n', b'')
+        (self.source / 'core/config/profiles.yaml').write_bytes(stock)
+        self.apply()
+        self.profile.write_bytes(previous)
+        self.apply()
+        self.assertEqual(self.profile.read_bytes(), stock)
+        modified = previous + b'\n# Operator policy\n'
+        self.profile.write_bytes(modified)
+        self.apply()
+        self.assertEqual(self.profile.read_bytes(), modified)
+
     def test_known_generated_source_update_and_extra_operator_file_preservation(self):
         self.apply()
         (self.target / 'operator.tpl').write_text('preserve operator extension')

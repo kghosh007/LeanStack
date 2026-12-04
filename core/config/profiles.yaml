@@ -31,6 +31,8 @@ agency_woocommerce:
   plugins:
     - "woocommerce"
     - "redis-cache"
+  required_plugins:
+    - "woocommerce"
   theme: "storefront"
 
 high_traffic:

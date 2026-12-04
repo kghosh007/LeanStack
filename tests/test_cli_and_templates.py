@@ -18,6 +18,20 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_minimal_host_profiles_preserve_quoted_values(self) -> None:
+        """The dependency-free reader must deliver the same stock values and preserve profile strings."""
+        from pathlib import Path
+        from unittest.mock import patch
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        import profiles
+        stock = (Path(BASE_DIR) / "core/config/profiles.yaml").read_text()
+        custom = {"studio": {"admin_user": "", "admin_pass": 'a"b\\c', "theme": "false", "plugins": []}}
+        with patch.object(profiles, "yaml", None):
+            self.assertEqual(profiles.load_yaml(stock), yaml.safe_load(stock))
+            serialized = profiles.dump_yaml(custom)
+            self.assertEqual(profiles.load_yaml(serialized), custom)
+            self.assertEqual(yaml.safe_load(serialized), custom)
+
     def test_agency_profiles_yaml(self):
         """Verify profiles.yaml exists and parses cleanly with valid schema."""
         profile_path = os.path.join(BASE_DIR, "core", "config", "profiles.yaml")

@@ -21,8 +21,22 @@ except ImportError:
     yaml = None
 
 
+def profile_string(value: str) -> str:
+    """Decode strings in the generated profile format, retaining empty strings and quote escapes."""
+    if value.startswith('"'):
+        parsed = json.loads(value)
+        if not isinstance(parsed, str):
+            raise ValueError("Expected a quoted profile string")
+        return parsed
+    if value.startswith("'"):
+        if len(value) < 2 or not value.endswith("'"):
+            raise ValueError("Unterminated profile string")
+        return value[1:-1].replace("''", "'")
+    return value
+
+
 def load_yaml(text: str) -> Dict[str, Any]:
-    """Parse YAML with PyYAML if available, with robust indentation-aware fallback."""
+    """Read a profile mapping using PyYAML or the subset emitted by the dependency-free writer."""
     if yaml is not None:
         try:
             return yaml.safe_load(text) or {}
@@ -45,30 +59,30 @@ def load_yaml(text: str) -> Dict[str, Any]:
         elif current is not None:
             s = line.strip()
             if s.startswith("- ") and curr_key:
-                val = s[2:].strip().strip('"').strip("'")
+                val = profile_string(s[2:].strip())
                 if not isinstance(profiles[current].get(curr_key), list):
                     profiles[current][curr_key] = []
                 profiles[current][curr_key].append(val)
             elif ":" in s:
                 k, v = s.split(":", 1)
                 k = k.strip()
-                v = v.strip().strip('"').strip("'")
+                v = v.strip()
                 curr_key = k
                 if v == "true":
                     val_conv = True
                 elif v == "false":
                     val_conv = False
-                elif not v:
+                elif v in ("", "[]"):
                     val_conv = []
                 else:
-                    val_conv = v
+                    val_conv = profile_string(v)
                 profiles[current][k] = val_conv
 
     return profiles
 
 
 def dump_yaml(profiles: Dict[str, Any]) -> str:
-    """Serializes profiles dictionary to YAML format."""
+    """Serialize the profile mapping, preserving scalar types and empty component lists."""
     if yaml is not None:
         return yaml.dump(profiles, default_flow_style=False, sort_keys=False)
 
@@ -86,11 +100,11 @@ def dump_yaml(profiles: Dict[str, Any]) -> str:
             if isinstance(v, bool):
                 lines.append(f"  {k}: {'true' if v else 'false'}")
             elif isinstance(v, list):
-                lines.append(f"  {k}:")
+                lines.append(f"  {k}:" if v else f"  {k}: []")
                 for item in v:
-                    lines.append(f'    - "{item}"')
+                    lines.append(f'    - {json.dumps(str(item), ensure_ascii=False)}')
             else:
-                lines.append(f'  {k}: "{v}"')
+                lines.append(f'  {k}: {json.dumps(str(v), ensure_ascii=False)}')
         lines.append("")
     return "\n".join(lines)
 

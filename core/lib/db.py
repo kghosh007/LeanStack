@@ -13,12 +13,13 @@ import json
 import math
 import tempfile
 import time
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import List, Any, Optional
 
 
 def get_connection(db_path: str) -> sqlite3.Connection:
+    """Open the registry with named columns. The caller owns the connection."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn
@@ -41,7 +42,8 @@ def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str
         raise FileExistsError(f"Backup destination already exists: {target}")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def check_deadline(*_):
+    def check_deadline(*_: int) -> None:
+        """Stop an expired operation, ignoring the optional SQLite backup progress counters."""
         if time.monotonic() >= deadline:
             raise TimeoutError("SQLite backup timed out")
 
@@ -79,7 +81,8 @@ def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str
             Path(temporary + suffix).unlink(missing_ok=True)
 
 
-def execute(db_path: str, sql: str, params: List[Any] = None) -> int:
+def execute(db_path: str, sql: str, params: Sequence[object] | None = None) -> int:
+    """Commit one bound statement, or a batch of unbound statements, and return the last row count."""
     conn = get_connection(db_path)
     cur = conn.cursor()
     try:
@@ -95,7 +98,8 @@ def execute(db_path: str, sql: str, params: List[Any] = None) -> int:
         conn.close()
 
 
-def query(db_path: str, sql: str, params: List[Any] = None) -> List[sqlite3.Row]:
+def query(db_path: str, sql: str, params: Sequence[object] | None = None) -> list[sqlite3.Row]:
+    """Return named result rows from one query. SQLite reports invalid bindings to the caller."""
     conn = get_connection(db_path)
     cur = conn.cursor()
     try:
@@ -171,8 +175,8 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
         conn.close()
 
 
-def registered_cron_sites(db_path: str, domain_filter: Optional[str] = None) -> list:
-    """Return registered site identities in stable order from a single read-only query."""
+def registered_cron_sites(db_path: str, domain_filter: str | None = None) -> list[tuple[object, object, object, object, object]]:
+    """Read raw ID, domain, user, path and PHP version in ID order for validation by the cron dispatcher."""
     path = Path(db_path)
     if not path.exists():
         return []
@@ -183,7 +187,8 @@ def registered_cron_sites(db_path: str, domain_filter: Optional[str] = None) -> 
         return conn.execute(query + " ORDER BY id", (domain_filter,) if domain_filter else ()).fetchall()
 
 
-def cron_sites(db_path: str, domain_filter: Optional[str] = None) -> int:
+def cron_sites(db_path: str, domain_filter: str | None = None) -> int:
+    """Print the four legacy pipe-delimited cron fields for each selected registration."""
     for _, domain, user, site_path, version in registered_cron_sites(db_path, domain_filter):
         print(f"{domain}|{user}|{site_path}|{version}")
     return 0
@@ -222,7 +227,7 @@ def main() -> None:
             print("Usage: db.py backup <source> <new_destination> [timeout_seconds]", file=sys.stderr)
             sys.exit(2)
         try:
-            result = backup(db_path, sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else 30.0)
+            result = backup(db_path, sys.argv[3], float(sys.argv[4]) if len(sys.argv) == 5 else 30.0)
         except (OSError, ValueError, sqlite3.Error) as error:
             print(f"ERROR: SQLite backup failed: {error}", file=sys.stderr)
             sys.exit(1)

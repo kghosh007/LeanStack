@@ -33,7 +33,7 @@ while IFS= read -r -d '' path; do
     # Existing host modules adopt whole-file strict typing individually. New product modules start strict.
     case "$path" in
         core/*|installer/*|scripts/*)
-            if [[ "$language" == python ]] && { [[ "$path" == core/lib/bridge_retirement.py || "$path" == core/lib/tenant_file.py ]] ||
+            if [[ "$language" == python ]] && { [[ "$path" == core/lib/bridge_retirement.py || "$path" == core/lib/tenant_file.py || "$path" == core/lib/db.py ]] ||
                     ! git cat-file -e "$base:$path" 2>/dev/null; }; then
                 python -m mypy --config-file "$plugin/mypy.ini" --follow-imports=silent "$path"
             fi ;;

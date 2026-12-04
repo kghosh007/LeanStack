@@ -33,9 +33,9 @@ Use independently provisioned test tenants with known-good TLS and real WordPres
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| AR-01 | Ready | Host architecture | CL-08 | For each module in the architecture, identify caller, authority, owned state, invariants, effects, failure categories, commit point, replay and rollback. Map each current writer and reader to its owner. Check at least one real control flow per boundary. |
-| AR-02 | Planned | CLI and registry | AR-01 | Specify site identity and generation, versioned requests, idempotency keys, typed results and redacted audit fields. Round-trip existing registry rows and receipts. Check stale generations, malformed inputs and actionable exit statuses through the CLI. |
-| AR-03 | Planned | Deployment | AR-01 | Inventory public commands, flags, `cp*` aliases, units, hooks, migrations, manifests and backup readers. Stage a new dependency before its caller, interrupt publication and recover a complete compatible set. |
+| AR-01 | Done | Host architecture | CL-08 | Mapped twelve boundaries to current entry points, owned state, failure, replay and recovery. The writer inventory retains individual publication paths. [Module contracts](MODULE-CONTRACTS.md) |
+| AR-02 | Ready | CLI and registry | AR-01 | Specify site identity and generation, versioned requests, idempotency keys, typed results and redacted audit fields. Round-trip existing registry rows and receipts. Check stale generations, malformed inputs and actionable exit statuses through the CLI. |
+| AR-03 | Ready | Deployment | AR-01 | Inventory public commands, flags, `cp*` aliases, units, hooks, migrations, manifests and backup readers. Stage a new dependency before its caller, interrupt publication and recover a complete compatible set. |
 | AR-04 | Partial | Engineering tooling | AR-01 | Reproduce pinned engineering tools from a clean checkout. Gate changed named callables, including private/nested ones, on source types, purpose, ownership and failure documentation. Run strict mypy, PHP types/PHPDoc, Bash function contracts, JSDoc/checkJs and relevant native parsers on adopted scopes. |
 | AR-05 | Partial | CI and verification | AR-03, AR-04 | Add full discovery alongside the ten shell checks (#0191). Resolve scratch-path-dependent fixtures (#0192). Report native prerequisites, skips and first failures. Prove one failed regression blocks a candidate; verify the installed path and keep developer dependencies out of its payload. |
 

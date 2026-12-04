@@ -797,10 +797,11 @@ class SystemdRuntimeTests(unittest.TestCase):
         if self.after_action: self.after_action(verb)
         return subprocess.CompletedProcess(args, 0, '', '')
 
-    def test_success_persists_attempts_before_dispatch_and_verifies_selected_active_state(self):
+    def test_success_persists_attempts_before_dispatch_and_verifies_selected_active_state(self) -> None:
+        """Each manager command needs a durable attempt and a verified final state."""
         self.upgrader.activate_background_units()
         record = self.runtime_record()
-        self.assertEqual(record['schema_version'], 2)
+        self.assertEqual(record['schema_version'], 3)
         self.assertEqual(record['kind'], 'background-runtime')
         self.assertEqual(record['scope'], 'attempts-and-selected-state-only')
         self.assertEqual(record['phase'], 'selected_active_verified')
@@ -810,6 +811,40 @@ class SystemdRuntimeTests(unittest.TestCase):
         self.assertEqual(self.actions[-1][-2:], ['restart','ls-gatekeeper.service'])
         self.assertEqual(self.runtime_path().stat().st_mode & 0o777, 0o600)
         self.assertTrue(self.parent.record['context']['untracked_mutations_started'])
+
+    def test_update_preserves_cron_pause_and_reads_its_receipt(self) -> None:
+        """Exercise stopped and disabled timer updates through the normal publication and recovery reader."""
+        self.prepublication_patch.stop()
+        timer = 'cp-cron.timer'
+        link = self.target / 'timers.target.wants' / timer
+        for enabled, active in (('disabled', 'inactive'), ('disabled', 'active'), ('enabled', 'inactive')):
+            with self.subTest(enabled=enabled, active=active):
+                if enabled == 'enabled':
+                    link.parent.mkdir(exist_ok=True)
+                    link.symlink_to('../' + timer)
+                original = recovery.link_signature(link)
+
+                def observe(transaction: recovery.ConfigTransaction, *, background_only: bool = False,
+                            before_publication: bool = False) -> dict:
+                    """Return the native manager shape for an independent operator cron policy."""
+                    snapshot = active_background_observation(transaction.record['unit_directory'],
+                                                             background_only=background_only, restarted=background_only)
+                    for name in (timer, 'ls-cron.timer'):
+                        if name in snapshot['units']:
+                            snapshot['units'][name].update(ActiveState=active, UnitFileState=enabled,
+                                    SubState='dead' if active == 'inactive' else 'waiting',
+                                    InvocationID='' if active == 'inactive' else 'a' * 32)
+                    return snapshot
+
+                self.actions.clear()
+                self._runtime_path = None
+                with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
+                    self.apply()
+                    self.upgrader.activate_background_units()
+                self.assertEqual(original, recovery.link_signature(link))
+                self.assertNotIn(timer, self.actions[1])
+                receipt = deployment.read_background_runtime(self.runtime_path().parent, self.lock)
+                self.assertEqual(receipt['after']['units'][timer]['ActiveState'], active)
 
     def test_start_failure_stops_restart_and_retains_links(self):
         self.fail_on = 'start'
@@ -968,14 +1003,22 @@ class SystemdRuntimeHistoryTests(unittest.TestCase):
     def write(self, value):
         self.path.write_text(json.dumps(value))
 
-    def test_independent_reader_validates_version_boot_and_context_without_actions(self):
+    def test_independent_reader_validates_version_boot_and_context_without_actions(self) -> None:
+        """Reading prior evidence must preserve the journal and avoid manager dispatch."""
         count = len(self.actions)
         record = self.read()
-        self.assertEqual(record['schema_version'], 2)
+        self.assertEqual(record['schema_version'], 3)
         self.assertEqual(record['boot_id'], self.boot)
         self.assertEqual(record['enablement'], str(self.path.parent))
         self.assertEqual(len(self.actions), count)
         self.assertEqual(self.path.read_bytes(), self.saved)
+
+    def test_version_two_runtime_remains_readable(self) -> None:
+        """Historical all-enabled receipts use their original command and postcondition contract."""
+        record = self.read()
+        record['schema_version'] = 2
+        self.write(record)
+        self.assertEqual(self.read(), record)
 
     def test_protocol_one_unknown_versions_paths_and_headers_refuse(self):
         invalid = [('schema_version',1), ('schema_version',True), ('schema_version',2.0),

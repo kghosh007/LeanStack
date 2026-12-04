@@ -25,9 +25,9 @@ from probe import HardwareProbe, TuningCalculator, format_summary_card
 from provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError, MaintenanceBusy
 import install_scope as scope
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
-from deployment import (BACKGROUND_UNITS, install_file, install_helpers, install_units, activate_units,
+from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
                         verify_payload, preflight_cron_install)
-from install_recovery import JOIN_ENV, installation
+from install_recovery import JOIN_ENV, installation, unit_details
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
@@ -414,15 +414,35 @@ class LeanStackInstaller:
             with scope.record(self.receipt, 'background service deployment', paths, units=BACKGROUND_UNITS):
                 return self._deploy_background_units(tuning, spinner)
 
-    def _deploy_background_units(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _deploy_background_units(self, tuning: Dict[str, Any], spinner: ProgressSpinner) -> None:
+        """Install host jobs under the maintenance lease and preserve a running or paused cron timer."""
         if self.dry_run:
             time.sleep(0.3)
             return
         run = lambda command: _run(command, phase="background service deployment")
+        timer = "cp-cron.timer"
+        properties = ("LoadState", "ActiveState", "UnitFileState")
+        prior = unit_details(timer, *properties)
+        migrate_legacy = False
+        if prior.get("LoadState") == "not-found":
+            prior = unit_details("ls-cron.timer", *properties)
+            migrate_legacy = prior.get("LoadState") == "loaded"
+        selected = background_activation_units(prior)
         install_units(os.path.join(self.base_dir, "systemd"), "/etc/systemd/system", run)
-        activate_units(run)
+        activate_units(run, selected)
+        if migrate_legacy:
+            if prior["UnitFileState"] == "enabled":
+                run(["systemctl", "enable", timer])
+            if prior["ActiveState"] == "active":
+                run(["systemctl", "start", timer])
+        if timer not in selected:
+            observed = unit_details(timer, *properties)
+            if (observed.get("LoadState") != "loaded" or observed.get("ActiveState") != prior["ActiveState"]
+                    or observed.get("UnitFileState") not in ("disabled", "indirect", "static", "enabled")
+                    or (observed["UnitFileState"] == "enabled") != (prior["UnitFileState"] == "enabled")):
+                raise ProvisionError("postcheck", "cron timer", "Operator timer settings changed during installation")
         if self.receipt:
-            for unit in BACKGROUND_UNITS:
+            for unit in selected:
                 run(["systemctl", "is-active", "--quiet", unit])
             ready = run(["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
                          "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])

@@ -8,7 +8,11 @@ import stat
 import re
 import tempfile
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from maintenance import MaintenanceLock
+    from recovery import ConfigTransaction
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
@@ -1159,10 +1163,34 @@ def _validate_manager_observation(record, observation, names, boot):
         _validate_manager_unit(record, name, fields)
 
 
-def verify_selected_background_state(before, after):
+def background_activation_units(cron: dict[str, str]) -> tuple[str, ...]:
+    """Select units to enable and start. Reject an unstable or unknown timer before replacing its files."""
+    if cron.get('LoadState') == 'not-found':
+        return BACKGROUND_UNITS
+    if (cron.get('LoadState') != 'loaded' or cron.get('ActiveState') not in ('active', 'inactive')
+            or cron.get('UnitFileState') not in ('enabled', 'disabled', 'indirect', 'static')):
+        raise RuntimeError('Cannot establish stable cron timer settings for deployment')
+    # daemon-reload applies updated timer files. Existing units already have a boot and run policy.
+    return tuple(unit for unit in BACKGROUND_UNITS if unit != 'cp-cron.timer')
+
+
+def background_wants(directory: Path, units: tuple[str, ...]) -> dict[Path, str]:
+    """Map each selected canonical unit to its single managed boot link and relative target."""
+    return {directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
+            '../' + name for name in units}
+
+
+def verify_selected_background_state(before: dict[str, Any], after: dict[str, Any],
+                                     preserved_cron: dict[str, str] | None = None) -> bool:
+    """Require the observed run and boot policy after reload. Raise on an unconfirmed change."""
     if set(after['units']) != set(BACKGROUND_UNITS):
         raise RuntimeError('Background selected unit inventory is incomplete')
     for name,fields in after['units'].items():
+        if name == 'cp-cron.timer' and preserved_cron is not None:
+            if (fields['LoadState'] != 'loaded' or fields['NeedDaemonReload'] != 'no'
+                    or any(fields[key] != preserved_cron[key] for key in ('ActiveState', 'UnitFileState'))):
+                raise RuntimeError('Cron timer operator policy changed during activation')
+            continue
         if (fields['ActiveState'] != 'active' or fields['UnitFileState'] != 'enabled'
                 or fields['NeedDaemonReload'] != 'no'
                 or (name.endswith('.timer') and fields['SubState'] not in ('waiting', 'running'))
@@ -1174,7 +1202,7 @@ def verify_selected_background_state(before, after):
     return True
 
 
-def read_background_runtime(directory, lock):
+def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> dict[str, Any]:
     """Validate bound history without dispatching or authorizing recovery commands."""
     from recovery import ConfigTransaction, require_lock
     require_lock(lock)
@@ -1213,7 +1241,7 @@ def read_background_runtime(directory, lock):
                 'boot_id','units','before','attempts'}
     if (not isinstance(record, dict) or not required.issubset(record)
             or set(record) - required - {'after','error_type'}
-            or type(record['schema_version']) is not int or record['schema_version'] != 2
+            or type(record['schema_version']) is not int or record['schema_version'] not in (2, 3)
             or record['kind'] != 'background-runtime' or record['scope'] != 'attempts-and-selected-state-only'
             or record['units'] != list(BACKGROUND_UNITS)):
         raise ValueError('Unsupported or incomplete background runtime record')
@@ -1244,8 +1272,10 @@ def read_background_runtime(directory, lock):
     if any(value['NeedDaemonReload'] != 'no' for value in prior['units'].values()):
         raise ValueError('Runtime prior manager configuration was stale')
     linked = ConfigTransaction.load(directory, lock)
-    expected = {str(Path(unit.record['unit_directory']) / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name):
-                '../' + name for name in BACKGROUND_UNITS}
+    # Version 2 always enabled and started every managed unit.
+    cron = prior['units']['cp-cron.timer']
+    selected = background_activation_units(cron) if record['schema_version'] == 3 else BACKGROUND_UNITS
+    expected = {str(path): target for path, target in background_wants(Path(unit.record['unit_directory']), selected).items()}
     if (linked.record.get('role') != 'systemd-enablement-links' or linked.record.get('phase') != 'enablement_links_published'
             or linked.record.get('runtime_scope') != 'files-only' or linked.record['files']
             or linked.record.get('source_publication') != str(source)
@@ -1254,7 +1284,7 @@ def read_background_runtime(directory, lock):
         raise ValueError('Runtime enablement scope is invalid')
     _validate_manager_observation(unit.record, record['before'], (*REQUIRED_UNITS, *UNIT_ALIASES), record['boot_id'])
     commands = [['systemctl','--system','--no-ask-password','daemon-reload'],
-                ['systemctl','--system','--no-ask-password','start', *[name for name in BACKGROUND_UNITS if name.endswith('.timer')]],
+                ['systemctl','--system','--no-ask-password','start', *[name for name in selected if name.endswith('.timer')]],
                 ['systemctl','--system','--no-ask-password','restart','ls-gatekeeper.service']]
     attempts = record['attempts']
     if not isinstance(attempts, list) or len(attempts) > 3:
@@ -1292,7 +1322,7 @@ def read_background_runtime(directory, lock):
         raise ValueError('Runtime phase contradicts its durable attempts')
     if 'after' in record:
         _validate_manager_observation(unit.record, record['after'], BACKGROUND_UNITS, record['boot_id'])
-        verify_selected_background_state(record['before'], record['after'])
+        verify_selected_background_state(record['before'], record['after'], cron if 'cp-cron.timer' not in selected else None)
     require_lock(lock)
     return record
 
@@ -1416,7 +1446,7 @@ def inspect_background_recovery(directory, lock):
     return after
 
 
-def plan_background_enablement(transaction):
+def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, str]:
     """Check actual install rules in a private root before bounded live link creation."""
     import subprocess
     from recovery import link_signature, require_lock, signature
@@ -1427,8 +1457,8 @@ def plan_background_enablement(transaction):
     verify_unit_record(record)
     directory = Path(record['unit_directory'])
     anchor = directory.parents[2]
-    expected = {directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
-                '../' + name for name in BACKGROUND_UNITS}
+    selected = background_activation_units(record['manager_before_publication']['units']['cp-cron.timer'])
+    expected = background_wants(directory, selected)
     with tempfile.TemporaryDirectory(prefix='enablement-view-', dir=transaction.directory) as temporary:
         view = Path(temporary)
         for path in [*(directory / name for name in record['unit_owned_names']),
@@ -1449,7 +1479,7 @@ def plan_background_enablement(transaction):
         before = inventory()
         try:
             with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-                result = subprocess.run(['systemctl', '--root=' + str(view), '--no-reload', 'enable', *BACKGROUND_UNITS],
+                result = subprocess.run(['systemctl', '--root=' + str(view), '--no-reload', 'enable', *selected],
                     stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=30,
                     env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
                 diagnostics = []
@@ -1502,7 +1532,8 @@ def install_units(source, destination, run):
         path.symlink_to(target)
 
 
-def activate_units(run):
+def activate_units(run: Callable[[list[str]], object], units: tuple[str, ...] = BACKGROUND_UNITS) -> None:
+    """Reload installed files and activate selected units. The caller verifies preserved cron settings."""
     run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", "--force", "--now", *BACKGROUND_UNITS])
+    run(["systemctl", "enable", "--force", "--now", *units])
     run(["systemctl", "restart", "ls-gatekeeper.service"])

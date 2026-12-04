@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Dict, Any, List, Tuple, Optional
 
 if TYPE_CHECKING:
     from deployment import SiteSettings
+    from recovery import ConfigTransaction
 
 
 ANGIE_READINESS = ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
@@ -3433,11 +3434,14 @@ from           noreply@{domain}
                 raise RuntimeError('Background enablement recovery required; retain operation artifacts') from None
             raise RuntimeError('Background enablement publication failed; prior links restored') from None
 
-    def _run_background_runtime(self, enablement, before):
+    def _run_background_runtime(self, enablement: ConfigTransaction, before: dict[str, Any]) -> None:
         """Record attempts and observed active states; uncertain jobs require recovery review."""
         from pathlib import Path
         from recovery import ConfigTransaction, link_signature, write_operation
         deployment = deployment_helper()
+        publication = self._verify_background_publication()
+        cron = publication.record['manager_before_publication']['units']['cp-cron.timer']
+        selected = deployment.background_activation_units(cron)
         durable_expected = None
         journal_writable = True
         def check_history():
@@ -3451,7 +3455,8 @@ from           noreply@{domain}
             except Exception:
                 journal_writable = False
                 raise RuntimeError('Background runtime history is inconsistent; preserve it for review') from None
-        def verify():
+        def verify() -> ConfigTransaction:
+            """Require the same published files, links and durable history before each manager action."""
             current = self._verify_background_publication()
             parent = self.recovery_operation
             if (enablement.lock is not self.maintenance_lock or enablement.directory.parent != parent.directory
@@ -3460,8 +3465,7 @@ from           noreply@{domain}
             linked = ConfigTransaction.load(enablement.directory, self.maintenance_lock)
             record = linked.record
             directory = Path(current.record['unit_directory'])
-            expected = {str(directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name):
-                        '../' + name for name in deployment.BACKGROUND_UNITS}
+            expected = {str(path): target for path, target in deployment.background_wants(directory, selected).items()}
             if (record.get('role') != 'systemd-enablement-links' or record.get('phase') != 'enablement_links_published'
                     or record.get('runtime_scope') != 'files-only' or record.get('files')
                     or record.get('source_publication') != str(current.directory)
@@ -3477,7 +3481,7 @@ from           noreply@{domain}
         current = verify()
         if os.path.lexists(enablement.directory / 'background-runtime.json'):
             raise RuntimeError('Background runtime journal already exists; review recorded attempts')
-        record = {'schema_version':2, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
+        record = {'schema_version':3, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
                   'phase':'prepared', 'parent':str(self.recovery_operation.directory),
                   'source_publication':str(current.directory), 'enablement':str(enablement.directory),
                   'boot_id':deployment.manager_boot_id(), 'units':list(deployment.BACKGROUND_UNITS), 'before':before, 'attempts':[]}
@@ -3494,7 +3498,7 @@ from           noreply@{domain}
             raise RuntimeError('Background runtime journal unavailable; no manager commands dispatched') from None
         prefix = ['systemctl', '--system', '--no-ask-password']
         commands = [('daemon-reload', [*prefix, 'daemon-reload']),
-                    ('start', [*prefix, 'start', *[name for name in deployment.BACKGROUND_UNITS if name.endswith('.timer')]]),
+                    ('start', [*prefix, 'start', *[name for name in selected if name.endswith('.timer')]]),
                     ('restart', [*prefix, 'restart', 'ls-gatekeeper.service'])]
         try:
             for verb,command in commands:
@@ -3517,7 +3521,7 @@ from           noreply@{domain}
             current = verify()
             self.record_recovery_stage('background selected state verification')
             after = deployment.snapshot_background_units(current, background_only=True)
-            deployment.verify_selected_background_state(before, after)
+            deployment.verify_selected_background_state(before, after, cron if 'cp-cron.timer' not in selected else None)
             verify()
             record.update(phase='selected_active_verified', after=after)
             persist()

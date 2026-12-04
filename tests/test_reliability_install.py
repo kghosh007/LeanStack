@@ -482,19 +482,41 @@ class InstallerFailureTests(unittest.TestCase):
                 installer._run_provision({}, mock.Mock())
             run.assert_not_called()
 
-    def test_tui_service_enable_failure_propagates(self):
+    def test_tui_service_enable_failure_propagates(self) -> None:
+        """A fresh installation surfaces a failed systemd enable before postchecks."""
         installer = tui.LeanStackInstaller()
         calls = []
         def command(argv, **kwargs):
             calls.append(argv)
             return subprocess.CompletedProcess(argv, 1 if "enable" in argv else 0, "", "enable failed")
         with mock.patch.object(tui.os, "listdir", return_value=[]), \
+             mock.patch.object(tui, "unit_details", return_value={"LoadState": "not-found"}), \
              mock.patch.object(tui, "install_units"), \
              mock.patch.object(tui.os.path, "isdir", return_value=False), \
              mock.patch.object(tui.subprocess, "run", side_effect=command):
             with self.assertRaises(RuntimeError):
                 installer._run_phase7({}, mock.Mock())
         self.assertEqual(calls[-1][:3], ["systemctl", "enable", "--force"])
+
+    def test_repeat_install_preserves_canonical_and_legacy_cron_policy(self) -> None:
+        """Preserve an existing clock across deployment and restore independent settings during alias migration."""
+        installer = tui.LeanStackInstaller()
+        for legacy in (False, True):
+            for enabled in ("enabled", "disabled"):
+                for active in ("active", "inactive"):
+                    with self.subTest(legacy=legacy, enabled=enabled, active=active):
+                        phase = {"LoadState": "loaded", "ActiveState": active, "UnitFileState": enabled}
+                        observations = ([{"LoadState": "not-found"}] if legacy else []) + [phase, phase]
+                        with mock.patch.object(tui, "unit_details", side_effect=observations), \
+                             mock.patch.object(tui, "install_units"), mock.patch.object(tui, "_run") as run:
+                            installer._deploy_background_units({}, mock.Mock())
+                        cron_calls = [call.args[0] for call in run.call_args_list if "cp-cron.timer" in call.args[0]]
+                        expected = []
+                        if legacy and enabled == "enabled":
+                            expected.append(["systemctl", "enable", "cp-cron.timer"])
+                        if legacy and active == "active":
+                            expected.append(["systemctl", "start", "cp-cron.timer"])
+                        self.assertEqual(cron_calls, expected)
 
     def test_schema_failure_prevents_installed_version_record(self):
         with tempfile.TemporaryDirectory() as root:

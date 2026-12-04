@@ -1,0 +1,16 @@
+{
+  "name": "leanstack-engineering",
+  "version": "1.0.0",
+  "description": "Develop LeanStack with typed callable contracts, scoped verification, recovery checks and measured resource use.",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "LeanStack Engineering",
+    "shortDescription": "Develop and verify the LeanStack control plane",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "Inspect a LeanStack change and its callable contracts",
+      "Verify a LeanStack recovery or tenant change"
+    ]
+  }
+}

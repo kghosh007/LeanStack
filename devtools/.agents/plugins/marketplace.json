@@ -1,0 +1,20 @@
+{
+  "name": "leanstack-dev",
+  "interface": {
+    "displayName": "LeanStack Development"
+  },
+  "plugins": [
+    {
+      "name": "leanstack-engineering",
+      "source": {
+        "source": "local",
+        "path": "./plugins/leanstack-engineering"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "plugin": "leanstack-engineering",
+  "version": "1.0.0",
+  "verified_at_utc": "2026-12-03T19:06:14+00:00",
+  "source_revision": "68fb4ab79074c53d01deae095549b0ae697fcc6d",
+  "platform": "Linux x86_64",
+  "projectmem_decision": "evt_4199322eec3940008271",
+  "validated_skills": [
+    "engineering",
+    "recovery",
+    "tenants",
+    "verification",
+    "website"
+  ],
+  "codex": {
+    "version": "codex-cli 0.173.0-alpha.4.1",
+    "method": "plugin/read",
+    "installed": false,
+    "discovered": [
+      "leanstack-engineering:engineering",
+      "leanstack-engineering:recovery",
+      "leanstack-engineering:tenants",
+      "leanstack-engineering:verification",
+      "leanstack-engineering:website"
+    ]
+  },
+  "plugin_checks": [
+    {
+      "runtime": "Python 3.10.22",
+      "tests_passed": 8,
+      "skipped": 0,
+      "mypy_plugin_and_tests": "passed",
+      "mypy_wrong_return": "rejected with return-value"
+    },
+    {
+      "runtime": "Python 3.14.4",
+      "tests_passed": 8,
+      "skipped": 0,
+      "mypy_plugin_and_tests": "passed",
+      "mypy_wrong_return": "rejected with return-value"
+    }
+  ],
+  "production_python_inventory": {
+    "files": 26,
+    "named": 731,
+    "structurally_complete": 66,
+    "existing_gaps": 665
+  },
+  "repeat_lookup": {
+    "symbol": "parse_memory_limit",
+    "cache_hits": 1,
+    "missing_type": "value"
+  },
+  "other_language_inventory": {
+    "install.sh": 14,
+    "core/bin/lsctl": 28,
+    "core/lib/maintenance.sh": 4,
+    "core/templates/leanstack-smtp.php.tpl": 9,
+    "site/api/telemetry/index.php": 3,
+    "site/assets/js/main.js": 24
+  },
+  "leanstack_smoke": {
+    "file": "tests/test_sqlite_backup.py",
+    "passed": 17,
+    "skipped": 0
+  },
+  "native_syntax": {
+    "bash": [
+      "install.sh",
+      "core/bin/lsctl"
+    ],
+    "php": [
+      "site/api/telemetry/index.php"
+    ],
+    "js": [
+      "site/assets/js/main.js"
+    ],
+    "python": [
+      "core/lib/capacity.py"
+    ]
+  },
+  "scope_limits": [
+    "Local development plugin and selected product fixtures. Full product release and live host verification were outside this run.",
+    "Activation and CI wiring await operator review.",
+    "Local CLI presence and host MCP connectivity are separate checks."
+  ]
+}

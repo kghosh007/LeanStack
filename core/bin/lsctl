@@ -70,11 +70,11 @@ else
     TEMPLATE_DIR="${SCRIPT_DIR}/../templates"
 fi
 
-if [ -d "${SCRIPT_DIR}/../lib" ]; then
+if [ -r "${SCRIPT_DIR}/../lib/maintenance.sh" ]; then
     LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
-elif [ -d "/opt/leanstack/core/lib" ]; then
+elif [ -r "/opt/leanstack/core/lib/maintenance.sh" ]; then
     LIB_DIR="/opt/leanstack/core/lib"
-elif [ -d "/etc/lsctl/lib" ]; then
+elif [ -r "/etc/lsctl/lib/maintenance.sh" ]; then
     LIB_DIR="/etc/lsctl/lib"
 else
     LIB_DIR="${SCRIPT_DIR}/../lib"

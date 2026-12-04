@@ -455,6 +455,17 @@ class ControlMutationTests(LockProcessFixture):
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assertFalse(Path(self.env["LEANSTACK_DB"]).exists())
 
+    def test_installed_cli_skips_unrelated_local_lib_directory(self) -> None:
+        """A standalone CLI resolves packaged helpers when its generic sibling lib directory is empty."""
+        prefix = self.root / "installed"
+        (prefix / "lib").mkdir(parents=True)
+        (prefix / "bin").mkdir()
+        installed = prefix / "bin/lsctl"
+        shutil.copy2(self.bin / "lsctl", installed)
+        result = subprocess.run([installed, "help"], env=self.env, text=True, capture_output=True, timeout=5)
+        self.assert_ok(result)
+        self.assertIn("site:info", result.stdout)
+
     def test_idle_watcher_preserves_old_fastcgi_cache_entries(self) -> None:
         """A normal watcher tick leaves old content and worker-owned cache metadata to Angie."""
         cache = self.host / "var/cache/angie/sites/fixture.test/1/ab"

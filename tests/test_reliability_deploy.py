@@ -4,10 +4,12 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from types import ModuleType
 import unittest
 from unittest import mock
 
@@ -180,11 +182,12 @@ class DeploymentTests(unittest.TestCase):
                 install_file(source, target)
         self.assertEqual(target.read_text(), "prior bytes")
 
-    def load_remapped(self, relative, name):
+    def load_remapped(self, relative: str, name: str) -> ModuleType:
+        """Load a private installer or upgrade copy, mapping each original host path only once."""
         source = (ROOT / relative).read_text()
-        source = source.replace("/opt/leanstack", str(self.root / "payload"))
-        for prefix in ("/usr/local/", "/etc/", "/var/"):
-            source = source.replace(prefix, str(self.root / "host") + prefix)
+        paths = {"/opt/leanstack": str(self.root / "payload"),
+                 **{prefix: str(self.root / "host") + prefix for prefix in ("/usr/local/", "/etc/", "/var/")}}
+        source = re.sub("|".join(map(re.escape, paths)), lambda match: paths[match[0]], source)
         script = self.root / (name + ".py")
         script.write_text(source)
         loader = SourceFileLoader(name, str(script))

@@ -5,6 +5,7 @@ from importlib.machinery import SourceFileLoader
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -18,7 +19,8 @@ import deployment
 
 
 class TemplatePublicationTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
+        """Load the real upgrader with its original absolute paths redirected to one private host."""
         temporary = tempfile.TemporaryDirectory(prefix='ls-template-publish-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -31,8 +33,7 @@ class TemplatePublicationTests(unittest.TestCase):
         profiles.write_text('default:\n  php: "8.5"\n  pool_mode: "ondemand"\n  memory_limit: "256M"\n')
         profiles.chmod(0o640)
         text = (ROOT / 'core/bin/ls-upgrade').read_text()
-        for prefix in ('/etc/', '/var/', '/usr/', '/opt/', '/boot/', '/lib/'):
-            text = text.replace(prefix, str(self.host) + prefix)
+        text = re.sub(r'/(?:etc|var|usr|opt|boot|lib)/', lambda match: str(self.host) + match[0], text)
         script = self.root / 'upgrader.py'; script.write_text(text)
         loader = SourceFileLoader('template_upgrade_fixture', str(script))
         spec = importlib.util.spec_from_loader(loader.name, loader)

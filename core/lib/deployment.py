@@ -8,6 +8,7 @@ import stat
 import re
 import tempfile
 from dataclasses import dataclass
+from typing import Any
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
@@ -1092,7 +1093,8 @@ def manager_boot_id():
     return value
 
 
-def _validate_manager_unit(record, name, fields):
+def _validate_manager_unit(record: dict[str, Any], name: str, fields: dict[str, str]) -> None:
+    """Validate systemd's observation against the verified file journal. Reject unstable or foreign unit state."""
     required = set(MANAGER_PROPERTIES) | ({'MainPID'} if name.endswith('.service') else set())
     if (not isinstance(fields, dict) or set(fields) != required
             or any(not isinstance(value, str) or any(char in value for char in ('\0','\r','\n')) for value in fields.values())):
@@ -1123,11 +1125,15 @@ def _validate_manager_unit(record, name, fields):
     allowed_dropins.update(str(Path(record['unit_directory']) / value) for value in record['unit_owned_names']
                            if '/' in value and Path(value).parent.name in families)
     dropins = fields['DropInPaths'].split()
+    # systemd reports an installed alias of a disabled canonical service as indirect.
+    enablement = fields['UnitFileState']
+    recognized_state = enablement in ('enabled', 'disabled', 'static') or (
+        enablement == 'indirect' and not aliases.isdisjoint(names))
     if (not stable or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
             or (absent and (fields['ActiveState'] != 'inactive' or fields['FragmentPath']
                             or fields['UnitFileState'] or dropins or fields['InvocationID']))
             or (not absent and (fields['FragmentPath'] != str(Path(record['unit_directory']) / target)
-                                or fields['UnitFileState'] not in ('enabled', 'disabled', 'static')))):
+                                or not recognized_state))):
         raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
 
 

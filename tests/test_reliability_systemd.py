@@ -464,6 +464,15 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
         self.assertEqual(loaded.record['runtime_scope'], 'files-only')
         self.assertEqual(len(self.commands), 24)
 
+    def test_indirect_enablement_requires_a_recognized_loaded_alias(self) -> None:
+        """Accept the shipped cron alias while refusing indirect enablement on an unrelated service."""
+        for name in ('cp-cron.service', 'ls-cron.service'):
+            self.changes[name] = {'UnitFileState': 'indirect'}
+        self.assertEqual(self.capture()['units']['cp-cron.service']['UnitFileState'], 'indirect')
+        self.changes['ls-watcher.service'] = {'UnitFileState': 'indirect'}
+        with self.assertRaisesRegex(RuntimeError, 'operator review'):
+            self.capture()
+
     def test_absent_units_are_explicit_and_not_health_success(self):
         for name in (*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES):
             self.changes[name] = dict(Id=name, Names=name, LoadState='not-found', FragmentPath='',

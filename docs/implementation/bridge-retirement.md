@@ -28,7 +28,13 @@ The command saves the original file and optimization schedule in a private journ
 | Benchmarks and Query Monitor | Bridge-specific instrumentation filters, the admin drop-in reconciliation and repair button disappear. Preserve operator drop-ins. `lsctl qm` remains. Independent shield and WordPress configuration can still affect benchmark traffic. |
 | Independent MU plugins | Keep cron, hole-punch, shield, APCu and SMTP when selected. Keep scope-specific nonces, permissions and site data. Verify cron without visits, SSI fragments, and the neighboring shop in actual WordPress. |
 
-The retained source and its digest identify the implementation reviewed for this disposition. The bridge stays active until CL-04 proves freshness and the retirement migration passes its gates. [Archive receipt](evidence/CL-01.md) · [Delivery tracker](DELIVERY-TRACKER.md)
+The retained source and its digest identify the implementation reviewed for this disposition. A pending site keeps its active bridge until its own retirement succeeds. [Archive receipt](evidence/CL-01.md) · [Delivery tracker](DELIVERY-TRACKER.md)
+
+## Restoring a selected legacy site
+
+Use a compatible host and WordPress release. Stop competing site changes and take the host maintenance and scheduler leases. Confirm the same registry ID, domain, Unix account and resolved MU directory. Record the current site and schedule before restoring. Check the saved length and SHA-256 against the private before-image, then verify the parked inode's bytes, UID, GID, mode and modification time. A changed parked inode or occupied destination needs operator review.
+
+On the same filesystem, publish the verified file with a no-overwrite hard link using the opened MU directory, sync the directory and remove the private inode name after successful publication. Preserve the independent JSON before-image. If the private inode is unavailable, stage the decoded and verified before-image with its original metadata under host control before publication. Load WordPress as the registered site user and confirm the legacy class and callback. Compare the saved schedule with the event created by the old plugin. Restore the reviewed future occurrence and read back its time and recurrence. Review any overdue event before replay. Keep the cutover receipt as rollback history and start a new generation if retiring the site again. [Compatible-release rehearsal](evidence/CL-06.md#installed-update-and-rollback)
 
 ## Content freshness during cutover
 

@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — bridge retirement.** The native two-shop origin check passed. Qualify any enabled CDN before switching that installation, and preserve each installed copy before removal. [Origin cutover evidence](evidence/CL-04.md) · [Inventory and disposition](bridge-retirement.md) · [Archive receipt](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [System audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
+**Current milestone — module contracts.** The bridge source is archived and removed. Fresh creation, populated origin-only retirement, compatible rollback and repeat standalone upgrade passed on the documented fixtures. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed evidence](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
 
 ## Product commitment
 
@@ -22,10 +22,10 @@ Individual developers, agencies and enterprises choose shared, dedicated or mixe
 | CL-02 | Done | Deployment | CL-01 | Read-only CLI classifies managed, absent, modified and unresolved paths, including static custom MU locations. [Inventory checks](bridge-retirement.md#verification) |
 | CL-03 | Done | WordPress integration | CL-02 | Published feature disposition, owning schedule and retained operator paths. [Cutover impact](bridge-retirement.md#operator-visible-changes-at-cutover) |
 | CL-04 | Done for origin-only fixtures | Edge and cache | CL-03 | Native checks passed for article and product edits, tenant isolation, private bypass and persisted checkout. By owner decision, keep each CDN-enabled site pending until its public edge is separately verified. [Two-shop evidence](evidence/CL-04.md) |
-| CL-05 | Partial | Deployment | CL-04 | Release source removed. Fresh tenants receive the independent helpers. Upgrades preserve active legacy sites, deploy the replacement and archive recognized host templates. Check the installed standalone updater and its repeat. [Fresh site evidence](evidence/CL-04.md) |
-| CL-06 | Partial | Tenant migration | CL-05 | Origin-only retirement and replay passed on populated KVM and VMware sites. Modified or ambiguous files and CDN sites stay pending. Verify against the installed standalone update. [Migration evidence](evidence/CL-06.md) |
-| CL-07 | Partial | WordPress verification | CL-06 | Real content edits, neighbor checkout data, due cron events, SSI output and MU discovery passed. Complete repeat-upgrade and remaining runtime policy checks. [Two-site results](evidence/CL-06.md) |
-| CL-08 | Planned | Release engineering | CL-07 | Remove proven orphans and refresh fixtures and release notes. Record dispositions for optional packages and duplicate evidence navigation. Rehearse rollback to a compatible prior release using saved files. Publish archive verification and per-site outcomes. Keep conflicted sites open until resolved. |
+| CL-05 | Done for origin-only fixtures | Deployment | CL-04 | The source and release template are gone. The installed standalone update archived the host template, delivered the replacement MU and preserved the pending tenant’s exact bridge bytes. [Installed update](evidence/CL-06.md#installed-update-and-rollback) |
+| CL-06 | Done for origin-only fixtures | Tenant migration | CL-05 | Guarded origin cutover, concurrent edit handling, interrupted replay, corrupt archive refusal and repeat installed CLI passed. CDN and custom sites retain their own pending status. [Migration](evidence/CL-06.md) |
+| CL-07 | Done for origin-only fixtures | WordPress verification | CL-06 | Fresh and populated MU discovery, shield policy, APCu/SMTP hooks, due events, dynamic SSI on a cached shell, neighbor checkout and repeat upgrade passed on the fixtures. [WordPress and two-shop checks](evidence/CL-06.md) |
+| CL-08 | Done for origin-only fixtures | Release engineering | CL-07 | Removed the release source and dashboard-only tests, preserved independent coverage, corrected the operator and public docs, and rehearsed file and schedule rollback on a compatible release. [Rollback](evidence/CL-06.md#installed-update-and-rollback) · [Release notes](../../CHANGELOG.md) |
 
 Use independently provisioned test tenants with known-good TLS and real WordPress for the retirement checks. Record any fixture prerequisite. The clean/stock upgrade matrix below qualifies the complete product, including its own certificate and shop provisioning. [Removal sequence and affected code](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#first-milestone--archive-and-retire-the-wordpress-bridge)
 
@@ -33,7 +33,7 @@ Use independently provisioned test tenants with known-good TLS and real WordPres
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| AR-01 | Planned | Host architecture | CL-08 | For each module in the architecture, identify caller, authority, owned state, invariants, effects, failure categories, commit point, replay and rollback. Map each current writer and reader to its owner. Check at least one real control flow per boundary. |
+| AR-01 | Ready | Host architecture | CL-08 | For each module in the architecture, identify caller, authority, owned state, invariants, effects, failure categories, commit point, replay and rollback. Map each current writer and reader to its owner. Check at least one real control flow per boundary. |
 | AR-02 | Planned | CLI and registry | AR-01 | Specify site identity and generation, versioned requests, idempotency keys, typed results and redacted audit fields. Round-trip existing registry rows and receipts. Check stale generations, malformed inputs and actionable exit statuses through the CLI. |
 | AR-03 | Planned | Deployment | AR-01 | Inventory public commands, flags, `cp*` aliases, units, hooks, migrations, manifests and backup readers. Stage a new dependency before its caller, interrupt publication and recover a complete compatible set. |
 | AR-04 | Partial | Engineering tooling | AR-01 | Reproduce pinned engineering tools from a clean checkout. Gate changed named callables, including private/nested ones, on source types, purpose, ownership and failure documentation. Run strict mypy, PHP types/PHPDoc, Bash function contracts, JSDoc/checkJs and relevant native parsers on adopted scopes. |

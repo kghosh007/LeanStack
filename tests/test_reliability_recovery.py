@@ -547,7 +547,10 @@ class AngieConfigurationTests(unittest.TestCase):
         self.assertEqual(self.main.read_bytes(), raw)
         self.assertFalse((self.root / 'backups').exists())
 
-    def test_angie_key_metadata_belongs_to_recorded_angie_transaction(self):
+    def test_angie_key_metadata_belongs_to_recorded_angie_transaction(self) -> None:
+        """Check the worker-only ACL on commit and the original private mode on failed activation."""
+        from angie_tls import worker_key_access, worker_uid
+        self.main.write_text("user www-data;\n" + self.main.read_text())
         key = self.config / 'ssl/default.key'
         key.parent.mkdir()
         key.write_text('fixture key\n')
@@ -560,6 +563,7 @@ class AngieConfigurationTests(unittest.TestCase):
         self.check_service.return_value = True
         self.assertTrue(self.upgrader.reconcile_angie_tls(str(self.config), check_syntax=True))
         self.assertEqual(key.stat().st_mode & 0o777, 0o640)
+        self.assertTrue(worker_key_access(key, worker_uid(self.config)))
 
     def test_native_custom_angie_root_does_not_activate_host_service(self):
         self.live_patch.stop()

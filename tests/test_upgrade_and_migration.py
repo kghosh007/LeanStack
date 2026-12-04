@@ -417,29 +417,6 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertIn("php{v_str}-fpm", content)
         self.assertIn("reload", content)
 
-    def test_ssl_chmod_not_nested_in_php_ini_loop(self):
-        """Verify os.chmod(default.key, 0o600) is not nested inside the PHP ini glob loop."""
-        upgrade_bin = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
-        with open(upgrade_bin, "r") as f:
-            lines = f.readlines()
-
-        for_ini_indent = None
-        if_key_indent = None
-        for line in lines:
-            if "for ini_path in glob.glob" in line:
-                for_ini_indent = len(line) - len(line.lstrip())
-            elif 'if os.path.exists(f"{ssl_dir}/default.key"):' in line and for_ini_indent is not None:
-                if_key_indent = len(line) - len(line.lstrip())
-                break
-
-        self.assertIsNotNone(for_ini_indent)
-        self.assertIsNotNone(if_key_indent)
-        self.assertEqual(
-            if_key_indent,
-            for_ini_indent,
-            "if os.path.exists(default.key) must be at the same indentation level as the PHP ini loop, not nested inside it"
-        )
-
     def test_reconcile_angie_tls_split_brain_and_vhost_http2(self):
         """Verify reconcile_angie_tls fixes duplicate directives, upgrades ciphers/curves, and adds http2 on to vhosts."""
         upgrader = self.upgrader

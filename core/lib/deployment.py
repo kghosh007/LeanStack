@@ -13,7 +13,7 @@ from typing import Any
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py",
-           "bridge_retirement.py", "tenant_file.py")
+           "bridge_retirement.py", "tenant_file.py", "angie_tls.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",

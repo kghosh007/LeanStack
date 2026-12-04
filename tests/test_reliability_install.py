@@ -364,6 +364,37 @@ class InstallerFailureTests(unittest.TestCase):
                 self.assertEqual(destination.read_bytes(), b"existing key")
                 self.assertEqual(list(Path(root).iterdir()), [destination])
 
+    def test_installer_preserves_worker_readable_fallback_key_on_repeat(self) -> None:
+        """Fresh install, certificate repair and repeat install keep one restricted fallback key."""
+        with tempfile.TemporaryDirectory() as root:
+            provision.prepare_tls_assets(root)
+            key = Path(root) / "ssl/default.key"
+            cert = key.with_suffix(".crt")
+            before = key.read_bytes()
+            self.assertEqual(key.stat().st_mode & 0o777, 0o640)
+            cert.unlink()
+            provision.prepare_tls_assets(root)
+            self.assertEqual(key.read_bytes(), before)
+            cert_before = cert.read_bytes()
+            provision.prepare_tls_assets(root)
+            self.assertEqual(cert.read_bytes(), cert_before)
+            self.assertEqual(key.read_bytes(), before)
+
+    def test_mismatched_existing_tls_pair_preserves_both_files(self) -> None:
+        """A retained operator certificate cannot silently pair with another worker's private key."""
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as other:
+            provision.prepare_tls_assets(root)
+            provision.prepare_tls_assets(other)
+            key = Path(root) / "ssl/default.key"
+            cert = key.with_suffix(".crt")
+            unrelated = (Path(other) / "ssl/default.crt").read_bytes()
+            cert.write_bytes(unrelated)
+            before = key.read_bytes()
+            with self.assertRaisesRegex(provision.ProvisionError, "do not match"):
+                provision.prepare_tls_assets(root)
+            self.assertEqual(cert.read_bytes(), unrelated)
+            self.assertEqual(key.read_bytes(), before)
+
     def test_tls_failure_does_not_publish_or_replace_assets(self):
         with tempfile.TemporaryDirectory() as root:
             ssl = Path(root) / "ssl"

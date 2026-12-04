@@ -562,21 +562,12 @@ except Exception:
     [ -f "$DB_FILE" ] && chmod 600 "$DB_FILE" 2>/dev/null || true
 }
 
+# Prepare the named-vhost TLS fallback and refresh the installed Angie snippets.
+# Args: none. The caller holds the host lease and supplies ANGIE_CONF_DIR and LIB_DIR.
+# Stdout: none.
+# Returns: nonzero if the key, worker ACL or certificate cannot be prepared.
 ensure_ssl_fallback() {
-    if [ ! -f /etc/angie/ssl/default.crt ] || [ ! -f /etc/angie/ssl/default.key ]; then
-        mkdir -p /etc/angie/ssl
-        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-            -keyout /etc/angie/ssl/default.key \
-            -out /etc/angie/ssl/default.crt \
-            -subj "/CN=leanstack-fallback/O=LeanStack/C=US" 2>/dev/null || true
-        chown root:angie /etc/angie/ssl/default.key 2>/dev/null || chown root:www-data /etc/angie/ssl/default.key 2>/dev/null || true
-        chmod 640 /etc/angie/ssl/default.key 2>/dev/null || true
-        chmod 644 /etc/angie/ssl/default.crt 2>/dev/null || true
-    fi
-    if [ -f /etc/angie/ssl/default.key ]; then
-        chown root:angie /etc/angie/ssl/default.key 2>/dev/null || chown root:www-data /etc/angie/ssl/default.key 2>/dev/null || true
-        chmod 640 /etc/angie/ssl/default.key 2>/dev/null || true
-    fi
+    leanstack_maintenance_external python3 "${LIB_DIR}/angie_tls.py" "$ANGIE_CONF_DIR" || return $?
     # Reconcile Angie snippets in /etc/angie/snippets
     if [ -d "/etc/angie" ]; then
         mkdir -p /etc/angie/snippets

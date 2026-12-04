@@ -820,36 +820,12 @@ class LeanStackUpgrader:
                             pass
                     subprocess.run(["systemctl", "--no-ask-password", "reset-failed", "grub2-common.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-        # Ensure default fallback SSL certificate exists for Angie
-        ssl_dir = "/etc/angie/ssl"
-        if os.path.isdir("/etc/angie") and not (os.path.exists(f"{ssl_dir}/default.crt") and os.path.exists(f"{ssl_dir}/default.key")):
-            if not self.dry_run:
-                os.makedirs(ssl_dir, exist_ok=True)
-                subprocess.run([
-                    "openssl", "req", "-x509", "-nodes", "-days", "3650", "-newkey", "rsa:2048",
-                    "-keyout", f"{ssl_dir}/default.key",
-                    "-out", f"{ssl_dir}/default.crt",
-                    "-subj", "/CN=leanstack-fallback/O=LeanStack/C=US"
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                if os.path.exists(f"{ssl_dir}/default.key"):
-                    try:
-                        os.chmod(f"{ssl_dir}/default.key", 0o640)
-                        import grp
-                        for g_name in ["angie", "www-data"]:
-                            try:
-                                g_ent = grp.getgrnam(g_name)
-                                os.chown(f"{ssl_dir}/default.key", 0, g_ent.gr_gid)
-                                break
-                            except KeyError:
-                                continue
-                    except Exception:
-                        pass
-                if os.path.exists(f"{ssl_dir}/default.crt"):
-                    try:
-                        os.chmod(f"{ssl_dir}/default.crt", 0o644)
-                    except Exception:
-                        pass
-                self.log(f"Generated fallback SSL certificates in {ssl_dir}", Colors.GREEN, prefix="  ✔")
+        # Existing key permissions are published by the recorded Angie transaction below.
+        angie_directory = Path("/etc/angie")
+        if not self.dry_run and angie_directory.is_dir():
+            deployment_helper()
+            from angie_tls import prepare_fallback, worker_uid
+            prepare_fallback(angie_directory, worker_uid(angie_directory), defer_existing_acl=True)
 
         # Ensure global PHP INI files enforce max_input_vars = 5000
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -866,25 +842,6 @@ class LeanStackUpgrader:
                         if ini_c_new != ini_c:
                             with open(ini_path, "w") as f_ini:
                                 f_ini.write(ini_c_new)
-                except Exception:
-                    pass
-
-            if os.path.exists(f"{ssl_dir}/default.key"):
-                try:
-                    os.chmod(f"{ssl_dir}/default.key", 0o640)
-                    import grp
-                    for g_name in ["angie", "www-data"]:
-                        try:
-                            g_ent = grp.getgrnam(g_name)
-                            os.chown(f"{ssl_dir}/default.key", 0, g_ent.gr_gid)
-                            break
-                        except KeyError:
-                            continue
-                except Exception:
-                    pass
-            if os.path.exists(f"{ssl_dir}/default.crt"):
-                try:
-                    os.chmod(f"{ssl_dir}/default.crt", 0o644)
                 except Exception:
                     pass
 
@@ -1151,7 +1108,7 @@ class LeanStackUpgrader:
 
         return content, (content != orig)
 
-    def reconcile_angie_tls(self, angie_dir: str = "/etc/angie", check_syntax: bool = None) -> bool:
+    def reconcile_angie_tls(self, angie_dir: str = "/etc/angie", check_syntax: bool | None = None) -> bool:
         """
         Reconciles Angie TLS configuration and vhosts with bounded file recovery:
         1. Records exact bytes and metadata for managed changed paths.
@@ -1262,19 +1219,14 @@ class LeanStackUpgrader:
             try:
                 info = os.stat(key)
                 owner = (info.st_uid, info.st_gid)
-                if os.path.realpath(angie_dir) == os.path.realpath('/etc/angie') and os.geteuid() == 0:
-                    import grp
-                    for group in ('angie', 'www-data'):
-                        try:
-                            owner = (0, grp.getgrnam(group).gr_gid)
-                            break
-                        except KeyError:
-                            continue
-                if info.st_mode & 0o777 != 0o640 or owner != (info.st_uid, info.st_gid):
-                    with open(key, encoding='utf-8') as stream:
-                        modified_files[key] = stream.read()
-                    metadata[key] = {'mode': 0o640, 'owner': owner}
-            except (OSError, UnicodeError):
+                from angie_tls import worker_key_access, worker_uid
+                if Path(key).is_symlink() or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                    raise ValueError("Unexpected fallback key identity")
+                uid = worker_uid(Path(angie_dir))
+                if not worker_key_access(Path(key), uid):
+                    modified_files[key] = Path(key).read_bytes()
+                    metadata[key] = {'mode': 0o640, 'owner': owner, 'read_uid': uid}
+            except (KeyError, OSError, ValueError, subprocess.SubprocessError):
                 self.log('Angie key metadata cannot be reconciled safely; active files unchanged.', Colors.RED)
                 return False
 

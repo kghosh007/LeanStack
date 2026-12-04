@@ -602,7 +602,9 @@ class ConfigTransaction:
     def _write_record(self):
         write_operation(self.directory, 'operation.json', self.record, self.lock)
 
-    def stage(self, path, content, mode=None, owner=None):
+    def stage(self, path: str | Path, content: str | bytes, mode: int | None = None,
+              owner: tuple[int, int] | None = None, read_uid: int | None = None) -> None:
+        """Stage bytes and optional file metadata under the lease, retaining the original for rollback."""
         require_lock(self.lock)
         if self.record['phase'] not in ('staging', 'validated', 'validation_failed'):
             raise RuntimeError('Cannot stage files after publication starts')
@@ -636,10 +638,14 @@ class ConfigTransaction:
             stream.flush()
             os.fsync(stream.fileno())
         candidate.chmod(mode if mode is not None else (entry['before']['mode'] if entry['before'] else 0o644))
-        with open(candidate, 'rb') as stream:
-            os.fsync(stream.fileno())
         entry['owner'] = list(owner) if owner is not None else ([entry['before']['uid'], entry['before']['gid']]
                                                               if entry['before'] else [os.geteuid(), os.getegid()])
+        if read_uid is not None:
+            from angie_tls import worker_key_access
+            if not worker_key_access(candidate, read_uid, apply=True):
+                raise RuntimeError("Candidate fallback key ACL verification failed")
+        with open(candidate, 'rb') as stream:
+            os.fsync(stream.fileno())
         entry['candidate'] = signature(candidate)
         self.record['phase'] = 'staging'
         self._write_record()

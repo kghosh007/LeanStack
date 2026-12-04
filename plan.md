@@ -1,4 +1,12 @@
-# LeanStack reliability implementation plan
+# LeanStack implementation plan
+
+## Current delivery order — 4 December 2026
+
+1. **Archive and retire the WordPress bridge.** Start with **CL-01**. Restore the archived source to a temporary directory and compare its bytes with the working template before removal. Then retire its packaging, installation and existing site copies, with explicit handling for operator edits and content freshness.
+2. **Rebuild the host architecture one operation at a time.** Define authority, state, types, failure behavior and recovery before switching a caller. After cleanup and contract definition, fix failed database teardown first. Use installed commands, live service observations and an unaffected tenant to verify each cutover. [Modular architecture](docs/audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+3. **Track delivery by operator outcome.** The tracker owns current priorities, dependencies, feature scope and completion evidence. It covers the local CLI through release qualification, plus the later management TUI, fleet and mobile clients. [Feature and delivery tracker](docs/implementation/DELIVERY-TRACKER.md) · [System audit](docs/audits/2026-12-04/SYSTEM-AUDIT.md)
+
+## November reliability plan and historical handoffs
 
 Prepared: 15 November 2026. Source baseline: `65e10aaa3febe6355681b7d603a1010217863d12`.
 

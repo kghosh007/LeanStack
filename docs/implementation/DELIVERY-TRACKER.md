@@ -1,0 +1,126 @@
+# LeanStack feature and delivery tracker
+
+**Next action — CL-02.** Inventory the bridge and its deployment paths. On 4 December 2026 the exact source was archived and restored byte-for-byte. The source remains present pending retirement. [Archive receipt](evidence/CL-01.md) · [Retirement procedure and module contracts](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [Current system audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
+
+## Product commitment
+
+Individual developers, agencies and enterprises choose shared, dedicated or mixed hosting. Every site gets a jail and its own PHP and Angie configuration. MariaDB is a host service with site-specific databases and grants. WordPress administrators can request approved changes for their site, see their outcome and use the VPS scheduler. A neighboring site must keep serving while changes take effect. The local CLI comes first. Fleet and mobile clients follow a proven local management interface. [Owner requirements](../audits/2026-12-04/REPORT.md#product-intent)
+
+## How to use the tracker
+
+- Pick the earliest eligible task on the critical path. Each row names its owning subsystem, direct prerequisites and the observation required to close it. Independent repairs may proceed once their prerequisites pass. The numbered stages set rollout order.
+- **Ready** means prerequisites are satisfied and the task can start. **Planned** means scheduled. **Partial** means implementation or narrower evidence exists and the listed acceptance check remains open. **Later** marks work outside the current local-host delivery. Use **Active**, **Blocked** or **Done** as work advances. Initial states describe this working tree.
+- When starting a row, add the implementer and candidate revision. For a blocker, record the failed observation, affected scope and the issue or artifact needed to proceed. For completion, append a dated evidence link including revision, entry point, environment, expected and observed outcomes, and skips. Record failure, retry and tenant impact for a host mutation. Use existing evidence files where possible.
+- New scope needs an operator outcome, an owning module, a dependency and an acceptance check. The owner decides changes to hosting promises, support scope or release gates. Keep optional providers, protocols, dashboard conveniences and fleet clients in their declared milestone until selected. Use one row per outcome regardless of how many commands or clients expose it.
+- Audit counts are historical. The December audit recorded 857 passing tests, 24 native skips, ten passing shell checks and zero of twelve completed installed release paths. Component results and feature flags cannot close an installed release row. [Verification record](../audits/2026-12-04/REPORT.md#verification) · [Platform matrix](phase-8-validation.md)
+
+## 0. Archive and retire the legacy bridge
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| CL-01 | Done | Release engineering | — | Compressed source restored to a fresh temporary directory and compared byte-for-byte. [Verified archive receipt](evidence/CL-01.md) |
+| CL-02 | Ready | Deployment | CL-01 | Inventory installation, site creation, upgrade, standalone update, loaders, template state and every supported MU location. Record historical digests by filename. A dry run distinguishes managed, absent, modified and unresolved instances. |
+| CL-03 | Planned | WordPress integration | CL-02 | Publish a disposition for every hook, scheduled job and operator-facing action. Name the surviving CLI path or describe the lost capability. Identify the bridge-owned periodic DB optimization event. Inventory retained tenant settings, drop-ins, independent plugins and unrelated schedules. |
+| CL-04 | Planned | Edge and cache | CL-03 | Test an edited cached post and product with all enabled cache layers. Supply independent invalidation or a verified site-scoped purge and bypass, including CDN where enabled. Record fresh responses, private checkout behavior and a neighboring tenant’s cache result before cutover. |
+| CL-05 | Planned | Deployment | CL-04 | Remove the active source and required/copy entries from fresh provisioning, manifest, deployment validators and both update paths. Replace positional bridge lookups with named legacy recognition. A clean install and new site work with the archive unavailable. |
+| CL-06 | Planned | Tenant migration | CL-05 | Retire known deployed copies under the maintenance lease after taking private per-install before-images. Once the bridge stops loading, remove its recorded optimization schedule and verify it stays absent. Preserve modified files and ambiguous paths, identify affected sites and provide an operator resolution. Test absent copies, standalone update and retry after interruption. |
+| CL-07 | Planned | WordPress verification | CL-06 | On fresh and populated installations, inspect MU discovery, the legacy class, hooks and schedules in fresh WordPress requests. Verify independent cron runs a due event, SSI renders, retained shield/APCu/SMTP behavior follows site policy, and the second shop keeps its orders. Repeat the upgrade. |
+| CL-08 | Planned | Release engineering | CL-07 | Remove proven orphans and refresh fixtures and release notes. Record dispositions for optional packages and duplicate evidence navigation. Rehearse rollback to a compatible prior release using saved files. Publish archive verification and per-site outcomes. Keep conflicted sites open until resolved. |
+
+Use independently provisioned test tenants with known-good TLS and real WordPress for the retirement checks. Record any fixture prerequisite. The clean/stock upgrade matrix below qualifies the complete product, including its own certificate and shop provisioning. [Removal sequence and affected code](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#first-milestone--archive-and-retire-the-wordpress-bridge)
+
+## 1. Establish module and engineering contracts
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| AR-01 | Planned | Host architecture | CL-08 | For each module in the architecture, identify caller, authority, owned state, invariants, effects, failure categories, commit point, replay and rollback. Map each current writer and reader to its owner. Check at least one real control flow per boundary. |
+| AR-02 | Planned | CLI and registry | AR-01 | Specify site identity and generation, versioned requests, idempotency keys, typed results and redacted audit fields. Round-trip existing registry rows and receipts. Check stale generations, malformed inputs and actionable exit statuses through the CLI. |
+| AR-03 | Planned | Deployment | AR-01 | Inventory public commands, flags, `cp*` aliases, units, hooks, migrations, manifests and backup readers. Stage a new dependency before its caller, interrupt publication and recover a complete compatible set. |
+| AR-04 | Partial | Engineering tooling | AR-01 | Reproduce pinned engineering tools from a clean checkout. Gate changed named callables, including private/nested ones, on source types, purpose, ownership and failure documentation. Run strict mypy, PHP types/PHPDoc, Bash function contracts, JSDoc/checkJs and relevant native parsers on adopted scopes. |
+| AR-05 | Partial | CI and verification | AR-03, AR-04 | Add full discovery alongside the ten shell checks (#0191). Resolve scratch-path-dependent fixtures (#0192). Report native prerequisites, skips and first failures. Prove one failed regression blocks a candidate; verify the installed path and keep developer dependencies out of its payload. |
+
+Apply the engineering gate to every new or extracted unit. Document units, bounds, effects, return values and failure/retry behavior at the declaration. Comment non-obvious invariants. An extraction must give an existing caller a tested contract. Keep the previous entry point available through its compatibility window. [Engineering acceptance standard](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#leanstack-engineering-acceptance-standard) · [Engineering tools](../../devtools/README.md)
+
+## 2. Repair incorrect results and immediate release blockers
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| FX-01 | Partial | Tenant lifecycle | AR-02, AR-03 | Fix database teardown #0193 first. A failed SQL operation keeps a recoverable retirement record and reserves the identity. Retry completes, recreation starts with clean data, and the other tenant retains access. |
+| FX-02 | Partial | Profiles and lifecycle | AR-02 | Fix required activation #0198. Check installed and active WooCommerce components in the target site. Failure yields an incomplete site and actionable retry. Verify a successful order after repair. |
+| FX-03 | Partial | Angie edge | AR-03 | Fix fallback certificate #0185 across install, create and upgrade. Preserve existing key material and restrict access. The actual worker serves the named HTTPS site across repeat operations. |
+| FX-04 | Partial | Admission | FX-02, FX-03 | Qualify the local #0183 include traversal repair. Create two shops, retain conflict and true-cycle diagnostics, and complete a named HTTPS checkout on the pilot host. Read both shops’ orders back. |
+| FX-05 | Partial | Backup retention | AR-01 | Fix #0194. Pin unresolved operations, manifests and recovery dependencies during pressure cleanup. Show an eligible expired set is removed, a pending set survives, and its restore material still passes integrity checks. |
+| FX-06 | Partial | Angie edge | AR-03 | Fix trust-range publication #0195 across timer, CLI and site creation. Partial IPv4/IPv6 feeds and failed validation or reload preserve the working policy. Show successful readback and retry. |
+| FX-07 | Partial | Health and cache | AR-01 | Address #0196. Align eviction with configured TTL and move permission repair to provisioning or detected drift. Compare warm HITs, metadata operations, sweep duration and p95 checkout before and after on identical populated caches. |
+| FX-08 | Partial | Public website | AR-04 | Fix telemetry acknowledgement #0197. A failed write returns a storage failure. Concurrent distinct events persist once each on supported backends. Verify with synthetic records. |
+
+Capture a failing regression before each repair and record the successful check on the candidate. Link issue IDs to the corresponding audit row. CrowdSec #0199 has its own activation and enforcement gate, SC-03. [Findings and evidence](../audits/2026-12-04/SYSTEM-AUDIT.md)
+
+## 3. Put one owner behind each local operation
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Route site create, reconcile and retire through one operation per action. Resume after each cross-system checkpoint. Exercise old registry rows, repeat requests, name reuse and unaffected tenant data through existing commands. |
+| HO-02 | Partial | Angie edge | FX-03, FX-06 | Give vhost, certificate and mutable trusted-range publication a common ownership policy. Each writer stages, validates, reloads and observes its owned resource. Cover operator edits, failed activation and rollback while a second site serves. |
+| HO-03 | Partial | PHP runtime | AR-02, AR-03 | Give each site’s pool, versioned socket and PHP settings a publication owner. Validate candidate pool limits against admission. A failed reload keeps the last working pool, and real FPM traffic confirms success. |
+| HO-04 | Partial | Install and upgrade | AR-03, AR-05, HO-01, HO-02, HO-03 | Route install, repeat install, manual and nightly upgrade through the same resource owners. Record artifact identity and required package errors. Exercise rollback, retained stock packages, supported version transitions and tenant-preserving uninstall. |
+| HO-05 | Partial | MariaDB | HO-01 | Keep one host-wide service with per-site databases and grants. Check create, delete, restore, durable defaults and explicit operator overrides. Verify two active tenants retain their own data across a retry and compatible DB transition. |
+| HO-06 | Partial | Local CLI | AR-02, HO-01 | Keep current commands, flags and compatibility aliases usable. Where structured output is exposed, compare JSON and exit status for success, busy, conflict, partial completion and unavailable dependency. Verify offline local administration. |
+
+Keep shell bootstrap, SQLite, systemd, the existing maintenance lease and native service validators where they meet the contract. Count a duplicate writer as retired only when every installed entry point reaches the resource owner. [Boundaries and ownership](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#boundaries-and-ownership) · [Managed writer inventory](MANAGED_WRITER_INVENTORY.md)
+
+## 4. Deliver WordPress, cron and cache outcomes
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| WP-01 | Planned | WordPress administration | AR-02, HO-02, HO-03 | Deliver a small MU settings interface for allowed PHP and Angie fields. Verify capability, action nonce, site binding, typed limits and expected revision. Display accepted, rejected and applied outcomes. An invalid value leaves active configuration intact. |
+| WP-02 | Partial | Host change processing | AR-02, HO-02, HO-03 | Bound request size, per-site and total intake, concurrency, waits and retries. Coalesce compatible setting updates. Under a two-site burst verify fair progress, bounded pending work, observable busy responses and the final desired revision. |
+| WP-03 | Partial | Host audit and activation | WP-01, WP-02 | Persist actor/site attribution, operation ID, requested and observed revisions, validation, activation and reason. Reject conflicting replays. Interrupt between publish, reload and receipt, reconcile, and confirm the neighboring tenant completes checkout during reload. |
+| WP-04 | Partial | WordPress cron | CL-07, AR-02 | Keep the VPS scheduler and site-scoped MU integration independent of host changes. Run a due event without visits, bound execution and concurrency, respect intentional pause, and require review for uncertain external side effects. Exercise restart and fairness. |
+| WP-05 | Partial | FastCGI and SSI | CL-04, HO-02 | Cache eligible public pages and render only selected SSI fragments dynamically. Exercise HIT, MISS, post/product edit, TTL change and purge. Verify private/cart/checkout paths, action-specific nonces and independent tenant caches under mixed traffic. |
+| WP-06 | Partial | Valkey object cache | HO-01 | Check WordPress actually uses the expected drop-in and scoped Valkey identity. Read and write through WordPress on two sites, preserve operator-owned drop-ins, and verify retirement and repeat provisioning leave the other site’s objects accessible. |
+
+The settings queue and the VPS cron scheduler have different replay rules. A settings edit can be superseded before publication. An uncertain payment-related cron callback needs explicit review. Keep these contracts independent through future interfaces. [WordPress change contract](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#from-a-wordpress-settings-save-to-a-verified-reload) · [Cron evidence](phase-5-cron.md) · [Cache evidence](phase-6-wordpress.md)
+
+## 5. Qualify placement, isolation and edge security
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| PL-01 | Planned | Registry and placement | AR-02, FX-04 | Model shared, dedicated and mixed resource choices independently of application profile and FPM mode. Record what the operator shares or reserves. Preview costs, capacity refusals and legacy defaults before any placement change. |
+| PL-02 | Partial | Tenant isolation | PL-01, HO-03, HO-05, WP-06 | Define and enforce the site jail for each supported access path. Verify Unix identity, private files, FPM process/socket, per-site PHP and Angie configuration, DB grants and Valkey scope for two ordinary tenants. Verify any offered SFTP access within its declared boundary. |
+| PL-03 | Planned | Admission and lifecycle | PL-02 | Exercise shared capacity, dedicated resources and their combination on the declared topology. Check correct reservations, refusal before allocation, stable isolation and continued service during a single-site change. Record limits per tested workload. |
+| SC-01 | Partial | Angie and certificates | HO-02 | Verify hardened Angie and automatic Let’s Encrypt issuance, renewal, expiry reporting and recovery. Use controlled names and staging certificates for drills. Check the named host, certificate chain, fallback and continuity during failed renewal. |
+| SC-02 | Partial | Angie and TLS | SC-01 | Qualify negotiated hybrid post-quantum key exchange on a compatible client/server pair. Record Angie, TLS library, group and handshake. Verify the declared compatibility policy for conventional clients and unsupported runtimes. |
+| SC-03 | Partial | Host security | HO-02 | Close #0199. When selected, install and verify CrowdSec engine, WordPress log acquisition, brute-force detection and enforcing bouncer. Check a benign fixture decision and expiry, operator access, Angie rate limits, disabled state and preservation of host rules. |
+
+New security integrations need a named protection, a scoped owner and an enforcement observation before inclusion. A package, whitelist, TLS probe or PHP restriction alone supplies narrower evidence. [Current security and isolation evidence](../audits/2026-12-04/SYSTEM-AUDIT.md#what-works-what-is-partial-and-where-evidence-ends)
+
+## 6. Qualify operations, recovery and release
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| OP-01 | Partial | Health and operations | FX-07, HO-06, WP-03, WP-04 | Report named HTTPS, PHP, DB/cache, queue age, scheduled work, backups, disk/inodes and logs with timestamps. Inject one failed layer at a time. Verify bounded repairs, intentional disablement and real scheduled rotation under traffic. |
+| OP-02 | Partial | Recovery | FX-05, HO-04, HO-05, WP-04 | Preview and explicitly restore one selected site DB from a verified backup. Drain writers, keep a recovery copy and verify interrupted import can resume safely. Record the data-loss window, payment reconciliation and uninterrupted writes on the neighbor. |
+| OP-03 | Planned | Host recovery | OP-02 | Rebuild a compatible host from independently retrievable artifacts and documented prerequisites. Check files/uploads, grants, secrets under authorized access, configuration and orders. Measure actual site and host recovery times against configured objectives. |
+| QA-01 | Partial | Release qualification | AR-05, FX-04, HO-04 | Record two independent Ubuntu 24.04 amd64 pilot journeys using a clean host and a populated historical installation. Verify named TLS checkout, persisted orders before/after upgrade, reboot, scheduled cron and real log rotation. Record a blocked historical baseline explicitly. |
+| QA-02 | Planned | Release qualification | QA-01, PL-03, SC-01, SC-02, SC-03, OP-01, OP-03, WP-05 | Qualify all retained OS/CPU fresh and upgrade rows and declared PHP/DB transitions. Record outcomes per path and runtime. Resolve the disputed 26.04 support claim with the owner. Preserve distinct counts for passed, failed, blocked and unrun paths. |
+| QA-03 | Planned | Capacity and performance | QA-01, PL-03, OP-01, WP-05, WP-06 | Measure equivalent cold/warm workloads with two shops and representative density. Report p95 checkout, acknowledged orders, worker PSS, queue delay, reloads, lock time, disk/inode growth and soak duration. Agree the workload and thresholds before the run. |
+| QA-04 | Planned | Release and website | QA-02, QA-03, FX-08 | Publish support, benchmarks, limitations and recovery results for the verified candidate. Align README, CLI help, manual and public site. Verify public site build, essential navigation/accessibility and telemetry storage behavior. |
+| EX-01 | Later | Backup transport | OP-02 | For each selected off-host provider, transfer a verified artifact after capture, retrieve it on another host, check integrity, restore, and rehearse credential rotation and retention. Document account/backend scope. |
+| EX-02 | Later | MariaDB recovery | OP-02 | For deployments selecting point-in-time recovery, restore a base plus a verified unbroken log chain to a chosen transaction. Check orders on both sides of the cutoff, data-loss window and time to recover. |
+
+Recovery and release evidence belongs to the specific candidate and environment. Optional backup providers and point-in-time recovery have separate qualification. [Platform and workload checks](phase-8-validation.md) · [Recovery objectives and provider policy](CONFIGURABLE_BACKUP_POLICY.md)
+
+## 7. Add management clients after the local contract holds
+
+| ID | State | Owner | Requires | Delivery and evidence to close |
+| --- | --- | --- | --- | --- |
+| UI-01 | Later | Management TUI | HO-06, WP-03, QA-04 | Build a day-to-day terminal interface over the local operations. Compare CLI and TUI results for read, change, busy and recovery. Preserve the existing installer TUI. |
+| FL-01 | Later | Fleet API | UI-01 | Deliver versioned host/site/action scopes, host enrollment, identity, revocation, capability discovery and redacted operation status. Verify multi-tenant agency/enterprise delegation, stale host status and offline local CLI access. |
+| FL-02 | Later | Fleet transport | FL-01 | Add SSH and agent transports for the same typed actions. Exercise host identity checks, mixed versions, lost acknowledgements and retry by operation ID with exactly one applied change. |
+| UI-02 | Later | PWA | FL-02 | Manage two hosts through the versioned fleet API. Verify site-scoped permissions, pending status on disconnect, reconnect and audit readback. |
+| UI-03 | Later | Native mobile | FL-02 | Ship each selected mobile platform against the same API. Verify device revocation, scoped status, retry, audit readback and protection of local credentials. |
+
+## Delivery review
+
+At each milestone, record which operator outcome now works, on which revision and platform, what can still fail, and which task becomes eligible next. Reopen a completed row if a regression invalidates its evidence. Preserve the old evidence link and add the new finding. The root plan directs new work here; the phase records retain the detailed procedures and historical results. [Root plan](../../plan.md)

@@ -12,15 +12,11 @@ import stat
 import sys
 from typing import Literal
 
-from deployment import CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES
+from deployment import LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, SETTINGS_LEGACY_TEMPLATES
 from tenant_config import GateError, Site, _open_directory, _trusted, read_candidate, read_registry
 
-BRIDGE = "leanstack-bridge.php"
 TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
-KNOWN = frozenset((CRON_LEGACY_TEMPLATES[TEMPLATE], SETTINGS_LEGACY_TEMPLATES[TEMPLATE],
-                   "c08fc0cc036db24e7455b0c8f8997e1ae1d8718d824cda369dbb011b6da2923c",
-                   "f898ce02cf87c471841ac029a3c8be593bb38fa6b829360adbe5a6afae1e1fad"))
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
     "leanstack-page-cache.php": "135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc",
@@ -49,7 +45,7 @@ def known_digests(root: Path) -> frozenset[str]:
     _trusted(root, path, missing=True)
     raw = read_candidate(root, path, limit=LIMIT)
     if raw is None:
-        return KNOWN
+        return LEGACY_BRIDGE_DIGESTS
     if stat.S_IMODE(path.lstat().st_mode) != 0o600:
         raise ValueError("Template provenance requires mode 0600")
     record = json.loads(raw)
@@ -58,11 +54,11 @@ def known_digests(root: Path) -> frozenset[str]:
         raise ValueError("Unsupported template provenance")
     entries = record["templates"]
     if TEMPLATE not in entries:
-        return KNOWN
+        return LEGACY_BRIDGE_DIGESTS
     digest = entries[TEMPLATE]
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError("Invalid bridge digest in template provenance")
-    return KNOWN | {digest}
+    return LEGACY_BRIDGE_DIGESTS | {digest}
 
 
 def classify(root: Path, path: Path, known: frozenset[str], site: str | None) -> Location:

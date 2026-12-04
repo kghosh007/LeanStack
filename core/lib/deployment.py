@@ -41,8 +41,8 @@ server {
 _CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
 _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
-CRON_PLUGINS = ('leanstack-cron.php', 'leanstack-bridge.php')
-MANAGED_SITE_PLUGINS = (*CRON_PLUGINS, 'leanstack-holepunch.php', 'leanstack-page-cache.php')
+LEGACY_BRIDGE = 'leanstack-bridge.php'
+MANAGED_SITE_PLUGINS = ('leanstack-cron.php', LEGACY_BRIDGE, 'leanstack-holepunch.php', 'leanstack-page-cache.php')
 # Exact generated assets shipped before the shared cron runner (c4c10cc).
 CRON_LEGACY_TEMPLATES = {
     'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',
@@ -55,6 +55,13 @@ SETTINGS_LEGACY_TEMPLATES = {
     'vhost.conf.tpl': 'b97b2d55f33405068bfd2afb8d829221e8752585c7bed8e61e92a0f54981671e',
     'pool.conf.tpl': 'fc6b7b85279e67690614bfb41710212033a9d0d14a6cf59fcef3337a734bcdcd',
 }
+# These shipped generations may be recognized even when the prior host has no receipt.
+LEGACY_BRIDGE_DIGESTS = frozenset((
+    CRON_LEGACY_TEMPLATES[LEGACY_BRIDGE + '.tpl'],
+    SETTINGS_LEGACY_TEMPLATES[LEGACY_BRIDGE + '.tpl'],
+    'c08fc0cc036db24e7455b0c8f8997e1ae1d8718d824cda369dbb011b6da2923c',
+    'f898ce02cf87c471841ac029a3c8be593bb38fa6b829360adbe5a6afae1e1fad',
+))
 
 
 def managed_cron_vhost(content, domain, site_path):
@@ -131,7 +138,8 @@ def alternate_cron_trigger(root, domain, user, site_path):
     return None
 
 
-def _cron_read(path, limit=1024 * 1024):
+def _cron_read(path: Path, limit: int = 1024 * 1024) -> bytes:
+    """Read up to limit bytes from one regular file. Refuse links and oversized payloads."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         info = os.fstat(stream.fileno())
@@ -143,20 +151,18 @@ def _cron_read(path, limit=1024 * 1024):
     return content
 
 
-def cron_sources(templates, root=None):
+def cron_sources(templates: Path, root: Path | None = None) -> tuple[dict[str, bytes], dict[str, set[str]]]:
     """Read required package templates and previous managed digests before rollout."""
     content = {name: _cron_read(templates / (name + '.tpl')) for name in MANAGED_SITE_PLUGINS}
     if any(not value.startswith(b'<?php') for value in content.values()):
         raise ValueError('Incomplete cron MU-plugin templates')
-    if any(b'function ' + name + b'(' not in content[CRON_PLUGINS[0]] for name in (
+    if any(b'function ' + name + b'(' not in content['leanstack-cron.php'] for name in (
             b'leanstack_run_due_cron', b'leanstack_cron_status', b'leanstack_cron_retry', b'leanstack_cron_acknowledge')):
         raise ValueError('Shared cron helper is incomplete')
     if b'LEANSTACK_FPM_REVISION_PROBE' not in content['leanstack-holepunch.php']:
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
-    accepted[CRON_PLUGINS[1]].add(CRON_LEGACY_TEMPLATES['leanstack-bridge.php.tpl'])
-    # The Phase 6 dashboard predates the host-owned log path.
-    accepted[CRON_PLUGINS[1]].add('c08fc0cc036db24e7455b0c8f8997e1ae1d8718d824cda369dbb011b6da2923c')
+    accepted[LEGACY_BRIDGE].update(LEGACY_BRIDGE_DIGESTS)
     for name in MANAGED_SITE_PLUGINS:
         previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
         if previous_digest:

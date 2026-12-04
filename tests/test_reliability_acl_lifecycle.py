@@ -75,6 +75,25 @@ class SiteAclLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             return connection.execute('SELECT domain,user FROM sites').fetchall()
 
+    def test_failed_admin_readback_aborts_before_registration(self) -> None:
+        """A failed WordPress credential check must reach the public create command."""
+        captured = self.root / "verification-input"
+        password = "quote-'é-backslash-\\-fixture"
+        self.fixture.stub("sudo", f"""if [[ "$*" == *'Fresh WordPress administrator password readback failed.'* ]]; then
+    cat > {shlex.quote(str(captured))}
+    exit 27
+fi
+exit 0""")
+        result = self.fixture.control("lsctl", "site:create", "--domain=selected.example.test",
+                                      "--admin-user=owner", "--admin-email=owner@example.test",
+                                      "--memory-limit=256M", "--admin-pass=" + password)
+        self.assertEqual(result.returncode, 27, result.stderr)
+        self.assertEqual(captured.read_bytes(), b"owner\0" + password.encode())
+        self.assertNotIn(password, result.stderr + result.stdout)
+        self.assertIn("administrator verification", result.stderr)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def selected(self):
         self.fixture.assert_ok(self.fixture.create('selected.example.test'))
         user = self.rows()[0][1]

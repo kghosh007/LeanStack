@@ -122,10 +122,13 @@ sudo() {
                     self.assertEqual(data["db_pass"], expected)
                 prompt = self.bash(sudo_stub + wp_install)
                 self.assertEqual(prompt.returncode, 0, prompt.stderr)
-                received = json.loads(prompt.stdout)
+                received, verification = map(json.loads, prompt.stdout.splitlines())
                 self.assertEqual(received["stdin"], password + "\n")
                 self.assertIn("--prompt=admin_password", received["argv"])
                 self.assertNotIn(password, received["argv"])
+                self.assertIn("eval", verification["argv"])
+                self.assertEqual(verification["stdin"], self.env["ADMIN_USER"] + "\0" + password)
+                self.assertNotIn(password, verification["argv"])
 
     def test_create_preflight_rejects_missing_helper_before_files(self):
         core = self.work / "copy/core"

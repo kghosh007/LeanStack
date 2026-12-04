@@ -2111,6 +2111,26 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             --admin_email="${ADMIN_EMAIL}" \
             --skip-email <<< "${ADMIN_PASS}"
 
+        # WP-CLI can slash the prompted password before wp_install hashes it.
+        # This database and administrator belong to the site just created. Read
+        # the credential from stdin and verify the actual login before registration.
+        CREATE_STAGE="WordPress administrator verification for $DOMAIN"
+        printf '%s\0%s' "$ADMIN_USER" "$ADMIN_PASS" |
+            sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" --path="${WEB_ROOT}" eval '
+                $fields = explode(chr(0), (string) stream_get_contents(STDIN), 2);
+                $user = get_user_by("login", $fields[0]);
+                if (count($fields) !== 2 || $fields[1] === "" || !$user || !user_can($user, "manage_options")) {
+                    WP_CLI::error("Fresh WordPress administrator could not be verified.");
+                }
+                if (!wp_check_password($fields[1], $user->user_pass, $user->ID)) {
+                    wp_set_password($fields[1], $user->ID);
+                    $updated = get_userdata($user->ID);
+                    if (!$updated || !wp_check_password($fields[1], $updated->user_pass, $updated->ID)) {
+                        WP_CLI::error("Fresh WordPress administrator password readback failed.");
+                    }
+                }
+            '
+
         # Set Timezone
         sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}" 2>/dev/null || true
 

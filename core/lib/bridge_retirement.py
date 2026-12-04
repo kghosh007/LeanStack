@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
-from typing import Literal
+from typing import Literal, TypedDict
 
 from backup import sync_directory
 import cron
@@ -284,6 +284,17 @@ class CutoverError(ValueError):
     """An actionable, credential-free reason to leave a site pending."""
 
 
+class RetirementResult(TypedDict):
+    """Public v1 outcome for a completed cutover. The digest identifies its private host journal."""
+
+    schema_version: Literal[1]
+    site: str
+    site_id: int
+    state: Literal["retired"]
+    operation_id: str
+    receipt: str
+
+
 def wordpress_events(root: Path, site: Site, mu: Path, action: Literal["before", "inspect", "clear"],
                      expected: list[list[int | str | bool]] | None = None
                      ) -> list[list[int | str | bool]]:
@@ -408,12 +419,19 @@ def retire_installed_templates(root: Path, lock: MaintenanceLock) -> list[Locati
     return pending
 
 
-def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, object]:
-    """Retire one explicitly selected origin-only site under host and cron leases, resuming from its private journal."""
+def retire_site(root: Path, domain: str, lock: MaintenanceLock, *,
+                expected_site_id: int | None = None) -> RetirementResult:
+    """Retire an origin-only registration under host and cron leases and return its verified receipt.
+
+    A supplied SQLite registration ID must still own the domain. A conflict raises CutoverError
+    before tenant inspection. Retry an interrupted cutover using the same domain and ID.
+    """
     sites = [site for site in read_registry(root) if site.domain == domain]
     if len(sites) != 1:
         raise CutoverError("Select one registered domain")
     site = sites[0]
+    if expected_site_id is not None and (type(expected_site_id) is not int or site.id != expected_site_id):
+        raise CutoverError("Site registration changed; review site:info before submitting a new request")
     with closing(sqlite3.connect(registry_path(root).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         proxy = db.execute("SELECT is_cf FROM sites WHERE id=? AND domain=?", (site.id, domain)).fetchone()
     if proxy != (0,):
@@ -436,7 +454,7 @@ def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, obj
     if previous is None:
         events = wordpress_events(root, site, path.parent, "before" if row.state == "managed" else "inspect")
         saved = archive_copy(root, row, known, lock) if row.state == "managed" else None
-        record = {"schema_version": 1, "identity": identity, "phase": "prepared", "schedule": events,
+        record = {"schema_version": 1, "actor_uid": os.geteuid(), "identity": identity, "phase": "prepared", "schedule": events,
                   "archive": saved.name if saved else None}
         write_operation(directory, journal.name, record, lock)
     else:
@@ -476,7 +494,8 @@ def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, obj
     if record["phase"] != "complete":
         record["phase"] = "complete"
         write_operation(directory, journal.name, record, lock)
-    return {"schema_version": 1, "site": domain, "state": "retired", "receipt": str(journal)}
+    return {"schema_version": 1, "site": domain, "site_id": site.id, "state": "retired",
+            "operation_id": key, "receipt": str(journal)}
 
 
 def main() -> int:
@@ -484,19 +503,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="lsctl bridge", description=__doc__)
     parser.add_argument("operation", nargs="?", default="inventory", choices=("inventory", "backup", "retire"))
     parser.add_argument("--domain")
+    parser.add_argument("--expected-site-id", type=int, help="Require the reviewed site:info registration ID")
+    parser.add_argument("--request-version", choices=("1",), help="Version of the retirement request (default 1)")
     parser.add_argument("--origin-only", action="store_true", help="Confirm the selected site has no external page cache")
     parser.add_argument("--json", action="store_true", help="JSON is the default output")
     args = parser.parse_args()
     if args.operation == "retire":
         if not args.domain or not args.origin_only:
             parser.error("retire requires --domain and --origin-only")
-    elif args.domain or args.origin_only:
-        parser.error("--domain and --origin-only apply only to retire")
+        if args.expected_site_id is not None and not 1 <= args.expected_site_id < 2**63:
+            parser.error("site ID must be a positive SQLite row ID")
+    elif args.domain or args.origin_only or args.expected_site_id is not None or args.request_version is not None:
+        parser.error("site selection and request version apply only to retire")
     try:
         root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve(strict=True)
         if args.operation == "retire":
             with MaintenanceLock() as lock, cron.host_lock(root):
-                print(json.dumps(retire_site(root, args.domain, lock), sort_keys=True))
+                result = retire_site(root, args.domain, lock, expected_site_id=args.expected_site_id)
+                print(json.dumps(result, sort_keys=True))
             return 0
         archives: dict[str, str] = {}
         if args.operation == "backup":

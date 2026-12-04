@@ -191,6 +191,35 @@ class BridgeInventoryTests(unittest.TestCase):
             self.assertEqual(second.read_text(), "{}")
             self.assertEqual(live.read_bytes(), b"<?php // second generation")
 
+    def test_cli_binds_pending_request_to_reviewed_registration(self) -> None:
+        """Reject an old site ID after name reuse before inspecting the new tenant."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "run").mkdir(mode=0o755)
+            db = root / "var/lib/lsctl/sites.db"
+            db.parent.mkdir(parents=True)
+            with sqlite3.connect(db) as connection:
+                connection.execute("CREATE TABLE sites (id INTEGER PRIMARY KEY AUTOINCREMENT, domain, user, site_path, php_version, is_cf)")
+                row = ("pilot.test", "pilot", "/home/pilot/htdocs", "8.3", 1)
+                insert = "INSERT INTO sites (domain,user,site_path,php_version,is_cf) VALUES (?,?,?,?,?)"
+                connection.execute(insert, row)
+                connection.execute("DELETE FROM sites")
+                connection.execute(insert, row)
+            env = dict(os.environ, LEANSTACK_ROOT=temp, _LEANSTACK_LSCTL_DELEGATED="1")
+            env.pop("LEANSTACK_MAINTENANCE_FD", None)
+            cmd = [str(REPO / "core/bin/lsctl"), "bridge:retire", "--domain=pilot.test", "--origin-only"]
+            for flags, status, reason in [
+                    (["--request-version=1", "--expected-site-id=1"], 1, "registration changed"),
+                    (["--expected-site-id=2"], 1, "edge state"),
+                    (["--expected-site-id=0"], 2, "site ID"),
+                    (["--expected-site-id=9223372036854775808"], 2, "site ID"),
+                    (["--request-version=2"], 2, "invalid choice")]:
+                with self.subTest(flags=flags):
+                    result = subprocess.run(cmd + flags, env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(reason, result.stderr)
+            self.assertFalse((root / "var/backups").exists())
+
     def test_retirement_replays_after_atomic_withdrawal_and_preserves_conflicts(self) -> None:
         """Refuse a proxied site and a customized bridge, then recover the original withdrawal after interruption."""
         with tempfile.TemporaryDirectory() as temp:
@@ -252,7 +281,14 @@ class BridgeInventoryTests(unittest.TestCase):
                     retirement.retire_site(root, "pilot.test", lease)
                 self.assertFalse(bridge.exists())
                 report = retirement.retire_site(root, "pilot.test", lease)
-                self.assertEqual(report, retirement.retire_site(root, "pilot.test", lease))
+                self.assertEqual(report["site_id"], 1)
+                self.assertRegex(report["operation_id"], "^[0-9a-f]{64}$")
+                # A journal from the first release lacks actor metadata and must still replay.
+                journal = Path(report["receipt"])
+                legacy = json.loads(journal.read_bytes())
+                self.assertEqual(legacy.pop("actor_uid"), os.geteuid())
+                journal.write_text(json.dumps(legacy))
+                self.assertEqual(report, retirement.retire_site(root, "pilot.test", lease, expected_site_id=1))
                 self.assertEqual(removed, ["clear"])
                 self.assertEqual(scheduled, [])
                 private = root / "var/backups/lsctl/bridge-retirement"

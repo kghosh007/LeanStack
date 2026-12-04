@@ -19,6 +19,16 @@ The local CLI, installer, timers and WordPress are clients of host operations. T
 
 ## Extraction sequence
 
+### Site identity and replay
+
+Within one host registry, a site reference consists of the domain and its positive SQLite `sites.id`. The original schema uses `AUTOINCREMENT`. Recreating a deleted domain issues a new ID. The ID identifies a registration for its lifetime. A configuration edit also needs an expected configuration revision because the registration ID survives edits. A registry restore or host replacement requires callers to read the site reference again.
+
+The first caller is `lsctl bridge:retire`. Read `id` from `lsctl site:info DOMAIN --json`, then submit `--request-version=1 --expected-site-id=ID` with the existing domain and origin confirmation. The command checks the registration under both leases before inspecting WordPress. Existing interactive invocations can still select the current registration by domain.
+
+For this one-time operation, the existing journal digest is the idempotency key. It binds the registered ID, domain, Unix account and bridge path on this host. A completed response adds `site_id` and `operation_id` to the existing version, site, state and receipt path. A new journal records the effective host UID that began the operation. Older v1 journals remain readable and retain their original attribution. The public result omits file contents, credentials and scheduled-event arguments. Exit 1 requires operator review, 2 reports malformed input or an operational error, and 75 permits retry after contention.
+
+### Writer migration
+
 1. Keep each public caller intact. Start with the registry identity used by a real operation. Bind each new contract to a stable site generation and validate it before acquiring or mutating site-owned resources.
 2. Move one writer behind that contract. Exercise success, invalid input, contention, interruption and repeat. Verify another tenant's service and data before switching the next writer.
 3. Stage compatible helpers before the dispatcher or MU that imports them. A completed release path requires the installed caller, a repeat upgrade and a compatible recovery rehearsal.

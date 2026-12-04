@@ -29,6 +29,8 @@ For this one-time operation, the existing journal digest is the idempotency key.
 
 Tenant retirement accepts the same reviewed registration through `lsctl site:delete DOMAIN --expected-site-id=ID`. A changed registration returns 1 before confirmation, backup or tenant teardown. An invalid ID or unknown option returns 2. The interactive domain-only form remains available. The reuse regression creates a site, retires it, reuses the domain, refuses the old ID and retires the current ID.
 
+After verified teardown, one SQLite transaction removes the registration, clears its pending dump checkpoint and records the retired domain and ID. The registry retains the latest completed deletion per domain. If the CLI response is lost, repeating the same domain and ID returns success without touching host services. An absent site with no matching receipt returns 1. A current registration always takes precedence. Operators can continue using verified safety dumps after retirement.
+
 On 4 December 2026 a staged CLI based on `74c90da` on the marked Ubuntu 24.04 amd64 host received one stock shop's domain and the other shop's ID. It returned 1 before prompting for confirmation. Both registrations matched their original readbacks. The test supplied neither confirmation nor a force flag.
 
 ### Writer migration

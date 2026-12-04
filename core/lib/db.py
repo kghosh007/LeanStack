@@ -189,9 +189,29 @@ def cron_sites(db_path: str, domain_filter: Optional[str] = None) -> int:
     return 0
 
 
-def main():
+def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
+    """Commit verified teardown under the host lease and retain the latest retired ID for the domain.
+
+    A changed binding or failed SQLite write rolls back the receipt, registration and dump checkpoint together.
+    """
+    if isinstance(site_id, bool) or not 1 <= site_id <= 2**63 - 1:
+        raise ValueError("Expected a positive SQLite registration ID")
+    with closing(get_connection(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("DELETE FROM sites WHERE domain=? AND id=?", (domain, site_id)).rowcount != 1:
+            raise ValueError("The selected registration changed before retirement could be committed")
+        conn.execute("CREATE TABLE IF NOT EXISTS completed_site_deletions "
+                     "(domain TEXT PRIMARY KEY NOT NULL, site_id INTEGER UNIQUE NOT NULL)")
+        conn.execute("INSERT INTO completed_site_deletions(domain,site_id) VALUES(?,?) "
+                     "ON CONFLICT(domain) DO UPDATE SET site_id=excluded.site_id", (domain, site_id))
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'").fetchone():
+            conn.execute("DELETE FROM pending_site_deletions WHERE domain=? AND site_id=?", (domain, site_id))
+
+
+def main() -> None:
+    """Dispatch the installed SQLite helper and return the selected operation's status to the CLI."""
     if len(sys.argv) < 3:
-        print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites> <db_path> [args...]", file=sys.stderr)
+        print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites|finish-site-deletion> <db_path> [args...]", file=sys.stderr)
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -208,6 +228,14 @@ def main():
             sys.exit(1)
         print(result)
         sys.exit(0)
+
+    elif cmd == "finish-site-deletion":
+        if len(sys.argv) != 5:
+            sys.exit("Usage: db.py finish-site-deletion <db_path> <domain> <registration_id>")
+        try:
+            finish_site_deletion(db_path, sys.argv[3], int(sys.argv[4]))
+        except (sqlite3.Error, ValueError) as error:
+            sys.exit(f"ERROR: Could not commit site retirement: {error}")
 
     elif cmd == "exec":
         sql = sys.argv[3] if len(sys.argv) > 3 else ""

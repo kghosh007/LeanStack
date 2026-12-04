@@ -689,7 +689,7 @@ Commands:
   wp:create       Provision a site using an agency profile (or site:create)
   site:php        Atomic zero-downtime PHP migration (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
-  site:delete     Retire a site. Use --expected-site-id=ID to bind the request to a reviewed registration.
+  site:delete     Retire a site. Use --expected-site-id=ID to bind and safely retry a reviewed retirement.
   site:list       List all registered sites (--json supported)
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
   bridge:backup     Save private, verified before-images of installed bridge copies
@@ -1638,7 +1638,21 @@ else:
         done
         init_db
         SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path, id FROM sites WHERE domain='$DOMAIN';")
-        [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not registered."; exit 1; }
+        if [[ -z "$SITE_ROW" ]]; then
+            if [[ -n "$EXPECTED_SITE_ID" ]]; then
+                # Registries created before completion receipts cannot confirm an absent site.
+                receipt_table=$(db_query "SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_site_deletions';")
+                if [[ -n "$receipt_table" ]]; then
+                    retired_id=$(db_query 'SELECT site_id FROM completed_site_deletions WHERE domain=?;' "$DOMAIN")
+                    if [[ "$retired_id" == "$EXPECTED_SITE_ID" ]]; then
+                        echo "Site $DOMAIN (registration $retired_id) already retired."
+                        exit 0
+                    fi
+                fi
+            fi
+            echo "ERROR: Site '$DOMAIN' not registered." >&2
+            exit 1
+        fi
 
         USER_NAME=$(echo "$SITE_ROW" | cut -d '|' -f 1)
         PHP_VER=$(echo "$SITE_ROW" | cut -d '|' -f 2)
@@ -1689,7 +1703,7 @@ else:
             rm -f "$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf" "$ZONE_FILE" \
                 "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
             rm -rf "$SITE_CACHE_DIR"
-            db_exec "DELETE FROM sites WHERE domain='$DOMAIN';"
+            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-deletion "$DB_FILE" "$DOMAIN" "$SITE_ID"
             echo "Site ${DOMAIN} removed from the temporary root."
             exit 0
         fi
@@ -1756,10 +1770,8 @@ EOF
             exit 1
         fi
 
-        # 7. Remove from Database
-        db_exec "DELETE FROM pending_site_deletions WHERE site_id=$SITE_ID;
-            DELETE FROM sites WHERE id=$SITE_ID AND domain='$DOMAIN';"
-        rm -rf "${ANGIE_CACHE_DIR}/sites/${DOMAIN}" 2>/dev/null || true
+        # Commit the removal and its replay receipt together after verified host teardown.
+        leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-deletion "$DB_FILE" "$DOMAIN" "$SITE_ID"
 
         echo "🗑️  Site ${DOMAIN} removed."
         if [[ -n "$DUMP_FILE" ]]; then echo "Safety snapshot archived at: $DUMP_FILE"; fi

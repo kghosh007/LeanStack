@@ -354,6 +354,10 @@ update_option('phase8_product_id', $product->save(), false);
 PHP
 }
 
+# Verify the installed MU generation and read one fixture site's persisted sentinels.
+# Args: registered fixture domain and its single-letter fixture label.
+# Stdout: JSON containing the upload hash, database sentinel and object-cache sentinel.
+# Returns: nonzero if permissions, PHP syntax, the live route or stored data fails verification.
 snapshot_site() {
     local domain=$1 label=$2
     site "$domain"
@@ -363,9 +367,14 @@ snapshot_site() {
     "/usr/bin/php$site_php" -l "$webroot/wp-config.php" >&2
     wp core version >&2
     local name
-    for name in bridge cron holepunch; do
+    for name in cron holepunch; do
         "/usr/bin/php$site_php" -l "$webroot/wp-content/mu-plugins/leanstack-$name.php" >&2
     done
+    if [[ -f "$webroot/wp-content/mu-plugins/leanstack-bridge.php" ]]; then
+        "/usr/bin/php$site_php" -l "$webroot/wp-content/mu-plugins/leanstack-bridge.php" >&2
+    else
+        "/usr/bin/php$site_php" -l "$webroot/wp-content/mu-plugins/leanstack-page-cache.php" >&2
+    fi
     http "$domain" '/?phase8_probe=1' | python3 -c 'import json,sys
 assert json.load(sys.stdin) == {"php": sys.argv[1], "sql": 1}, "unexpected live PHP/SQL response"
 ' "$site_php"

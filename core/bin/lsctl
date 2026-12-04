@@ -1818,7 +1818,7 @@ except Exception:
         fi
 
         CREATE_STAGE="managed tenant template preflight for $DOMAIN"
-        for required_template in leanstack-cron.php.tpl leanstack-bridge.php.tpl leanstack-holepunch.php.tpl leanstack-page-cache.php.tpl; do
+        for required_template in leanstack-cron.php.tpl leanstack-holepunch.php.tpl leanstack-page-cache.php.tpl; do
             if [[ ! -s "${TEMPLATE_DIR}/${required_template}" || ! -r "${TEMPLATE_DIR}/${required_template}" ]]; then
                 echo "ERROR: Managed tenant rollout for $DOMAIN requires ${required_template}. Restore the installed templates and retry." >&2
                 exit 1
@@ -2011,7 +2011,6 @@ EOF
         cp "${TEMPLATE_DIR}/leanstack-cron.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-cron.php"
         cp "${TEMPLATE_DIR}/leanstack-holepunch.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php"
         cp "${TEMPLATE_DIR}/leanstack-page-cache.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-page-cache.php"
-        cp "${TEMPLATE_DIR}/leanstack-bridge.php.tpl" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-bridge.php"
         for tpl in leanstack-shield.php leanstack-apcu.php leanstack-smtp.php; do
             if [ -f "${TEMPLATE_DIR}/${tpl}.tpl" ]; then
                 cp "${TEMPLATE_DIR}/${tpl}.tpl" "${WEB_ROOT}/wp-content/mu-plugins/${tpl}"

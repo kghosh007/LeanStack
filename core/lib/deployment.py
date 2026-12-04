@@ -42,7 +42,7 @@ _CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
 _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
 LEGACY_BRIDGE = 'leanstack-bridge.php'
-MANAGED_SITE_PLUGINS = ('leanstack-cron.php', LEGACY_BRIDGE, 'leanstack-holepunch.php', 'leanstack-page-cache.php')
+MANAGED_SITE_PLUGINS = ('leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php')
 # Exact generated assets shipped before the shared cron runner (c4c10cc).
 CRON_LEGACY_TEMPLATES = {
     'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',
@@ -151,9 +151,13 @@ def _cron_read(path: Path, limit: int = 1024 * 1024) -> bytes:
     return content
 
 
-def cron_sources(templates: Path, root: Path | None = None) -> tuple[dict[str, bytes], dict[str, set[str]]]:
-    """Read required package templates and previous managed digests before rollout."""
+def cron_sources(templates: Path, root: Path | None = None, *, include_legacy: bool = True
+                 ) -> tuple[dict[str, bytes], dict[str, set[str]]]:
+    """Read the current MU payload and optional compatibility source for already installed bridges."""
     content = {name: _cron_read(templates / (name + '.tpl')) for name in MANAGED_SITE_PLUGINS}
+    legacy = templates / (LEGACY_BRIDGE + '.tpl')
+    if include_legacy and os.path.lexists(legacy):
+        content[LEGACY_BRIDGE] = _cron_read(legacy)
     if any(not value.startswith(b'<?php') for value in content.values()):
         raise ValueError('Incomplete cron MU-plugin templates')
     if any(b'function ' + name + b'(' not in content['leanstack-cron.php'] for name in (
@@ -162,8 +166,9 @@ def cron_sources(templates: Path, root: Path | None = None) -> tuple[dict[str, b
     if b'LEANSTACK_FPM_REVISION_PROBE' not in content['leanstack-holepunch.php']:
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
-    accepted[LEGACY_BRIDGE].update(LEGACY_BRIDGE_DIGESTS)
-    for name in MANAGED_SITE_PLUGINS:
+    if LEGACY_BRIDGE in accepted:
+        accepted[LEGACY_BRIDGE].update(LEGACY_BRIDGE_DIGESTS)
+    for name in content:
         previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
         if previous_digest:
             accepted[name].add(previous_digest)
@@ -173,17 +178,17 @@ def cron_sources(templates: Path, root: Path | None = None) -> tuple[dict[str, b
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError('Cron template provenance is not private and owned')
         previous = json.loads(_cron_read(record)).get('templates', {})
-        for name in MANAGED_SITE_PLUGINS:
+        for name in content:
             digest = previous.get(name + '.tpl')
             if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
                 accepted[name].add(digest)
     return content, accepted
 
 
-def require_site_settings_templates(templates):
+def require_site_settings_templates(templates: Path) -> None:
     """Refuse a partial template payload before installing tenant callers."""
     from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR
-    cron_sources(templates)
+    cron_sources(templates, include_legacy=False)
     vhost = _cron_read(templates / 'vhost.conf.tpl').decode()
     pool = _cron_read(templates / 'pool.conf.tpl').decode()
     if (f'fastcgi_cache_key "{CACHE_NAMESPACE}$scheme$request_method$host$request_uri";' not in vhost
@@ -213,8 +218,9 @@ def _cron_site_vhost(angie, domain, site_path):
     return path, (before, managed_cron_vhost(before, domain, site_path))
 
 
-def cron_site_plan(root, domain, user, site_path, sources, accepted):
-    """Plan verified cron changes for one installed site without writing any file."""
+def cron_site_plan(root: Path, domain: str, user: str, site_path: Path | str, sources: dict[str, bytes],
+                   accepted: dict[str, set[str]]) -> tuple[dict[Path, tuple[bytes | None, bytes]], Path, tuple[str, str]]:
+    """Plan MU, configuration and vhost updates for a registered site. Refuse ambiguous ownership."""
     if (not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', domain)
             or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', user)):
         raise ValueError('Invalid registered site identity')
@@ -239,8 +245,14 @@ def cron_site_plan(root, domain, user, site_path, sources, accepted):
     if not os.path.lexists(wp_config):
         wp_config = site_path.parent / 'wp-config.php'
     before = _cron_read(wp_config)
-    files = {wp_config: (before, managed_cron_wp_config(before.decode('utf-8')).encode())}
-    for name in MANAGED_SITE_PLUGINS:
+    files: dict[Path, tuple[bytes | None, bytes]] = {
+        wp_config: (before, managed_cron_wp_config(before.decode('utf-8')).encode())}
+    plugins = list(MANAGED_SITE_PLUGINS)
+    if os.path.lexists(mu / LEGACY_BRIDGE):
+        if LEGACY_BRIDGE not in sources:
+            raise ValueError('Installed legacy bridge requires a verified site cutover')
+        plugins.append(LEGACY_BRIDGE)
+    for name in plugins:
         target = mu / name
         previous = _cron_read(target) if os.path.lexists(target) else None
         if previous is not None and hashlib.sha256(previous).hexdigest() not in accepted[name]:

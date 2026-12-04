@@ -115,7 +115,7 @@ server {{
         self.assertFalse((self.host_cache / 'cache-ttl.conf').exists())
         self.assertEqual(self.pool.read_text(), self.original_pool)
 
-    def test_legacy_installs_helper_before_bridge_and_keeps_host_lock_through_switch(self) -> None:
+    def test_install_keeps_host_lock_and_leaves_absent_bridge_retired(self) -> None:
         """Require the complete independent MU payload before switching callers."""
         calls, writer = [], deployment.publish_cron_tenant_file
 
@@ -130,7 +130,8 @@ server {{
                 with cron.host_lock(self.root):
                     pass
             self.assertEqual(calls, ['leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php',
-                                     'wp-config.php', 'leanstack-bridge.php'])
+                                     'wp-config.php'])
+            self.assertFalse((self.plugins / deployment.LEGACY_BRIDGE).exists())
             return True
 
         with mock.patch.object(deployment, 'publish_cron_tenant_file', side_effect=publish), \
@@ -314,12 +315,14 @@ server {{
 
 
 class FreshCronRollout(unittest.TestCase):
-    def test_native_create_requires_helper_before_account_then_installs_both_callers(self):
+    def test_native_create_requires_cron_and_deploys_without_legacy_bridge(self) -> None:
+        """Create from the current MU templates and reject an incomplete cron payload before account creation."""
         fixture = lifecycle.SiteAclLifecycleTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         templates = fixture.root / 'create-templates'
         shutil.copytree(ROOT / 'core/templates', templates)
+        (templates / 'leanstack-bridge.php.tpl').unlink(missing_ok=True)
         runner = templates / 'leanstack-cron.php.tpl'
         runner.unlink()
         fixture.fixture.edit('lsctl', 'TEMPLATE_DIR="${SCRIPT_DIR}/../templates"',
@@ -334,6 +337,7 @@ class FreshCronRollout(unittest.TestCase):
         docroot = fixture.host / 'home' / user / 'htdocs'
         for name in deployment.MANAGED_SITE_PLUGINS:
             self.assertTrue((docroot / 'wp-content/mu-plugins' / name).is_file(), name)
+        self.assertFalse((docroot / 'wp-content/mu-plugins' / deployment.LEGACY_BRIDGE).exists())
         self.assertIn("define( 'DISABLE_WP_CRON', true );", (docroot / 'wp-config.php').read_text())
         vhost = fixture.host / 'etc/angie/http.d/cron-create.example.test.conf'
         self.assertEqual(vhost.read_text().count('location = /wp-cron.php { return 403; }'), 2)

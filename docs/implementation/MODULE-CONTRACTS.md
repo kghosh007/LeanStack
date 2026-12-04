@@ -46,3 +46,12 @@ The managed-writer inventory enumerates individual files, units and existing tra
 | Registry and recovery readers | Preserve the current and legacy SQLite locations and migrations [0001 through 0003](../../core/migrations). The [backup reader](../../core/lib/backup.py) verifies manifest contents. The tenant restore CLI reads the selected gzip SQL dump. The [transaction reader](../../core/lib/recovery.py) recognizes prior payload link records during rollback. Bridge before-images and v1 journals have separate readers. |
 
 The standalone [update script](../../update.sh) delegates source selection, backup and publication to the upgrader. A same-revision repeat can use `--no-git-pull`. An upgrade to a later revision allows the upgrader to fetch after it captures recovery state. The marked guest driver verifies the expected source revision before and after the operation. [Publication and retry evidence](evidence/AR-03.md)
+
+
+## Recommended first dedicated placement
+
+For PL-01, reserve an explicit count of PHP-FPM worker slots and the memory budget needed to admit those workers. A slot belongs to one registered site. Treat the reservation as host admission accounting, independently of the site's WordPress profile, FPM process manager and isolation settings. The owner will review this placement policy before implementation.
+
+Use the existing per-pool memory estimate and host reserve. For a four-worker reservation, deduct four times the admitted per-worker estimate from the PHP budget before placing additional sites. Show the estimate, worker count, host headroom and reason for refusal in the CLI preview. Apply the charge and site registration under the maintenance lease. Release the charge after verified retirement. Reconcile existing sites before enabling reservations on a populated host.
+
+All sites retain their private PHP pool, socket and Angie configuration. A mixed host can reserve four workers for a shop while other sites use shared capacity. CPU, MariaDB and Valkey remain host services. Dedicated CPUs, a hard memory boundary and storage IOPS each need separate resource controls and qualification. A PHP worker estimate alone supplies none of those guarantees. PL-03 should exercise two tenants competing for capacity before advertising a guarantee.

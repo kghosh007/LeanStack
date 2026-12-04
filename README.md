@@ -172,6 +172,9 @@ sudo lsctl site:php shop.example.com 8.3
 sudo lsctl site:list
 # Or machine-readable JSON for API consumers:
 sudo lsctl site:list --json
+
+# Inspect legacy WordPress bridge locations and ownership before retirement.
+sudo lsctl bridge:inventory
 ```
 
 ### 4. Inspect Site Details & Credentials

@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Next action — CL-02.** Inventory the bridge and its deployment paths. On 4 December 2026 the exact source was archived and restored byte-for-byte. The source remains present pending retirement. [Archive receipt](evidence/CL-01.md) · [Retirement procedure and module contracts](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [Current system audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
+**Next action — CL-04.** Verify content freshness before switching the bridge off. The archive, read-only inventory and operator disposition are available. The source remains present pending retirement. [Inventory and disposition](bridge-retirement.md) · [Archive receipt](evidence/CL-01.md) · [Retirement procedure and module contracts](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [Current system audit](../audits/2026-12-04/SYSTEM-AUDIT.md)
 
 ## Product commitment
 
@@ -19,9 +19,9 @@ Individual developers, agencies and enterprises choose shared, dedicated or mixe
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
 | CL-01 | Done | Release engineering | — | Compressed source restored to a fresh temporary directory and compared byte-for-byte. [Verified archive receipt](evidence/CL-01.md) |
-| CL-02 | Ready | Deployment | CL-01 | Inventory installation, site creation, upgrade, standalone update, loaders, template state and every supported MU location. Record historical digests by filename. A dry run distinguishes managed, absent, modified and unresolved instances. |
-| CL-03 | Planned | WordPress integration | CL-02 | Publish a disposition for every hook, scheduled job and operator-facing action. Name the surviving CLI path or describe the lost capability. Identify the bridge-owned periodic DB optimization event. Inventory retained tenant settings, drop-ins, independent plugins and unrelated schedules. |
-| CL-04 | Planned | Edge and cache | CL-03 | Test an edited cached post and product with all enabled cache layers. Supply independent invalidation or a verified site-scoped purge and bypass, including CDN where enabled. Record fresh responses, private checkout behavior and a neighboring tenant’s cache result before cutover. |
+| CL-02 | Done | Deployment | CL-01 | Read-only CLI classifies managed, absent, modified and unresolved paths, including static custom MU locations. [Inventory checks](bridge-retirement.md#verification) |
+| CL-03 | Done | WordPress integration | CL-02 | Published feature disposition, owning schedule and retained operator paths. [Cutover impact](bridge-retirement.md#operator-visible-changes-at-cutover) |
+| CL-04 | Ready | Edge and cache | CL-03 | Test an edited cached post and product with all enabled cache layers. Supply independent invalidation or a verified site-scoped purge and bypass, including CDN where enabled. Record fresh responses, private checkout behavior and a neighboring tenant’s cache result before cutover. |
 | CL-05 | Planned | Deployment | CL-04 | Remove the active source and required/copy entries from fresh provisioning, manifest, deployment validators and both update paths. Replace positional bridge lookups with named legacy recognition. A clean install and new site work with the archive unavailable. |
 | CL-06 | Planned | Tenant migration | CL-05 | Retire known deployed copies under the maintenance lease after taking private per-install before-images. Once the bridge stops loading, remove its recorded optimization schedule and verify it stays absent. Preserve modified files and ambiguous paths, identify affected sites and provide an operator resolution. Test absent copies, standalone update and retry after interruption. |
 | CL-07 | Planned | WordPress verification | CL-06 | On fresh and populated installations, inspect MU discovery, the legacy class, hooks and schedules in fresh WordPress requests. Verify independent cron runs a due event, SSI renders, retained shield/APCu/SMTP behavior follows site policy, and the second shop keeps its orders. Repeat the upgrade. |

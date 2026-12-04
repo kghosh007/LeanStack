@@ -553,6 +553,7 @@ Commands:
   site:pool       Change one site PHP pool mode or worker cap
   site:delete     Deep multi-tier site, database & certificate teardown
   site:list       List all registered sites (--json supported)
+  bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
   site:info       Display full credentials & configuration (--json supported)
   profile:list    List all available operational profiles (--json supported)
   profile:show    Display full details of a profile (--json supported)
@@ -644,6 +645,10 @@ fi
 resolve_db_file
 
 case "$COMMAND" in
+    bridge:inventory)
+        shift
+        LEANSTACK_DB="$DB_FILE" exec python3 -B "${LIB_DIR}/bridge_retirement.py" "$@"
+        ;;
     sys:tune|sys-tune|tune)
         require_root
         shift

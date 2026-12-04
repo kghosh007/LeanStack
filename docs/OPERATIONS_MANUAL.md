@@ -211,6 +211,8 @@ sudo cpctl wp:create \
 
 ### 3.3 Site Inventory & Configuration Inspection
 
+Before bridge retirement, run `lsctl bridge:inventory` to classify the installed templates and each registered site's MU file. Review every modified or unresolved location. [Inventory states and affected dashboard actions](implementation/bridge-retirement.md)
+
 ```bash
 # List all registered sites with runtime details
 sudo cpctl site:list

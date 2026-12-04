@@ -104,7 +104,7 @@ class Site:
     php: str
 
 
-def read_registry(root: Path) -> list:
+def read_registry(root: Path) -> list[Site]:
     """Read the registered sites once, in stable ID order, without creating a database."""
     configured = os.environ.get("LEANSTACK_DB")
     candidates = [root / "var/lib/lsctl/sites.db", root / "var/lib/cpctl/sites.db"]
@@ -142,6 +142,7 @@ def site_inboxes(root: Path, site: Site) -> tuple:
 
 
 def _open_directory(root: Path, path: Path) -> int:
+    """Return a caller-owned directory descriptor beneath root without following links."""
     options = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(root, options)
     try:
@@ -169,8 +170,12 @@ def selected_inbox(root: Path, site: Site) -> Path:
         return canonical
 
 
-def read_candidate(root: Path, path: Path):
-    """Read one bounded, regular, singly linked inode via no-follow directory handles."""
+def read_candidate(root: Path, path: Path, *, limit: int = MAX_BYTES) -> bytes | None:
+    """Read a stable regular file of at most limit bytes beneath root, or None if absent.
+
+    Refuse links, unsafe metadata and concurrent writes with GateError. Callers select
+    the size limit according to the artifact. Configuration inboxes retain MAX_BYTES.
+    """
     try:
         parent = _open_directory(root, path.parent)
         try:
@@ -183,16 +188,17 @@ def read_candidate(root: Path, path: Path):
         raise GateError("candidate_invalid") from error
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > MAX_BYTES:
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
             raise GateError("candidate_invalid")
-        body = stream.read(MAX_BYTES + 1)
+        body = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
-    if len(body) > MAX_BYTES or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+    if len(body) > limit or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
         raise GateError("candidate_invalid")
     return body
 
 
-def _trusted(root: Path, path: Path, *, missing=False):
+def _trusted(root: Path, path: Path, *, missing: bool = False) -> Path:
+    """Check owner, permissions and file type beneath root before privileged access."""
     """Reject writable or redirected privileged targets before using recovery helpers."""
     for part in reversed((path, *path.parents)):
         if part == root or not part.is_relative_to(root):

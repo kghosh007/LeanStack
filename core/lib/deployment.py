@@ -6,14 +6,13 @@ from pathlib import Path
 import shutil
 import stat
 import re
-import secrets
 import tempfile
 from dataclasses import dataclass
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py",
-           "bridge_retirement.py")
+           "bridge_retirement.py", "tenant_file.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
@@ -453,48 +452,7 @@ def preflight_cron_install(core, root):
     return True
 
 
-def _replace_cron_tenant_file(path, before, after):
-    """Compare and replace a planned path from a subprocess with tenant privileges."""
-    if path.resolve() != path:
-        raise ValueError('Tenant cron file path changed')
-    path.parent.mkdir(exist_ok=True)
-    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    temporary = '.leanstack-cron-' + secrets.token_hex(12)
-    try:
-        try:
-            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        except FileNotFoundError:
-            saved = None
-            mode = 0o644
-        else:
-            with os.fdopen(descriptor, 'rb') as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-                    raise ValueError('Unknown tenant cron file ownership')
-                mode = stat.S_IMODE(info.st_mode)
-                saved = stream.read(1024 * 1024 + 1)
-        if saved != before:
-            raise ValueError('Tenant cron file changed')
-        if after is None:
-            os.unlink(path.name, dir_fd=parent)
-        else:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(after)
-                stream.flush()
-                os.fchmod(stream.fileno(), mode)
-                os.fsync(stream.fileno())
-            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-        os.fsync(parent)
-    finally:
-        try:
-            os.unlink(temporary, dir_fd=parent)
-        except FileNotFoundError:
-            pass
-        os.close(parent)
-
-
-def publish_cron_tenant_file(path, before, after, owner):
+def publish_cron_tenant_file(path: Path, before: bytes | None, after: bytes | None, owner: tuple[int, int]) -> None:
     """Publish a tenant file without giving its writable ancestors control of root I/O."""
     import subprocess
     import sys
@@ -505,11 +463,10 @@ def publish_cron_tenant_file(path, before, after, owner):
     if not identity and (uid, gid) != (os.geteuid(), os.getegid()):
         raise ValueError('Cannot establish tenant identity')
     payload = json.dumps([None if value is None else value.hex() for value in (before, after)])
-    code = (f'import json, sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); '
-            'from deployment import Path, _replace_cron_tenant_file; '
-            '_replace_cron_tenant_file(Path(sys.argv[1]), '
-            '*(None if value is None else bytes.fromhex(value) for value in json.load(sys.stdin)))')
-    result = subprocess.run([sys.executable, '-I', '-c', code, str(path)], input=payload, text=True,
+    # Load the trusted worker before dropping privileges. A tenant needs access
+    # only to its own destination. The file contents travel on stdin.
+    code = _cron_read(Path(__file__).with_name('tenant_file.py')).decode()
+    result = subprocess.run([sys.executable, '-I', '-c', code, str(path)], input=payload, text=True, cwd='/',
                             capture_output=True, timeout=15, **identity)
     if result.returncode:
         raise RuntimeError('Tenant cron file ownership or publication failed')

@@ -3,6 +3,7 @@ import importlib.util
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core/lib"))
 from deployment import HELPERS, activate_units, install_file, install_helpers, install_units
+import deployment
 from test_reliability_install import temporary_host_lock
 
 
@@ -22,6 +24,27 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.lock_root = temporary_host_lock(self)
+
+    def test_tenant_publication_runs_without_access_to_the_source_checkout(self) -> None:
+        """Withdraw the source directory at process launch and require the tenant to publish the planned bytes."""
+        source = self.root / 'private'
+        shutil.copytree(ROOT / 'core/lib', source)
+        account = pwd.getpwuid(os.geteuid()) if os.geteuid() else pwd.getpwnam('nobody')
+        self.root.chmod(0o711)
+        target = self.root / 'site'
+        target.mkdir()
+        if not os.geteuid():
+            os.chown(target, account.pw_uid, account.pw_gid)
+        def hide_source(*args: object, **kwargs: object) -> object:
+            """Hide the checkout for this isolated child, independently of the UID running the test."""
+            source.rename(self.root / 'offline')
+            return mock.DEFAULT
+
+        with mock.patch.object(deployment, '__file__', str(source / 'deployment.py')), \
+                mock.patch.object(subprocess, 'run', wraps=subprocess.run, side_effect=hide_source):
+            deployment.publish_cron_tenant_file(target / 'helper.php', None, b'<?php // ready',
+                                                (account.pw_uid, account.pw_gid))
+        self.assertEqual((target / 'helper.php').read_bytes(), b'<?php // ready')
 
     def test_helpers_ignore_caches_and_tests_preserve_modes_and_repeat(self):
         source, target = self.root / "source", self.root / "target"

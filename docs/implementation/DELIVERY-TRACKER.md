@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — repair tenant retirement.** The first host operation has a versioned registration check. Standalone upgrade, interrupted payload publication and the source review gate have passed their fixtures. The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed evidence](evidence/CL-06.md) · [Upgrade evidence](evidence/AR-03.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+**Current milestone — repair required shop activation.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. The first tenant lifecycle repair retains the registration and its original safety dump when database teardown fails. [Retirement evidence](evidence/FX-01.md) · [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
 
 ## Product commitment
 
@@ -45,7 +45,7 @@ Apply the engineering gate to every new or extracted unit. Document units, bound
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| FX-01 | Partial | Tenant lifecycle | AR-02, AR-03 | Fix database teardown #0193 first. A failed SQL operation keeps a recoverable retirement record and reserves the identity. Retry completes, recreation starts with clean data, and the other tenant retains access. |
+| FX-01 | Done | Tenant lifecycle | AR-02, AR-03 | Failed SQL retains the registration and verified dump. Retry removed the selected schema and account. The fixture domain was recreated and both neighboring shops retained their orders. [Failure and retry](evidence/FX-01.md) |
 | FX-02 | Partial | Profiles and lifecycle | AR-02 | Fix required activation #0198. Check installed and active WooCommerce components in the target site. Failure yields an incomplete site and actionable retry. Verify a successful order after repair. |
 | FX-03 | Partial | Angie edge | AR-03 | Fix fallback certificate #0185 across install, create and upgrade. Preserve existing key material and restrict access. The actual worker serves the named HTTPS site across repeat operations. |
 | FX-04 | Partial | Admission | FX-02, FX-03 | Qualify the local #0183 include traversal repair. Create two shops, retain conflict and true-cycle diagnostics, and complete a named HTTPS checkout on the pilot host. Read both shops’ orders back. |

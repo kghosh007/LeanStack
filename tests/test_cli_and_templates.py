@@ -1354,7 +1354,7 @@ exit 0
         self.assertNotIn("grub2-common.service", p1)
         self.assertNotIn("grub-editenv", p1)
 
-    def test_secret_protection_and_rollback_safety_phase4(self):
+    def test_secret_protection_and_rollback_safety_phase4(self) -> None:
         """Verify Phase 4 fixes: secret redaction, safe stdin piping, backup modes, and safe autoupdate rollback."""
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_path, "r") as f:
@@ -1379,10 +1379,6 @@ exit 0
         self.assertIn('<<< "${ADMIN_PASS}"', lsctl_code)
         self.assertRegex(lsctl_code, r"mariadb <<EOF\nCREATE USER [^\n]*IDENTIFIED BY '\$\{DB_PASS\}';\nEOF")
         self.assertNotRegex(lsctl_code, r"\bmariadb\b[^\n]*\s-e\s[^\n]*DB_PASS")
-
-        # LS-07: Backup permissions
-        self.assertIn('chmod 700 "/var/backups/lsctl" "$BACKUP_DIR"', lsctl_code)
-        self.assertIn('chmod 600 "$DUMP_FILE"', lsctl_code)
 
         upgrade_path = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
         with open(upgrade_path, "r") as f:

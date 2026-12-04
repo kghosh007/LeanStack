@@ -444,6 +444,74 @@ db_query() {
     fi
 }
 
+# Inspect the two MariaDB resources reserved by a validated tenant identity.
+# Args: $1 database name, $2 local database account. Both must be validated identifiers.
+# Stdout: One name per existing resource. Empty output confirms both are absent.
+# Returns: The MariaDB client's status, including connection and permission failures.
+tenant_database_resources() {
+    leanstack_maintenance_external mariadb --batch --skip-column-names -e \
+        "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$1'; SELECT User FROM mysql.user WHERE User='$2' AND Host='localhost';"
+}
+
+# Save or verify the private pre-deletion dump while the caller owns host maintenance.
+# Args: none. Uses the selected registry ID, tenant identity, backup directory and force flag.
+# Stdout: none. Sets DUMP_FILE to the checked archive, or empty after an explicit backup override.
+# Returns: zero when the registration has a durable checkpoint. Failure preserves prior evidence.
+prepare_deletion_backup() {
+    local prior binding name digest actual entry directory
+    DUMP_FILE=""
+    for directory in "${BACKUP_DIR%/*}" "$BACKUP_DIR"; do
+        if [[ -L "$directory" || ( -e "$directory" && ( ! -d "$directory" || ! -O "$directory" ) ) ]]; then
+            echo "ERROR: Expected a host-owned deletion backup directory at $directory." >&2
+            return 1
+        fi
+        mkdir -p -m 700 "$directory"
+        chmod 700 "$directory"
+    done
+    db_exec "CREATE TABLE IF NOT EXISTS pending_site_deletions (
+        site_id INTEGER PRIMARY KEY, domain TEXT UNIQUE NOT NULL, user TEXT NOT NULL,
+        db_name TEXT NOT NULL, db_user TEXT NOT NULL, dump_name TEXT NOT NULL, sha256 TEXT NOT NULL
+    );"
+    prior=$(db_query "SELECT CASE WHEN domain=? AND user=? AND db_name=? AND db_user=? THEN 'same' ELSE 'conflict' END,
+        dump_name, sha256 FROM pending_site_deletions WHERE site_id=?;" "$DOMAIN" "$USER_NAME" "$DB_NAME" "$DB_USER" "$SITE_ID")
+    if [[ -n "$prior" ]]; then
+        IFS='|' read -r binding name digest <<<"$prior"
+        if [[ "$binding" != same ]]; then
+            echo "ERROR: Pending site deletion belongs to a different registration identity." >&2
+            return 1
+        fi
+        if [[ -z "$name" && -z "$digest" && "$FORCE" == 1 ]]; then return 0; fi
+        if [[ "$name" != "${DOMAIN}_"*.sql.gz || "$name" == */* || ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "ERROR: Review the pending deletion backup. An earlier backup override requires --force on retry." >&2
+            return 1
+        fi
+        DUMP_FILE="$BACKUP_DIR/$name"
+        if [[ ! -f "$DUMP_FILE" || ! -O "$DUMP_FILE" || -L "$DUMP_FILE" ]] || ! actual=$(sha256sum -- "$DUMP_FILE") || [[ "${actual%% *}" != "$digest" ]]; then
+            echo "ERROR: Pending site deletion backup failed verification. Restore its original bytes and retry." >&2
+            return 1
+        fi
+        return 0
+    fi
+    entry=$(mktemp "$BACKUP_DIR/${DOMAIN}_XXXXXXXX.sql.gz")
+    name="" digest=""
+    if type -P mariadb-dump >/dev/null && leanstack_maintenance_external mariadb-dump --single-transaction --quick "$DB_NAME" 2>/dev/null | gzip >"$entry" &&
+            [[ "$(stat -c %s "$entry")" -gt 20 ]] && gzip -t -- "$entry"; then
+        sync "$entry" "$BACKUP_DIR"
+        actual=$(sha256sum -- "$entry")
+        name=${entry##*/} digest=${actual%% *}
+        DUMP_FILE="$entry"
+    else
+        rm -f -- "$entry"
+        if [[ "$FORCE" != 1 ]]; then
+            echo "ERROR: Safety backup dump failed for database '${DB_NAME}'. Teardown aborted to protect data. Use --force to override." >&2
+            return 1
+        fi
+        echo "WARNING: Safety backup dump failed for database '${DB_NAME}'. Proceeding due to --force flag." >&2
+    fi
+    db_exec 'INSERT INTO pending_site_deletions(site_id,domain,user,db_name,db_user,dump_name,sha256) VALUES(?,?,?,?,?,?,?);' \
+        "$SITE_ID" "$DOMAIN" "$USER_NAME" "$DB_NAME" "$DB_USER" "$name" "$digest"
+}
+
 init_db() {
     mkdir -p "$DB_DIR"
     chmod 700 "$DB_DIR" 2>/dev/null || true
@@ -1480,7 +1548,7 @@ else:
             [ "$arg" == "--force" ] && FORCE=1
         done
 
-        SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path, id FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not registered."; exit 1; }
 
         USER_NAME=$(echo "$SITE_ROW" | cut -d '|' -f 1)
@@ -1489,10 +1557,11 @@ else:
         DB_USER=$(echo "$SITE_ROW" | cut -d '|' -f 4)
         CACHE_PREFIX=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
-        if ! [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$WEB_ROOT" == "/home/${USER_NAME}/htdocs" &&
+        SITE_ID=$(echo "$SITE_ROW" | cut -d '|' -f 7)
+        if ! [[ "$SITE_ID" =~ ^[1-9][0-9]*$ && "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$WEB_ROOT" == "/home/${USER_NAME}/htdocs" &&
                 "$DB_NAME" =~ ^[A-Za-z0-9_-]{1,64}$ && "$DB_USER" =~ ^[A-Za-z0-9_-]{1,80}$ ]] ||
-                is_system_user "$USER_NAME" || [[ "$DB_USER" == root || "$DB_NAME" == mysql ||
-                "$DB_NAME" == information_schema || "$DB_NAME" == performance_schema || "$DB_NAME" == sys ]]; then
+                is_system_user "$USER_NAME" || [[ "${DB_USER,,}" == root || "${DB_NAME,,}" == mysql ||
+                "${DB_NAME,,}" == information_schema || "${DB_NAME,,}" == performance_schema || "${DB_NAME,,}" == sys ]]; then
             echo "ERROR: Invalid registered tenant identity for $DOMAIN; reconcile the site registry and retry." >&2
             exit 1
         fi
@@ -1532,32 +1601,8 @@ else:
             exit 0
         fi
 
-        # 1. Pre-Deletion Safety Database Snapshot
-        mkdir -p "$BACKUP_DIR"
-        chmod 700 "/var/backups/lsctl" "$BACKUP_DIR" 2>/dev/null || true
-        DUMP_FILE="${BACKUP_DIR}/${DOMAIN}_$(date +%s).sql.gz"
-        DUMP_FAILED=0
-        if type -P mariadb-dump &>/dev/null; then
-            if ! mariadb-dump --single-transaction --quick "$DB_NAME" 2>/dev/null | gzip > "$DUMP_FILE"; then
-                DUMP_FAILED=1
-            elif [ ! -s "$DUMP_FILE" ] || [ "$(stat -c %s "$DUMP_FILE" 2>/dev/null || echo 0)" -le 20 ]; then
-                DUMP_FAILED=1
-            fi
-        else
-            DUMP_FAILED=1
-        fi
-
-        if [ "$DUMP_FAILED" -eq 1 ]; then
-            rm -f "$DUMP_FILE" 2>/dev/null || true
-            if [ "$FORCE" -ne 1 ]; then
-                echo "ERROR: Safety backup dump failed for database '${DB_NAME}'. Teardown aborted to protect data. Use --force to override." >&2
-                exit 1
-            else
-                echo "WARNING: Safety backup dump failed for database '${DB_NAME}'. Proceeding due to --force flag." >&2
-            fi
-        else
-            [ -f "$DUMP_FILE" ] && chmod 600 "$DUMP_FILE" 2>/dev/null || true
-        fi
+        # Checkpoint the original registration and safety dump before revoking tenant access.
+        prepare_deletion_backup
 
         if [ "$MANAGE_VALKEY" -eq 1 ]; then
             WP_CONFIG="${WEB_ROOT}/wp-config.php"
@@ -1592,11 +1637,18 @@ else:
         rm -f "${RUN_PHP_DIR}/php"*-${USER_NAME}.sock 2>/dev/null || true
 
         # 4. Database Teardown
-        mariadb <<EOF 2>/dev/null || true
-DROP DATABASE IF EXISTS \`${DB_NAME}\`;
+        if ! leanstack_maintenance_external mariadb <<EOF 2>/dev/null
 DROP USER IF EXISTS '${DB_USER}'@'localhost';
-FLUSH PRIVILEGES;
+DROP DATABASE IF EXISTS \`${DB_NAME}\`;
 EOF
+        then
+            echo "ERROR: MariaDB database teardown failed for $DOMAIN. Registration retained. Check MariaDB and retry site:delete." >&2
+            exit 1
+        fi
+        if ! remaining=$(tenant_database_resources "$DB_NAME" "$DB_USER") || [[ -n "$remaining" ]]; then
+            echo "ERROR: Cannot confirm database teardown for $DOMAIN. Registration retained. Check the schema and grant, then retry." >&2
+            exit 1
+        fi
 
         # 5. Remove the revoked tenant's socket access
         if [ "$MANAGE_VALKEY" -eq 1 ] && type -P setfacl >/dev/null && [ -d /run/valkey ]; then
@@ -1615,11 +1667,12 @@ EOF
         fi
 
         # 7. Remove from Database
-        db_exec "DELETE FROM sites WHERE domain='$DOMAIN';"
+        db_exec "DELETE FROM pending_site_deletions WHERE site_id=$SITE_ID;
+            DELETE FROM sites WHERE id=$SITE_ID AND domain='$DOMAIN';"
         rm -rf "${ANGIE_CACHE_DIR}/sites/${DOMAIN}" 2>/dev/null || true
 
         echo "🗑️  Site ${DOMAIN} removed."
-        echo "Safety snapshot archived at: ${BACKUP_DIR}/"
+        if [[ -n "$DUMP_FILE" ]]; then echo "Safety snapshot archived at: $DUMP_FILE"; fi
         exit 0
         ;;
 
@@ -1844,7 +1897,7 @@ except (OSError, ValueError) as error:
         PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
         create_require_unused_paths "/home/${USER_NAME}" "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
         create_require_unused_account
-        DB_COLLISION=$(mariadb --batch --skip-column-names -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$DB_NAME'; SELECT User FROM mysql.user WHERE User='$DB_USER' AND Host='localhost';")
+        DB_COLLISION=$(tenant_database_resources "$DB_NAME" "$DB_USER")
         if [[ -n "$DB_COLLISION" ]]; then
             echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
             exit 1

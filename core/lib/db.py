@@ -109,6 +109,7 @@ def query(db_path: str, sql: str, params: List[Any] = None) -> List[sqlite3.Row]
 
 
 def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentials: bool = False) -> int:
+    """Print a registered site and its pending retirement backup, redacting credentials unless requested."""
     if not os.path.exists(db_path):
         if json_mode:
             print(json.dumps({"error": "Database not initialized"}, indent=2))
@@ -129,6 +130,11 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
             return 1
 
         d = dict(row)
+        if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'").fetchone():
+            pending = cur.execute("SELECT dump_name FROM pending_site_deletions WHERE domain=? AND site_id=?",
+                                  (domain, d.get("id"))).fetchone()
+            if pending is not None:
+                d["retirement"] = {"state": "pending", "backup": pending["dump_name"] or None}
         # Redact secrets strictly by default (LS-07), reveal only when explicitly requested
         if not show_credentials:
             if "db_pass" in d:
@@ -155,6 +161,8 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
                 print(f"Admin Pass:      {d.get('admin_pass', '')}")
             print(f"Cloudflare:      {'Enabled' if d.get('is_cf') else 'Disabled'}")
             print(f"Created At:      {d.get('created_at', '')}")
+            if "retirement" in d:
+                print("Retirement:      pending. Review the safety backup and retry site:delete.")
             if not show_credentials:
                 print("Tip: Use --show-credentials to reveal DB and WordPress admin passwords.")
             print("==========================================================")

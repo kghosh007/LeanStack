@@ -25,7 +25,10 @@ import json
 import importlib.util
 from contextlib import closing, nullcontext, contextmanager
 from pathlib import Path
-from typing import Dict, Any, List, Tuple, Optional
+from typing import TYPE_CHECKING, Dict, Any, List, Tuple, Optional
+
+if TYPE_CHECKING:
+    from deployment import SiteSettings
 
 
 ANGIE_READINESS = ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
@@ -602,7 +605,8 @@ class LeanStackUpgrader:
                 raise RuntimeError('Control payload recovery required; retain operation artifacts') from None
             raise RuntimeError('Control payload publication failed; prior selected files and owned aliases restored') from None
 
-    def _sync_template_files(self, target_tpl="/etc/lsctl/templates", target_prof="/etc/lsctl/profiles.yaml"):
+    def _sync_template_files(self, target_tpl: str | Path = "/etc/lsctl/templates",
+                             target_prof: str | Path = "/etc/lsctl/profiles.yaml") -> bool:
         """Publish selected source bytes only when installed provenance is known."""
         if self.dry_run:
             self.log('[Dry-Run] Would verify template provenance and publish selected files; nothing written.', Colors.YELLOW)
@@ -642,7 +646,8 @@ class LeanStackUpgrader:
         source_dir = Path(self.templates_dir)
         if not source_dir.is_dir():
             raise RuntimeError('Required template source directory is missing')
-        files = sorted(path for path in source_dir.iterdir() if path.is_file() or path.is_symlink())
+        files = sorted(path for path in source_dir.iterdir() if path.name != deployment.LEGACY_BRIDGE + '.tpl'
+                       and (path.is_file() or path.is_symlink()))
         if not files:
             raise RuntimeError('Required template source inventory is empty')
         next_state = dict(previous)
@@ -765,11 +770,17 @@ class LeanStackUpgrader:
             self._systemd_publication = publication
         return result
 
-    def sync_templates_and_profiles(self):
-        """Updates templates in /etc/lsctl/templates and merges profiles.yaml."""
+    def sync_templates_and_profiles(self) -> bool | None:
+        """Publish templates and profiles, withdraw owned legacy templates and retain operator files for review."""
         self.log("Synchronizing templates & operational profiles...", Colors.CYAN)
         target_tpl = "/etc/lsctl/templates"
         self._sync_template_files(target_tpl)
+        if not self.dry_run:
+            from pathlib import Path
+            from bridge_retirement import retire_installed_templates
+            for row in retire_installed_templates(Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve(),
+                                                  self.maintenance_lock):
+                self.log(f'Legacy template retained at {row.path}: {row.reason}', Colors.YELLOW)
         if os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/':
             self.log('Offline template/profile files checked; remaining host effects are not applied.', Colors.YELLOW)
             return True
@@ -2300,7 +2311,9 @@ www-data hard nofile 65535
         self.reconcile_valkey_socket()
         return True
 
-    def _plan_tenant_cron(self, root, sites):
+    def _plan_tenant_cron(self, root: Path, sites: list[tuple[str, str, str, str]]
+                          ) -> tuple[dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]],
+                                     dict[Path, tuple[str, str]], list[SiteSettings]]:
         """Preflight every registered site before publishing the shared runner or its callers."""
         import grp
         import pwd
@@ -2312,6 +2325,8 @@ www-data hard nofile 65535
         for domain, user, site_path, version in sites:
             try:
                 planned, vhost, contents = deployment.cron_site_plan(root, domain, user, site_path, sources, accepted)
+                if os.path.lexists(Path(site_path) / 'wp-content/mu-plugins' / deployment.LEGACY_BRIDGE):
+                    self.log(f'{domain}: existing WordPress bridge retained. Review lsctl bridge:inventory before retirement.', Colors.YELLOW)
                 account = pwd.getpwnam(user)
                 if not account.pw_uid:
                     raise ValueError('Registered WordPress site cannot run as root')
@@ -2351,7 +2366,7 @@ www-data hard nofile 65535
         """Publish helpers before their callers. Return before-images or restore on failure."""
         deployment = deployment_helper()
         order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'leanstack-page-cache.php': 2,
-                 'wp-config.php': 3, 'leanstack-bridge.php': 4}
+                 'wp-config.php': 3}
         updated = []
         for path, (before, after, owner, domain) in sorted(files.items(), key=lambda entry: order[entry[0].name]):
             if before == after:

@@ -40,7 +40,14 @@ class BridgeInventoryTests(unittest.TestCase):
             root = Path(temp)
             registry = root / "var/lib/lsctl/sites.db"
             registry.parent.mkdir(parents=True)
-            known = (REPO / "core/templates/leanstack-bridge.php.tpl").read_bytes()
+            known = b"<?php // synthetic previous release"
+            receipt = root / "etc/lsctl/template-state.json"
+            receipt.parent.mkdir(parents=True)
+            for directory in (root / "etc", receipt.parent):
+                directory.chmod(0o755)
+            receipt.write_text(json.dumps({"schema_version": 1, "templates": {
+                retirement.TEMPLATE: hashlib.sha256(known).hexdigest()}}))
+            receipt.chmod(0o600)
             sites = [root / "home" / name / "htdocs" for name in ("alpha", "bravo")]
             with sqlite3.connect(registry) as connection:
                 connection.execute("CREATE TABLE sites (id, domain, user, site_path, php_version)")
@@ -94,6 +101,7 @@ class BridgeInventoryTests(unittest.TestCase):
             for directory in (root / "etc", root / "etc/lsctl", live.parent):
                 directory.chmod(0o755)
             live.write_bytes(b"historical shipped bytes")
+            live.chmod(0o644)
             receipt = live.parent.parent / "template-state.json"
             receipt.write_text(json.dumps({"schema_version": 1, "templates": {
                 live.name: hashlib.sha256(live.read_bytes()).hexdigest()}}))
@@ -108,6 +116,18 @@ class BridgeInventoryTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, env=env, timeout=15)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(live.is_file())
+            receipt.chmod(0o600)
+            custom = root / "etc/cpctl/templates" / retirement.TEMPLATE
+            custom.parent.mkdir(parents=True)
+            custom.write_bytes(b"operator copy")
+            with MaintenanceLock(test_root=root) as lock:
+                pending = retirement.retire_installed_templates(root, lock)
+                self.assertEqual([(row.path, row.state) for row in pending], [(str(custom), "modified")])
+                self.assertEqual(pending, retirement.retire_installed_templates(root, lock))
+            self.assertFalse(live.exists())
+            self.assertEqual(custom.read_bytes(), b"operator copy")
+            parked = next((root / "var/backups/lsctl/bridge-retirement").glob("*.withdrawn"))
+            self.assertEqual(parked.read_bytes(), b"historical shipped bytes")
 
     def test_backup_captures_each_generation_and_refuses_corrupt_evidence(self) -> None:
         """Archive exact custom bytes privately, reuse a good copy and leave conflicting evidence intact."""
@@ -237,6 +257,12 @@ class BridgeInventoryTests(unittest.TestCase):
                 self.assertEqual(scheduled, [])
                 private = root / "var/backups/lsctl/bridge-retirement"
                 self.assertEqual(next(private.glob("*.withdrawn")).read_bytes(), before)
+                archive = next(private.glob("*.withdrawn")).with_suffix(".json")
+                damaged = json.loads(archive.read_bytes())
+                damaged["content_base64"] = base64.b64encode(b"different bytes").decode()
+                archive.write_text(json.dumps(damaged))
+                with self.assertRaisesRegex(retirement.CutoverError, "integrity"):
+                    retirement.retire_site(root, "pilot.test", lease)
 
     def test_withdrawal_preserves_concurrent_edits_and_replacements(self) -> None:
         """Edit the old inode during rename. Preserve a new live file if restoration would overwrite it."""

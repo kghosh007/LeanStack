@@ -151,13 +151,10 @@ def _cron_read(path: Path, limit: int = 1024 * 1024) -> bytes:
     return content
 
 
-def cron_sources(templates: Path, root: Path | None = None, *, include_legacy: bool = True
+def cron_sources(templates: Path, root: Path | None = None
                  ) -> tuple[dict[str, bytes], dict[str, set[str]]]:
-    """Read the current MU payload and optional compatibility source for already installed bridges."""
+    """Read the independent MU payload and accepted digests for safe upgrade of installed copies."""
     content = {name: _cron_read(templates / (name + '.tpl')) for name in MANAGED_SITE_PLUGINS}
-    legacy = templates / (LEGACY_BRIDGE + '.tpl')
-    if include_legacy and os.path.lexists(legacy):
-        content[LEGACY_BRIDGE] = _cron_read(legacy)
     if any(not value.startswith(b'<?php') for value in content.values()):
         raise ValueError('Incomplete cron MU-plugin templates')
     if any(b'function ' + name + b'(' not in content['leanstack-cron.php'] for name in (
@@ -166,8 +163,6 @@ def cron_sources(templates: Path, root: Path | None = None, *, include_legacy: b
     if b'LEANSTACK_FPM_REVISION_PROBE' not in content['leanstack-holepunch.php']:
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
-    if LEGACY_BRIDGE in accepted:
-        accepted[LEGACY_BRIDGE].update(LEGACY_BRIDGE_DIGESTS)
     for name in content:
         previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
         if previous_digest:
@@ -188,7 +183,7 @@ def cron_sources(templates: Path, root: Path | None = None, *, include_legacy: b
 def require_site_settings_templates(templates: Path) -> None:
     """Refuse a partial template payload before installing tenant callers."""
     from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR
-    cron_sources(templates, include_legacy=False)
+    cron_sources(templates)
     vhost = _cron_read(templates / 'vhost.conf.tpl').decode()
     pool = _cron_read(templates / 'pool.conf.tpl').decode()
     if (f'fastcgi_cache_key "{CACHE_NAMESPACE}$scheme$request_method$host$request_uri";' not in vhost
@@ -247,12 +242,9 @@ def cron_site_plan(root: Path, domain: str, user: str, site_path: Path | str, so
     before = _cron_read(wp_config)
     files: dict[Path, tuple[bytes | None, bytes]] = {
         wp_config: (before, managed_cron_wp_config(before.decode('utf-8')).encode())}
-    plugins = list(MANAGED_SITE_PLUGINS)
-    if os.path.lexists(mu / LEGACY_BRIDGE):
-        if LEGACY_BRIDGE not in sources:
-            raise ValueError('Installed legacy bridge requires a verified site cutover')
-        plugins.append(LEGACY_BRIDGE)
-    for name in plugins:
+    # A site can still load an edited or CDN-enabled bridge. Its separate
+    # retirement command needs these helpers deployed before the cutover.
+    for name in MANAGED_SITE_PLUGINS:
         target = mu / name
         previous = _cron_read(target) if os.path.lexists(target) else None
         if previous is not None and hashlib.sha256(previous).hexdigest() not in accepted[name]:

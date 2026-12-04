@@ -21,7 +21,7 @@ PAYLOAD = {
     **{f"core/lib/{name}.py": f"etc/lsctl/lib/{name}.py" for name in
        ("deployment", "db", "tenant_config", "cron", "valkey", "log_rotation")},
     **{f"core/templates/{name}": f"etc/lsctl/templates/{name}" for name in
-       ("vhost.conf.tpl", "pool.conf.tpl", "leanstack-bridge.php.tpl",
+       ("vhost.conf.tpl", "pool.conf.tpl", "leanstack-page-cache.php.tpl",
         "leanstack-cron.php.tpl", "leanstack-holepunch.php.tpl")},
 }
 MARKER = re.compile(rb' "(?:GET|HEAD) /\?phase8_marker=([a-z0-9-]+) HTTP/[0-9.]+" 200 ')
@@ -43,7 +43,7 @@ def git(checkout, *args):
     return subprocess.check_output(["git", "-C", str(checkout), *args], stderr=subprocess.PIPE)
 
 
-def verify_payload(checkout, revision, entry, script, installed_root=Path("/")):
+def verify_payload(checkout: Path, revision: str, entry: Path, script: str, installed_root: Path = Path("/")) -> str:
     """Require the selected revision, wrapper bytes and installed payload."""
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "expected a full Git revision")
     require(git(checkout, "rev-parse", "HEAD").decode().strip() == revision,
@@ -55,6 +55,10 @@ def verify_payload(checkout, revision, entry, script, installed_root=Path("/")):
     for source, dest in PAYLOAD.items():
         if revision == BASELINE and source == "core/lib/log_rotation.py":
             continue
+        if source.endswith("/leanstack-page-cache.php.tpl") and not (checkout / source).exists():
+            # Historical package checks still verify the MU template shipped in that revision.
+            source = "core/templates/leanstack-bridge.php.tpl"
+            dest = "etc/lsctl/templates/leanstack-bridge.php.tpl"
         require((installed_root / dest).read_bytes() == git(checkout, "show", f"{revision}:{source}"),
                 f"deployed payload differs at {dest}")
     return hashlib.sha256(entry.read_bytes()).hexdigest()

@@ -170,10 +170,11 @@ server {{
         self.assert_unpublished()
         self.assertTrue(cron_file.is_file())
 
-    def test_missing_helper_leaves_caller_unchanged(self):
+    def test_missing_helper_leaves_caller_unchanged(self) -> None:
+        """Reject an incomplete independent MU payload before changing the site's cron configuration."""
         templates = self.root / 'partial-templates'
         templates.mkdir()
-        shutil.copyfile(ROOT / 'core/templates/leanstack-bridge.php.tpl', templates / 'leanstack-bridge.php.tpl')
+        shutil.copyfile(ROOT / 'core/templates/leanstack-holepunch.php.tpl', templates / 'leanstack-holepunch.php.tpl')
         self.upgrader.templates_dir = str(templates)
         with self.assertRaises(FileNotFoundError):
             self.upgrader.sync_binaries()
@@ -186,13 +187,15 @@ server {{
         self.assert_unpublished()
         self.assertFalse((self.plugins / 'leanstack-bridge.php').exists())
 
-    def test_customized_caller_stays_untouched(self):
+    def test_upgrade_prepares_independent_cache_and_preserves_existing_bridge(self) -> None:
+        """An older or customized site receives the qualified cache helper while its bridge stays available."""
         bridge = self.plugins / 'leanstack-bridge.php'
         bridge.write_text('<?php // operator customization\n')
-        with self.assertRaisesRegex(RuntimeError, 'Unknown customized MU-plugin'):
-            self.upgrader.sync_binaries()
-        self.assert_unpublished()
-        self.assertIn('operator customization', bridge.read_text())
+        with mock.patch.object(self.upgrader, '_sync_control_payload', return_value=True):
+            self.assertTrue(self.upgrader.sync_binaries())
+        self.assertEqual(bridge.read_text(), '<?php // operator customization\n')
+        self.assertEqual((self.plugins / 'leanstack-page-cache.php').read_bytes(),
+                         (ROOT / 'core/templates/leanstack-page-cache.php.tpl').read_bytes())
 
     def test_untrusted_custom_includes_are_rejected_before_publication(self):
         directory = self.site.parent / 'nginx'

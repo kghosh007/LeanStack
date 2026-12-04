@@ -109,33 +109,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertNotIn("/proc", content)
         self.assertIn("php_admin_value[max_input_vars] = 5000", content)
 
-    def test_bridge_logs_manager(self):
-        """Verify leanstack-bridge.php.tpl registers Tools > Logs, enforces strict sandboxing, and secures wp-config."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        self.assertTrue(os.path.exists(bridge_tpl))
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-
-        # Menu and actions
-        self.assertIn("leanstack-logs", content)
-        self.assertIn("save_log_settings", content)
-        self.assertIn("handle_clear_log", content)
-        self.assertIn("handle_download_log", content)
-        self.assertIn("ajax_get_log_tail", content)
-        self.assertIn("WP_DEBUG", content)
-        self.assertIn("WP_DEBUG_LOG", content)
-        self.assertIn("WP_DEBUG_DISPLAY", content)
-        self.assertIn("read_log_tail", content)
-        self.assertIn("get_available_logs", content)
-
-        # Security & sandboxing assertions
-        self.assertIn("is_valid_log_path", content)
-        self.assertNotIn("'/var/log/angie/error.log'", content)
-        self.assertNotIn("'/var/log/angie/access.log'", content)
-        self.assertNotIn("'/var/log/php-slow.log'", content)
-        self.assertIn("@chmod( $temp_file, 0600 );", content)
-        self.assertIn("ob_end_clean()", content)
-
     def test_wp_config_debug_settings_regex(self):
         """Verify regex correctly parses and updates wp-config.php with nested parens, comments, and CRLF without duplicates."""
         sample_config = (
@@ -216,18 +189,9 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("image/avif", content)
 
     def test_tenant_config_and_security_suite(self):
-        """Verify Nginx linter, gatekeeper, bridge plugin, and CSP worker-src blob:."""
+        """Verify the Nginx linter, site includes and CSP worker-src policy."""
         linter_bin = os.path.join(BASE_DIR, "core", "bin", "cp-nginx-linter")
         self.assertTrue(os.path.exists(linter_bin) and os.access(linter_bin, os.X_OK))
-
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        self.assertTrue(os.path.exists(bridge_tpl))
-        with open(bridge_tpl, "r") as f:
-            b_content = f.read()
-        self.assertIn("LeanStackBridge", b_content)
-        self.assertIn("worker-src", b_content)
-        self.assertIn("blob:", b_content)
-        self.assertIn("custom-early", b_content)
 
         ssl_headers = os.path.join(BASE_DIR, "core", "snippets", "ssl-headers.conf")
         with open(ssl_headers, "r") as f:
@@ -242,16 +206,14 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn(".nginx.conf", c_content)
 
     def test_cache_architecture_and_mu_plugins(self):
-        """Verify FastCGI per-site cache, SSI hole-punching, APCu, and Bridge cache suite."""
+        """Verify FastCGI per-site cache, SSI hole-punching and APCu."""
         # 1. Templates exist
         holepunch_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-holepunch.php.tpl")
         apcu_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-apcu.php.tpl")
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
         vhost_tpl = os.path.join(BASE_DIR, "core", "templates", "vhost.conf.tpl")
 
         self.assertTrue(os.path.exists(holepunch_tpl))
         self.assertTrue(os.path.exists(apcu_tpl))
-        self.assertTrue(os.path.exists(bridge_tpl))
         self.assertTrue(os.path.exists(vhost_tpl))
 
         # 2. Vhost template checks
@@ -262,24 +224,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("cache-config.conf", v_content)
         self.assertIn("location ~ /leanstack-purge", v_content)
         self.assertIn("location /leanstack-esi/", v_content)
-
-        # 3. Bridge template cache controls
-        with open(bridge_tpl, "r") as f:
-            b_content = f.read()
-        self.assertIn("leanstack-cache", b_content)
-        self.assertIn("purge_fastcgi_url", b_content)
-        self.assertIn("purge_tenant_opcache", b_content)
-        self.assertIn("purge_tenant_apcu", b_content)
-        self.assertIn("purge_cloudflare_all", b_content)
-        self.assertIn("leanstack_run_cron_now", b_content)
-        self.assertIn("register_site_health_cron_test", b_content)
-        self.assertIn("Background Cron Queue", b_content)
-        self.assertIn("register_dashboard_widgets", b_content)
-        self.assertIn("render_dashboard_cron_widget", b_content)
-        self.assertIn("register_admin_bar_node", b_content)
-        self.assertIn("render_cron_page", b_content)
-        self.assertIn("Valkey Object Cache", b_content)
-
         # 4. lsctl provisioning checks
         lsctl_bin = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_bin, "r") as f:
@@ -774,65 +718,6 @@ esac
         self.assertNotIn("\n", data["cron_timer"])
         self.assertNotIn("\n", data["cron_service"])
 
-    def test_php_templates_syntax_and_structure(self):
-        """Verify PHP templates have balanced braces and no dangling method/array closures."""
-        tpl_dir = os.path.join(BASE_DIR, "core", "templates")
-        bridge_tpl = os.path.join(tpl_dir, "leanstack-bridge.php.tpl")
-        self.assertTrue(os.path.exists(bridge_tpl))
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-
-        # Check that class LeanStackBridge opens and closes properly
-        self.assertIn("class LeanStackBridge {", content)
-        self.assertIn("add_action( 'plugins_loaded', array( 'LeanStackBridge', 'get_instance' ) );", content)
-
-        # Verify balanced curly braces in PHP class body
-        # Simple scan ignoring string literals
-        in_single = False
-        in_double = False
-        in_line_comment = False
-        in_block_comment = False
-        brace_count = 0
-        i = 0
-        n = len(content)
-        while i < n:
-            ch = content[i]
-            if in_line_comment:
-                if ch == "\n":
-                    in_line_comment = False
-            elif in_block_comment:
-                if ch == "*" and i + 1 < n and content[i + 1] == "/":
-                    in_block_comment = False
-                    i += 1
-            elif in_single:
-                if ch == "\\" and i + 1 < n:
-                    i += 1
-                elif ch == "'":
-                    in_single = False
-            elif in_double:
-                if ch == "\\" and i + 1 < n:
-                    i += 1
-                elif ch == '"':
-                    in_double = False
-            else:
-                if ch == "/" and i + 1 < n and content[i + 1] == "/":
-                    in_line_comment = True
-                    i += 1
-                elif ch == "/" and i + 1 < n and content[i + 1] == "*":
-                    in_block_comment = True
-                    i += 1
-                elif ch == "'":
-                    in_single = True
-                elif ch == '"':
-                    in_double = True
-                elif ch == "{":
-                    brace_count += 1
-                elif ch == "}":
-                    brace_count -= 1
-                    self.assertGreaterEqual(brace_count, 0, f"Unmatched closing brace at offset {i}")
-            i += 1
-        self.assertEqual(brace_count, 0, f"Unbalanced braces in {bridge_tpl}: final count {brace_count}")
-
     def test_cron_queue_chdir_and_working_directory(self):
         """Verify the versioned PHP starts in the tenant directory and the host unit uses /tmp."""
         with open(os.path.join(BASE_DIR, "core", "lib", "cron.py"), "r") as f:
@@ -846,25 +731,10 @@ esac
         self.assertIn("WorkingDirectory=/tmp", svc_content)
 
     def test_open_basedir_warnings_not_suppressed(self):
-        """Verify leanstack-shield and leanstack-bridge do not suppress open_basedir sandbox warnings."""
+        """Verify leanstack-shield does not suppress open_basedir sandbox warnings."""
         shield_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-shield.php.tpl")
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-
-        for tpl_path in [shield_tpl, bridge_tpl]:
-            with open(tpl_path, "r") as f:
-                content = f.read()
-            self.assertNotIn("open_basedir restriction in effect", content)
-
-    def test_query_monitor_bridge_helper_and_reconciler(self):
-        """Verify leanstack-bridge provides Query Monitor drop-in self-healing and drop-in reconciler."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-        self.assertIn("maybe_reconcile_qm_dropin", content)
-        self.assertIn("reconcile_qm_dropin", content)
-        self.assertIn("handle_fix_qm_dropin", content)
-        self.assertIn("plugins/query-monitor/wp-content/db.php", content)
-        self.assertIn("Query Monitor plugin is uninstalled, remove any dangling drop-in symlink", content)
+        with open(shield_tpl, "r") as f:
+            self.assertNotIn("open_basedir restriction in effect", f.read())
 
     def test_lsctl_qm_command_and_doctor(self):
         """Verify lsctl has qm command and doctor checks Query Monitor db.php drop-in with proper precedence."""
@@ -942,8 +812,8 @@ esac
             res_dup = subprocess.run([lsctl_path, "doctor"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True, env=env)
             self.assertIn("Duplicate TLS directives detected in both angie.conf and 00-optimization.conf", res_dup.stdout)
 
-    def test_robots_and_llms_gui_and_angie_directives(self):
-        """Verify vhost.conf.tpl has explicit Angie locations for robots.txt and llms.txt, and bridge registers Crawlers & AI Studio."""
+    def test_robots_and_llms_angie_directives(self):
+        """Verify vhost.conf.tpl has explicit Angie locations for robots.txt and llms.txt, for crawler requests."""
         vhost_tpl = os.path.join(BASE_DIR, "core", "templates", "vhost.conf.tpl")
         with open(vhost_tpl, "r") as f:
             vhost_content = f.read()
@@ -951,36 +821,6 @@ esac
         self.assertIn("location = /robots.txt {", vhost_content)
         self.assertIn("location = /llms.txt {", vhost_content)
         self.assertIn("try_files $uri /index.php?$args;", vhost_content)
-
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge_content = f.read()
-
-        self.assertIn("'leanstack-crawlers'", bridge_content)
-        self.assertIn("render_crawlers_page", bridge_content)
-        self.assertIn("handle_save_robots", bridge_content)
-        self.assertIn("handle_save_llms", bridge_content)
-        self.assertIn("filter_robots_txt", bridge_content)
-        self.assertIn("generate_llms_markdown", bridge_content)
-        self.assertIn("maybe_auto_sync_llms", bridge_content)
-        self.assertIn("maybe_serve_dynamic_llms", bridge_content)
-        self.assertIn("GPTBot", bridge_content)
-        self.assertIn("ClaudeBot", bridge_content)
-
-    def test_privacy_safe_tenant_telemetry_in_bridge(self):
-        """Verify leanstack-bridge provides normalized percentage telemetry and status badges instead of raw host load/uptime."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-
-        self.assertIn("'memory_usage_pct'", content)
-        self.assertIn("'capacity_saturation_pct'", content)
-        self.assertIn("'status_badge'", content)
-        self.assertIn("'Optimal'", content)
-        self.assertIn("'Moderate'", content)
-        self.assertIn("'Elevated'", content)
-        self.assertNotIn("$analytics['system']['load_avg']", content)
-        self.assertNotIn("$analytics['system']['uptime']", content)
 
     def test_wp_content_permissions_hardening_0755(self):
         """Verify lsctl, ls-upgrade, and ls-watcher enforce 0755 permissions on wp-content and its subdirectories."""
@@ -1240,19 +1080,6 @@ exit 0
         self.assertIn("sync_msmtprc", smtp_c)
         self.assertIn("chmod( $msmtprc, 0600 )", smtp_c)
 
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge_c = f.read()
-        self.assertIn("tab=smtp", bridge_c)
-        self.assertIn("'smtp' === $active_tab", bridge_c)
-        self.assertIn("render_smtp_tab_content", bridge_c)
-        self.assertIn("handle_save_smtp", bridge_c)
-        self.assertIn("handle_send_smtp_test", bridge_c)
-        self.assertIn("ls-smtp-preset", bridge_c)
-        self.assertIn("SendGrid", bridge_c)
-        self.assertIn("Postmark", bridge_c)
-        self.assertIn("msmtp", bridge_c)
-
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_path, "r") as f:
             lsctl_c = f.read()
@@ -1266,37 +1093,6 @@ exit 0
         self.assertIn("leanstack-smtp.php", upgrade_c)
         self.assertIn("sendmail_path", upgrade_c)
         self.assertIn(".msmtprc", upgrade_c)
-
-    def test_dynamic_timezone_support_in_mu_plugins(self):
-        """Verify leanstack-bridge dynamically formats dates/times in the WordPress site's configured timezone."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-
-        self.assertIn("function format_site_time(", content)
-        self.assertIn("wp_date(", content)
-        self.assertIn("wp_timezone_string()", content)
-        self.assertNotIn("gmdate( 'H:i:s \\U\\T\\C', $last_time )", content)
-        self.assertNotIn("gmdate( 'Y-m-d H:i:s \\U\\T\\C', (int) $revert_at )", content)
-        self.assertIn("$this->format_site_time( $last_time", content)
-        self.assertIn("$this->format_site_time( (int) $revert_at )", content)
-        self.assertIn("$this->format_site_time( $ev['timestamp'] )", content)
-        self.assertIn("$this->format_site_time( filemtime( $target ) )", content)
-
-    def test_tenant_cpu_and_memory_telemetry(self):
-        """Verify accurate CPU & RAM telemetry relative to assigned resources without false 100% elevation."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            content = f.read()
-
-        self.assertIn("'cpu_usage_pct'", content)
-        self.assertIn("'memory_usage_pct'", content)
-        self.assertIn("'capacity_saturation_pct'", content)
-        self.assertIn("'max_workers'", content)
-        self.assertIn("'cpu_cores'", content)
-        self.assertIn("CPU:</span> <?php echo esc_html( $analytics['system']['cpu_usage_pct'] ); ?>%", content)
-        self.assertIn("RAM:</span> <?php echo esc_html( $analytics['system']['memory_usage_pct'] ); ?>%", content)
-        self.assertIn("Workers: <strong>%d / %d</strong>", content)
 
     def test_lsctl_db_tune_and_sys_tune_execution(self):
         """Verify lsctl db:tune executes cleanly with --json and help displays tuning commands."""
@@ -1388,11 +1184,6 @@ exit 0
         self.assertIn("session.cookie_secure = 1", up)
         self.assertIn("session.cookie_samesite = Lax", up)
 
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge = f.read()
-        self.assertIn("Cookie Security Hardening", bridge)
-
         # Verify regex matching in shield handles PHPSESSSID (triple 's'), PHPSESSID, dynamic token, and wp-settings
         import re
         cookie_regex = r"^(phpsess+id|snn_dynamic_token|unique_session_id|wordpress_|wp-settings)"
@@ -1428,64 +1219,6 @@ exit 0
         self.assertIn("robots.txt", up)
         self.assertIn("llms.txt", up)
 
-    def test_security_headers_and_gatekeeper_validation(self):
-        """Verify headers and revision-specific settings confirmation."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge = f.read()
-
-        self.assertNotIn("wait_for_gatekeeper_verification", bridge)
-        self.assertIn("enable_hsts", bridge)
-        self.assertIn("force_https", bridge)
-        self.assertIn("upgrade-insecure-requests", bridge)
-        self.assertIn("Strict-Transport-Security", bridge)
-        self.assertIn("worker-src 'self' blob:", bridge)
-        self.assertIn("X-Frame-Options", bridge)
-
-        # Confirm render_crawlers_page does NOT render status banner
-        crawlers_pos = bridge.find("public function render_crawlers_page()")
-        self.assertNotEqual(crawlers_pos, -1)
-        crawlers_block = bridge[crawlers_pos:crawlers_pos + 2500]
-        self.assertNotIn("render_status_banner()", crawlers_block)
-        self.assertIn("write_failed", crawlers_block)
-
-        self.assertIn("hash( 'sha256', $candidate )", bridge)
-        self.assertIn("$receipt['applied_revision']", bridge)
-        self.assertIn("render_status_banner( 'php-hardening.json'", bridge)
-
-    def test_optimizations_default_theme_and_db_tuner_bridge(self):
-        """Verify Optimizations, Default Theme Selector, and DB & Autoload Tuner methods exist in leanstack-bridge.php.tpl."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge = f.read()
-
-        # Admin menu registrations
-        self.assertIn("leanstack-optimizations", bridge)
-        self.assertIn("leanstack-default-theme", bridge)
-        self.assertIn("leanstack-db-tuner", bridge)
-
-        # Optimizations methods
-        self.assertIn("get_optimizations_options", bridge)
-        self.assertIn("init_optimizations", bridge)
-        self.assertIn("render_optimizations_page", bridge)
-        self.assertIn("handle_save_optimizations", bridge)
-        self.assertIn("handle_clean_action_scheduler", bridge)
-        self.assertIn("run_periodic_db_optimization", bridge)
-        self.assertIn("remove_wp_version_string", bridge)
-
-        # Default Theme methods & wp-config chmod 600 enforcement
-        self.assertIn("render_default_theme_page", bridge)
-        self.assertIn("handle_save_default_theme", bridge)
-        self.assertIn("WP_DEFAULT_THEME", bridge)
-        self.assertIn("@chmod( $wp_config_file, 0600 );", bridge)
-
-        # DB Tuner methods
-        self.assertIn("render_db_tuner_page", bridge)
-        self.assertIn("handle_toggle_autoload", bridge)
-        self.assertIn("handle_delete_option", bridge)
-        self.assertIn("handle_optimize_autoload", bridge)
-        self.assertIn("handle_clean_orphaned_meta", bridge)
-
     def test_msmtp_mail_configuration_and_logging(self):
         """Verify msmtp templates eliminate invalid localhost:587 auth, log to mail.log, and pre-flight validate external SMTP."""
         lsctl_bin = os.path.join(BASE_DIR, "core", "bin", "lsctl")
@@ -1504,14 +1237,6 @@ exit 0
         self.assertIn("log_mail_failure", smtp)
         self.assertIn("isMail", smtp)
         self.assertIn("PHP-MAIL", smtp)
-
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge = f.read()
-
-        self.assertIn("No external SMTP provider configured", bridge)
-        self.assertIn("Native PHP mail active", bridge)
-        self.assertIn("sent via native PHP mail", bridge)
 
     def test_database_benchmark_query_guards_and_config(self):
         """Verify SAVEQUERIES disabled, QM_DISABLE extended benchmark guard, and MariaDB dual-config synchronization."""
@@ -1555,65 +1280,7 @@ exit 0
         self.assertIn("[mariadb]", tuner)
         self.assertIn("db_policy.FLUSH", tuner)
 
-    def test_asset_loading_exclusion_system(self):
-        """Verify global and per-page asset loading exclusion system in leanstack-bridge.php.tpl."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge = f.read()
-
-        # Methods and options
-        self.assertIn("get_asset_exclusions", bridge)
-        self.assertIn("parse_asset_handles", bridge)
-        self.assertIn("filter_enqueued_assets", bridge)
-        self.assertIn("handle_save_asset_exclusions", bridge)
-        self.assertIn("leanstack_asset_exclusions", bridge)
-
-        # Hook registrations (early enqueue, late header script printing, and dynamic footer printing)
-        self.assertIn("wp_enqueue_scripts", bridge)
-        self.assertIn("wp_print_scripts", bridge)
-        self.assertIn("wp_print_footer_scripts", bridge)
-        self.assertIn("admin_post_leanstack_save_asset_exclusions", bridge)
-
-        # Dequeue and deregister functions
-        self.assertIn("wp_dequeue_script", bridge)
-        self.assertIn("wp_deregister_script", bridge)
-        self.assertIn("wp_dequeue_style", bridge)
-        self.assertIn("wp_deregister_style", bridge)
-
-        # Rule condition types
-        self.assertIn("front_page", bridge)
-        self.assertIn("is_front_page", bridge)
-        self.assertIn("target_type", bridge)
-        self.assertIn("target_value", bridge)
-
-        # Safety guards
-        self.assertIn("is_admin()", bridge)
-        self.assertIn("wp_doing_ajax()", bridge)
-        self.assertIn("get_queried_object_id", bridge)
-        self.assertIn("post_name", bridge)
-        self.assertIn("slug", bridge)
-
-        # Admin UI elements and template
-        self.assertIn("leanstack_asset_exclusions_enabled", bridge)
-        self.assertIn("global_scripts", bridge)
-        self.assertIn("global_styles", bridge)
-        self.assertIn("ls-asset-rules-table", bridge)
-        self.assertIn("ls-asset-rule-template", bridge)
-        self.assertIn("ls-add-asset-rule-btn", bridge)
-        self.assertIn("Save Asset Exclusion Rules", bridge)
-
-        # Verify handle parsing allows dotted handles (e.g. jquery.ui.core, font-awesome.min)
-        handle_clean_regex = r"[^a-zA-Z0-9_\-\.]"
-        clean_item = re.sub(handle_clean_regex, "", "jquery.ui.core")
-        self.assertEqual(clean_item, "jquery.ui.core")
-
-        # Wildcard matching test to ensure the regex strategy in PHP works
-        pattern = "/checkout/*"
-        regex = r"^" + re.escape(pattern).replace(r"\*", ".*") + r"$"
-        self.assertTrue(bool(re.match(regex, "/checkout/order-pay/")))
-        self.assertFalse(bool(re.match(regex, "/shop/products/")))
-
-    def test_four_requested_fixes_deep_validation(self):
+    def test_shield_database_tuning_and_mail_fallback(self):
         """End-to-end unit verification for all 4 requested cases."""
         import tempfile
 
@@ -1677,27 +1344,6 @@ exit 0
         self.assertIn("$phpmailer->isMail()", smtp_code)
         self.assertIn("SENT [%s]: To: %s", smtp_code)
 
-        bridge_path = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_path, "r") as f:
-            bridge_code = f.read()
-        self.assertIn("handle_send_smtp_test", bridge_code)
-        self.assertIn("Native PHP Mail Transport", bridge_code)
-        self.assertIn("LeanStackSMTP::get_instance()", bridge_code)
-
-        # Case 4: Asset loading exclusions
-        self.assertIn("filter_enqueued_assets", bridge_code)
-        self.assertIn("parse_asset_handles", bridge_code)
-        self.assertIn("wp_enqueue_scripts", bridge_code)
-        self.assertIn("wp_print_scripts", bridge_code)
-        self.assertIn("wp_print_footer_scripts", bridge_code)
-
-        # Simulate asset handle parsing
-        raw_handles = "jquery.ui.core, font-awesome.min\nwc-cart-fragments, wp-block-library"
-        items = [re.sub(r"[^a-zA-Z0-9_\-\.]", "", h.strip()) for h in re.split(r"[\r\n,]+", raw_handles) if h.strip()]
-        self.assertIn("jquery.ui.core", items)
-        self.assertIn("font-awesome.min", items)
-        self.assertIn("wc-cart-fragments", items)
-        self.assertIn("wp-block-library", items)
 
     def test_grubenv_repair_stays_outside_fresh_provisioning(self):
         """Verify the provisioner leaves bootloader repair to the existing upgrade path."""

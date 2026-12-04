@@ -215,14 +215,20 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
         return Location(site.domain, str(path), "unresolved", reason)
 
 
+def installed_templates(root: Path) -> list[Path]:
+    """Return the installed host template paths, accounting for the supported compatibility symlink."""
+    paths = [root / "etc/lsctl/templates" / TEMPLATE]
+    legacy = root / "etc/cpctl"
+    if not legacy.is_symlink() or os.readlink(legacy) not in ("/etc/lsctl", "lsctl"):
+        paths.append(legacy / "templates" / TEMPLATE)
+    return paths
+
+
 def inventory(root: Path, known: frozenset[str] | None = None) -> list[Location]:
     """Return host templates and one static inventory result per registered site."""
     if known is None:
         known = known_digests(root)
-    paths = [root / "etc/lsctl/templates" / TEMPLATE, root / "opt/leanstack/core/templates" / TEMPLATE]
-    legacy = root / "etc/cpctl"
-    if not legacy.is_symlink() or os.readlink(legacy) not in ("/etc/lsctl", "lsctl"):
-        paths.append(legacy / "templates" / TEMPLATE)
+    paths = [*installed_templates(root), root / "opt/leanstack/core/templates" / TEMPLATE]
     records = [classify(root, path, known, None) for path in paths]
     records.extend(inspect_site(root, site, known) for site in read_registry(root))
     return records
@@ -315,23 +321,37 @@ def wordpress_events(root: Path, site: Site, mu: Path, action: Literal["before",
             os.close(write_fd)
 
 
+def verified_before_image(root: Path, path: Path, directory: Path, archive: str, uid: int) -> dict[str, object]:
+    """Recheck private restore bytes and their metadata digest before withdrawal or acknowledgement of a retry."""
+    if (uid < 0 or uid == 0 and path not in installed_templates(root)
+            or not re.fullmatch(r"[a-f0-9]{64}\.json", archive)):
+        raise CutoverError("Missing verified tenant archive or account")
+    target = _trusted(root, directory / archive)
+    saved = read_candidate(root, target, limit=2 * LIMIT)
+    if saved is None or stat.S_IMODE(target.stat().st_mode) != 0o600:
+        raise CutoverError("Missing bridge before-image")
+    record = json.loads(saved)
+    if not isinstance(record, dict) or not isinstance(record.get("content_base64"), str):
+        raise CutoverError("Invalid bridge before-image")
+    body = base64.b64decode(record.pop("content_base64"), validate=True)
+    if (hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest() != archive[:-5]
+            or record.get("sha256") != hashlib.sha256(body).hexdigest() or record.get("size") != len(body)):
+        raise CutoverError("Bridge before-image failed integrity verification")
+    if record.get("uid") != uid or record.get("path") != "/" + str(path.relative_to(root)):
+        raise CutoverError("Bridge ownership or before-image path requires review")
+    return record
+
+
 def withdraw_bridge(root: Path, path: Path, directory: Path, archive: str, uid: int) -> None:
     """Atomically park the selected inode outside the webroot and verify its contents and owner after rename.
 
     A simultaneous edit is restored without overwriting a new file. Keep the original inode privately
     available for rollback and for late writes through a descriptor opened before withdrawal.
     """
-    if uid <= 0 or not re.fullmatch(r"[a-f0-9]{64}\.json", archive):
-        raise CutoverError("Missing verified tenant archive or account")
-    saved = read_candidate(root, _trusted(root, directory / archive), limit=2 * LIMIT)
-    if saved is None:
-        raise CutoverError("Missing bridge before-image")
-    record = json.loads(saved)
-    if record.get("uid") != uid or record.get("path") != "/" + str(path.relative_to(root)):
-        raise CutoverError("Bridge ownership or before-image path requires review")
+    record = verified_before_image(root, path, directory, archive, uid)
     parent = _open_directory(root, path.parent)
     try:
-        if os.fstat(parent).st_dev != directory.stat().st_dev:
+        if path.name == BRIDGE and os.fstat(parent).st_dev != directory.stat().st_dev:
             directory = archive_directory(root, on_home_volume=True)
         if os.fstat(parent).st_dev != directory.stat().st_dev:
             raise CutoverError("Bridge requires a private quarantine on its filesystem")
@@ -361,6 +381,31 @@ def withdraw_bridge(root: Path, path: Path, directory: Path, archive: str, uid: 
             raise CutoverError(f"Concurrent modification restored at {path}") from None
     finally:
         os.close(parent)
+
+
+def retire_installed_templates(root: Path, lock: MaintenanceLock) -> list[Location]:
+    """Archive and withdraw recognized host templates under the upgrade lease. Return paths left for review."""
+    paths = [path for path in installed_templates(root) if os.path.lexists(path)]
+    if not paths:
+        return []
+    known = known_digests(root)
+    pending: list[Location] = []
+    for path in paths:
+        row = classify(root, path, known, None)
+        if row.state == "absent":
+            continue
+        if row.state != "managed":
+            pending.append(row)
+            continue
+        try:
+            _trusted(root, path)
+            saved = archive_copy(root, row, known, lock)
+            withdraw_bridge(root, path, saved.parent, saved.name, os.geteuid())
+            if os.path.lexists(path):
+                raise CutoverError("Template reappeared during withdrawal")
+        except (CutoverError, GateError) as error:
+            pending.append(Location(None, str(path), "unresolved", str(error)))
+    return pending
 
 
 def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, object]:
@@ -407,10 +452,14 @@ def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, obj
             raise CutoverError("Optimization schedule changed before withdrawal")
         if archive_copy(root, row, known, lock).name != record["archive"]:
             raise CutoverError("Bridge changed after the recorded before-image")
-    if record["archive"] is not None and record["phase"] == "prepared":
+    if record["archive"] is not None:
         if not isinstance(record["archive"], str):
             raise CutoverError("Invalid bridge before-image reference")
-        withdraw_bridge(root, path, directory, record["archive"], pwd.getpwnam(site.user).pw_uid)
+        uid = pwd.getpwnam(site.user).pw_uid
+        if record["phase"] == "prepared":
+            withdraw_bridge(root, path, directory, record["archive"], uid)
+        else:
+            verified_before_image(root, path, directory, record["archive"], uid)
     if inspect_site(root, site, known).state != "absent":
         raise CutoverError("Cannot confirm bridge withdrawal; preserve cutover evidence")
     if record["phase"] == "prepared":

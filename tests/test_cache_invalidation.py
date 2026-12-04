@@ -145,38 +145,6 @@ class TestMultiTenantOpcacheIsolation(unittest.TestCase):
         self.assertNotIn("opcache_invalidate", disabled)
         self.assertNotIn("apcu_delete", disabled)
 
-    def test_tenant_opcache_invalidation_filter(self):
-        """Simulate OPcache status scripts and test strict ABSPATH tenant scoping."""
-        tenant_abspath = "/home/tenant1/htdocs/"
-        other_tenant = "/home/tenant2/htdocs/"
-        system_lib = "/usr/share/php/"
-
-        mock_scripts = {
-            "/home/tenant1/htdocs/wp-content/themes/custom/header.php": {"hits": 42},
-            "/home/tenant1/htdocs/wp-includes/plugin.php": {"hits": 100},
-            "/home/tenant1/htdocs-evil/index.php": {"hits": 7},
-            "/home/tenant2/htdocs/index.php": {"hits": 10},
-            "/usr/share/php/Composer/autoload.php": {"hits": 999}
-        }
-
-        bridge = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge, "r") as f:
-            php = f.read()
-        self.assertIn("rtrim( (string) $doc_root, '/' ) . '/'", php)
-
-        # Algorithm in LeanStackBridge::purge_tenant_opcache()
-        doc_root = tenant_abspath.rstrip("/") + "/"
-        purged = []
-        for script_path in mock_scripts.keys():
-            if script_path.startswith(doc_root):
-                purged.append(script_path)
-
-        self.assertEqual(len(purged), 2)
-        self.assertNotIn("/home/tenant1/htdocs-evil/index.php", purged)
-        self.assertIn("/home/tenant1/htdocs/wp-content/themes/custom/header.php", purged)
-        self.assertIn("/home/tenant1/htdocs/wp-includes/plugin.php", purged)
-        self.assertNotIn("/home/tenant2/htdocs/index.php", purged)
-        self.assertNotIn("/usr/share/php/Composer/autoload.php", purged)
 
 
 class TestAPCuNamespacingAndRedisCoexistence(unittest.TestCase):
@@ -428,36 +396,20 @@ class TestFastCGICachePermissionsAndHierarchy(unittest.TestCase):
         for h in hex_chars:
             self.assertTrue(os.path.isdir(os.path.join(self.cache_dir, h)))
 
-    def test_bridge_template_preserves_directories_on_purge(self):
-        """Verify leanstack-bridge.php.tpl does not rmdir directories during cache purge."""
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
-        with open(bridge_tpl, "r") as f:
-            bridge_c = f.read()
-        # Verify rmdir is not called inside recursive_delete_dir_files
-        rec_del_start = bridge_c.find("function recursive_delete_dir_files")
-        rec_del_end = bridge_c.find("function purge_tenant_opcache", rec_del_start)
-        rec_del_body = bridge_c[rec_del_start:rec_del_end]
-        self.assertNotIn("@rmdir", rec_del_body)
-        self.assertNotIn("rmdir(", rec_del_body)
 
 
 class TestAPCuSyncAndResilience(unittest.TestCase):
-    """Tests APCu prefix synchronization between bridge and apcu plugins and alloptions hooks."""
+    """Test APCu site prefixes and alloptions hooks."""
 
-    def test_prefix_formula_match(self):
-        """Verify leanstack-apcu and leanstack-bridge use identical prefix calculation."""
+    def test_site_prefix_formula(self):
+        """Verify the APCu prefix includes the site salt and database."""
         apcu_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-apcu.php.tpl")
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
 
         with open(apcu_tpl, "r") as f:
             apcu_content = f.read()
-        with open(bridge_tpl, "r") as f:
-            bridge_content = f.read()
 
         self.assertIn("'ls_' . md5( $salt . $db ) . ':'", apcu_content)
-        self.assertIn("'ls_' . md5( $salt . $db ) . ':'", bridge_content)
         self.assertIn("get_prefix", apcu_content)
-        self.assertIn("get_prefix", bridge_content)
 
     def test_alloptions_and_transient_hooks_present(self):
         """Verify alloptions acceleration and transient hooks are active in leanstack-apcu."""
@@ -474,17 +426,13 @@ class TestAPCuSyncAndResilience(unittest.TestCase):
         self.assertIn("LeanStackAPCu::get_instance()", content)
 
     def test_throwable_exception_safety(self):
-        """Verify bridge and apcu catch Throwable for APCUIterator robustness."""
+        """Verify APCu handles iterator failures."""
         apcu_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-apcu.php.tpl")
-        bridge_tpl = os.path.join(BASE_DIR, "core", "templates", "leanstack-bridge.php.tpl")
 
         with open(apcu_tpl, "r") as f:
             apcu_c = f.read()
-        with open(bridge_tpl, "r") as f:
-            bridge_c = f.read()
 
         self.assertIn("catch ( Throwable $e )", apcu_c)
-        self.assertIn("catch ( Throwable $e )", bridge_c)
 
     def test_angie_override_umask(self):
         """Verify angie systemd override sets UMask=0002 for group-accessible cache files."""

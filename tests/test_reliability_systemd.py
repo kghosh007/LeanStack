@@ -221,6 +221,7 @@ class SystemdFileTests(unittest.TestCase):
     def test_real_dispatch_calls_recorded_unit_writer_before_legacy_effects(self):
         # Stop immediately at the new writer; no legacy filesystem/service work runs.
         with mock.patch.object(self.upgrader, '_sync_template_files'), \
+             mock.patch('bridge_retirement.retire_installed_templates', return_value=[]), \
              mock.patch.object(self.upgrader, '_sync_systemd_files', side_effect=RuntimeError('unit boundary')):
             with mock.patch.dict('os.environ', {'LEANSTACK_ROOT':'/'}):
                 with self.assertRaisesRegex(RuntimeError, 'unit boundary'):

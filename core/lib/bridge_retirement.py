@@ -2,22 +2,27 @@
 
 import argparse
 import base64
+from contextlib import closing
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 from typing import Literal
 
 from backup import sync_directory
+import cron
 from deployment import LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, SETTINGS_LEGACY_TEMPLATES
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 from recovery import write_operation
-from tenant_config import GateError, Site, _open_directory, _trusted, read_candidate, read_candidate_snapshot, read_registry
+from tenant_config import (GateError, Site, _open_directory, _trusted, read_candidate,
+                           read_candidate_snapshot, read_registry, registry_path)
 
 TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
@@ -31,6 +36,54 @@ SIBLINGS = {
     "leanstack-smtp.php": "7a7f9c1562173801f918d7635663ace3d0bad1d5534788be36c74994a251b5a1",
 }
 State = Literal["managed", "absent", "modified", "unresolved"]
+
+# The existing jailed PHP launcher supplies the registered document root, domain
+# and private pipe. No tenant output, PHP configuration or CDN token enters a receipt.
+WP_RETIRE = r'''
+$_SERVER["HTTP_HOST"] = $_SERVER["SERVER_NAME"] = $argv[2];
+$_SERVER["REQUEST_URI"] = "/";
+$_SERVER["REQUEST_METHOD"] = "GET";
+$_SERVER["SERVER_PROTOCOL"] = "HTTP/1.1";
+$_SERVER["HTTPS"] = "on";
+$result = fopen("php://fd/" . $argv[3], "wb");
+require $argv[1] . "/wp-load.php";
+if (is_multisite() || realpath(WPMU_PLUGIN_DIR) !== $argv[4] ||
+    strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST)) !== strtolower($argv[2]) ||
+    !function_exists("LeanStack\\PageCache\\register") || !function_exists("leanstack_run_due_cron")) { exit(21); }
+if (get_option("leanstack_cf_zone_id", "") !== "" || get_option("leanstack_cf_api_token", "") !== "") { exit(22); }
+$hook = "leanstack_periodic_db_optimize";
+$legacy = class_exists("LeanStackBridge", false);
+if ($argv[5] === "before" ? !$legacy :
+    ($legacy || has_action($hook) || false === has_action("save_post", "LeanStack\\PageCache\\queue_post"))) { exit(23); }
+$events = [];
+$before = get_option("cron");
+if (!is_array($before) || ($before["version"] ?? null) !== 2) { exit(24); }
+$after = $before;
+foreach ($before as $time => $hooks) {
+    if ($time === "version" || !isset($hooks[$hook])) { continue; }
+    foreach (($hooks[$hook] ?? []) as $entry) {
+        if (count($events) >= 16 || $entry["args"] !== []) { exit(24); }
+        $events[] = [(int) $time, $entry["schedule"], (int) ($entry["interval"] ?? 0)];
+    }
+    unset($after[$time][$hook]);
+    if (!$after[$time]) { unset($after[$time]); }
+}
+if ($argv[5] === "clear") {
+    if ($events !== json_decode($argv[6], true)) { exit(25); }
+    // WordPress stores every hook in one option. Match the exact old row so
+    // an editor scheduling unrelated work cannot lose its write to this cleanup.
+    global $wpdb;
+    $changed = $wpdb->query($wpdb->prepare(
+        "UPDATE $wpdb->options SET option_value = %s WHERE option_name = 'cron' AND BINARY option_value = %s",
+        maybe_serialize($after), maybe_serialize($before)
+    ));
+    wp_cache_delete("cron", "options");
+    wp_cache_delete("alloptions", "options");
+    if ($changed !== 1) { exit(25); }
+}
+$frame = wp_json_encode($events);
+if (!is_string($frame) || strlen($frame) > 2048 || fwrite($result, $frame) !== strlen($frame)) { exit(26); }
+'''
 
 
 @dataclass(frozen=True)
@@ -175,9 +228,9 @@ def inventory(root: Path, known: frozenset[str] | None = None) -> list[Location]
     return records
 
 
-def archive_directory(root: Path) -> Path:
+def archive_directory(root: Path, *, on_home_volume: bool = False) -> Path:
     """Create the host-owned recovery directory outside all tenant roots and persist each new entry."""
-    target = root / "var/backups/lsctl/bridge-retirement"
+    target = root / ("home/.leanstack-bridge-retirement" if on_home_volume else "var/backups/lsctl/bridge-retirement")
     _trusted(root, target, missing=True)
     directory = root
     for component in target.relative_to(root).parts:
@@ -221,14 +274,181 @@ def archive_copy(root: Path, row: Location, known: frozenset[str], lock: Mainten
     return target
 
 
+class CutoverError(ValueError):
+    """An actionable, credential-free reason to leave a site pending."""
+
+
+def wordpress_events(root: Path, site: Site, mu: Path, action: Literal["before", "inspect", "clear"],
+                     expected: list[list[int | str | bool]] | None = None
+                     ) -> list[list[int | str | bool]]:
+    """Observe or clear only the legacy hook in a fresh tenant PHP process. Bound time and returned metadata."""
+    read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        tenant = cron.Site(site.id, site.domain, site.user, site.site_path, site.php)
+        args, cwd, env, identity = cron._tenant_command(tenant, root, write_fd, WP_RETIRE)
+        proc = subprocess.run([*args, str(mu), action, json.dumps(expected)], cwd=cwd, env=env, **identity,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              pass_fds=(write_fd,), timeout=30)
+        if proc.returncode == 22:
+            raise CutoverError("Configured CDN requires public edge qualification")
+        if proc.returncode == 25:
+            raise CutoverError("Optimization schedule changed during cleanup; inspect the receipt and retry")
+        if proc.returncode:
+            raise CutoverError(f"WordPress cutover check {action} failed (exit {proc.returncode})")
+        os.close(write_fd)
+        write_fd = -1
+        frame = os.read(read_fd, 2049)
+        if len(frame) > 2048:
+            raise CutoverError("WordPress schedule report exceeded its limit")
+        events = json.loads(frame)
+        if not isinstance(events, list) or len(events) > 16:
+            raise CutoverError("Unsupported optimization schedule")
+        for event in events:
+            if (not isinstance(event, list) or len(event) != 3 or type(event[0]) is not int or event[0] <= 0
+                    or not (event[1] is False or isinstance(event[1], str) and re.fullmatch(r"[\w-]{1,64}", event[1]))
+                    or type(event[2]) is not int or event[2] < 0):
+                raise CutoverError("Unsupported optimization schedule")
+        return events
+    finally:
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+
+
+def withdraw_bridge(root: Path, path: Path, directory: Path, archive: str, uid: int) -> None:
+    """Atomically park the selected inode outside the webroot and verify its contents and owner after rename.
+
+    A simultaneous edit is restored without overwriting a new file. Keep the original inode privately
+    available for rollback and for late writes through a descriptor opened before withdrawal.
+    """
+    if uid <= 0 or not re.fullmatch(r"[a-f0-9]{64}\.json", archive):
+        raise CutoverError("Missing verified tenant archive or account")
+    saved = read_candidate(root, _trusted(root, directory / archive), limit=2 * LIMIT)
+    if saved is None:
+        raise CutoverError("Missing bridge before-image")
+    record = json.loads(saved)
+    if record.get("uid") != uid or record.get("path") != "/" + str(path.relative_to(root)):
+        raise CutoverError("Bridge ownership or before-image path requires review")
+    parent = _open_directory(root, path.parent)
+    try:
+        if os.fstat(parent).st_dev != directory.stat().st_dev:
+            directory = archive_directory(root, on_home_volume=True)
+        if os.fstat(parent).st_dev != directory.stat().st_dev:
+            raise CutoverError("Bridge requires a private quarantine on its filesystem")
+        parked = directory / (archive[:-5] + ".withdrawn")
+        if not os.path.lexists(parked):
+            os.rename(path.name, parked, src_dir_fd=parent)
+            os.fsync(parent)
+            sync_directory(directory)
+        try:
+            snapshot = read_candidate_snapshot(root, parked, limit=LIMIT)
+            if snapshot is None:
+                raise ValueError("Missing parked file")
+            body, info = snapshot
+            if (info.st_uid != uid or info.st_gid != record["gid"] or stat.S_IMODE(info.st_mode) != record["mode"]
+                    or info.st_mtime_ns != record["mtime_ns"] or hashlib.sha256(body).hexdigest() != record["sha256"]):
+                raise ValueError("Parked file changed")
+        except (OSError, GateError, ValueError):
+            # Linking back is a no-clobber restore. Keep the private name if a new
+            # file already occupies the live path or the captured object is unsafe.
+            try:
+                os.link(parked, path.name, dst_dir_fd=parent, follow_symlinks=False)
+                os.fsync(parent)
+                parked.unlink()
+                sync_directory(directory)
+            except OSError:
+                raise CutoverError(f"Concurrent change needs review at {path} and {parked}") from None
+            raise CutoverError(f"Concurrent modification restored at {path}") from None
+    finally:
+        os.close(parent)
+
+
+def retire_site(root: Path, domain: str, lock: MaintenanceLock) -> dict[str, object]:
+    """Retire one explicitly selected origin-only site under host and cron leases, resuming from its private journal."""
+    sites = [site for site in read_registry(root) if site.domain == domain]
+    if len(sites) != 1:
+        raise CutoverError("Select one registered domain")
+    site = sites[0]
+    with closing(sqlite3.connect(registry_path(root).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        proxy = db.execute("SELECT is_cf FROM sites WHERE id=? AND domain=?", (site.id, domain)).fetchone()
+    if proxy != (0,):
+        raise CutoverError("Proxied or unknown edge state requires public qualification")
+    known = known_digests(root)
+    row = inspect_site(root, site, known)
+    if row.state not in ("managed", "absent"):
+        raise CutoverError(f"{row.path}: {row.reason}")
+    path = Path(row.path)
+    replacement = read_candidate(root, path.with_name("leanstack-page-cache.php"), limit=LIMIT)
+    if replacement is None or hashlib.sha256(replacement).hexdigest() != SIBLINGS["leanstack-page-cache.php"]:
+        raise CutoverError("Deploy the qualified page-cache module before retirement")
+    directory = archive_directory(root)
+    identity = {"site_id": site.id, "domain": site.domain, "user": site.user, "path": str(path)}
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    journal = directory / ("cutover-" + key + ".json")
+    _trusted(root, journal, missing=True)
+    previous = read_candidate(root, journal, limit=8192)
+    record: dict[str, object]
+    if previous is None:
+        events = wordpress_events(root, site, path.parent, "before" if row.state == "managed" else "inspect")
+        saved = archive_copy(root, row, known, lock) if row.state == "managed" else None
+        record = {"schema_version": 1, "identity": identity, "phase": "prepared", "schedule": events,
+                  "archive": saved.name if saved else None}
+        write_operation(directory, journal.name, record, lock)
+    else:
+        record = json.loads(previous)
+        if (record.get("schema_version") != 1 or record.get("identity") != identity
+                or record.get("phase") not in ("prepared", "withdrawn", "complete")):
+            raise CutoverError("Private cutover record requires review")
+
+    if row.state == "managed":
+        if record["phase"] != "prepared":
+            raise CutoverError("Bridge reappeared after withdrawal; preserve it for review")
+        if wordpress_events(root, site, path.parent, "before") != record.get("schedule"):
+            raise CutoverError("Optimization schedule changed before withdrawal")
+        if archive_copy(root, row, known, lock).name != record["archive"]:
+            raise CutoverError("Bridge changed after the recorded before-image")
+    if record["archive"] is not None and record["phase"] == "prepared":
+        if not isinstance(record["archive"], str):
+            raise CutoverError("Invalid bridge before-image reference")
+        withdraw_bridge(root, path, directory, record["archive"], pwd.getpwnam(site.user).pw_uid)
+    if inspect_site(root, site, known).state != "absent":
+        raise CutoverError("Cannot confirm bridge withdrawal; preserve cutover evidence")
+    if record["phase"] == "prepared":
+        record["phase"] = "withdrawn"
+        write_operation(directory, journal.name, record, lock)
+    if record["phase"] != "complete":
+        current = wordpress_events(root, site, path.parent, "inspect")
+        if current and current != record.get("schedule"):
+            raise CutoverError("Optimization schedule changed during cutover; review the saved occurrence")
+        if current:
+            wordpress_events(root, site, path.parent, "clear", current)
+    if wordpress_events(root, site, path.parent, "inspect"):
+        raise CutoverError("Bridge schedule returned after cleanup")
+    if record["phase"] != "complete":
+        record["phase"] = "complete"
+        write_operation(directory, journal.name, record, lock)
+    return {"schema_version": 1, "site": domain, "state": "retired", "receipt": str(journal)}
+
+
 def main() -> int:
     """Report locations and optional archives. Return 1 for conflicts, 2 for errors, 75 for a busy lease."""
     parser = argparse.ArgumentParser(prog="lsctl bridge", description=__doc__)
-    parser.add_argument("operation", nargs="?", default="inventory", choices=("inventory", "backup"))
+    parser.add_argument("operation", nargs="?", default="inventory", choices=("inventory", "backup", "retire"))
+    parser.add_argument("--domain")
+    parser.add_argument("--origin-only", action="store_true", help="Confirm the selected site has no external page cache")
     parser.add_argument("--json", action="store_true", help="JSON is the default output")
     args = parser.parse_args()
+    if args.operation == "retire":
+        if not args.domain or not args.origin_only:
+            parser.error("retire requires --domain and --origin-only")
+    elif args.domain or args.origin_only:
+        parser.error("--domain and --origin-only apply only to retire")
     try:
         root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve(strict=True)
+        if args.operation == "retire":
+            with MaintenanceLock() as lock, cron.host_lock(root):
+                print(json.dumps(retire_site(root, args.domain, lock), sort_keys=True))
+            return 0
         archives: dict[str, str] = {}
         if args.operation == "backup":
             with MaintenanceLock() as lock:
@@ -239,10 +459,13 @@ def main() -> int:
                         archives[row.path] = str(archive_copy(root, row, known, lock))
         else:
             rows = inventory(root)
-    except MaintenanceBusy:
-        print("Bridge backup is busy. Retry after host maintenance.", file=sys.stderr)
+    except (MaintenanceBusy, cron.QueueBusy):
+        print("Bridge operation is busy. Retry after host maintenance or cron.", file=sys.stderr)
         return BUSY_EXIT
-    except (OSError, ValueError, GateError, sqlite3.Error):
+    except CutoverError as error:
+        print(f"Bridge cutover pending: {error}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, RuntimeError, GateError, sqlite3.Error, subprocess.SubprocessError):
         print("Cannot complete bridge operation. Check registry, private provenance and backup evidence.", file=sys.stderr)
         return 2
     report: dict[str, object] = {"schema_version": 1, "locations": [asdict(row) for row in rows]}

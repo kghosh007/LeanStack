@@ -12,6 +12,10 @@ The inventory recognizes ordinary WordPress layouts, a configuration one directo
 
 ## Operator-visible changes at cutover
 
+For an origin-only site, upgrade the independent MU plugins first. Confirm whether any provider caches public pages for the domain. Then run `sudo lsctl bridge:retire --domain=example.test --origin-only`. The command takes the maintenance and scheduler leases. It checks the registry, WordPress domain, loaded code and configured Cloudflare options. A site with a proxy, customized bridge, extra MU loader or uncertain layout stays pending for operator review.
+
+The command saves the original file and optimization schedule in a private journal before moving the live file out of the MU directory. It checks the bridge class and replacement hooks in fresh tenant PHP processes, clears the recorded event only if the stored cron option still matches, and returns JSON with the completed receipt. A successful repeat returns the same receipt. Exit 1 identifies a site that needs review, exit 2 an operational error, and exit 75 a busy lease. On interruption, keep the private evidence and rerun the same command. A concurrent file edit is restored when the live name is free. If another file occupies the name, both versions remain available for review.
+
 | Bridge responsibility | What operators lose and what survives |
 | --- | --- |
 | Angie rules, PHP hardening, security headers and cache policy | The dashboard save handlers and activation views disappear. Preserve applied files, pending requests and host receipts. `lsctl site:php` and `site:pool` still manage their specific runtime settings. Replacement WordPress submissions belong to WP-01–03. |

@@ -6,14 +6,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "core/lib"))
+import bridge_retirement as retirement
+from maintenance import MaintenanceLock
 
 
 class BridgeInventoryTests(unittest.TestCase):
@@ -164,3 +170,105 @@ class BridgeInventoryTests(unittest.TestCase):
             backup(2)
             self.assertEqual(second.read_text(), "{}")
             self.assertEqual(live.read_bytes(), b"<?php // second generation")
+
+    def test_retirement_replays_after_atomic_withdrawal_and_preserves_conflicts(self) -> None:
+        """Refuse a proxied site and a customized bridge, then recover the original withdrawal after interruption."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            account = pwd.getpwuid(os.getuid()) if os.getuid() else pwd.getpwnam("nobody")
+            web = root / "home" / account.pw_name / "htdocs"
+            mu = web / "wp-content/mu-plugins"
+            mu.mkdir(parents=True)
+            (web / "wp-load.php").write_text("<?php")
+            (web / "wp-config.php").write_text("<?php require_once ABSPATH . 'wp-settings.php';")
+            shutil.copyfile(REPO / "core/templates/leanstack-page-cache.php.tpl", mu / "leanstack-page-cache.php")
+            bridge = mu / retirement.BRIDGE
+            bridge.write_bytes(b"<?php // prior managed release")
+            if os.getuid() == 0:
+                os.chown(bridge, account.pw_uid, account.pw_gid)
+            before = bridge.read_bytes()
+            known = frozenset([hashlib.sha256(before).hexdigest()])
+            db = root / "var/lib/lsctl/sites.db"
+            db.parent.mkdir(parents=True)
+            (root / "var").chmod(0o755)
+            with sqlite3.connect(db) as connection:
+                connection.execute("CREATE TABLE sites (id, domain, user, site_path, php_version, is_cf)")
+                connection.execute("INSERT INTO sites VALUES (1,'pilot.test',?,?,'8.3',1)", (account.pw_name, str(web)))
+            scheduled = [[1796380000, "weekly", 604800]]
+            removed: list[str] = []
+
+            def events(_root: Path, _site: retirement.Site, _mu: Path, action: str,
+                       expected: list[list[int | str | bool]] | None = None) -> list[list[int | str]]:
+                """Model the single allowed event and count actual removals across retries."""
+                observed = [list(event) for event in scheduled]
+                if action == "clear":
+                    self.assertEqual(expected, observed)
+                    removed.append(action)
+                    scheduled.clear()
+                return observed
+
+            original = retirement.withdraw_bridge
+
+            def interrupt(host: Path, path: Path, directory: Path, archive: str, uid: int) -> None:
+                """Stop after durable rename and before the journal can advance to withdrawn."""
+                original(host, path, directory, archive, uid)
+                raise InterruptedError("fixture interrupted")
+
+            with mock.patch.object(retirement, "known_digests", return_value=known), \
+                    mock.patch.object(retirement, "wordpress_events", side_effect=events) as php, \
+                    MaintenanceLock(test_root=root) as lease:
+                with self.assertRaisesRegex(retirement.CutoverError, "edge state"):
+                    retirement.retire_site(root, "pilot.test", lease)
+                php.assert_not_called()
+                with sqlite3.connect(db) as connection:
+                    connection.execute("UPDATE sites SET is_cf=0")
+                bridge.write_bytes(b"<?php // operator edit")
+                with self.assertRaisesRegex(retirement.CutoverError, "unrecognized digest"):
+                    retirement.retire_site(root, "pilot.test", lease)
+                self.assertEqual(bridge.read_bytes(), b"<?php // operator edit")
+                bridge.write_bytes(before)
+                with mock.patch.object(retirement, "withdraw_bridge", side_effect=interrupt), \
+                        self.assertRaises(InterruptedError):
+                    retirement.retire_site(root, "pilot.test", lease)
+                self.assertFalse(bridge.exists())
+                report = retirement.retire_site(root, "pilot.test", lease)
+                self.assertEqual(report, retirement.retire_site(root, "pilot.test", lease))
+                self.assertEqual(removed, ["clear"])
+                self.assertEqual(scheduled, [])
+                private = root / "var/backups/lsctl/bridge-retirement"
+                self.assertEqual(next(private.glob("*.withdrawn")).read_bytes(), before)
+
+    def test_withdrawal_preserves_concurrent_edits_and_replacements(self) -> None:
+        """Edit the old inode during rename. Preserve a new live file if restoration would overwrite it."""
+        for recreate in (False, True):
+            with self.subTest(recreate=recreate), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                live = root / "home/pilot/htdocs/wp-content/mu-plugins" / retirement.BRIDGE
+                live.parent.mkdir(parents=True)
+                live.write_bytes(b"original release")
+                uid = os.getuid() or pwd.getpwnam("nobody").pw_uid
+                if not os.getuid():
+                    os.chown(live, uid, -1)
+                known = frozenset([hashlib.sha256(live.read_bytes()).hexdigest()])
+                row = retirement.classify(root, live, known, "pilot.test")
+                with MaintenanceLock(test_root=root) as lease:
+                    archive = retirement.archive_copy(root, row, known, lease)
+                rename = os.rename
+
+                def edit_and_rename(name: str, parked: Path, *, src_dir_fd: int) -> None:
+                    """Model a tenant edit at the rename boundary, optionally followed by a new live inode."""
+                    live.write_bytes(b"concurrent edit")
+                    rename(name, parked, src_dir_fd=src_dir_fd)
+                    if recreate:
+                        live.write_bytes(b"replacement")
+
+                with mock.patch.object(os, "rename", side_effect=edit_and_rename), \
+                        self.assertRaisesRegex(retirement.CutoverError, "Concurrent"):
+                    retirement.withdraw_bridge(root, live, archive.parent, archive.name, uid)
+                self.assertEqual(live.read_bytes(), b"replacement" if recreate else b"concurrent edit")
+                parked = archive.with_suffix(".withdrawn")
+                if recreate:
+                    self.assertEqual(parked.read_bytes(), b"concurrent edit")
+                else:
+                    self.assertFalse(parked.exists())
+                self.assertEqual(base64.b64decode(json.loads(archive.read_bytes())["content_base64"]), b"original release")

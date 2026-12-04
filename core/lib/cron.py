@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator, TypedDict
 
 from backup import sync_directory
 from capacity import CRON_CONCURRENCY
@@ -131,7 +132,7 @@ def _owned_directory(path: Path, owner: int, private=False) -> None:
 
 
 @contextmanager
-def host_lock(root: Path, *, status=False):
+def host_lock(root: Path, *, status: bool = False) -> Iterator[None]:
     """Acquire the host lock. A status probe never creates or changes its inode."""
     path = root / "run/ls-cron.lock"
     owner = 0 if root == Path("/") else os.geteuid()
@@ -256,7 +257,18 @@ def _tenant_path(root: Path, directory: str) -> Path:
     return path
 
 
-def _tenant_command(site: Site, root: Path, write_fd: int):
+class TenantIdentity(TypedDict, total=False):
+    """POSIX subprocess credentials for a registered tenant runtime."""
+
+    user: int
+    group: int
+    extra_groups: list[int]
+    umask: int
+
+
+def _tenant_command(site: Site, root: Path, write_fd: int, adapter: str = PHP_ADAPTER
+                    ) -> tuple[list[str], Path, dict[str, str], TenantIdentity]:
+    """Build a site-jailed PHP command for trusted host adapter code, with one bounded result descriptor."""
     if not isinstance(site.php_version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", site.php_version):
         raise ValueError("missing_php_version")
     binary = root / "usr/bin" / f"php{site.php_version}"
@@ -283,11 +295,11 @@ def _tenant_command(site: Site, root: Path, write_fd: int):
     open_basedir = ":".join(str(path).rstrip("/") + "/" for path in allowed) + f":{root / 'etc/resolv.conf'}"
     args = [str(binary), "-d", f"open_basedir={open_basedir}", "-d", f"disable_functions={DISABLED}",
             "-d", "display_errors=Off", "-d", "log_errors=Off", "-d", f"sys_temp_dir={temp}", "-d", f"upload_tmp_dir={temp}",
-            "-d", f"session.save_path={temp}", "-r", PHP_ADAPTER, "--", str(directory), site.domain, str(write_fd)]
+            "-d", f"session.save_path={temp}", "-r", adapter, "--", str(directory), site.domain, str(write_fd)]
     env = {"HOME": str(home), "USER": account.pw_name, "LOGNAME": account.pw_name, "TMPDIR": str(temp),
            "PATH": "/usr/local/bin:/usr/bin:/bin", "TERM": "dumb", "LANG": "C.UTF-8", "COLUMNS": "80",
            "WP_CLI_DISABLE_AUTO_CHECK_UPDATE": "1"}
-    identity = {} if os.geteuid() != 0 else {"user": account.pw_uid, "group": account.pw_gid,
+    identity: TenantIdentity = {} if os.geteuid() != 0 else {"user": account.pw_uid, "group": account.pw_gid,
                 "extra_groups": os.getgrouplist(account.pw_name, account.pw_gid), "umask": 0o077}
     return args, directory, env, identity
 

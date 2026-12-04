@@ -104,15 +104,21 @@ class Site:
     php: str
 
 
-def read_registry(root: Path) -> list[Site]:
-    """Read the registered sites once, in stable ID order, without creating a database."""
+def registry_path(root: Path) -> Path:
+    """Select the existing current or legacy registry, confined to the chosen host root."""
     configured = os.environ.get("LEANSTACK_DB")
     candidates = [root / "var/lib/lsctl/sites.db", root / "var/lib/cpctl/sites.db"]
     path = Path(configured) if configured else next((path for path in candidates if path.exists()), candidates[0])
-    if not path.exists():
-        return []
     if root != Path("/") and not path.resolve().is_relative_to(root):
         raise ValueError("Registry escaped the selected host root")
+    return path
+
+
+def read_registry(root: Path) -> list[Site]:
+    """Read the registered sites once, in stable ID order, without creating a database."""
+    path = registry_path(root)
+    if not path.exists():
+        return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
         rows = connection.execute("SELECT id, domain, user, site_path, php_version FROM sites ORDER BY id").fetchall()
     result = [Site(*row) for row in rows]

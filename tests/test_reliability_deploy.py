@@ -25,6 +25,41 @@ class DeploymentTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.lock_root = temporary_host_lock(self)
 
+    def test_standalone_update_preserves_installed_payload_on_failed_preflight(self) -> None:
+        """Fail the child before publication and verify that the wrapper preserved the prior install."""
+        checkout = self.root / "checkout"
+        commands = checkout / "core/bin"
+        commands.mkdir(parents=True)
+        (checkout / ".git").mkdir()
+        (commands / "lsctl").touch()
+        (commands / "ls-upgrade").write_text(
+            "import sys\nprint('child arguments', *sys.argv[1:])\nraise SystemExit(43)\n")
+        host = self.root / "host"
+        installed = host / "usr/local/bin"
+        installed.mkdir(parents=True)
+        old = installed / "ls-upgrade"
+        old.write_bytes(b"previous installed version")
+        alias = installed / "cp-upgrade"
+        alias.symlink_to("reviewed-alias")
+        git = self.root / "git"
+        git.write_text('#!/bin/sh\ntouch "$GIT_INVOKED"\nexit 1\n')
+        git.chmod(0o700)
+        invoked = self.root / "git-invoked"
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], GIT_INVOKED=str(invoked))
+        # Expose only synthetic installation paths even when the suite runs as root.
+        script = (ROOT / "update.sh").read_text().replace('"$EUID"', '"0"')
+        for prefix in ("/opt/leanstack", "/usr/local/bin", "/etc/lsctl", "/etc/angie", "/etc/systemd", "/var/log/lsctl"):
+            script = script.replace(prefix, str(host) + prefix)
+        wrapper = checkout / "update.sh"
+        wrapper.write_text(script)
+        result = subprocess.run(["bash", str(wrapper), "--no-git-pull", "--quiet"], env=env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertIn("child arguments --no-git-pull --quiet", result.stdout)
+        self.assertEqual(old.read_bytes(), b"previous installed version")
+        self.assertEqual(os.readlink(alias), "reviewed-alias")
+        self.assertFalse(invoked.exists())
+
     def test_tenant_publication_runs_without_access_to_the_source_checkout(self) -> None:
         """Withdraw the source directory at process launch and require the tenant to publish the planned bytes."""
         source = self.root / 'private'
@@ -197,6 +232,40 @@ class DeploymentTests(unittest.TestCase):
                              (payload / "core/lib" / name).read_bytes())
         self.assertEqual((self.root / "host/usr/local/bin/lsctl").read_bytes(),
                          (payload / "core/bin/lsctl").read_bytes())
+
+    def test_interrupted_helper_rollout_restores_compatible_cli_then_retries(self) -> None:
+        """Interrupt the installed CLI replacement after helper publication and verify both generations."""
+        from maintenance import MaintenanceLock
+        payload = self.payload()
+        module = self.load_remapped("core/bin/ls-upgrade", "deploy_interrupted")
+        upgrader = module.LeanStackUpgrader(repo_dir=str(payload), quiet=True)
+        upgrader.backup_dir = str(self.root / "backups")
+        installed = self.root / "host/usr/local/bin"
+        helper = self.root / "host/etc/lsctl/lib/bridge_retirement.py"
+        command = installed / "lsctl"
+        candidate = payload / "core/lib/bridge_retirement.py"
+        replace = os.replace
+        with MaintenanceLock() as lease:
+            upgrader.maintenance_lock = lease
+            self.assertTrue(upgrader.sync_binaries())
+            previous = helper.read_bytes(), command.read_bytes()
+            candidate.write_bytes(previous[0] + b"\n# candidate helper\n")
+            (payload / "core/bin/lsctl").write_bytes(previous[1] + b"\n# candidate caller\n")
+
+            def interrupt(source: str | Path, target: str | Path) -> None:
+                """Refuse only the new CLI after verifying that its helper has already been published."""
+                if Path(target) == command and Path(source).read_bytes() != previous[1]:
+                    self.assertEqual(helper.read_bytes(), candidate.read_bytes())
+                    raise InterruptedError("injected CLI publication failure")
+                replace(source, target)
+
+            with mock.patch("recovery.os.replace", side_effect=interrupt), self.assertRaisesRegex(RuntimeError, "restored"):
+                upgrader.sync_binaries()
+            self.assertEqual((helper.read_bytes(), command.read_bytes()), previous)
+            self.assertEqual((installed / "cpctl").resolve(), command)
+            self.assertTrue(upgrader.sync_binaries())
+            self.assertEqual(helper.read_bytes(), candidate.read_bytes())
+            self.assertEqual((installed / "cpctl").read_bytes(), (payload / "core/bin/lsctl").read_bytes())
 
 
 if __name__ == "__main__":

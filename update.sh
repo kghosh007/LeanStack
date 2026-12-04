@@ -87,65 +87,8 @@ if [ "$EUID" -ne 0 ] && [ "$DRY_RUN" -eq 0 ]; then
     exit 1
 fi
 
-# 1. Update Git Repository Payload if installed as git clone
-if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/.git" ]; then
-    echo -e "${CYAN}🔄 Synchronizing LeanStack repository in ${INSTALL_DIR}...${NC}"
-    git -C "$INSTALL_DIR" fetch --tags --force origin 2>/dev/null || true
-    git -C "$INSTALL_DIR" pull --ff-only 2>/dev/null || true
-fi
-
-# 2. Refresh unrelated bootstrap assets. The upgrader owns managed tenant rollout and activation.
-if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
-    mkdir -p /usr/local/bin /etc/lsctl/templates /var/log/lsctl
-    for b in "${INSTALL_DIR}/core/bin/"*; do
-        if [ -f "$b" ]; then
-            b_name=$(basename "$b")
-            # Do not copy legacy wrappers as files to /usr/local/bin; they must strictly be symlinks
-            case "$b_name" in
-                cpctl|cp-*|lsctl|ls-cron-queue|ls-gatekeeper|ls-nginx-linter|ls-watcher) continue ;;
-            esac
-            rm -f "/usr/local/bin/${b_name}"
-            cp -f "$b" "/usr/local/bin/${b_name}"
-            chmod 0755 "/usr/local/bin/${b_name}"
-        fi
-    done
-    # Legacy compatibility links: safely unlink before creating fresh symlinks
-    for leg in cp-upgrade:ls-upgrade cp-cf-sync:ls-cf-sync cp-autoupdate:ls-autoupdate \
-               cp-db-tune:ls-db-tune; do
-        leg_name="${leg%%:*}"
-        target_name="${leg##*:}"
-        rm -f "/usr/local/bin/${leg_name}"
-        ln -sf "$target_name" "/usr/local/bin/${leg_name}" 2>/dev/null || true
-    done
-
-    if [ -d "${INSTALL_DIR}/core/templates" ]; then
-        for template in "${INSTALL_DIR}/core/templates/"*; do
-            # Keep managed tenant callers and template provenance for the checked rollout.
-            case "${template##*/}" in
-                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|leanstack-holepunch.php.tpl|leanstack-page-cache.php.tpl|wp-config.php.tpl|vhost.conf.tpl|pool.conf.tpl) continue ;;
-            esac
-            cp -a "$template" /etc/lsctl/templates/ 2>/dev/null || true
-        done
-    fi
-    if [ -d "${INSTALL_DIR}/core/snippets" ] && [ -d "/etc/angie" ]; then
-        mkdir -p /etc/angie/snippets
-        cp -a "${INSTALL_DIR}/core/snippets/"*.conf /etc/angie/snippets/ 2>/dev/null || true
-    fi
-    if [ -d "${INSTALL_DIR}/systemd" ] && [ -d "/etc/systemd/system" ]; then
-        for u in "${INSTALL_DIR}/systemd/"*.service "${INSTALL_DIR}/systemd/"*.timer; do
-            [ -f "$u" ] || continue
-            u_name=$(basename "$u")
-            case "$u_name" in
-                cp-gatekeeper.service|ls-gatekeeper.service|ls-watcher.service|ls-watcher.timer|cp-cron.service|cp-cron.timer|ls-cron.service|ls-cron.timer) continue ;;
-            esac
-            rm -f "/etc/systemd/system/${u_name}"
-            cp -f "$u" "/etc/systemd/system/${u_name}"
-        done
-        systemctl daemon-reload 2>/dev/null || true
-    fi
-fi
-
-# 3. Execute Master Upgrade Orchestrator with the latest core/bin/ls-upgrade
+# The upgrade engine takes the host lease and captures the prior installation
+# before fetching a revision or publishing helpers, commands, aliases and units.
 if [ -f "${INSTALL_DIR}/core/bin/ls-upgrade" ]; then
     if [ "$TUNE_ONLY" -eq 1 ]; then
         echo -e "${GREEN}✔ Executing hardware auto-tuning via ${INSTALL_DIR}/core/bin/ls-upgrade...${NC}"

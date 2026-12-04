@@ -34,3 +34,15 @@ For this one-time operation, the existing journal digest is the idempotency key.
 3. Stage compatible helpers before the dispatcher or MU that imports them. A completed release path requires the installed caller, a repeat upgrade and a compatible recovery rehearsal.
 
 The managed-writer inventory enumerates individual files, units and existing transaction boundaries. The delivery tracker records which contracts have a working implementation. [Writer inventory](MANAGED_WRITER_INVENTORY.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md) · [Delivery tracker](DELIVERY-TRACKER.md) · [Cutover evidence](evidence/CL-06.md)
+
+## Installed compatibility inventory
+
+| Public surface | Compatibility owner and checks |
+| --- | --- |
+| Command names and flags | The [lsctl dispatcher](../../core/bin/lsctl) owns site, profile, bridge, database, cron, watcher, tuning, Cloudflare, Query Monitor, doctor, uninstall and update commands. Its help lists creation and pool flags. Preserve domain selection, dry run, JSON output, explicit credential reveal and the existing per-command exit codes. The [upgrader parser](../../core/bin/ls-upgrade) owns update options including `--no-git-pull`, `--migrate-only`, `--sync-tenants-only` and tuning aliases. The [restore parser](../../scripts/restore_tenant_dbs.py) owns backup selection and the separate apply/recovery confirmations. |
+| Executable aliases | `cpctl` invokes `lsctl`. The `cp-` aliases for upgrade, gatekeeper, nginx-linter, cron-queue, cf-sync, watcher, autoupdate and db-tune point to their corresponding `ls-` commands. The upgrader checks existing targets before publishing. A conflicting operator link requires review. |
+| Units and timers | The [deployment manifest](../../core/lib/deployment.py) lists canonical helpers, commands and required units. It maps the legacy gatekeeper service and both scheduler aliases. The writer also inventories shipped service/timer files and drop-ins. Enablement, activation and manager readback are separate checks. |
+| WordPress hooks | Preserve independent cron, hole-punch, page-cache, shield, APCu and SMTP entry points. The [hook disposition](bridge-retirement.md#operator-visible-changes-at-cutover) records removed dashboard actions, the retired optimization schedule and site-specific cutover rules. |
+| Registry and recovery readers | Preserve the current and legacy SQLite locations and migrations [0001 through 0003](../../core/migrations). The [backup reader](../../core/lib/backup.py) verifies manifest contents. The tenant restore CLI reads the selected gzip SQL dump. The [transaction reader](../../core/lib/recovery.py) recognizes prior payload link records during rollback. Bridge before-images and v1 journals have separate readers. |
+
+The standalone [update script](../../update.sh) delegates source selection, backup and publication to the upgrader. A same-revision repeat can use `--no-git-pull`. An upgrade to a later revision allows the upgrader to fetch after it captures recovery state. The marked guest driver verifies the expected source revision before and after the operation. [Publication and retry evidence](evidence/AR-03.md)

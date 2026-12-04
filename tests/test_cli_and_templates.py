@@ -991,7 +991,7 @@ exit 0
             self.assertIn("PHP Fatal error: Allowed memory size", lines[1])
             self.assertNotIn("--chdir", "".join(lines))
 
-    def test_upgrade_git_fetch_force_and_behind_count(self):
+    def test_upgrade_git_fetch_force_and_behind_count(self) -> None:
         """Verify ls-upgrade uses fetch --tags --force and returns False on 0 new commits or fetch error."""
         from unittest.mock import patch
         from importlib.machinery import SourceFileLoader
@@ -1008,12 +1008,6 @@ exit 0
         self.assertIn('["fetch", "--tags", "--force", "origin"]', content)
         self.assertIn('Repository is up to date with remote.', content)
         self.assertIn('def sanitize_cron_logs(self', content)
-
-        update_sh = os.path.join(BASE_DIR, "update.sh")
-        with open(update_sh, "r") as f:
-            update_content = f.read()
-        self.assertIn('fetch --tags --force origin', update_content)
-        self.assertIn('mkdir -p /usr/local/bin /etc/lsctl/templates /var/log/lsctl', update_content)
 
         upgrader = ls_upgrade_mod.LeanStackUpgrader(repo_dir=BASE_DIR, db_file=":memory:")
 

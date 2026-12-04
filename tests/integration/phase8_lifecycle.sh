@@ -102,8 +102,13 @@ bootstrap() {
     native_checks
 }
 
+# Run the checked standalone wrapper against the selected guest-local release and verify both tenants.
+# Args: $1 Git revision supplying update.sh in the qualified bare repository.
+# Stdout: Native upgrade diagnostics and postcondition checks for the private run log.
+# Returns: 0 after payload, service and tenant checks pass. A failed stage stops the guarded driver.
 upgrade() {
     local wrapper=$1 current
+    local -a arguments=()
     phase=upgrade-preflight
     check_repo "$candidate"
     current=$(git -C "$root" rev-parse HEAD)
@@ -112,11 +117,14 @@ upgrade() {
     [[ $(git -C "$root" remote get-url origin) == "file://$P8_BARE_REPO" ]]
     snapshot "$run/before.json"
     order_snapshot "$run/before-orders.json"
-    if [[ "$current" == "$candidate" ]]; then inventory > "$run/before-inventory"; fi
+    if [[ "$current" == "$candidate" ]]; then
+        arguments+=(--no-git-pull)
+        inventory > "$run/before-inventory"
+    fi
     git -C "$P8_BARE_REPO" show "$wrapper:update.sh" > "$run/update.sh"
     sha256sum "$run/update.sh"
     phase=standalone-upgrade
-    host_command bash "$run/update.sh" --no-git-pull </dev/null
+    host_command bash "$run/update.sh" "${arguments[@]}" </dev/null
     phase=upgrade-payload
     git -C "$P8_BARE_REPO" show "$wrapper:update.sh" | cmp "$run/update.sh" -
     check payload "$root" "$candidate" "$run/update.sh" "$wrapper:update.sh"

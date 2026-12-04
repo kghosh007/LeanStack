@@ -371,7 +371,7 @@ class BootstrapCronRollout(unittest.TestCase):
         repo, host, stubs = (work / name for name in ('repo', 'host', 'stubs'))
         managed = {
             'core/bin/ls-cron-queue': 'usr/local/bin/ls-cron-queue',
-            **{f'core/bin/{name}': f'usr/local/bin/{name}' for name in ('lsctl', 'ls-gatekeeper', 'ls-nginx-linter', 'ls-watcher')},
+            **{f'core/bin/{name}': f'usr/local/bin/{name}' for name in ('lsctl', 'ls-gatekeeper', 'ls-nginx-linter', 'ls-watcher', 'ls-cf-sync')},
             'systemd/cp-cron.service': 'etc/systemd/system/cp-cron.service',
             'systemd/cp-cron.timer': 'etc/systemd/system/cp-cron.timer',
             **{f'systemd/{name}': f'etc/systemd/system/{name}' for name in
@@ -385,18 +385,17 @@ class BootstrapCronRollout(unittest.TestCase):
             (repo / source).write_text('new payload\n')
             (host / target).parent.mkdir(parents=True, exist_ok=True)
             (host / target).write_text('existing payload\n')
-        (repo / 'core/bin/ls-cf-sync').write_text('unrelated update\n')
         (repo / 'core/bin/ls-upgrade').touch()
         aliases = {}
-        for name in ('cron-queue', 'gatekeeper', 'nginx-linter', 'watcher'):
+        for name in ('cron-queue', 'gatekeeper', 'nginx-linter', 'watcher', 'cf-sync'):
             alias = host / 'usr/local/bin' / ('cp-' + name)
             alias.symlink_to('ls-' + name)
             aliases[alias] = alias.lstat().st_ino
         stubs.mkdir()
         marker = work / 'delegated'
         premature_stop = work / 'premature-service-mutation'
-        service_call = f'[[ "$1" == daemon-reload ]] || touch {shlex.quote(str(premature_stop))}'
-        for name, body in (('pkill', f'touch {shlex.quote(str(premature_stop))}'), ('systemctl', service_call),
+        service_call = f'touch {shlex.quote(str(premature_stop))}'
+        for name, body in (('pkill', service_call), ('systemctl', service_call),
                            ('python3', 'printf "%s\\n" "$*" > ' + shlex.quote(str(marker)))):
             stub = stubs / name
             stub.write_text('#!/usr/bin/env bash\n' + body + '\n')
@@ -413,7 +412,6 @@ class BootstrapCronRollout(unittest.TestCase):
         self.assertFalse(premature_stop.exists())
         for alias, inode in aliases.items():
             self.assertEqual(alias.lstat().st_ino, inode)
-        self.assertEqual((host / 'usr/local/bin/ls-cf-sync').read_text(), 'unrelated update\n')
         for target in managed.values():
             self.assertEqual((host / target).read_text(), 'existing payload\n', target)
 

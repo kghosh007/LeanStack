@@ -101,6 +101,18 @@ exit 0""")
         password, prefix = valkey._tenant_cache_settings(config, user, '')
         return user, password, prefix.encode(), config
 
+    def test_site_create_preserves_synchronized_proxy_ranges(self) -> None:
+        """A real create dispatch installs a missing static snippet and preserves the active trust policy."""
+        source = Path(__file__).resolve().parents[1] / "core/snippets"
+        (self.fixture.payload / "core/snippets").symlink_to(source)
+        snippets = self.host / "etc/angie/snippets"
+        snippets.mkdir(parents=True)
+        policy = snippets / "cloudflare-realip.conf"
+        policy.write_bytes(b"# synchronized proxy policy\n")
+        self.selected()
+        self.assertEqual(policy.read_bytes(), b"# synchronized proxy policy\n")
+        self.assertEqual((snippets / "ssl-headers.conf").read_bytes(), (source / "ssl-headers.conf").read_bytes())
+
     def test_inactive_shop_plugin_aborts_create_and_allows_retry(self) -> None:
         """Reject a successful installer whose WooCommerce activation did not persist."""
         create = ('lsctl', 'site:create', '--domain=shop.example.test', '--profile=agency_woocommerce',

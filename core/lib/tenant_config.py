@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from backup import sync_directory
+from maintenance import MaintenanceLock
 from recovery import ConfigTransaction, RecoveryRequired, signature, validate_angie_candidates, validate_native_candidates
 
 ARTIFACTS = {"custom-early.conf": "rules", "custom-rules.conf": "rules", "security-headers.conf": "headers",
@@ -477,6 +478,31 @@ def reload_system_vhosts(root: Path, angie: Path, lock):
             angie, paths, transaction.directory, includes=(marker,)).returncode)
         transaction.publish_checked(lambda: False, lambda: reload_angie_revision(root, marker, token.encode()),
                                     rollback_on_activation_failure=False)
+
+
+def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) -> None:
+    """Publish the validated proxy policy and observe its serving Angie generation under the host lease."""
+    angie = root / "etc/angie"
+    target = _trusted(root, angie / "snippets/cloudflare-realip.conf")
+    marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
+    _check_outstanding(root, "angie")
+    prior = read_angie_revision(root, marker)
+    if not active_angie_revision(prior):
+        raise GateError("Current Angie generation could not be confirmed")
+    with _operation(root, lock, "angie-cloudflare") as transaction:
+        token = uuid.uuid4().hex
+        transaction.stage(target, body, mode=0o644)
+        transaction.stage(marker, render_angie_revision(token))
+        transaction.validate(lambda paths: validate_angie_candidates(
+            angie, paths, transaction.directory, includes=(target, marker)).returncode == 0)
+
+        def activate() -> bool:
+            """Check the published generation on activation and the previous generation during rollback."""
+            expected = token.encode() if transaction.record["phase"] == "activating" else prior
+            return reload_angie_revision(root, marker, expected)
+
+        transaction.publish_checked(lambda: validate_angie_candidates(
+            angie, {}, transaction.directory, includes=(target,)).returncode == 0, activate)
 
 
 @contextmanager

@@ -1,6 +1,8 @@
 """Revision-specific tenant configuration, native handoff, and failure regressions."""
 
 import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 import socket
@@ -24,6 +26,30 @@ def digest(body):
 
 
 class CacheContractTests(unittest.TestCase):
+    def test_cloudflare_timer_and_cli_report_host_contention(self) -> None:
+        """Both scheduled and interactive commands return the maintenance busy status before fetching."""
+        with tempfile.TemporaryDirectory() as temporary, MaintenanceLock(test_root=temporary):
+            environment = dict(os.environ, LEANSTACK_ROOT=temporary, _LEANSTACK_LSCTL_DELEGATED="1")
+            for command in (["cp-cf-sync"], ["lsctl", "cf:sync"]):
+                result = subprocess.run([ROOT / "core/bin" / command[0], *command[1:]], env=environment,
+                                        capture_output=True, timeout=8)
+                self.assertEqual(result.returncode, 75, result.stderr)
+
+    def test_cloudflare_requires_complete_dual_stack_response(self) -> None:
+        """Render both families, rejecting partial, wrong-family and non-network input before publication."""
+        loader = SourceFileLoader("cloudflare_sync", str(ROOT / "core/bin/ls-cf-sync"))
+        module = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        ipv4 = ["173.245.48.0/20"]
+        ipv6 = ["2400:cb00::/32"]
+        for v4, v6 in ((ipv4, []), ([], ipv6), (ipv6, ipv4), (ipv4, ["invalid"]),
+                       (["0.0.0.0/0"], ipv6), (ipv4 * 2, ipv6)):
+            with self.subTest(v4=v4, v6=v6), self.assertRaises(ValueError):
+                module.render_ranges(json.dumps({"success": True, "result": {"ipv4_cidrs": v4, "ipv6_cidrs": v6}}).encode())
+        body = module.render_ranges(json.dumps({"success": True, "result": {"ipv4_cidrs": ipv4, "ipv6_cidrs": ipv6}}).encode())
+        self.assertIn(b"set_real_ip_from 173.245.48.0/20;", body)
+        self.assertIn(b"set_real_ip_from 2400:cb00::/32;", body)
+
     def test_ttl_parser_uses_bounded_positive_durations_and_exact_fields(self):
         for duration, seconds in [('1', 1), ('60s', 60), ('1m', 60), ('1h', 3600), ('1d', 86400), ('7d', 604800)]:
             with self.subTest(duration=duration):
@@ -91,6 +117,32 @@ class GatekeeperTests(unittest.TestCase):
             self.reloads.append(config.read_angie_revision(self.root, self.marker))
             self.running = self.reloads[-1]
         return True
+
+    def test_cloudflare_failed_validation_and_reload_preserve_working_policy(self) -> None:
+        """Keep previous bytes on refusal, roll back a failed reload, then observe the successful retry."""
+        target = self.angie / "snippets/cloudflare-realip.conf"
+        target.parent.mkdir(mode=0o755)
+        before, after = b"# prior dual stack\n", b"# new dual stack\n"
+        target.write_bytes(before)
+        target.chmod(0o644)
+        with MaintenanceLock(test_root=self.root) as lock:
+            self.native.return_value = self.result(1)
+            with self.assertRaisesRegex(RuntimeError, "validation failed"):
+                config.publish_cloudflare_ranges(self.root, after, lock)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(self.reloads, [])
+            self.native.return_value = self.result()
+            with mock.patch.object(config, "reload_angie_revision", side_effect=[False, True]) as reload:
+                with self.assertRaisesRegex(RuntimeError, "activation failed"):
+                    config.publish_cloudflare_ranges(self.root, after, lock)
+                self.assertEqual(reload.call_count, 2)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse(self.marker.exists())
+            config.publish_cloudflare_ranges(self.root, after, lock)
+        self.assertEqual(target.read_bytes(), after)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.running, config.read_angie_revision(self.root, self.marker))
+        self.assertEqual(self.native.call_args.kwargs["includes"], (target, self.marker))
 
     def apply(self, name='custom-rules.conf', *, retry=False):
         with MaintenanceLock(test_root=self.root) as lock:

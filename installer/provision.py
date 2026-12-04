@@ -20,7 +20,7 @@ from contextlib import contextmanager, nullcontext
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
 from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning
 from angie_tls import MANAGED_WORKER, prepare_fallback
-from deployment import ANGIE_READINESS_CONF, install_file
+from deployment import ANGIE_READINESS_CONF, install_angie_snippets
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
 from install_recovery import installation
@@ -790,7 +790,8 @@ def install_packages(php_versions, *, lock=None):
                   dest, phase="WP-CLI installation", mode=0o755)
 
 
-def prepare_host():
+def prepare_host() -> None:
+    """Prepare service users, directories, TLS assets and packaged snippets under the installer lease."""
     _run(["groupadd", "-f", "valkey"], phase="host prerequisites")
     _run(["groupadd", "-f", "tenants"], phase="host prerequisites")
     _run(["id", "-u", "valkey"], phase="host prerequisites")
@@ -800,10 +801,7 @@ def prepare_host():
     prepare_tls_assets("/etc/angie")
     snippets = os.path.join(_repo_root(), "core", "snippets")
     if os.path.isdir(snippets):
-        os.makedirs("/etc/angie/snippets", exist_ok=True)
-        for name in os.listdir(snippets):
-            if name.endswith(".conf"):
-                install_file(os.path.join(snippets, name), os.path.join("/etc/angie/snippets", name))
+        install_angie_snippets(Path(snippets), Path("/etc/angie/snippets"))
 
 
 def prepare_tls_assets(angie_dir: str) -> None:

@@ -428,12 +428,20 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn('root / "var/lib/lsctl/sites.db"', cq)
         self.assertIn('root / "var/lib/cpctl/sites.db"', cq)
 
-    def test_cf_sync_permissions(self):
-        """Verify Cloudflare sync snippet enforces 0644 readable permissions."""
-        cf_path = os.path.join(BASE_DIR, "core", "bin", "ls-cf-sync")
-        with open(cf_path, "r") as f:
-            cf = f.read()
-        self.assertIn('chmod 644 "$TARGET_SNIPPET"', cf)
+    def test_cf_sync_permissions(self) -> None:
+        """Seed a readable default once and preserve synchronized bytes on repeated deployments."""
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        from deployment import install_angie_snippets
+        with tempfile.TemporaryDirectory() as temporary:
+            snippets = Path(temporary) / "snippets"
+            source = Path(BASE_DIR) / "core/snippets"
+            install_angie_snippets(source, snippets)
+            target = snippets / "cloudflare-realip.conf"
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+            target.write_bytes(b"# previously synchronized\n")
+            install_angie_snippets(source, snippets)
+            self.assertEqual(target.read_bytes(), b"# previously synchronized\n")
 
     def test_tenant_home_traversal_permissions(self):
         """Verify lsctl grants www-data traversal on tenant home (750) and polls ACME cert."""

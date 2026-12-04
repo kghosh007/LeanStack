@@ -1,54 +1,81 @@
-#!/usr/bin/env bash
-# ==============================================================================
-# LeanStack Dynamic Cloudflare IP Synchronizer (cp-cf-sync)
-# Fetches official Cloudflare edge IP ranges and updates Angie Real-IP snippet
-# ==============================================================================
-set -euo pipefail
+#!/usr/bin/env python3
+"""Fetch Cloudflare's public IPv4 and IPv6 networks and activate a verified Angie generation."""
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import sys
 
-TARGET_SNIPPET="/etc/angie/snippets/cloudflare-realip.conf"
-TMP_FILE=$(mktemp)
+for directory in (Path(__file__).resolve().parents[1] / "lib", Path("/opt/leanstack/core/lib"), Path("/etc/lsctl/lib")):
+    if (directory / "tenant_config.py").is_file():
+        sys.path.insert(0, str(directory))
+        break
 
-echo ">>> [cp-cf-sync] Fetching latest Cloudflare IP ranges..."
+from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
+from tenant_config import publish_cloudflare_ranges
 
-cat << 'EOF' > "$TMP_FILE"
-# ==============================================================================
-# LeanStack Cloudflare Real-IP Restoration Snippet
-# Automatically synchronized by cp-cf-sync
-# ==============================================================================
+MAX_FEED_BYTES = 64 * 1024
 
-EOF
 
-# Fetch IPv4
-echo "# Cloudflare IPv4" >> "$TMP_FILE"
-curl -fsSL https://www.cloudflare.com/ips-v4 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' | sed 's/^/set_real_ip_from /; s/$/;/' >> "$TMP_FILE" || true
+def render_ranges(body: bytes) -> bytes:
+    """Require one complete successful API response and canonical public CIDRs from both families."""
+    if len(body) > MAX_FEED_BYTES:
+        raise ValueError("Cloudflare response exceeds 64 KiB")
+    feed = json.loads(body)
+    if not isinstance(feed, dict) or feed.get("success") is not True or not isinstance(feed.get("result"), dict):
+        raise ValueError("Cloudflare did not return a successful ranges response")
+    lines = ["# Managed by LeanStack from Cloudflare's public network list."]
+    for family in (4, 6):
+        cidrs = feed["result"].get(f"ipv{family}_cidrs")
+        if not isinstance(cidrs, list) or not cidrs:
+            raise ValueError(f"Cloudflare response lacks IPv{family} ranges")
+        networks = set()
+        for cidr in cidrs:
+            if not isinstance(cidr, str) or "/" not in cidr:
+                raise ValueError(f"Invalid IPv{family} CIDR")
+            network = ipaddress.ip_network(cidr, strict=True)
+            if (network.version != family or str(network) != cidr or not network.is_global
+                    or network.is_multicast or network.prefixlen == 0 or network in networks):
+                raise ValueError(f"Invalid or duplicate public IPv{family} range")
+            networks.add(network)
+        lines.extend(f"set_real_ip_from {network};" for network in sorted(networks))
+    return ("\n".join([*lines, "real_ip_header CF-Connecting-IP;", "real_ip_recursive on;", ""])).encode()
 
-# Fetch IPv6
-echo "" >> "$TMP_FILE"
-echo "# Cloudflare IPv6" >> "$TMP_FILE"
-curl -fsSL https://www.cloudflare.com/ips-v6 2>/dev/null | grep -E '^[0-9a-fA-F:]+/[0-9]+$' | sed 's/^/set_real_ip_from /; s/$/;/' >> "$TMP_FILE" || true
 
-cat << 'EOF' >> "$TMP_FILE"
+def fetch_ranges() -> bytes:
+    """Fetch a bounded response over authenticated HTTPS without redirects. Raise on incomplete transfer."""
+    connection = http.client.HTTPSConnection("api.cloudflare.com", timeout=8)
+    try:
+        connection.request("GET", "/client/v4/ips", headers={"Accept": "application/json", "User-Agent": "LeanStack"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"Cloudflare returned HTTP {response.status}")
+        length = response.length
+        body = response.read(MAX_FEED_BYTES + 1)
+        if length is not None and len(body) != length:
+            raise ValueError("Incomplete Cloudflare response")
+        return render_ranges(body)
+    finally:
+        connection.close()
 
-# Restore Real IP from header
-real_ip_header CF-Connecting-IP;
-real_ip_recursive on;
-EOF
 
-if [ -s "$TMP_FILE" ] && grep -q "set_real_ip_from" "$TMP_FILE"; then
-    if [ -d "/etc/angie" ]; then
-        mkdir -p "/etc/angie/snippets"
-    fi
-    if [ -d "/etc/angie/snippets" ]; then
-        mv "$TMP_FILE" "$TARGET_SNIPPET"
-        chmod 644 "$TARGET_SNIPPET"
-        if command -v angie &>/dev/null; then
-            angie -t &>/dev/null && systemctl reload angie 2>/dev/null || true
-        fi
-        echo "✅ [cp-cf-sync] Cloudflare IP ranges updated and Angie reloaded."
-    else
-        echo "Notice: /etc/angie/snippets not yet created. Output saved to: $TMP_FILE"
-    fi
-else
-    echo "⚠️ Warning: Failed to fetch Cloudflare IP ranges from network. Keeping existing rules."
-    rm -f "$TMP_FILE"
-fi
+def main() -> int:
+    """Return zero after checked activation, 75 on contention, or one with a diagnostic on failure."""
+    try:
+        with MaintenanceLock() as lock:
+            if os.environ.get("LEANSTACK_ROOT"):
+                raise ValueError("Cloudflare sync requires a running host")
+            publish_cloudflare_ranges(Path("/"), fetch_ranges(), lock)
+    except MaintenanceBusy as error:
+        print(error, file=sys.stderr)
+        return BUSY_EXIT
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+        print(f"Cloudflare sync failed: {error}", file=sys.stderr)
+        return 1
+    print("Cloudflare IPv4 and IPv6 ranges verified in the serving Angie generation.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

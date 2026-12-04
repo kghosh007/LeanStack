@@ -562,20 +562,24 @@ except Exception:
     [ -f "$DB_FILE" ] && chmod 600 "$DB_FILE" 2>/dev/null || true
 }
 
-# Prepare the named-vhost TLS fallback and refresh the installed Angie snippets.
+# Prepare the named-vhost TLS fallback and seed the installed Angie snippets.
 # Args: none. The caller holds the host lease and supplies ANGIE_CONF_DIR and LIB_DIR.
 # Stdout: none.
-# Returns: nonzero if the key, worker ACL or certificate cannot be prepared.
+# Returns: nonzero if TLS assets or required snippets cannot be prepared.
 ensure_ssl_fallback() {
+    local snippets="${SCRIPT_DIR}/../snippets"
     leanstack_maintenance_external python3 "${LIB_DIR}/angie_tls.py" "$ANGIE_CONF_DIR" || return $?
-    # Reconcile Angie snippets in /etc/angie/snippets
-    if [ -d "/etc/angie" ]; then
-        mkdir -p /etc/angie/snippets
-        if [ -d "/opt/leanstack/core/snippets" ]; then
-            cp -f /opt/leanstack/core/snippets/*.conf /etc/angie/snippets/ 2>/dev/null || true
-        elif [ -d "${SCRIPT_DIR}/../snippets" ]; then
-            cp -f "${SCRIPT_DIR}/../snippets/"*.conf /etc/angie/snippets/ 2>/dev/null || true
-        fi
+    if [ -d "${LEANSTACK_ROOT:-}/opt/leanstack/core/snippets" ]; then
+        snippets="${LEANSTACK_ROOT:-}/opt/leanstack/core/snippets"
+    fi
+    if [ -d "$snippets" ]; then
+        leanstack_maintenance_external python3 -I -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deployment import install_angie_snippets
+install_angie_snippets(Path(sys.argv[2]), Path(sys.argv[3]) / "snippets")
+' "$LIB_DIR" "$snippets" "$ANGIE_CONF_DIR" || return $?
     fi
     ensure_angie_modules
 }
@@ -1077,12 +1081,10 @@ except Exception:
 
     cf:sync)
         require_root
-        if [ -x "/usr/local/bin/cp-cf-sync" ]; then
-            leanstack_maintenance_external /usr/local/bin/cp-cf-sync
-        else
-            bash "${SCRIPT_DIR}/cp-cf-sync"
+        if [ -x "${SCRIPT_DIR}/ls-cf-sync" ]; then
+            exec "${SCRIPT_DIR}/ls-cf-sync"
         fi
-        exit 0
+        exec /usr/local/bin/cp-cf-sync
         ;;
 
     cron:run)

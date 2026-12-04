@@ -99,7 +99,7 @@ run_pillar 8 "CLI Engine & Profiles System" "
 run_pillar 9 "Resilience & Automation" "
     [ -x '${BASE_DIR}/core/bin/ls-upgrade' ] && \
     [ -x '${BASE_DIR}/core/bin/ls-cf-sync' ] && \
-    grep -q 'chmod 644' '${BASE_DIR}/core/bin/ls-cf-sync' && \
+    python3 '${BASE_DIR}/tests/test_cli_and_templates.py' TestProfilesAndTemplates.test_cf_sync_permissions && \
     [ -x '${BASE_DIR}/core/bin/ls-cron-queue' ] && \
     [ -x '${BASE_DIR}/core/bin/ls-gatekeeper' ] && \
     [ -x '${BASE_DIR}/core/bin/ls-nginx-linter' ] && \

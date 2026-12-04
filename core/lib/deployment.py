@@ -497,6 +497,17 @@ def install_file(source, destination, mode=None):
         raise OSError(f"Payload changed during deployment: {source.name}")
 
 
+def install_angie_snippets(source: Path, destination: Path) -> None:
+    """Deploy packaged snippets under the host lease. Seed the mutable proxy policy once."""
+    for snippet in sorted(source.glob("*.conf")):
+        target = destination / snippet.name
+        if snippet.name == "cloudflare-realip.conf" and os.path.lexists(target):
+            if not stat.S_ISREG(target.lstat().st_mode):
+                raise ValueError(f"Expected regular Angie proxy policy at {target}")
+            continue
+        install_file(snippet, target, 0o644)
+
+
 def install_helpers(source, destination):
     source = Path(source)
     # Validate the complete required set before replacing any helper.

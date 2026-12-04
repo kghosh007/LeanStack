@@ -6,4 +6,5 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/cp-cf-sync
-TimeoutSec=60
+# Allow the candidate and the previous generation to complete bounded validation and reload.
+TimeoutSec=3min

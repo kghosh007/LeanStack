@@ -28,6 +28,19 @@ host_command() (umask 022; exec "$@")
 lsctl() { host_command /usr/local/bin/lsctl "$@"; }
 manager() { systemctl show --value --property="$2" "$1"; }
 
+# Read a timer's monotonic trigger timestamp directly from systemd.
+# Args: one installed timer unit name.
+# Stdout: decimal microseconds since boot, including zero before its first trigger.
+# Returns: nonzero if the unit lookup or typed property read fails.
+timer_trigger() {
+    local unit result
+    unit=$(busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "$1") || return 1
+    [[ $unit =~ ^o\ \"(/org/freedesktop/systemd1/unit/[a-zA-Z0-9_]+)\"$ ]] || return 1
+    result=$(busctl get-property org.freedesktop.systemd1 "${BASH_REMATCH[1]}" org.freedesktop.systemd1.Timer LastTriggerUSecMonotonic) || return 1
+    [[ $result =~ ^t\ ([0-9]+)$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 gate() {
     # Reject remapped product paths and stale inherited leases.
     local variable
@@ -552,7 +565,7 @@ cron_case() {
     local domain label timeout before after trigger initial
     phase=scheduled-cron
     systemctl is-active cp-cron.timer
-    initial=$(manager cp-cron.timer LastTriggerUSecMonotonic)
+    initial=$(timer_trigger cp-cron.timer)
     [[ "$initial" =~ ^[0-9]+$ ]]
     for label in a b; do
         if [[ "$label" == a ]]; then domain=$A; else domain=$B; fi
@@ -562,7 +575,7 @@ cron_case() {
     done
     timeout=$((SECONDS + 180))
     while (( SECONDS < timeout )); do
-        trigger=$(manager cp-cron.timer LastTriggerUSecMonotonic)
+        trigger=$(timer_trigger cp-cron.timer)
         if [[ "$trigger" =~ ^[0-9]+$ ]] && (( trigger > initial )); then
             site "$A"
             before=$(wp eval 'echo get_option("leanstack_fixture_a_once", 0), " ", get_option("leanstack_fixture_a_recurring", 0);')
@@ -657,7 +670,7 @@ wait_first_markers() {
 wait_rotation() {
     local initial=$1 end=$((SECONDS + $2)) trigger started
     while (( SECONDS < end )); do
-        trigger=$(manager logrotate.timer LastTriggerUSecMonotonic)
+        trigger=$(timer_trigger logrotate.timer)
         started=$(manager logrotate.service ExecMainStartTimestampMonotonic)
         if [[ "$trigger" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] &&
             (( trigger > initial && started >= trigger )) &&
@@ -722,7 +735,7 @@ rotation() {
     site "$B"; log_b="/var/log/lsctl/sites/$account"
     systemctl is-active logrotate.timer
     systemctl show -p TimersCalendar -p RandomizedDelayUSec logrotate.timer > "$run/original-schedule"
-    initial=$(manager logrotate.timer LastTriggerUSecMonotonic)
+    initial=$(timer_trigger logrotate.timer)
     [[ "$initial" =~ ^[0-9]+$ ]]
     angie_pid=$(manager angie.service MainPID)
     fpm_pid=$(manager "php$site_php-fpm.service" MainPID)

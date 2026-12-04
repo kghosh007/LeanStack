@@ -455,6 +455,21 @@ class ControlMutationTests(LockProcessFixture):
         self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
         self.assertFalse(Path(self.env["LEANSTACK_DB"]).exists())
 
+    def test_idle_watcher_preserves_old_fastcgi_cache_entries(self) -> None:
+        """A normal watcher tick leaves old content and worker-owned cache metadata to Angie."""
+        cache = self.host / "var/cache/angie/sites/fixture.test/1/ab"
+        cache.mkdir(parents=True)
+        entry = cache / "fixture"
+        entry.write_bytes(b"still warm")
+        os.utime(entry, (1, 1))
+        before = cache.stat().st_ctime_ns, entry.stat().st_ctime_ns
+        independent = ("check_angie check_mariadb check_valkey check_php_fpm_pools heal_tenant_permissions "
+                       "cleanup_disk_and_inodes check_cron_queue check_php_hardening_revert").split()
+        self.edit("ls-watcher", 'main "$@"', "\n".join(f"{name}() {{ :; }}" for name in independent) + '\nmain "$@"')
+        self.assert_ok(self.control("ls-watcher"))
+        self.assertTrue(entry.is_file(), "watcher deleted a cache entry by modification age")
+        self.assertEqual((cache.stat().st_ctime_ns, entry.stat().st_ctime_ns), before)
+
     def test_list_missing_database_remains_read_only_while_busy(self):
         self.hold_maintenance()
         result = self.control("lsctl", "site:list", "--json")

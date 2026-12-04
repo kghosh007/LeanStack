@@ -472,49 +472,6 @@ heal_tenant_permissions() {
     done
 }
 
-# 8b. FastCGI Cache Permissions & Multi-Tenant Access Self-Healing
-heal_cache_permissions() {
-    [ ! -d "/var/cache/angie/sites" ] && return 0
-    chmod 755 /var/cache/angie 2>/dev/null || true
-    chown root:www-data /var/cache/angie/sites 2>/dev/null || true
-    chmod 0711 /var/cache/angie/sites 2>/dev/null || true
-
-    # Stale cache file garbage collection (older than 60 minutes)
-    find /var/cache/angie/sites -type f -mmin +60 -delete 2>/dev/null || true
-
-    for site_cache in /var/cache/angie/sites/*; do
-        [ -d "$site_cache" ] || continue
-        local domain
-        domain=$(basename "$site_cache")
-
-        local tenant_user=""
-        if [ -f "$DB_FILE" ]; then
-            tenant_user=$(db_query "SELECT user FROM sites WHERE domain='$domain' LIMIT 1;")
-        fi
-        if [ -z "$tenant_user" ]; then
-            for h in /home/*; do
-                if [ -d "$h/nginx" ] && grep -q "$domain" "$h/nginx"/*.conf 2>/dev/null; then
-                    tenant_user=$(basename "$h")
-                    break
-                fi
-            done
-        fi
-
-        if [ -n "$tenant_user" ] && id "$tenant_user" &>/dev/null; then
-            # Self-heal permissions across cache hierarchy
-            chown -R "${tenant_user}:www-data" "$site_cache" 2>/dev/null || true
-            chmod 2770 "$site_cache" 2>/dev/null || true
-            find "$site_cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
-            find "$site_cache" -type f -exec chmod 660 {} + 2>/dev/null || true
-
-            if type -P setfacl &>/dev/null; then
-                setfacl -R -m "u:${tenant_user}:rwx,g:www-data:rwx,m::rwx" "$site_cache" 2>/dev/null || true
-                setfacl -R -d -m "u:${tenant_user}:rwx,g:www-data:rwx,m::rwx" "$site_cache" 2>/dev/null || true
-            fi
-        fi
-    done
-}
-
 # Vacuum disposable data and ask the backup owner to collect an eligible nightly set.
 # Args: none. Uses the watcher's host maintenance lease.
 # Stdout: cleanup diagnostics.
@@ -575,7 +532,7 @@ main() {
     check_valkey
     check_php_fpm_pools
     heal_tenant_permissions
-    heal_cache_permissions
+    # Angie owns cache expiry and size limits. Site provisioning sets cache root permissions.
     cleanup_disk_and_inodes || retention_status=$?
     check_cron_queue
     check_php_hardening_revert

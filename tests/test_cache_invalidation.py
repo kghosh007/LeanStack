@@ -20,8 +20,6 @@ import shutil
 import re
 import json
 import sqlite3
-import stat
-import getpass
 import subprocess
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -441,19 +439,16 @@ class TestAPCuSyncAndResilience(unittest.TestCase):
             ov_c = f.read()
         self.assertIn("UMask=0002", ov_c)
 
-    def test_lsctl_and_ls_upgrade_provisioning(self):
+    def test_lsctl_and_ls_upgrade_provisioning(self) -> None:
         """Verify lsctl and ls-upgrade configure www-data group, 2770 permissions, and APCu."""
         lsctl_file = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         upgrade_file = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
-        watcher_file = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
         pool_tpl = os.path.join(BASE_DIR, "core", "templates", "pool.conf.tpl")
 
         with open(lsctl_file, "r") as f:
             lsctl_c = f.read()
         with open(upgrade_file, "r") as f:
             upgrade_c = f.read()
-        with open(watcher_file, "r") as f:
-            watcher_c = f.read()
         with open(pool_tpl, "r") as f:
             pool_c = f.read()
 
@@ -468,10 +463,6 @@ class TestAPCuSyncAndResilience(unittest.TestCase):
         self.assertIn("apc.enabled", upgrade_c)
         self.assertIn("setfacl", upgrade_c)
 
-        # ls-watcher tests
-        self.assertIn("heal_cache_permissions", watcher_c)
-        self.assertIn("2770", watcher_c)
-
         # pool.conf.tpl
         self.assertIn("php_admin_flag[apc.enabled] = on", pool_c)
 
@@ -479,7 +470,7 @@ class TestAPCuSyncAndResilience(unittest.TestCase):
 class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
     """Tests Phase 1 Remediation: LS-01, LS-02, and LS-18."""
 
-    def test_phase1_static_invariants(self):
+    def test_phase1_static_invariants(self) -> None:
         """Verify code invariants for LS-01, LS-02, and LS-18 across core scripts."""
         lsctl_file = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         upgrade_file = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
@@ -511,14 +502,11 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         self.assertIn('chmod 0711 "${ANGIE_CACHE_DIR}/sites"', lsctl_c)
         self.assertIn('chown root:www-data "${ANGIE_CACHE_DIR}/sites"', lsctl_c)
         self.assertIn('os.chmod("/var/cache/angie/sites", 0o711)', upgrade_c)
-        self.assertIn("chmod 0711 /var/cache/angie/sites", watcher_c)
-        self.assertIn("chown root:www-data /var/cache/angie/sites", watcher_c)
 
         # LS-18: Default setfacl (-d -m) on site cache root
         self.assertIn('setfacl -R -d -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR"', lsctl_c)
         self.assertIn('setfacl -R -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR"', lsctl_c)
         self.assertIn('setfacl", "-R", "-d", "-m', upgrade_c)
-        self.assertIn('setfacl -R -d -m "u:${tenant_user}:rwx,g:www-data:rwx,m::rwx" "$site_cache"', watcher_c)
 
         # LS-18: Rogue usermod -a -G www-data removed from ls-watcher
         self.assertNotIn("usermod -a -G www-data", watcher_c)
@@ -898,65 +886,6 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             self.assertTrue(os.path.exists(sb["old_sock"]))
         finally:
             shutil.rmtree(sb["root"], ignore_errors=True)
-
-    def test_ls_watcher_heal_cache_isolation(self):
-        """Verify heal_cache_permissions in ls-watcher enforces 0711 on /var/cache/angie/sites and 2770 on site cache."""
-        temp_dir = tempfile.mkdtemp(prefix="ls_watcher_test_")
-        try:
-            sites_dir = os.path.join(temp_dir, "sites")
-            site_foo = os.path.join(sites_dir, "foo.example")
-            os.makedirs(site_foo, exist_ok=True)
-            os.chmod(sites_dir, 0o777)
-            os.chmod(site_foo, 0o777)
-
-            db_file = os.path.join(temp_dir, "sites.db")
-            conn = sqlite3.connect(db_file)
-            c = conn.cursor()
-            c.execute("CREATE TABLE sites (domain TEXT, user TEXT);")
-            c.execute(f"INSERT INTO sites VALUES ('foo.example', '{getpass.getuser()}');")
-            conn.commit()
-            conn.close()
-
-            # Execute heal_cache_permissions logic on temp directory using db_query
-            cmd = f"""
-            DB_FILE="{db_file}"
-            db_query() {{
-                local sql="$1"
-                if [ ! -f "$DB_FILE" ]; then return 0; fi
-                if command -v sqlite3 &>/dev/null; then
-                    sqlite3 -separator '|' "$DB_FILE" "$sql" 2>/dev/null || true
-                elif command -v python3 &>/dev/null; then
-                    python3 -c "
-import sqlite3, sys
-conn = sqlite3.connect('$DB_FILE')
-cur = conn.cursor()
-try:
-    for row in cur.execute(sys.argv[1]):
-        print('|'.join(str(v) if v is not None else '' for v in row))
-finally:
-    conn.close()
-" "$sql" 2>/dev/null || true
-                fi
-            }}
-            heal_cache_permissions() {{
-                [ ! -d "{sites_dir}" ] && return 0
-                chmod 0711 "{sites_dir}" 2>/dev/null || true
-                for site_cache in "{sites_dir}"/*; do
-                    [ -d "$site_cache" ] || continue
-                    domain=$(basename "$site_cache")
-                    tenant_user=$(db_query "SELECT user FROM sites WHERE domain='$domain' LIMIT 1;")
-                    if [ -n "$tenant_user" ] && id "$tenant_user" &>/dev/null; then
-                        chmod 2770 "$site_cache" 2>/dev/null || true
-                    fi
-                done
-            }}
-            heal_cache_permissions
-            """
-            subprocess.run(["bash", "-c", cmd], check=True)
-            self.assertEqual(stat.S_IMODE(os.stat(sites_dir).st_mode), 0o711)
-            self.assertEqual(stat.S_IMODE(os.stat(site_foo).st_mode), 0o2770)
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_site_php_failure_on_socket_timeout(self):
         """Verify site:php aborts cleanly and removes new pool/socket when socket fails to initialize."""

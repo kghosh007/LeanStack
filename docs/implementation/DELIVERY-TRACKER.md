@@ -1,8 +1,8 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — reduce cache maintenance work and measure checkout under load.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+**Current milestone — consolidate tenant lifecycle operations and their recovery checkpoints.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
 
-**Progress on 4 December 2026.** 19 of 53 tasks are complete within their recorded scope. One additional task passed locally and awaits hosted CI. Of the remaining 33 tasks, 19 are partial, seven are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
+**Progress on 4 December 2026.** 20 of 53 tasks are complete within their recorded scope. One additional task passed locally and awaits hosted CI. Of the remaining 32 tasks, 18 are partial, seven are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
 
 ## Product commitment
 
@@ -53,7 +53,7 @@ Apply the engineering gate to every new or extracted unit. Document units, bound
 | FX-04 | Done | Admission | FX-02, FX-03 | The installed CLI admitted two stock WooCommerce profiles with declared pool limits. Each named HTTPS checkout persisted one order. Conflicting declarations, recursive includes and excess capacity still fail. [Pilot checks](evidence/FX-04.md) |
 | FX-05 | Done | Backup retention | AR-01 | The watcher expired one completed set under simulated pressure. Pending and last-good sets still verified, and interrupted removal resumed. Both regressions passed on the marked VPS. [Pressure and retry checks](evidence/FX-05.md) |
 | FX-06 | Done | Angie edge | AR-03 | Native Angie rejected an invalid candidate, retained its prior generation on failed reload and served the retried generation. The timer command, CLI and site creation preserved their contract. [Guarded runtime checks](evidence/FX-06.md) |
-| FX-07 | Partial | Health and cache | AR-01 | Address #0196. Align eviction with configured TTL and move permission repair to provisioning or detected drift. Compare warm HITs, metadata operations, sweep duration and p95 checkout before and after on identical populated caches. |
+| FX-07 | Done | Health and cache | AR-01 | The watcher stopped walking and expiring cache entries. Native trials retained 20/20 warm HITs and changed zero cache objects under checkout load. [Measured workload](evidence/FX-07.md) |
 | FX-08 | Done | Public website | AR-04 | Both native PHP storage backends retain concurrent events. Rejected SQL inserts and damaged JSON produce HTTP 503. [HTTP verification](evidence/FX-08.md) |
 
 Capture a failing regression before each repair and record the successful check on the candidate. Link issue IDs to the corresponding audit row. CrowdSec #0199 has its own activation and enforcement gate, SC-03. [Findings and evidence](../audits/2026-12-04/SYSTEM-AUDIT.md)

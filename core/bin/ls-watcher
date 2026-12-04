@@ -515,7 +515,10 @@ heal_cache_permissions() {
     done
 }
 
-# 9. Disk & Inode Cleanup
+# Vacuum disposable data and ask the backup owner to collect an eligible nightly set.
+# Args: none. Uses the watcher's host maintenance lease.
+# Stdout: cleanup diagnostics.
+# Returns: nonzero when recovery evidence prevents safe retention.
 cleanup_disk_and_inodes() {
     local disk_usage inode_usage
     disk_usage=$(df -P / 2>/dev/null | awk 'NR==2 {gsub("%",""); print $5}')
@@ -529,7 +532,11 @@ cleanup_disk_and_inodes() {
         journalctl --vacuum-size=100M --vacuum-time=3d 2>/dev/null || true
         apt-get clean 2>/dev/null || true
         find /home/*/tmp -type f -name "sess_*" -mtime +7 -delete 2>/dev/null || true
-        find /var/backups/lsctl -maxdepth 1 -type d -name "pre_upgrade_*" -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+        # This helper adopts the existing descriptor. Closing it here would contend with ourselves.
+        command python3 "$MAINTENANCE_LIB/backup.py" --prune-nightly || {
+            log "[WARN] Nightly backup retention requires review."
+            return 1
+        }
         log "[CLEANUP] Emergency cleanup cycle completed."
     fi
 }
@@ -557,16 +564,22 @@ check_php_hardening_revert() {
     fi
 }
 
+# Check host services and report a retention failure after servicing the independent jobs.
+# Args: none.
+# Stdout: health and recovery diagnostics.
+# Returns: nonzero when a required check fails or retention needs operator review.
 main() {
+    local retention_status=0
     check_angie
     check_mariadb
     check_valkey
     check_php_fpm_pools
     heal_tenant_permissions
     heal_cache_permissions
-    cleanup_disk_and_inodes
+    cleanup_disk_and_inodes || retention_status=$?
     check_cron_queue
     check_php_hardening_revert
+    return "$retention_status"
 }
 
 main "$@"

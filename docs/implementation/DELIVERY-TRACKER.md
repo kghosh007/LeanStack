@@ -1,6 +1,8 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — protect recovery material under disk pressure.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. The first tenant lifecycle repair retains the registration and its original safety dump when database teardown fails. [Retirement evidence](evidence/FX-01.md) · [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+**Current milestone — publish complete Angie proxy trust ranges and verify activation.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+
+**Progress on 4 December 2026.** 18 of 53 tasks are complete within their recorded scope. One additional task passed locally and awaits hosted CI. Of the remaining 34 tasks, 20 are partial, seven are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
 
 ## Product commitment
 
@@ -49,7 +51,7 @@ Apply the engineering gate to every new or extracted unit. Document units, bound
 | FX-02 | Done | Profiles and lifecycle | AR-02 | Stock WooCommerce must activate before registration. A failed readback rolled back the selected site. The installed retry created the shop and persisted a checkout. Optional components and custom required themes have separate regressions. [Profile evidence](evidence/FX-02.md) |
 | FX-03 | Done | Angie edge | AR-03 | Installer, site creation and upgrade use the same fallback pair. The VPS served three named HTTPS routes across repeat upgrade. Key bytes stayed identical and three tenant accounts could not read them. [Installed evidence](evidence/FX-03.md) |
 | FX-04 | Done | Admission | FX-02, FX-03 | The installed CLI admitted two stock WooCommerce profiles with declared pool limits. Each named HTTPS checkout persisted one order. Conflicting declarations, recursive includes and excess capacity still fail. [Pilot checks](evidence/FX-04.md) |
-| FX-05 | Partial | Backup retention | AR-01 | Fix #0194. Pin unresolved operations, manifests and recovery dependencies during pressure cleanup. Show an eligible expired set is removed, a pending set survives, and its restore material still passes integrity checks. |
+| FX-05 | Done | Backup retention | AR-01 | The watcher expired one completed set under simulated pressure. Pending and last-good sets still verified, and interrupted removal resumed. Both regressions passed on the marked VPS. [Pressure and retry checks](evidence/FX-05.md) |
 | FX-06 | Partial | Angie edge | AR-03 | Fix trust-range publication #0195 across timer, CLI and site creation. Partial IPv4/IPv6 feeds and failed validation or reload preserve the working policy. Show successful readback and retry. |
 | FX-07 | Partial | Health and cache | AR-01 | Address #0196. Align eviction with configured TTL and move permission repair to provisioning or detected drift. Compare warm HITs, metadata operations, sweep duration and p95 checkout before and after on identical populated caches. |
 | FX-08 | Done | Public website | AR-04 | Both native PHP storage backends retain concurrent events. Rejected SQL inserts and damaged JSON produce HTTP 503. [HTTP verification](evidence/FX-08.md) |

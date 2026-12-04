@@ -10,11 +10,14 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
+import time
 import subprocess
 import sys
 import tempfile
 
 from db import backup as sqlite_backup
+from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 
 
 def utc_now():
@@ -333,7 +336,171 @@ def create_backup(destination, control_databases, config_roots, source_dir,
         raise
 
 
-def main():
+def retention_record(path: Path) -> dict[str, object]:
+    """Read a bounded private recovery receipt. Unreadable dependencies stop collection."""
+    metadata = path.lstat()
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077 or metadata.st_size > 1024 * 1024):
+        raise ValueError(f"Review recovery record permissions or size at {path}")
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or not isinstance(data.get("phase"), str):
+        raise ValueError(f"Review unrecognized recovery record at {path}")
+    return data
+
+
+def expire_nightly_set(folder: Path, sidecar: Path, lock: MaintenanceLock) -> None:
+    """Retire one verified set, retaining its original manifest to identify and resume cleanup."""
+    from recovery import require_lock
+    require_lock(lock)
+    trash = sidecar / "expired-backup"
+    archive = sidecar / "expired-manifest.json"
+    source = trash if os.path.lexists(trash) else folder
+    if (source.is_symlink() or not source.is_dir() or source.stat().st_uid != os.geteuid()
+            or source.stat().st_mode & 0o077 or trash == source and os.path.lexists(folder)):
+        raise ValueError(f"Review ambiguous nightly backup at {source}")
+    # Path.is_mount() misses same-device bind mounts on Linux. Never walk into a mounted tree.
+    prefix = os.fsencode(source)
+    for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        mount = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), line.split()[4])
+        if mount == prefix or mount.startswith(prefix + b"/"):
+            raise ValueError(f"Review mounted nightly backup at {source}")
+    manifest_path = source / "manifest.json"
+    if os.path.lexists(archive):
+        if not stat.S_ISREG(archive.lstat().st_mode) or archive.stat().st_uid != os.geteuid():
+            raise ValueError(f"Review archived manifest at {archive}")
+        if not os.path.lexists(manifest_path) and source == trash:
+            trash.rmdir()  # Only the empty directory can remain after removing its manifest.
+            sync_directory(sidecar)
+            return
+        if manifest_path.is_symlink() or not manifest_path.samefile(archive):
+            raise ValueError(f"Review changed nightly manifest at {source}")
+    elif source == trash:
+        raise ValueError(f"Review unrecognized retention directory at {trash}")
+    if manifest_path.is_symlink() or not stat.S_ISREG(manifest_path.lstat().st_mode):
+        raise ValueError(f"Review nightly manifest at {source}")
+    manifest = verify_backup(source) if source == folder else json.loads(archive.read_bytes())
+    if manifest["backup_id"] != folder.name:
+        raise ValueError(f"Review backup identity at {source}")
+    owned = {Path("manifest.json"), *(Path(row["path"]) for row in manifest["artifacts"]),
+             *(Path(row["path"]) for row in manifest["configuration"])}
+    owned.update(parent for entry in tuple(owned) for parent in entry.parents)
+    entries = list(source.rglob("*"))
+    if any(item.relative_to(source) not in owned for item in entries):
+        raise ValueError(f"Review unlisted files in {source}")
+    if source == folder:
+        if not os.path.lexists(archive):
+            os.link(manifest_path, archive)
+            sync_directory(sidecar)
+        folder.rename(trash)
+        sync_directory(sidecar)
+        sync_directory(folder.parent)
+    for entry in sorted(entries, key=lambda item: len(item.parts), reverse=True):
+        if entry != manifest_path:
+            target = trash / entry.relative_to(source)
+            if stat.S_ISDIR(target.lstat().st_mode):
+                target.rmdir()
+            else:
+                target.unlink()
+    (trash / "manifest.json").unlink()
+    trash.rmdir()
+    sync_directory(sidecar)
+
+
+def prune_nightly(root: Path, lock: MaintenanceLock, now: float) -> Path | None:
+    """Under pressure remove at most one expired completed nightly set while holding the host lease.
+
+    Retain the newest verified set, open upgrade/restore inputs and all operation sidecars.
+    Rename the selected set into its private sidecar before deletion. An interrupted removal
+    resumes there. Legacy or unrecognized backup directories are outside this policy.
+    """
+    from recovery import require_lock
+    require_lock(lock)
+    if not os.path.lexists(root):
+        return None
+    root_info = root.lstat()
+    if (root.resolve() != root or not stat.S_ISDIR(root_info.st_mode)
+            or root_info.st_uid != os.geteuid() or root_info.st_mode & 0o022):
+        raise ValueError(f"Review backup directory ownership at {root}")
+
+    candidates: list[tuple[Path, Path]] = []
+    pins: set[Path] = set()
+    records = [*(directory / "restore.json" for directory in root.glob("restore-*") if directory.is_dir() or directory.is_symlink()),
+               *root.glob("operations/*/upgrade.json"),
+               *(directory / "upgrade.json" for directory in root.glob("pre_upgrade_*.operation"))]
+    for path in records:
+        if (path.parent.resolve() != path.parent or path.parent.stat().st_uid != os.geteuid()
+                or path.parent.stat().st_mode & 0o022):
+            raise ValueError(f"Review linked recovery directory at {path.parent}")
+        data = retention_record(path)
+        if path.name == "upgrade.json" and (type(data.get("schema_version")) is not int
+                or data["schema_version"] != 1 or data.get("kind") != "upgrade"):
+            raise ValueError(f"Review unsupported upgrade record at {path}")
+        if data["phase"] != "complete":
+            fields = ("source", "checkpoint") if path.name == "restore.json" else ("backup",)
+            if not data.get(fields[0]):
+                raise ValueError(f"Review incomplete recovery reference at {path}")
+            for field in fields:
+                ref = data.get(field)
+                if ref is None:
+                    continue
+                if not isinstance(ref, str) or not Path(ref).is_absolute():
+                    raise ValueError(f"Review invalid recovery reference at {path}")
+                pins.add(Path(ref).resolve())
+            continue
+        sidecar = path.parent
+        if not re.fullmatch(r"pre_upgrade_[0-9]{8}_[0-9]{6}\.operation", sidecar.name):
+            continue
+        folder = sidecar.with_suffix("")
+        parent_pid = data.get("nightly_parent")
+        if (type(parent_pid) is int and parent_pid > 0 and data.get("backup") == str(folder)
+                and sidecar.stat().st_uid == os.geteuid()
+                and stat.S_IMODE(sidecar.stat().st_mode) == 0o700):
+            candidates.append((folder, path))
+
+    candidates.sort(reverse=True)
+    # A completed receipt alone cannot establish the last usable recovery point.
+    latest = next((folder for folder, _ in candidates if folder.is_dir() and not folder.is_symlink()), None)
+    if latest is None or len(candidates) < 2:
+        return None
+    cutoff = now - 8 * 86400  # Same full-day boundary as the former find -mtime +7 policy.
+    for folder, receipt in reversed(candidates):
+        trash = receipt.parent / "expired-backup"
+        if folder == latest or any(ref.is_relative_to(folder) or ref.is_relative_to(trash) for ref in pins):
+            continue
+        if receipt.stat().st_mtime > cutoff:
+            continue
+        if not os.path.lexists(trash) and not os.path.lexists(folder):
+            continue  # A previously collected set retains its operation history.
+        if trash.is_symlink() or folder.is_symlink() or (trash.exists() and folder.exists()):
+            raise ValueError(f"Review ambiguous expired set at {folder}")
+        if folder.exists() and max(folder.stat().st_mtime, (folder / "manifest.json").stat().st_mtime) > cutoff:
+            continue
+        last_manifest = (latest / "manifest.json").lstat()
+        if (not stat.S_ISREG(last_manifest.st_mode) or last_manifest.st_uid != os.geteuid()
+                or latest.stat().st_uid != os.geteuid() or latest.stat().st_mode & 0o077
+                or last_manifest.st_mode & 0o077 or verify_backup(latest)["backup_id"] != latest.name):
+            raise ValueError("Newest verified backup does not match its directory")
+        expire_nightly_set(folder, receipt.parent, lock)
+        return folder
+    return None
+
+
+def main() -> int:
+    """Capture a verified upgrade backup or collect an eligible expired nightly set under lease."""
+    if sys.argv[1:] == ["--prune-nightly"]:
+        test_root = os.environ.get("LEANSTACK_ROOT") or None
+        try:
+            with MaintenanceLock(test_root=test_root) as lease:
+                removed = prune_nightly(Path(test_root or "/") / "var/backups/lsctl", lease, time.time())
+            if removed:
+                print(f"Expired completed nightly backup {removed.name}")
+            return 0
+        except MaintenanceBusy as error:
+            print(str(error), file=sys.stderr)
+            return BUSY_EXIT
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error) as error:
+            print(f"ERROR: Nightly retention stopped: {error}", file=sys.stderr)
+            return 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination')
     parser.add_argument('--root', default='')

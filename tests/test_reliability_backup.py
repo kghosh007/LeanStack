@@ -12,12 +12,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core/lib"))
 import backup
+from maintenance import MaintenanceLock
 
 
 class BackupSetTests(unittest.TestCase):
@@ -63,6 +65,79 @@ sys.exit(int(os.environ.get('TEST_DUMP_EXIT', '0')))
         return backup.create_backup(self.root / name, {"sites.db": self.control},
                                     {"angie": self.config}, ROOT, require_mariadb=True,
                                     full_server=True, **options)
+
+    def test_pressure_cleanup_keeps_unresolved_restore_and_latest_backup(self) -> None:
+        """Expire one verified old nightly set while retaining pending, selected and last-good sets."""
+        backups = self.root / "var/backups/lsctl"
+        expired, pending, restoring, latest = [backups / f"pre_upgrade_2026110{i}_010000"
+                                               for i in (1, 2, 3, 4)]
+        for path in (expired, pending, restoring, latest):
+            self.create(path)
+            sidecar = path.with_name(path.name + ".operation")
+            sidecar.mkdir(mode=0o700)
+            record = sidecar / "upgrade.json"
+            record.write_text(json.dumps({"schema_version": 1, "kind": "upgrade", "nightly_parent": 123,
+                                          "backup": str(path),
+                                          "phase": "prepared" if path == pending else "complete"}))
+            record.chmod(0o600)
+            for aged in (path, path / "manifest.json", record):
+                os.utime(aged, (1, 1))
+        restore = backups / "restore-fixture"
+        restore.mkdir(mode=0o700)
+        receipt = restore / "restore.json"
+        receipt.write_text(json.dumps({"phase": "importing", "source": str(restoring)}))
+        receipt.chmod(0o600)
+        watcher = (ROOT / "core/bin/ls-watcher").read_text()
+        cleanup = re.search(r"(?ms)^cleanup_disk_and_inodes\(\) \{\n.*?^\}$", watcher).group()
+        stubs = """log() { echo "$*"; }
+df() { printf 'header\\nfixture 1 1 1 %s%% /\\n' "$PRESSURE"; }
+journalctl() { :; }
+apt-get() { :; }
+find() { :; }
+"""
+        with MaintenanceLock(test_root=self.root) as lock:
+            opts = lock.child_options()
+            opts["env"].update(MAINTENANCE_LIB=str(ROOT / "core/lib"), PRESSURE="89")
+            command = ["/bin/bash", "-ec", stubs + cleanup + "\ncleanup_disk_and_inodes"]
+            subprocess.run(command, check=True, capture_output=True, **opts)
+            self.assertTrue(expired.exists())
+            opts["env"]["PRESSURE"] = "90"
+            # Unreadable recovery state must stop collection before changing any candidate.
+            receipt.chmod(0o644)
+            refused = subprocess.run(command, capture_output=True, **opts)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertTrue(expired.exists())
+            receipt.chmod(0o600)
+            result = subprocess.run(command, check=True, capture_output=True, **opts)
+            self.assertIn(expired.name.encode(), result.stdout)
+            self.assertIsNone(backup.prune_nightly(backups, lock, time.time()))
+        self.assertFalse(expired.exists())
+        self.assertTrue(expired.with_name(expired.name + ".operation").is_dir())
+        for kept in (pending, restoring, latest):
+            self.assertEqual(backup.verify_backup(kept)["backup_id"], kept.name)
+
+    def test_interrupted_retention_resumes_only_its_manifest(self) -> None:
+        """Preserve foreign files in quarantine and resume an interrupted deletion under the lease."""
+        folder = self.root / "candidate"
+        self.create(folder)
+        sidecar = self.root / "candidate.operation"
+        sidecar.mkdir(mode=0o700)
+        trash = sidecar / "expired-backup"
+        with MaintenanceLock(test_root=self.root) as lock:
+            with mock.patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    backup.expire_nightly_set(folder, sidecar, lock)
+            self.assertFalse(folder.exists())
+            (trash / "sites.db").unlink()
+            foreign = trash / "operator-file"
+            foreign.touch()
+            with self.assertRaisesRegex(ValueError, "unlisted"):
+                backup.expire_nightly_set(folder, sidecar, lock)
+            self.assertTrue(foreign.exists())
+            foreign.unlink()
+            backup.expire_nightly_set(folder, sidecar, lock)
+        self.assertFalse(trash.exists())
+        self.assertEqual(json.loads((sidecar / "expired-manifest.json").read_bytes())["backup_id"], folder.name)
 
     def test_automatic_and_upgrade_inventory_include_private_administration_credentials(self):
         host = self.root / 'host'

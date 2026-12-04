@@ -149,6 +149,23 @@ exit 0""")
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
+    def test_site_log_directory_ready_at_policy_validation_under_private_umask(self) -> None:
+        """Run create with umask 077 and inspect application log access at the logrotate handoff."""
+        self.fixture.edit('lsctl', 'if [[ -z "${LEANSTACK_ROOT:-}" ]]; then\n            CREATE_STAGE="log rotation',
+                          'if true; then\n            CREATE_STAGE="log rotation')
+        assignments = self.root / 'owners'
+        self.fixture.stub('chown', 'echo "$*" >> ' + shlex.quote(str(assignments)))
+        self.fixture.stub('inspect-log-access', '[[ "$(stat -c %a "$1")" == 750 ]] && ' +
+                          'grep -Fxq -- "$2:www-data $1" ' + shlex.quote(str(assignments)))
+        self.fixture.edit('lsctl', 'leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME"',
+                          'leanstack_maintenance_external inspect-log-access "$LOG_DIR" "$USER_NAME"')
+        result = subprocess.run([self.fixture.bin / 'lsctl', 'site:create', '--domain=private.example.test',
+                                 '--memory-limit=256M', '--admin-email=owner@example.test'],
+                                env=self.fixture.env, umask=0o077, capture_output=True, text=True, timeout=15)
+        self.fixture.assert_ok(result)
+        self.assertEqual([domain for domain, _ in self.rows()], ['private.example.test'])
+        self.unchanged_other()
+
     def delete(self):
         return self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
 

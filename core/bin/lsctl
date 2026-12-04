@@ -2033,7 +2033,10 @@ except (OSError, ValueError) as error:
             CREATE_HOSTS=1 CREATE_PENDING=
         fi
 
-        mkdir -p "$WEB_ROOT" "$LOG_DIR" "/home/${USER_NAME}/tmp"
+        mkdir -p "$WEB_ROOT" "/home/${USER_NAME}/tmp"
+        # Logrotate validates application logs as the tenant before PHP starts.
+        mkdir -m 750 -- "$LOG_DIR"
+        chown "${USER_NAME}:www-data" "$LOG_DIR"
         DAEMON_LOG_DIR="$LOG_DIR"
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
             CREATE_STAGE="log rotation setup for $DOMAIN"
@@ -2138,10 +2141,9 @@ EOF
         # Hardened Multi-Tenant Filesystem Permissions
         chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
         chmod 750 "/home/${USER_NAME}"
-        chown -R "${USER_NAME}:www-data" "$WEB_ROOT" "$LOG_DIR"
+        chown -R "${USER_NAME}:www-data" "$WEB_ROOT"
         chmod 750 "$WEB_ROOT"
         chmod 700 "/home/${USER_NAME}/tmp"
-        chmod 750 "$LOG_DIR"
         chown "${USER_NAME}:${USER_NAME}" "$WP_CONFIG" 2>/dev/null || chown "${USER_NAME}:www-data" "$WP_CONFIG" 2>/dev/null || true
         chmod 600 "$WP_CONFIG"
         chmod 600 "$WEB_ROOT/wp-config.php" 2>/dev/null || true

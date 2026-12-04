@@ -292,33 +292,6 @@ exit 0""")
         self.assertEqual([row[0] for row in self.rows()], [domain])
         self.unchanged_other()
 
-    def test_failed_retirement_commit_preserves_registration_and_original_dump(self) -> None:
-        """Reject the last registry write after Unix teardown, then resume from the retained checkpoint."""
-        user, _, _, config = self.selected()
-        self.fixture.stub('mariadb-dump', 'echo "SELECT 1;"')
-        self.fixture.stub('systemctl', '[[ "$*" != "reload angie" ]] || exit 43')
-        self.assertEqual(self.delete().returncode, 43)
-        dump, = (self.host / 'var/backups/lsctl/trash').glob('*.sql.gz')
-        original = dump.read_bytes()
-        self.fixture.stub('systemctl', 'exit 0')
-        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as conn:
-            conn.execute("CREATE TRIGGER reject_commit BEFORE DELETE ON pending_site_deletions "
-                         "BEGIN SELECT RAISE(ABORT, 'fixture commit failure'); END")
-            conn.commit()
-            failed = self.delete()
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('fixture commit failure', failed.stderr)
-            self.assertEqual(self.rows(), [('selected.example.test', user)])
-            self.assertEqual(conn.execute('SELECT dump_name FROM pending_site_deletions').fetchone(), (dump.name,))
-            self.assertFalse(config.parent.parent.exists())
-            conn.execute('DROP TRIGGER reject_commit')
-            conn.commit()
-        self.fixture.stub('mariadb-dump', 'exit 93')
-        self.fixture.assert_ok(self.delete())
-        self.assertEqual(self.rows(), [])
-        self.assertEqual(dump.read_bytes(), original)
-        self.unchanged_other()
-
     def test_unix_retirement_failure_retains_registration_and_home(self) -> None:
         """Keep the identity and home after a busy or partially removed Unix account."""
         self.fixture.assert_ok(self.fixture.create('selected.example.test'))
@@ -484,20 +457,32 @@ valkey._resp_send = inject
         self.unchanged_other()
 
     def test_retry_after_successful_revocation_reuses_verified_cleanup(self) -> None:
-        """A retry after account removal verifies the earlier Valkey revocation without wp-config.php."""
+        """Reject the last registry write after Unix teardown, then resume from the retained checkpoint."""
         user, password, prefix, config = self.selected()
         self.put_keys(user, password, [prefix + b'sentinel'])
-        marker = self.root / 'registry-delete-fault'
-        marker.touch()
-        self.fixture.edit('lsctl', '        # 7. Remove from Database',
-                          f'        [[ ! -f {shlex.quote(str(marker))} ]] || exit 42\n        # 7. Remove from Database')
-        self.assertEqual(self.delete().returncode, 42)
-        self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
-        self.assertEqual(len(self.rows()), 1)
-        self.assertFalse(config.exists())
-        marker.unlink()
+        self.fixture.stub('mariadb-dump', 'echo "SELECT 1;"')
+        self.fixture.stub('systemctl', '[[ "$*" != "reload angie" ]] || exit 43')
+        self.assertEqual(self.delete().returncode, 43)
+        dump, = (self.host / 'var/backups/lsctl/trash').glob('*.sql.gz')
+        original = dump.read_bytes()
+        self.fixture.stub('systemctl', 'exit 0')
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as conn:
+            conn.execute("CREATE TRIGGER reject_commit BEFORE DELETE ON pending_site_deletions "
+                         "BEGIN SELECT RAISE(ABORT, 'fixture commit failure'); END")
+            conn.commit()
+            failed = self.delete()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('fixture commit failure', failed.stderr)
+            self.assertEqual(self.rows(), [('selected.example.test', user)])
+            self.assertEqual(conn.execute('SELECT dump_name FROM pending_site_deletions').fetchone(), (dump.name,))
+            self.assertFalse(config.parent.parent.exists())
+            self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
+            conn.execute('DROP TRIGGER reject_commit')
+            conn.commit()
+        self.fixture.stub('mariadb-dump', 'exit 93')
         self.fixture.assert_ok(self.delete())
         self.assertEqual(self.rows(), [])
+        self.assertEqual(dump.read_bytes(), original)
         self.unchanged_other()
 
     def test_existing_connection_cannot_write_during_final_sweep(self):

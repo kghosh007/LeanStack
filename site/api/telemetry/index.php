@@ -126,6 +126,69 @@ function getDb($dbPath) {
     }
 }
 
+/**
+ * Serialize JSON writers and publish a complete rolling log before acknowledging.
+ * @param string $path Absolute path to the fallback log in the selected storage directory.
+ * @param array<string, mixed>|null $record One normalized event, or null to clear the log.
+ * @return bool True on publication or an already absent clear. Failure keeps prior bytes.
+ */
+function updateJsonEvents(string $path, ?array $record): bool {
+    // Renaming the data changes its inode. Writers and clear requests lock a stable sibling.
+    $lock = @fopen($path . '.lock', 'c');
+    if ($lock === false) {
+        return false;
+    }
+    $temporary = null;
+    try {
+        if (!flock($lock, LOCK_EX) || is_link($path)) {
+            return false;
+        }
+        clearstatcache(true, $path);
+        if ($record === null) {
+            return !file_exists($path) || @unlink($path);
+        }
+        $events = [];
+        if (file_exists($path)) {
+            if (!is_file($path) || !is_writable($path)) {
+                return false;
+            }
+            $bytes = @file_get_contents($path);
+            $events = $bytes === false ? null : json_decode($bytes);
+            if (!is_array($events)) {
+                return false;
+            }
+        }
+        $events[] = $record;
+        $encoded = json_encode(array_slice($events, -1000), JSON_THROW_ON_ERROR);
+        $directory = dirname($path);
+        $temporary = @tempnam($directory, '.events-');
+        if ($temporary === false || dirname($temporary) !== $directory ||
+            @file_put_contents($temporary, $encoded) !== strlen($encoded)) {
+            return false;
+        }
+        if (!@rename($temporary, $path)) {
+            return false;
+        }
+        $temporary = null;
+        return true;
+    } catch (JsonException $error) {
+        return false;
+    } finally {
+        if (is_string($temporary)) {
+            @unlink($temporary);
+        }
+        fclose($lock);
+    }
+}
+
+/** End the current HTTP request with a retryable, redacted storage error. */
+function telemetryStorageFailure(): void {
+    http_response_code(503);
+    header('Content-Type: application/json');
+    echo json_encode(['ok' => false, 'error' => 'Telemetry storage unavailable']);
+    exit;
+}
+
 // Client IP Anonymization for GDPR/Privacy
 function getAnonymizedIp() {
     $ip = $_SERVER['HTTP_CF_CONNECTING_IP'] 
@@ -196,49 +259,54 @@ if ($method === 'POST') {
 
     $db = getDb($dbPath);
     if ($db) {
-        $stmt = $db->prepare('INSERT INTO events (
-            visitor_id, session_id, is_returning, visit_count, event_type, event_name, category,
-            page_path, dwell_seconds, scroll_max, ip_masked, user_agent, device_type, os, browser,
-            referrer_domain, utm_source, utm_campaign, ttfb_ms, protocol, payload_json, created_at
-        ) VALUES (
-            :vid, :sid, :returning, :vcount, :etype, :ename, :cat,
-            :path, :dwell, :scroll, :ip, :ua, :dtype, :os, :browser,
-            :ref, :usource, :ucampaign, :ttfb, :proto, :pjson, :cat_time
-        );');
+        try {
+            $stmt = @$db->prepare('INSERT INTO events (
+                visitor_id, session_id, is_returning, visit_count, event_type, event_name, category,
+                page_path, dwell_seconds, scroll_max, ip_masked, user_agent, device_type, os, browser,
+                referrer_domain, utm_source, utm_campaign, ttfb_ms, protocol, payload_json, created_at
+            ) VALUES (
+                :vid, :sid, :returning, :vcount, :etype, :ename, :cat,
+                :path, :dwell, :scroll, :ip, :ua, :dtype, :os, :browser,
+                :ref, :usource, :ucampaign, :ttfb, :proto, :pjson, :cat_time
+            );');
 
-        $stmt->bindValue(':vid', $visitorId, SQLITE3_TEXT);
-        $stmt->bindValue(':sid', $sessionId, SQLITE3_TEXT);
-        $stmt->bindValue(':returning', $isReturning, SQLITE3_INTEGER);
-        $stmt->bindValue(':vcount', $visitCount, SQLITE3_INTEGER);
-        $stmt->bindValue(':etype', $eventType, SQLITE3_TEXT);
-        $stmt->bindValue(':ename', $eventName, SQLITE3_TEXT);
-        $stmt->bindValue(':cat', $category, SQLITE3_TEXT);
-        $stmt->bindValue(':path', $pagePath, SQLITE3_TEXT);
-        $stmt->bindValue(':dwell', $dwellSeconds, SQLITE3_INTEGER);
-        $stmt->bindValue(':scroll', $scrollMax, SQLITE3_INTEGER);
-        $stmt->bindValue(':ip', $ipMasked, SQLITE3_TEXT);
-        $stmt->bindValue(':ua', $userAgent, SQLITE3_TEXT);
-        $stmt->bindValue(':dtype', $deviceType, SQLITE3_TEXT);
-        $stmt->bindValue(':os', $os, SQLITE3_TEXT);
-        $stmt->bindValue(':browser', $browser, SQLITE3_TEXT);
-        $stmt->bindValue(':ref', $refDomain, SQLITE3_TEXT);
-        $stmt->bindValue(':usource', $utmSource, SQLITE3_TEXT);
-        $stmt->bindValue(':ucampaign', $utmCampaign, SQLITE3_TEXT);
-        $stmt->bindValue(':ttfb', $ttfbMs, SQLITE3_INTEGER);
-        $stmt->bindValue(':proto', $protocol, SQLITE3_TEXT);
-        $stmt->bindValue(':pjson', json_encode($event['data'] ?? []), SQLITE3_TEXT);
-        $stmt->bindValue(':cat_time', $createdAt, SQLITE3_TEXT);
-        $stmt->execute();
+            if ($stmt === false) {
+                telemetryStorageFailure();
+            }
+            $stmt->bindValue(':vid', $visitorId, SQLITE3_TEXT);
+            $stmt->bindValue(':sid', $sessionId, SQLITE3_TEXT);
+            $stmt->bindValue(':returning', $isReturning, SQLITE3_INTEGER);
+            $stmt->bindValue(':vcount', $visitCount, SQLITE3_INTEGER);
+            $stmt->bindValue(':etype', $eventType, SQLITE3_TEXT);
+            $stmt->bindValue(':ename', $eventName, SQLITE3_TEXT);
+            $stmt->bindValue(':cat', $category, SQLITE3_TEXT);
+            $stmt->bindValue(':path', $pagePath, SQLITE3_TEXT);
+            $stmt->bindValue(':dwell', $dwellSeconds, SQLITE3_INTEGER);
+            $stmt->bindValue(':scroll', $scrollMax, SQLITE3_INTEGER);
+            $stmt->bindValue(':ip', $ipMasked, SQLITE3_TEXT);
+            $stmt->bindValue(':ua', $userAgent, SQLITE3_TEXT);
+            $stmt->bindValue(':dtype', $deviceType, SQLITE3_TEXT);
+            $stmt->bindValue(':os', $os, SQLITE3_TEXT);
+            $stmt->bindValue(':browser', $browser, SQLITE3_TEXT);
+            $stmt->bindValue(':ref', $refDomain, SQLITE3_TEXT);
+            $stmt->bindValue(':usource', $utmSource, SQLITE3_TEXT);
+            $stmt->bindValue(':ucampaign', $utmCampaign, SQLITE3_TEXT);
+            $stmt->bindValue(':ttfb', $ttfbMs, SQLITE3_INTEGER);
+            $stmt->bindValue(':proto', $protocol, SQLITE3_TEXT);
+            $stmt->bindValue(':pjson', json_encode($event['data'] ?? []), SQLITE3_TEXT);
+            $stmt->bindValue(':cat_time', $createdAt, SQLITE3_TEXT);
+            if (@$stmt->execute() === false) {
+                telemetryStorageFailure();
+            }
+        } catch (Exception $error) {
+            telemetryStorageFailure();
+        }
 
         // Prune older than 3000 events to maintain bounded footprint
         if (mt_rand(1, 50) === 1) {
             $db->exec('DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 3000);');
         }
     } else {
-        // Fallback to JSON rolling log
-        $existing = file_exists($jsonFallbackPath) ? json_decode(file_get_contents($jsonFallbackPath), true) : [];
-        if (!is_array($existing)) $existing = [];
-
         $record = [
             'visitorId' => $visitorId,
             'sessionId' => $sessionId,
@@ -263,11 +331,9 @@ if ($method === 'POST') {
             'timestamp' => $createdAt
         ];
 
-        $existing[] = $record;
-        if (count($existing) > 1000) {
-            $existing = array_slice($existing, -1000);
+        if (!updateJsonEvents($jsonFallbackPath, $record)) {
+            telemetryStorageFailure();
         }
-        @file_put_contents($jsonFallbackPath, json_encode($existing), LOCK_EX);
     }
 
     header('Content-Type: application/json');
@@ -459,11 +525,15 @@ if ($method === 'DELETE') {
     }
 
     $db = getDb($dbPath);
-    if ($db) {
-        $db->exec('DELETE FROM events;');
+    try {
+        if ($db && !@$db->exec('DELETE FROM events;')) {
+            telemetryStorageFailure();
+        }
+    } catch (Exception $error) {
+        telemetryStorageFailure();
     }
-    if (file_exists($jsonFallbackPath)) {
-        @unlink($jsonFallbackPath);
+    if (!updateJsonEvents($jsonFallbackPath, null)) {
+        telemetryStorageFailure();
     }
 
     header('Content-Type: application/json');

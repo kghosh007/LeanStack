@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — repair required shop activation.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. The first tenant lifecycle repair retains the registration and its original safety dump when database teardown fails. [Retirement evidence](evidence/FX-01.md) · [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
+**Current milestone — qualify named HTTPS and explicit shop requirements.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. The first tenant lifecycle repair retains the registration and its original safety dump when database teardown fails. [Retirement evidence](evidence/FX-01.md) · [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
 
 ## Product commitment
 
@@ -52,7 +52,7 @@ Apply the engineering gate to every new or extracted unit. Document units, bound
 | FX-05 | Partial | Backup retention | AR-01 | Fix #0194. Pin unresolved operations, manifests and recovery dependencies during pressure cleanup. Show an eligible expired set is removed, a pending set survives, and its restore material still passes integrity checks. |
 | FX-06 | Partial | Angie edge | AR-03 | Fix trust-range publication #0195 across timer, CLI and site creation. Partial IPv4/IPv6 feeds and failed validation or reload preserve the working policy. Show successful readback and retry. |
 | FX-07 | Partial | Health and cache | AR-01 | Address #0196. Align eviction with configured TTL and move permission repair to provisioning or detected drift. Compare warm HITs, metadata operations, sweep duration and p95 checkout before and after on identical populated caches. |
-| FX-08 | Partial | Public website | AR-04 | Fix telemetry acknowledgement #0197. A failed write returns a storage failure. Concurrent distinct events persist once each on supported backends. Verify with synthetic records. |
+| FX-08 | Done | Public website | AR-04 | Both native PHP storage backends retain concurrent events. Rejected SQL inserts and damaged JSON produce HTTP 503. [HTTP verification](evidence/FX-08.md) |
 
 Capture a failing regression before each repair and record the successful check on the candidate. Link issue IDs to the corresponding audit row. CrowdSec #0199 has its own activation and enforcement gate, SC-03. [Findings and evidence](../audits/2026-12-04/SYSTEM-AUDIT.md)
 

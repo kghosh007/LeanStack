@@ -284,8 +284,10 @@ class CoreUpgradeTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_backup_precedes_repository_and_zero_counts_are_success(self):
+    def test_backup_precedes_repository_and_zero_counts_are_success(self) -> None:
+        """Full upgrade owns host publication and activation, including when tenant reconciliation returns zero."""
         self.assertTrue(self.upgrader.run_upgrade())
+        self.upgrader.sync_tenants.assert_called_once_with(reconcile_host=False)
         self.assertEqual(self.events[:4], ['preflight_check', 'create_upgrade_backup', 'begin_recovery', 'git_pull_latest'])
         self.assertEqual(self.events[-1], 'record_version')
 

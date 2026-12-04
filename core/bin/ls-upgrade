@@ -2509,12 +2509,11 @@ www-data hard nofile 65535
         self.log(f'Verified managed cron rollout for {len(sites)} site(s).', Colors.GREEN)
         return True
 
-    def sync_tenants(self) -> int:
-        """
-        Synchronizes all existing active tenant sites:
-        - Deploys unrelated managed MU-plugins after checked cron rollout
-        - Ensures tenant Nginx custom files and cache-config.conf exist
-        - Ensures dedicated per-site FastCGI cache directories and Angie cache zones exist
+    def sync_tenants(self, *, reconcile_host: bool = True) -> int:
+        """Reconcile registered tenant files, pools and ACLs. Return the site count or raise on failure.
+
+        Standalone callers also deploy and activate host resources. The full upgrade
+        performs those stages itself and keeps its original publication receipt.
         """
         self.log("Reconciling and upgrading active tenant sites...", Colors.CYAN)
         if not os.path.exists(self.db_file):
@@ -2562,7 +2561,7 @@ www-data hard nofile 65535
             elif sites and not self.dry_run:
                 self.log("Database permissions unchecked: root access is required.", Colors.YELLOW)
 
-        if not self.dry_run and (os.geteuid() == 0 or os.environ.get('LEANSTACK_ROOT')):
+        if reconcile_host and not self.dry_run and (os.geteuid() == 0 or os.environ.get('LEANSTACK_ROOT')):
             self.record_recovery_stage('tenant follow-up: control payload')
             try:
                 if self.sync_binaries() is False:
@@ -3271,6 +3270,8 @@ from           noreply@{domain}
         conn.close()
         if acl_enabled:
             self.reconcile_valkey_acls(acl_updates, acl_file=acl_file, socket=socket)
+        if not reconcile_host:
+            return synced_count
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
             for stage, reconcile in (("templates and profiles", self.sync_templates_and_profiles),
                                      ("Angie TLS", self.reconcile_angie_tls),
@@ -4054,7 +4055,7 @@ from           noreply@{domain}
 
         # 8. Tenant reconciliation
         self.upgrade_stage = "tenant reconciliation"
-        self.sync_tenants()
+        self.sync_tenants(reconcile_host=False)
 
         # 9. Reload
         self.upgrade_stage = "service activation"

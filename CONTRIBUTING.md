@@ -7,7 +7,7 @@ Thank you for your interest in contributing to LeanStack! We welcome pull reques
 ## Development & Testing Workflow
 
 ### 1. Prerequisites
-* **OS:** Ubuntu 22.04 LTS, 24.04 LTS, or 26.04 LTS (x86_64)
+* **OS:** Ubuntu 22.04 or 24.04 LTS on amd64 or arm64. Track Ubuntu 26.04 separately as a candidate.
 * **Python:** 3.10+
 * **Node.js:** 18+ (for building website CSS if modifying `site/`)
 

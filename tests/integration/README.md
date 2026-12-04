@@ -14,8 +14,8 @@ The union of current source claims is six candidates. Resolve the support confli
 | Ubuntu 22.04 LTS | aarch64 / arm64 | VM not provisioned; runtime validation pending |
 | Ubuntu 24.04 LTS | x86_64 / amd64 | VM not provisioned; runtime validation pending |
 | Ubuntu 24.04 LTS | aarch64 / arm64 | VM not provisioned; runtime validation pending |
-| Ubuntu 26.04 LTS | x86_64 / amd64 | Source-claim conflict; VM not provisioned; runtime validation pending |
-| Ubuntu 26.04 LTS | aarch64 / arm64 | Source-claim conflict; VM not provisioned; runtime validation pending |
+| Ubuntu 26.04 LTS | x86_64 / amd64 | Candidate outside the release gate; runtime validation pending |
+| Ubuntu 26.04 LTS | aarch64 / arm64 | Candidate outside the release gate; runtime validation pending |
 
 Default PHP test candidate is 8.5. Add selected 8.1–8.4 lifecycle rows only when packages and the intended support scope are confirmed. PHP 8.6 is experimental and excluded from release support until issue #0031 is resolved. Record actual DB source/target versions; the upgrader's 12.3.3 request is not an exact package pin.
 

@@ -4,7 +4,7 @@ Date: 15 November 2026. Source: `1de65e5`. P0.2 is documentation-only. Source cl
 
 ## Candidate platforms and runtime selectors
 
-The union of current platform claims is Ubuntu 22.04, 24.04 and 26.04, on x86_64/amd64 and aarch64/arm64: six candidate OS/architecture pairs. No pair is certified by this step. P0.3 should list candidates and selected test rows; P8.1 must either validate each declared release row or explicitly narrow support.
+The owner selected Ubuntu 22.04 and 24.04 on amd64 and arm64 for release qualification. Each pair needs a clean install and a populated upgrade. Ubuntu 26.04 is a separate candidate. [Platform matrix](phase-8-validation.md)
 
 Do not generate every PHP/database cross-product automatically. Select needed combinations and actual upgrade transitions from deployed inventory.
 

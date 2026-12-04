@@ -4,7 +4,7 @@
 # Ultra-Lightweight, High-Density WordPress Control Plane
 # Host Target: https://leanstack.kuntalghosh.dev/install.sh
 # Repository:  https://github.com/kghosh007/LeanStack
-# Supported OS: Ubuntu 22.04 LTS, 24.04 LTS & 26.04 LTS (x86_64)
+# Qualification targets: Ubuntu 22.04 and 24.04 LTS (amd64 and arm64)
 # ==============================================================================
 set -euo pipefail
 
@@ -111,7 +111,7 @@ echo "  ███████╗███████╗██║  ██║█�
 echo "  ╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝"
 echo -e "${NC}"
 echo -e "${GREEN}>>> LeanStack Bootstrapper v${LEANSTACK_VERSION}${NC}"
-echo -e "${CYAN}    Engineered for Ubuntu 22.04, 24.04 & 26.04 LTS (<15MB RAM Idle Footprint)${NC}"
+echo -e "${CYAN}    Qualification targets: Ubuntu 22.04 and 24.04 LTS (<15MB RAM Idle Footprint)${NC}"
 echo "------------------------------------------------------------------------------"
 
 # 1. Root Privileges Check
@@ -131,10 +131,12 @@ if [ -f /etc/os-release ]; then
             exit 1
         fi
     fi
-    if [ "$VERSION_ID" != "22.04" ] && [ "$VERSION_ID" != "24.04" ] && [ "$VERSION_ID" != "26.04" ]; then
-        echo -e "${YELLOW}⚠️ Warning: LeanStack is validated on Ubuntu 22.04, 24.04, and 26.04 LTS. Detected: $VERSION_ID${NC}" >&2
+    if [ "$VERSION_ID" = "26.04" ]; then
+        echo -e "${YELLOW}Ubuntu 26.04 is a candidate for separate qualification.${NC}" >&2
+    elif [ "$VERSION_ID" != "22.04" ] && [ "$VERSION_ID" != "24.04" ]; then
+        echo -e "${YELLOW}⚠️ Warning: LeanStack targets Ubuntu 22.04 and 24.04 LTS. Detected: $VERSION_ID${NC}" >&2
     else
-        echo -e "${GREEN}✔ Validated Operating System: Ubuntu ${VERSION_ID} LTS${NC}"
+        echo -e "${GREEN}✔ Selected qualification target: Ubuntu ${VERSION_ID} LTS${NC}"
     fi
 fi
 

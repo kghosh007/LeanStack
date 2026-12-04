@@ -1,10 +1,10 @@
 # LeanStack
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
-> *Engineered for Ubuntu 22.04 LTS, 24.04 LTS & 26.04 LTS (x86_64 & aarch64)*
+> *Qualification targets: Ubuntu 22.04 LTS and 24.04 LTS (x86_64 & aarch64)*
 
 [![Readiness Score](https://img.shields.io/badge/Readiness%20Score-100%25-brightgreen.svg)](#verification--testing-suite)
-[![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2022.04%20%7C%2024.04%20%7C%2026.04%20LTS-orange.svg)](#overview)
+[![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2022.04%20%7C%2024.04%20LTS-orange.svg)](#overview)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Live Site](https://img.shields.io/badge/Website-leanstack.kuntalghosh.dev-success.svg)](https://leanstack.kuntalghosh.dev)
 [![Docs](https://img.shields.io/badge/Docs-Operations%20Manual-blue.svg)](docs/OPERATIONS_MANUAL.md)
@@ -78,7 +78,7 @@ LeanStack delivers:
 
 ## 1-Command Installation
 
-On a fresh **Ubuntu 22.04 LTS**, **Ubuntu 24.04 LTS**, or **Ubuntu 26.04 LTS** server:
+Use a fresh **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS** server. Ubuntu 26.04 is a candidate for separate qualification.
 
 ```bash
 curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash

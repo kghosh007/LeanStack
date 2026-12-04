@@ -3,6 +3,7 @@
   "name": "LeanStack",
   "codename": "Hyperion",
   "min_ubuntu_version": "22.04",
-  "supported_ubuntu_versions": ["22.04", "24.04", "26.04"],
+  "supported_ubuntu_versions": ["22.04", "24.04"],
+  "candidate_ubuntu_versions": ["26.04"],
   "release_channel": "stable"
 }

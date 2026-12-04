@@ -4,6 +4,8 @@ Phase 8 is mandatory for release readiness. These steps commit reproducible inte
 
 ## P8.1 — Verify the supported installation and lifecycle matrix
 
+**Qualification scope, 4 December 2026.** Ubuntu 22.04 and 24.04 on amd64 and arm64 have eight required paths. Each pair needs a clean installation and an independently populated upgrade. Ubuntu 26.04 has four candidate paths outside the release gate.
+
 **Status, 19 November 2026.** Planned. All twelve install and upgrade results are open. P8.1 covers R02, R04, R09–R12, R15 and R17. Backup and restore extensions and drills are **Coming soon**. Load, capacity and soak measurements belong to P8.3.
 
 **User outcome.** An agency creates a WooCommerce shop on a new Ubuntu host. Later it upgrades the host while another shop accepts orders. The operator needs to know which platform worked, whether the shops can still write orders, and whether tomorrow's scheduled rotation will keep their logs usable. A successful bootstrap exit, an active web server and a passing parser each answer only part of that question.
@@ -20,10 +22,10 @@ Start with Ubuntu 24.04 amd64 and PHP 8.5. It is common to both support document
 | 24.04 LTS | arm64 | Unrun | Unrun |
 | 22.04 LTS | amd64 | Unrun | Unrun |
 | 22.04 LTS | arm64 | Unrun | Unrun |
-| 26.04 LTS | amd64 | Unrun · support claim disputed | Unrun · support claim disputed |
-| 26.04 LTS | arm64 | Unrun · support claim disputed | Unrun · support claim disputed |
+| 26.04 LTS | amd64 | Candidate · unrun | Candidate · unrun |
+| 26.04 LTS | arm64 | Candidate · unrun | Candidate · unrun |
 
-The README and manual differ on 26.04, and the bootstrap header names only x86_64. Record guest architecture, package architecture and whether the CPU was emulated. PHP 8.1–8.4 need installed CLI/FPM and live site switches wherever advertised. PHP 8.6 stays experimental. Missing packages keep that combination open. Only the owner can narrow a published support claim.
+Record 26.04 candidate results separately. Record guest architecture, package architecture and whether the CPU was emulated. PHP 8.1–8.4 need installed CLI/FPM and live site switches wherever advertised. PHP 8.6 stays experimental. Missing packages keep that combination open.
 
 Pin candidate `26a37af5782a1f55f9c95e0005a90ae369795591` and baseline `bb4e9b408804d13161a8087014b637c1b667fd00`. The baseline is the candidate's parent and has the pre-rotation runtime of `a5cf5a6`. It gives the upgrade actual old pools, vhosts and logs to migrate. New harness commits can test these exact payloads. Record any later product fix as a new candidate.
 

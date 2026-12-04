@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
@@ -213,9 +213,14 @@ innodb_flush_neighbors         = {db["innodb_flush_neighbors"]}
     return body
 
 
-def _angie_conf(profile):
+def _angie_conf(profile: Mapping[str, object]) -> str:
+    """Render the managed worker identity and Angie tuning, including shared-zone sizes in MiB."""
     angie = profile["angie"]
+    if not isinstance(angie, Mapping):
+        raise ValueError("Expected Angie tuning settings")
     zones = angie.get("shared_zones_mib", GLOBAL_ANGIE_ZONES_MIB)
+    if not isinstance(zones, Mapping):
+        raise ValueError("Expected Angie shared-zone sizes in MiB")
     return f"""user {MANAGED_WORKER};
 pid /run/angie.pid;
 worker_processes {angie["worker_processes"]};

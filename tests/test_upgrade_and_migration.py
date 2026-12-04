@@ -641,6 +641,17 @@ server {
         self.assertFalse(changed_second)
         self.assertEqual(vhost_second, new_vhost)
 
+    def test_mariadb_tuning_uses_available_nvme_device_probe(self) -> None:
+        """Use the native NVMe inventory when the mounted root does not identify its device type."""
+        from unittest import mock
+        directory = os.path.join(self.test_dir, "storage-profile")
+        exists = os.path.exists
+        with mock.patch("os.path.exists", side_effect=lambda path: path != "/proc/mounts" and exists(path)), \
+                mock.patch("glob.glob", return_value=["/dev/nvme0n1"]), \
+                mock.patch.object(self.upgrader, "_apply_mariadb_configuration", return_value=True) as apply:
+            self.assertTrue(self.upgrader.reconcile_mariadb_tuning(conf_dir=directory))
+        self.assertRegex(apply.call_args.args[1], r"(?m)^innodb_io_capacity\s*= (4000|8000|15000)$")
+
     def test_reconcile_mariadb_tuning(self):
         """Verify MariaDB High-QPS tuning profile reconciliation and idempotency."""
         temp_mariadb_dir = os.path.join(self.test_dir, "mariadb_conf_d")

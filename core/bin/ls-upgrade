@@ -1326,7 +1326,7 @@ class LeanStackUpgrader:
             self.log(line, Colors.YELLOW)
         return True
 
-    def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d", check_syntax: bool = None) -> bool:
+    def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d", check_syntax: bool | None = None) -> bool:
         """
         Reconciles MariaDB 99-leanstack-highqps.cnf with the latest High-QPS engine profile:
         - Dynamically sized in-memory filesort buffers (1M-4M) eliminating on-disk merge spills.
@@ -1401,6 +1401,7 @@ class LeanStackUpgrader:
             log_mb = min(bp_mb // 4, 1024)
 
             # Storage-aware I/O capacity and thread scaling
+            import glob
             is_nvme = False
             is_rotational = False
             try:
@@ -1432,7 +1433,7 @@ class LeanStackUpgrader:
                             with open(b_path, "r") as f_rot:
                                 if f_rot.read().strip() == "1":
                                     is_rotational = True
-            except Exception:
+            except OSError:
                 pass
 
             if is_nvme:

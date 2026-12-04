@@ -1,6 +1,7 @@
-"""Read-only inventory for retiring the legacy WordPress bridge."""
+"""Inventory installed bridge copies and preserve their bytes before retirement."""
 
 import argparse
+import base64
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -12,8 +13,11 @@ import stat
 import sys
 from typing import Literal
 
+from backup import sync_directory
 from deployment import LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, SETTINGS_LEGACY_TEMPLATES
-from tenant_config import GateError, Site, _open_directory, _trusted, read_candidate, read_registry
+from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
+from recovery import write_operation
+from tenant_config import GateError, Site, _open_directory, _trusted, read_candidate, read_candidate_snapshot, read_registry
 
 TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
@@ -158,9 +162,10 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
         return Location(site.domain, str(path), "unresolved", reason)
 
 
-def inventory(root: Path) -> list[Location]:
+def inventory(root: Path, known: frozenset[str] | None = None) -> list[Location]:
     """Return host templates and one static inventory result per registered site."""
-    known = known_digests(root)
+    if known is None:
+        known = known_digests(root)
     paths = [root / "etc/lsctl/templates" / TEMPLATE, root / "opt/leanstack/core/templates" / TEMPLATE]
     legacy = root / "etc/cpctl"
     if not legacy.is_symlink() or os.readlink(legacy) not in ("/etc/lsctl", "lsctl"):
@@ -170,18 +175,80 @@ def inventory(root: Path) -> list[Location]:
     return records
 
 
+def archive_directory(root: Path) -> Path:
+    """Create the host-owned recovery directory outside all tenant roots and persist each new entry."""
+    target = root / "var/backups/lsctl/bridge-retirement"
+    _trusted(root, target, missing=True)
+    directory = root
+    for component in target.relative_to(root).parts:
+        directory = directory / component
+        if not directory.exists():
+            directory.mkdir(mode=0o700)
+            sync_directory(directory.parent)
+    if not target.is_dir() or stat.S_IMODE(target.stat().st_mode) != 0o700:
+        raise ValueError("Bridge archive directory requires mode 0700")
+    return target
+
+
+def archive_copy(root: Path, row: Location, known: frozenset[str], lock: MaintenanceLock) -> Path:
+    """Persist one classified bridge and its restore metadata. Refuse changed or corrupt evidence on retry."""
+    path = Path(row.path)
+    if row.state not in ("managed", "modified") or path.name != (BRIDGE if row.site else TEMPLATE):
+        raise ValueError("Expected an inventoried bridge file")
+    snapshot = read_candidate_snapshot(root, path, limit=LIMIT)
+    if snapshot is None:
+        raise ValueError("Bridge disappeared during capture")
+    body, info = snapshot
+    digest = hashlib.sha256(body).hexdigest()
+    if (digest in known) != (row.state == "managed"):
+        raise ValueError("Bridge classification changed during capture")
+    record: dict[str, object] = {
+        "schema_version": 1, "site": row.site, "path": "/" + str(path.relative_to(root)),
+        "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode),
+        "mtime_ns": info.st_mtime_ns, "size": len(body), "sha256": digest,
+    }
+    # Each content or metadata generation gets a distinct before-image, even for the same site path.
+    key = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+    record["content_base64"] = base64.b64encode(body).decode("ascii")
+    directory = archive_directory(root)
+    target = directory / (key + ".json")
+    _trusted(root, target, missing=True)
+    if not target.exists():
+        write_operation(directory, target.name, record, lock)
+    saved = read_candidate(root, target, limit=2 * LIMIT)
+    if saved is None or stat.S_IMODE(target.stat().st_mode) != 0o600 or json.loads(saved) != record:
+        raise ValueError("Bridge before-image failed readback")
+    return target
+
+
 def main() -> int:
-    """Print versioned JSON. Return 1 for conflicts and 2 for a host inventory failure."""
-    parser = argparse.ArgumentParser(prog="lsctl bridge:inventory", description=__doc__)
+    """Report locations and optional archives. Return 1 for conflicts, 2 for errors, 75 for a busy lease."""
+    parser = argparse.ArgumentParser(prog="lsctl bridge", description=__doc__)
+    parser.add_argument("operation", nargs="?", default="inventory", choices=("inventory", "backup"))
     parser.add_argument("--json", action="store_true", help="JSON is the default output")
-    parser.parse_args()
+    args = parser.parse_args()
     try:
         root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve(strict=True)
-        rows = inventory(root)
+        archives: dict[str, str] = {}
+        if args.operation == "backup":
+            with MaintenanceLock() as lock:
+                known = known_digests(root)
+                rows = inventory(root, known)
+                for row in rows:
+                    if row.state in ("managed", "modified"):
+                        archives[row.path] = str(archive_copy(root, row, known, lock))
+        else:
+            rows = inventory(root)
+    except MaintenanceBusy:
+        print("Bridge backup is busy. Retry after host maintenance.", file=sys.stderr)
+        return BUSY_EXIT
     except (OSError, ValueError, GateError, sqlite3.Error):
-        print("Cannot inspect bridge inventory. Check registry and private template provenance.", file=sys.stderr)
+        print("Cannot complete bridge operation. Check registry, private provenance and backup evidence.", file=sys.stderr)
         return 2
-    print(json.dumps({"schema_version": 1, "locations": [asdict(row) for row in rows]}, sort_keys=True))
+    report: dict[str, object] = {"schema_version": 1, "locations": [asdict(row) for row in rows]}
+    if args.operation == "backup":
+        report["archives"] = archives
+    print(json.dumps(report, sort_keys=True))
     return int(any(row.state in ("modified", "unresolved") for row in rows))
 
 

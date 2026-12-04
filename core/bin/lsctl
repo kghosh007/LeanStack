@@ -542,6 +542,10 @@ EOF
 
 COMMAND="${1:-}"
 
+# Display operator commands and supported arguments, then exit the CLI.
+# Args: none.
+# Stdout: command help.
+# Returns: exits successfully after printing help.
 show_help() {
     cat << 'EOF'
 ==============================================================================
@@ -554,6 +558,7 @@ Commands:
   site:delete     Deep multi-tier site, database & certificate teardown
   site:list       List all registered sites (--json supported)
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
+  bridge:backup     Save private, verified before-images of installed bridge copies
   site:info       Display full credentials & configuration (--json supported)
   profile:list    List all available operational profiles (--json supported)
   profile:show    Display full details of a profile (--json supported)
@@ -610,7 +615,7 @@ require_root() {
 # Decide ownership before any state-dependent mutation read.
 MAINTENANCE_REQUIRED=0
 case "$COMMAND" in
-    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto)
+    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup)
         MAINTENANCE_REQUIRED=1 ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
@@ -645,9 +650,9 @@ fi
 resolve_db_file
 
 case "$COMMAND" in
-    bridge:inventory)
+    bridge:inventory|bridge:backup)
         shift
-        LEANSTACK_DB="$DB_FILE" exec python3 -B "${LIB_DIR}/bridge_retirement.py" "$@"
+        LEANSTACK_DB="$DB_FILE" exec python3 -B "${LIB_DIR}/bridge_retirement.py" "${COMMAND#bridge:}" "$@"
         ;;
     sys:tune|sys-tune|tune)
         require_root

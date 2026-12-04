@@ -176,6 +176,16 @@ def read_candidate(root: Path, path: Path, *, limit: int = MAX_BYTES) -> bytes |
     Refuse links, unsafe metadata and concurrent writes with GateError. Callers select
     the size limit according to the artifact. Configuration inboxes retain MAX_BYTES.
     """
+    snapshot = read_candidate_snapshot(root, path, limit=limit)
+    return None if snapshot is None else snapshot[0]
+
+
+def read_candidate_snapshot(root: Path, path: Path, *, limit: int) -> tuple[bytes, os.stat_result] | None:
+    """Return bounded bytes and metadata from the same descriptor, or None if absent.
+
+    Refuse links, hard links, non-regular files and concurrent content or metadata changes.
+    The caller owns the returned bytes. This read never opens a tenant file for writing.
+    """
     try:
         parent = _open_directory(root, path.parent)
         try:
@@ -192,9 +202,10 @@ def read_candidate(root: Path, path: Path, *, limit: int = MAX_BYTES) -> bytes |
             raise GateError("candidate_invalid")
         body = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
-    if len(body) > limit or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+    if (len(body) > limit or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns or before.st_size != after.st_size):
         raise GateError("candidate_invalid")
-    return body
+    return body, after
 
 
 def _trusted(root: Path, path: Path, *, missing: bool = False) -> Path:

@@ -1,5 +1,7 @@
 """Exercise the read-only bridge inventory through its installed CLI dispatch."""
 
+import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -100,3 +102,65 @@ class BridgeInventoryTests(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, env=env, timeout=15)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(live.is_file())
+
+    def test_backup_captures_each_generation_and_refuses_corrupt_evidence(self) -> None:
+        """Archive exact custom bytes privately, reuse a good copy and leave conflicting evidence intact."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            live = root / "etc/lsctl/templates/leanstack-bridge.php.tpl"
+            live.parent.mkdir(parents=True)
+            live.write_bytes(b"<?php // customized historical bridge")
+            for directory in (root / "etc", root / "etc/lsctl", live.parent):
+                directory.chmod(0o755)
+            live.chmod(0o640)
+            web = root / "home/bravo/htdocs"
+            tenant = web / "wp-content/mu-plugins/leanstack-bridge.php"
+            tenant.parent.mkdir(parents=True)
+            (web / "wp-load.php").write_text("<?php")
+            (web / "wp-config.php").write_text("<?php require_once ABSPATH . 'wp-settings.php';")
+            tenant.write_bytes(live.read_bytes())
+            registry = root / "var/lib/lsctl/sites.db"
+            registry.parent.mkdir(parents=True)
+            with sqlite3.connect(registry) as connection:
+                connection.execute("CREATE TABLE sites (id, domain, user, site_path, php_version)")
+                connection.execute("INSERT INTO sites VALUES (1,'bravo.test','bravo',?,'8.3')", (str(web),))
+            (root / "var").chmod(0o755)
+            cmd = [str(REPO / "core/bin/lsctl"), "bridge:backup"]
+            env = dict(os.environ, LEANSTACK_ROOT=temp, _LEANSTACK_LSCTL_DELEGATED="1")
+            env.pop("LEANSTACK_MAINTENANCE_FD", None)
+
+            def backup(expected: int) -> subprocess.CompletedProcess[str]:
+                """Run the operator entry point with a bounded wait and verify its public exit code."""
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertNotIn("customized historical", result.stdout + result.stderr)
+                return result
+
+            first = backup(1)
+            copies = json.loads(first.stdout)["archives"]
+            archive = Path(copies[str(live)])
+            tenant_archive = Path(copies[str(tenant)])
+            self.assertNotEqual(archive, tenant_archive)
+            self.assertEqual(json.loads(tenant_archive.read_bytes())["site"], "bravo.test")
+            record = json.loads(archive.read_bytes())
+            self.assertEqual(record["path"], "/etc/lsctl/templates/leanstack-bridge.php.tpl")
+            self.assertEqual(record["mode"], 0o640)
+            self.assertEqual(record["uid"], os.getuid())
+            self.assertEqual(record["gid"], live.stat().st_gid)
+            self.assertEqual(base64.b64decode(record["content_base64"], validate=True), live.read_bytes())
+            self.assertEqual(record["sha256"], hashlib.sha256(live.read_bytes()).hexdigest())
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(archive.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(first.stdout, backup(1).stdout)
+            self.assertEqual(len(list(archive.parent.iterdir())), 2)
+            with (root / "run/ls-maintenance.lock").open() as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                backup(75)
+            live.write_bytes(b"<?php // second generation")
+            second = Path(json.loads(backup(1).stdout)["archives"][str(live)])
+            self.assertNotEqual(second, archive)
+            self.assertEqual(record, json.loads(archive.read_bytes()))
+            second.write_text("{}")
+            backup(2)
+            self.assertEqual(second.read_text(), "{}")
+            self.assertEqual(live.read_bytes(), b"<?php // second generation")

@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import time
+from types import TracebackType
 
 
 FD_ENV = "LEANSTACK_MAINTENANCE_FD"
@@ -63,7 +64,9 @@ class MaintenanceLock:
     An environment descriptor is consumed after successful adoption. An explicit
     inherited_fd is borrowed: the caller remains responsible for closing it.
     """
-    def __init__(self, wait_seconds=0, *, test_root=None, inherited_fd=None):
+    def __init__(self, wait_seconds: float | str = 0, *, test_root: Path | str | None = None,
+                 inherited_fd: int | str | None = None) -> None:
+        """Acquire or adopt the host lease within wait_seconds, raising MaintenanceBusy on contention."""
         wait_seconds = float(wait_seconds)
         if not math.isfinite(wait_seconds) or wait_seconds < 0:
             raise ValueError("Maintenance wait must be finite and nonnegative")
@@ -129,10 +132,13 @@ class MaintenanceLock:
             os.close(self.fd)
             self.fd = None
 
-    def __enter__(self):
+    def __enter__(self) -> "MaintenanceLock":
+        """Return the active lease until the enclosing operation exits."""
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
+                 trace: TracebackType | None) -> None:
+        """Release the descriptor and propagate the operation's original result."""
         self.close()
 
 

@@ -13,9 +13,12 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+from typing import TYPE_CHECKING
 
 from backup import artifact_record, sync_directory, verify_backup
 from db import backup as sqlite_backup
+if TYPE_CHECKING:
+    from maintenance import MaintenanceLock
 
 
 def require_lock(lock):
@@ -75,7 +78,8 @@ def replace_file(source, target, owner):
         Path(temporary).unlink(missing_ok=True)
 
 
-def write_operation(directory, name, record, lock):
+def write_operation(directory: Path | str, name: str, record: dict[str, object], lock: "MaintenanceLock") -> None:
+    """Atomically persist a JSON record under a private directory while the caller owns the lease."""
     require_lock(lock)
     directory = Path(directory)
     metadata = directory.stat()

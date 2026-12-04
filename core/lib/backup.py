@@ -21,7 +21,8 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def sync_directory(path):
+def sync_directory(path: Path | str) -> None:
+    """Persist directory entry changes or propagate the filesystem error to the writer."""
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)

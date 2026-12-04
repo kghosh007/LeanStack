@@ -1,6 +1,90 @@
 # LeanStack implementation plan
 
-## Current delivery order — 4 December 2026
+## Remaining implementation plan
+
+**Baseline at `f8e4443` on 4 December 2026.** 22 of 53 tracker tasks are complete in their stated scope. Of the 31 open tasks, 24 lead to the qualified local CLI release and seven belong to later milestones. One of the 24 already passes locally and needs hosted CI. The phase totals below are projections if all preceding rows close. Actual progress comes from dated evidence in the [delivery tracker](docs/implementation/DELIVERY-TRACKER.md).
+
+Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
+
+### 1. Make tenant retirement and runtime changes recoverable · 4 tasks · target 26/53
+
+**First change, issue #0220.** In `lsctl site:delete`, failure of Angie validation, Angie reload or PHP-FPM reload can be discarded. Removal of the pool file also erases the clue the retry uses to decide which FPM service to reload. Returning a nonzero status alone would leave that retry unsafe. [Retirement entry point](core/bin/lsctl) · [Existing CLI failure fixtures](tests/test_reliability_acl_lifecycle.py)
+
+| Task | Proposed commit sequence | Evidence to close |
+| --- | --- | --- |
+| HO-01 | Start with `fix(lifecycle): retain pending service withdrawals during site retirement`. Exercise each of the three failures through the real dispatch branch. Persist the affected service and pending withdrawal before unlinking its configuration. Stop before database and Unix teardown on failure. Next, commit registration-bound retire replay, then resumable create and reconcile in separate changes. | Retry after the file is absent and after a process interruption. Verify the original dump and registration, refusal after domain reuse, one final retirement and a working neighboring shop. Repeat create and reconcile without duplicate resources. |
+| HO-02 | `refactor(angie): route site configuration through its publication owner`. Move vhost callers first, then certificate and trusted-range callers in separate commits. Preserve operator edits and address the valid fixture hostname rejected under #0202. | Fail validation and activation separately. Recover the prior generation, then observe the corrected named HTTPS route while a second site serves. |
+| HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
+| AR-05 | Existing CI jobs are ready. Record the hosted result in an evidence commit when publishing a PR targeting `main` or running the configured push workflow on `main`. This can proceed independently of HO-01. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |
+
+### 2. Route host entry points through their owners · 4 tasks · target 30/53
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| HO-05 | `refactor(db): unify tenant database and grant reconciliation` | Create, retire and restore one tenant. Read back grants and durable defaults. Preserve explicit host overrides and the other tenant's writes across retry and a compatible DB transition. |
+| HO-06 | `refactor(cli): return lifecycle outcomes through existing commands` | Check installed `lsctl` and `cpctl` offline. Compare exit codes and supported JSON for success, busy, conflict, partial completion and missing dependencies. Preserve existing flags and redaction. |
+| HO-04 | `refactor(deploy): reuse resource owners on install and upgrade`. Migrate bootstrap/reinstall, manual/nightly upgrade, and rollback/uninstall in reviewable commits. Include #0203, where recovery after a failed WP-CLI download encounters package-owned PHP module links. | Observe package failure, retry, artifact identity, repeat install, supported transitions and a tenant-preserving uninstall. Existing sites and package-owned links must survive recovery. |
+| QA-01 | `test(release): qualify fresh and populated Ubuntu 24.04 amd64 journeys` | Run the shipped entry points on two independent fixtures. Verify named HTTPS checkout, durable orders, reboot, scheduled cron and timer-driven log rotation. If the historical image cannot be seeded, record its exact blocker and keep the fresh result. [Pilot procedure](docs/implementation/phase-8-validation.md) |
+
+### 3. Deliver site-scoped WordPress changes and caching · 4 tasks · target 34/53
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| WP-02 | `feat(queue): bound and coalesce site settings requests` | Drive two sites with concurrent edits. Observe per-site and host limits, fair service, bounded retries, busy responses and the latest applied revision. Keep WordPress cron on its existing scheduler. |
+| WP-01 | `feat(wordpress): expose approved site settings through the MU plugin` | Verify capability, action nonce, site identity, allowed fields, typed bounds and expected revision. Show accepted, rejected and applied outcomes. The active configuration survives an invalid save. |
+| WP-03 | `feat(audit): record and reconcile site configuration changes` | Correlate actor, site, operation, requested and observed revisions. Interrupt publication, reload and receipt writing separately. Reject conflicting replay and confirm a neighbor can complete checkout during activation. |
+| WP-05 | `test(cache): qualify FastCGI and SSI under mixed shop traffic` | Exercise HIT, MISS, TTL change, targeted edit/purge and fresh dynamic fragments. Check action-specific nonces, private cart and checkout, and a warm neighbor. Run on origins. Each public CDN/custom cutover retains its individual gate. |
+
+### 4. Qualify placement, isolation and edge protection · 6 tasks · target 40/53
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| PL-01 | `feat(placement): preview and persist site reservations` after owner review of the hosting promise | Preview shared, dedicated and mixed operation independently of application profile. Recommend reserving worker slots and estimated RAM under admission control, with shared CPU scheduling. Four workers at 128 MiB plus 32 MiB overhead each cost 640 MiB. Credit capacity already charged to an existing pool. Check migration, refusal and release after verified retirement. [Placement proposal](docs/implementation/MODULE-CONTRACTS.md#recommended-first-dedicated-placement) |
+| PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants, Valkey scope and any offered SFTP boundary. |
+| PL-03 | `test(placement): exercise reservations on a mixed host` | Exercise concurrent admission, exhausted capacity and single-site changes under contention. Verify refusal precedes allocation, reservations reconcile once and the neighboring tenant continues serving. Publish only the capacity demonstrated. |
+| SC-01 | `test(tls): qualify Angie certificate issuance and renewal` | Use authorized names and Let's Encrypt staging. Observe hardened configuration, named chain, fallback, renewal, expiry reporting and continuity through failed renewal and recovery. |
+| SC-02 | `test(tls): verify negotiated hybrid key exchange` | Record client, Angie, TLS library and negotiated group. Exercise the conventional client policy and report an unavailable hybrid group accurately. |
+| SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
+
+SC-01 and SC-03 can proceed once HO-02 closes. SC-02 follows SC-01. Placement policy review affects PL-01 and its dependants. Independent work can advance while an input is pending.
+
+### 5. Prove operations and recovery · 3 tasks · target 43/53
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| OP-01 | `feat(health): report observed tenant and host health` | Report named HTTPS, PHP, DB/cache, oldest queued work, scheduler, backups, disk/inodes and logs with observation times. Fail one layer at a time. Check repair bounds, operator-disabled state and scheduled rotation under traffic. |
+| OP-02 | `fix(restore): resume an interrupted single-site database restore` | Preview, drain target writers and retain a verified recovery copy. Interrupt import and recover. Compare orders at the restore point, record the loss window and payment reconciliation, and verify continuing writes on the neighbor. |
+| OP-03 | `test(recovery): rebuild a compatible host from independent artifacts` | On a separate clean host, retrieve the backup without depending on the failed host. Restore files, uploads, grants, secrets and configuration. Verify orders and time both tenant and full-host recovery against the configured objectives. [Recovery policy](docs/implementation/CONFIGURABLE_BACKUP_POLICY.md) |
+
+### 6. Qualify and publish the local CLI release · 3 tasks · target 46/53
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| QA-02 | `test(release): record the supported OS and CPU matrix` | Qualify Ubuntu 22.04 and 24.04, each on amd64 and arm64, with independent fresh and populated-upgrade paths. Reuse QA-01 receipts when candidate and scope match. Report all eight paths and declared runtime transitions with passed, failed, blocked and unrun counts. Track the four Ubuntu 26.04 candidate paths separately. |
+| QA-03 | `test(perf): measure two-shop and density workloads` | Agree workload, soak duration and thresholds before measurement. Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
+| QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
+
+### 7. Deliver later extensions · 7 tasks · target 53/53
+
+The two recovery options can proceed independently once selected and OP-02 passes. The management clients follow the qualified local CLI. Each row below has its own release scope.
+
+| Task | Proposed commit | Evidence to close |
+| --- | --- | --- |
+| EX-01 | `feat(backup): transfer and retrieve verified backups off host` | For each selected provider, retrieve on another host, verify, restore, rotate credentials and check retention. |
+| EX-02 | `feat(recovery): restore MariaDB to a selected transaction` | Restore a base and continuous log chain. Verify orders on both sides of the cutoff and measure recovery time. A broken chain must be reported before declaring success. |
+| UI-01 | `feat(tui): drive local management through CLI operations` | Compare CLI/TUI read, change, busy and recovery outcomes. Preserve the installer TUI. |
+| FL-01 | `feat(fleet): enroll hosts and authorize scoped operations` | Verify versioned host/site/action permissions, enrollment, revocation, capabilities, redacted status, stale hosts and offline local CLI. |
+| FL-02 | `feat(fleet): carry typed operations over SSH and agent transports` | Check host identity, mixed versions and lost acknowledgements. A retry by operation ID must apply the change exactly once. |
+| UI-02 | `feat(pwa): manage two hosts through the fleet API` | Verify site-scoped changes, disconnect, reconnect and audit readback. Start after FL-02. |
+| UI-03 | `feat(mobile): manage hosts with a revocable device identity` | On each selected platform, verify credential storage, revocation, retry and matching audit results. Can proceed alongside the PWA after FL-02. |
+
+### Commit and progress checks
+
+For each behavior change, start with the smallest failing public-entry-point check and commit it with its fix. For qualification work, run the existing fixture first and add coverage only for the missing observation. Include source types, callable documentation, units, bounds, ownership and failure behavior with the implementation. Activate the pinned developer environment and run the changed-callable gate, strict types and native parsers for the affected languages. Run full Python discovery with disk-backed scratch and all ten shell checks at each milestone. [Engineering commands](devtools/README.md)
+
+For a host mutation, retain evidence from the marked disposable environment showing the exact revision, service versions, success, interruption or failure, retry and the neighboring tenant's outcome. Keep secrets out of receipts. Update the tracker only when its exit check passes. Report **completed/53**, newly closed IDs, remaining blockers and the next eligible task at each milestone. If a dependency is blocked, keep its row open and continue an independent row. [Feature and delivery tracker](docs/implementation/DELIVERY-TRACKER.md)
+
+## Earlier December delivery order
 
 1. **Archive and retire the WordPress bridge.** Start with **CL-01**. Restore the archived source to a temporary directory and compare its bytes with the working template before removal. Then retire its packaging, installation and existing site copies, with explicit handling for operator edits and content freshness.
 2. **Rebuild the host architecture one operation at a time.** Define authority, state, types, failure behavior and recovery before switching a caller. After cleanup and contract definition, fix failed database teardown first. Use installed commands, live service observations and an unaffected tenant to verify each cutover. [Modular architecture](docs/audits/2026-12-04/MODULAR-ARCHITECTURE.md)

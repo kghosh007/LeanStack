@@ -10,6 +10,7 @@ Individual developers, agencies and enterprises choose shared, dedicated or mixe
 
 ## How to use the tracker
 
+- Follow the [remaining implementation plan](../../plan.md#remaining-implementation-plan) for proposed commits, their order and projected milestone totals. The rows here record actual completions.
 - Pick the earliest eligible task on the critical path. Each row names its owning subsystem, direct prerequisites and the observation required to close it. Independent repairs may proceed once their prerequisites pass. The numbered stages set rollout order.
 - **Ready** means prerequisites are satisfied and the task can start. **Planned** means scheduled. **Partial** means implementation or narrower evidence exists and the listed acceptance check remains open. **Later** marks work outside the current local-host delivery. Use **Active**, **Blocked** or **Done** as work advances. Initial states describe this working tree.
 - When starting a row, add the implementer and candidate revision. For a blocker, record the failed observation, affected scope and the issue or artifact needed to proceed. For completion, append a dated evidence link including revision, entry point, environment, expected and observed outcomes, and skips. Record failure, retry and tenant impact for a host mutation. Use existing evidence files where possible.

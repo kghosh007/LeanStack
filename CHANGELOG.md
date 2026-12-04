@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+Fresh WordPress sites use independent MU plugins for cache invalidation and scheduled work. The large WordPress administration bridge has been archived. Upgrades preserve installed tenant copies, including customized and CDN-enabled sites, while deploying the replacement page-cache helper.
+
+Run `lsctl bridge:inventory` and `lsctl bridge:backup` before selecting an origin-only site for `lsctl bridge:retire`. Retirement removes the legacy dashboard and its optimization schedule. Existing site settings and unrelated events survive. Public CDN qualification remains pending. [Operator procedure](docs/implementation/bridge-retirement.md)
+
 ## [1.3.2] - 2026-10-20 - *Codename: Hyperion-SR2*
 
 ### Fixed

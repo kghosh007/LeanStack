@@ -287,11 +287,9 @@ New sites request a 1 MiB metadata zone and a 64 MiB disk target for about 4,096
   - Background Cache Updates (`fastcgi_cache_background_update on;`): Serves stale response while refreshing cache in background.
   - Automatic Bypass: Bypasses cache on `POST` requests, query parameters, logged-in cookies (`wordpress_logged_in_*`), WooCommerce cart cookies (`woocommerce_items_in_cart`), and checkout/admin URLs.
 
-#### Managing FastCGI cache from WordPress
+#### Managing FastCGI cache
 
-In **Tools > LeanStack Cache**, save the enable switch and default TTL. The setting takes effect when Gatekeeper confirms the revision for this site's cache configuration. The existing presets range from one minute to seven days. The host accepts positive durations from one second through seven days. Use the enable switch to disable caching.
-
-The default TTL applies when Angie stores a new response. If a product price must change immediately, use the existing single-URL purge after updating the product. Lowering the TTL leaves already stored entries with their original expiry. With background refresh enabled, the first request after expiry may still see the old response while Angie refreshes it.
+A bridge-free site uses the applied host cache policy. The default TTL controls newly stored responses. The page-cache MU plugin invalidates affected URLs after a content change. The legacy dashboard controls remain available only on installations awaiting retirement.
 
 The managed stack honors an upstream `X-Accel-Expires` override. Its private-response check prevents storage when the application sends `Cache-Control: private`, `no-cache` or `no-store`. The global FastCGI policy ignores ordinary upstream `Cache-Control` and `Expires` as TTL sources. Browser or CDN caching has its own policy.
 
@@ -302,15 +300,13 @@ The Must-Use plugin automatically purges the single-URL cache, homepage, and blo
 
 ### 4.2 Multi-Tenant PHP OPcache Safe Invalidation
 * **Security Lockout:** `opcache_reset()` is permanently disabled in `pool.conf.tpl` `disable_functions` to prevent noisy-neighbor attacks where one site invalidates bytecode for the entire server.
-* **Tenant-Scoped Invalidation:** In **Tools > LeanStack Cache > OPcache & APCu Purging**, click **Invalidate Tenant OPcache Scripts**.
-* **Engine:** Loops through `opcache_get_status(true)`, matches only scripts whose file path starts with the requesting tenant's `ABSPATH`, and invalidates each script with `opcache_invalidate($path, true)`.
+Per-tenant manual OPcache invalidation was a legacy dashboard action. The host still disables global reset in tenant pools.
 
 ---
 
 ### 4.3 APCu Application Cache (<3µs RAM Latency)
 * **Zero Conflict with Redis:** LeanStack deploys APCu acceleration via `wp-content/mu-plugins/leanstack-apcu.php` rather than dropping `object-cache.php`. This preserves full compatibility with Valkey and the `redis-cache` plugin.
 * **Cryptographic Tenant Isolation:** Keys are automatically prefixed with `'ls_' . md5(AUTH_SALT . DB_NAME) . ':'`.
-* **Tenant Flush:** In **Tools > LeanStack Cache**, click **Flush Tenant APCu Memory**. Uses `APCUIterator` with regex matching on the site prefix to delete only the requesting site's keys.
 
 ---
 
@@ -331,9 +327,8 @@ WordPress generates a form nonce for a specific action and session. LeanStack pr
 ---
 
 ### 4.5 Cloudflare Edge CDN Integration
-* **Credentials:** In **Tools > LeanStack Cache > Cloudflare Edge CDN**, enter your Cloudflare **Zone ID** and **API Token** (with `Zone.Cache Purge` permission).
-* **Automatic Single-URL Sync:** Post updates automatically purge Cloudflare Edge CDN alongside local FastCGI cache.
-* **Full Zone Flush:** Dispatches `{"purge_everything": true}` via Cloudflare API v4.
+
+Existing CDN installations keep their legacy bridge and credentials until their public edge is qualified. Run `lsctl bridge:inventory` before planning a cutover. The replacement MU plugin can request URL purges using saved site options. The origin-only retirement command rejects configured CDN sites.
 
 ---
 
@@ -419,7 +414,7 @@ File publication verifies byte integrity and selected-file recovery. It does not
 LeanStack uses the host's `logrotate.timer`. Each managed file rotates weekly or at the next scheduler check after it grows beyond 16 MiB. Four archives are retained. The newest archive is uncompressed, and older archives are compressed. The threshold is checked on the host's schedule. Measure peak growth between checks when reserving disk space.
 
 - Watcher and updater logs live under `/var/log/lsctl`. An existing separate `/var/log/cpctl` directory retains its historical entries.
-- Managed Angie access/error logs and PHP-FPM slow logs live in `/var/log/lsctl/sites/<user>/`. The site's WordPress dashboard can view and download these logs. Clear applies to writable site logs. Logs from before a site's migration remain in `/home/<user>/logs`.
+- Managed Angie access/error logs and PHP-FPM slow logs live in `/var/log/lsctl/sites/<user>/`. On installations with the legacy bridge, the WordPress dashboard can view and download these logs. Clear applies to writable site logs. Logs from before a site's migration remain in `/home/<user>/logs`.
 - Managed WordPress debug and mail logs in `/home/<user>/logs` rotate as the site account. Operator-selected destinations retain their own policy. The installer reports overlapping rules and preserves existing operator files.
 
 Inspect the actual schedule, parser output and last run with these commands.
@@ -468,7 +463,7 @@ LeanStack eliminates monolithic Nginx configurations by providing safe, isolated
 4. **Security Headers (`security-headers.conf`):** HTTP security headers compiled directly into Angie directives.
 
 ### 5.2 Security Headers & WebAssembly Media Support
-Configured via WordPress Admin under **Settings > Security Headers**:
+Existing applied policies survive retirement. The legacy bridge provided the WordPress settings screen. Host security headers include the following directives.
 * **Content Security Policy (CSP):** Automatically includes `worker-src 'self' blob:;`, required for client-side WebAssembly media processing (Wasm-vips in WordPress 7.1+) to prevent fallback to heavy server-side ImageMagick.
 * **Framing & Clickjacking:** `X-Frame-Options SAMEORIGIN` or `DENY`.
 * **MIME Sniffing:** `X-Content-Type-Options nosniff`.
@@ -498,7 +493,7 @@ LeanStack uses native Linux systemd timers instead of visitor-triggered WordPres
 
 ### Running and checking scheduled jobs
 
-Run `sudo lsctl cron:run --domain=shop.example` to dispatch one registered site. Use `sudo lsctl cron:run` to start a rotating batch. Inspect dispatch with `sudo lsctl cron:status --json`. The WordPress administrator can also use **Run Now** in the LeanStack cron dashboard. Both paths take the same site lock. A busy site already has a runner. The host command exits with 75 when the host is busy or every visited site is busy. Failures and timeouts produce a nonzero exit.
+Run `sudo lsctl cron:run --domain=shop.example` to dispatch one registered site. Use `sudo lsctl cron:run` to start a rotating batch. Inspect dispatch with `sudo lsctl cron:status --json`.
 
 For a delayed job, first check the timer, then the last scheduled batch. `visited` counts dispatch attempts. `deferred` counts sites still waiting when that batch closed. `oldest_dispatch_wait_seconds` measures time since a known host dispatch. `unknown_dispatch_sites` counts sites without a usable dispatch time. To investigate a specific order, check its due hook and the WooCommerce or Action Scheduler record inside the site.
 
@@ -506,11 +501,11 @@ The host reserves 60 seconds per site plus five seconds for termination. Batches
 
 ### Reviewing a failed or interrupted hook
 
-If a shipping hook bought a label and then exited, check the carrier before repeating it. In the LeanStack cron dashboard, inspect the hook, scheduled time and attempt state. **Acknowledge occurrence** after reconciling the external effect. Use **Retry occurrence** only when replay is safe. Confirm the external check and submit once. An old form cannot replay a newer attempt. A future recurrence keeps its own identity.
+If a shipping hook bought a label and then exited, check the carrier before repeating it. On installations retaining the legacy cron dashboard, inspect the hook, scheduled time and attempt state. **Acknowledge occurrence** after reconciling the external effect. Use **Retry occurrence** only when replay is safe. Confirm the external check and submit once. An old form cannot replay a newer attempt. A future recurrence keeps its own identity.
 
 A callback counts as successful when it returns. A scheduling failure or an uncertain callback stays visible across later runs. The tenant-private journal retains up to 20 run summaries and 64 unresolved occurrences within a 1 MiB snapshot. A full journal stops new claims until an administrator resolves entries. Keep its directory and lock in place. Deleting them discards evidence and can break exclusion with a running process.
 
-An individual event with more than 64 KiB of serialized arguments stays in WordPress. Other eligible events can still run. The dashboard counts blocked occurrences and shows up to ten hook names, due times and reasons. Inspect the owning plugin. For a large job, store its input with the plugin and schedule a small identifier.
+An individual event with more than 64 KiB of serialized arguments stays in WordPress. Other eligible events can still run. The legacy dashboard counts blocked occurrences and shows up to ten hook names, due times and reasons. Inspect the owning plugin. For a large job, store its input with the plugin and schedule a small identifier.
 
 Ordinary hooks get zero automatic retries. A plugin that owns an idempotent operation can opt in by exact hook name. For example, a catalog index rebuild that overwrites the same derived index can declare:
 

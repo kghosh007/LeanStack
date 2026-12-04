@@ -1002,35 +1002,35 @@ location ~* ^/wp-content/uploads/(.+)\.(png|jpe?g)$ {
             Cryptographic Isolation in Shared Infrastructure
           </h2>
 <p class="text-sm sm:text-base text-[#A9A6A5] mt-3 max-w-2xl mx-auto">
-            Shared servers usually suffer from noisy neighbors and OPcache cache-clearing attacks. See how LeanStack scopes invalidation strictly per-tenant ABSPATH.
+            See how a content edit affects two sites with separate Angie cache zones.
           </p>
 </div>
 <div class="editorial-card rounded-2xl p-6 sm:p-10 border border-[#332F2C] grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
 <div class="lg:col-span-5 space-y-4">
-<p class="text-xl font-bold text-[#F7F3F2]">Scoped OPcache &amp; Cryptographic APCu</p>
+<p class="text-xl font-bold text-[#F7F3F2]">Site-specific page caches</p>
 <p class="text-xs text-[#A9A6A5] leading-relaxed">
-              Global <code class="text-[#F7F3F2]">opcache_reset()</code> is blocked in PHP disable_functions. When Site Alpha purges its cache, <code class="text-[#F7F3F2]">leanstack-bridge.php</code> invalidates only files belonging to its ABSPATH. Site Beta remains 100% warm.
+              The page-cache MU plugin expires affected URLs in the edited site’s cache. The neighboring site keeps its cached pages.
             </p>
 <div class="p-4 rounded-xl bg-[#110F0E] border border-[#332F2C] space-y-3">
 <div class="flex items-center justify-between text-xs">
 <span class="text-[#A9A6A5]">Site Alpha (E-Commerce)</span>
-<span class="text-[#00D084] font-mono" id="isolation-alpha-status">100% Warm In RAM</span>
+<span class="text-[#00D084] font-mono" id="isolation-alpha-status">Cached</span>
 </div>
 <div class="flex items-center justify-between text-xs">
 <span class="text-[#A9A6A5]">Site Beta (Corporate Blog)</span>
-<span class="text-[#00D084] font-mono" id="isolation-beta-status">100% Warm In RAM</span>
+<span class="text-[#00D084] font-mono" id="isolation-beta-status">Cached</span>
 </div>
 </div>
 <div>
 <button class="btn-vermilion text-xs py-2.5 px-4 w-full" id="isolation-test-purge-btn">
-<span>Trigger Site Alpha OPcache Purge</span>
+<span>Simulate a Site Alpha edit</span>
 <span class="font-bold">→</span>
 </button>
 </div>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs">
 <div class="text-[#9E9A98] mb-2">// Multi-Tenant Kernel &amp; Runtime Audit</div>
-<pre class="text-[#00D084] whitespace-pre-wrap leading-relaxed" id="isolation-log-output">[READY] Click trigger above to test OPcache isolation and cryptographic key scoping.</pre>
+<pre class="text-[#00D084] whitespace-pre-wrap leading-relaxed" id="isolation-log-output">[READY] Simulate an edit to see both sites’ cache responses.</pre>
 </div>
 </div>
 </div>
@@ -1066,11 +1066,10 @@ location ~* ^/wp-content/uploads/(.+)\.(png|jpe?g)$ {
 </div>
 <div class="editorial-card rounded-xl p-8 border border-[#332F2C]">
 <div class="w-10 h-10 rounded-xl bg-[#00D084]/15 text-[#00D084] flex items-center justify-center font-bold text-lg mb-4">📊</div>
-<p class="text-xl font-bold text-[#F7F3F2] mb-2">Real-Time In-Dashboard Telemetry</p>
+<p class="text-xl font-bold text-[#F7F3F2] mb-2">Host scheduler status</p>
 <p class="text-xs text-[#A9A6A5] leading-relaxed mb-4">
-              Inside WordPress Admin (<code class="text-[#F7F3F2]">Tools &gt; LeanStack Cache</code>), operators inspect real-time FastCGI disk size, OPcache hit rates, APCu key counts, and physical RSS process memory read directly from <code class="text-[#F7F3F2]">/proc/[pid]/status</code>.
+              Operators inspect scheduler state with <code>lsctl cron:status --json</code>.
             </p>
-<div class="text-[11px] font-mono text-[#00D084]">✔ Zero mystery load</div>
 </div>
 </div>
 </div>
@@ -1120,7 +1119,7 @@ sudo lsctl wp:create \
 [INFO] Creating POSIX user wp_shop (UID 1042)...
 [INFO] Sizing FastCGI cache zone: CACHE_shop (512MB RAM cap)...
 [INFO] Generating Let's Encrypt certificate with automated ACME renewal...
-[INFO] Deploying LeanStack Performance MU-plugins (bridge, holepunch, apcu)...
+[INFO] Deploying LeanStack Performance MU-plugins (page-cache, holepunch, apcu)...
 ✔ Site deployed in 2.8s: https://shop.example.com</pre>
 </div>
 </div>

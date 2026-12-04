@@ -195,7 +195,7 @@
  <span class="text-[#00D084]">│</span>  • PHP 8.1, 8.2, 8.3, 8.4, 8.5<span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Real-time Stream Scanners  <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • Isolated Linux POSIX Users <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Kernel nftables Bouncer    <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • Sandboxed open_basedir     <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Auto SSH &amp; CF Whitelists   <span class="text-[#FF6900]">│</span>
- <span class="text-[#00D084]">│</span>  • Per-Tenant OPcache Purges  <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">└───────────────────────────────┘</span>
+ <span class="text-[#00D084]">│</span>  • Per-Site FastCGI Caches  <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">└───────────────────────────────┘</span>
  <span class="text-[#00D084]">│</span>  • Safe APCu Object Memory    <span class="text-[#00D084]">│</span>
  <span class="text-[#00D084]">└──────┬─────────────────┬──────┘</span>
         <span class="text-[#00D084]">│</span>                 <span class="text-[#00D084]">│</span>
@@ -433,47 +433,31 @@ ExecStart=/usr/local/bin/ls-cron-queue --all --timeout=120
 <span class="text-[#00D084]">[CRON]</span> Released lock. Zero visitor impact.</pre>
 </div>
 </div>
-<!-- CHAPTER 6: WORDPRESS INTERNAL TINKERING & TELEMETRY BRIDGE -->
+<!-- CHAPTER 6: WORDPRESS MUST-USE PLUGINS -->
 <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
 <div class="lg:col-span-5">
 <span class="badge-pill badge-vermilion mb-3">WordPress Internal Engine</span>
 <h2 class="text-2xl sm:text-3xl font-serif text-[#F7F3F2] tracking-tight mb-4">
-            The Must-Use Performance &amp; Telemetry Triumvirate
+            WordPress must-use plugins
           </h2>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
-            LeanStack doesn't rely on heavyweight third-party optimization plugins that inject bloated JavaScript into pages. Instead, three surgical Must-Use plugins are deployed into every tenant's <code class="text-[#F7F3F2] font-mono">wp-content/mu-plugins/</code>:
+            LeanStack installs site-specific helpers in <code class="text-[#F7F3F2] font-mono">wp-content/mu-plugins/</code>:
           </p>
 <ul class="text-xs text-[#A9A6A5] space-y-3 font-mono">
 <li>
-<strong class="text-[#F72B00]">1. leanstack-bridge.php:</strong> In-dashboard cache management, single-URL surgical cache unlinking, OPcache tenant filter, and real-time physical RSS memory telemetry read directly from <code class="text-[#F7F3F2]">/proc/[pid]/status</code>.
+<strong class="text-[#F72B00]">leanstack-page-cache.php</strong> invalidates affected page URLs after a post or product changes.
             </li>
 <li>
-<strong class="text-[#FF6900]">2. leanstack-holepunch.php:</strong> Native Angie SSI dynamic punch-holes with visual builder canvas protection for Bricks, Elementor, Divi, and Breakdance.
+<strong class="text-[#FF6900]">leanstack-holepunch.php</strong> Native Angie SSI dynamic punch-holes with visual builder canvas protection for Bricks, Elementor, Divi, and Breakdance.
             </li>
 <li>
-<strong class="text-[#00D084]">3. leanstack-apcu.php:</strong> Isolated tenant memory transient cache with cryptographic prefixes, with zero conflict against Valkey / Redis Object Cache Pro.
+<strong class="text-[#00D084]">leanstack-apcu.php</strong> Isolated tenant memory transient cache with cryptographic prefixes, with zero conflict against Valkey / Redis Object Cache Pro.
             </li>
 </ul>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs text-[#F7F3F2]">
-<div class="text-[#9E9A98] mb-2">// Real-Time Physical RSS Memory Telemetry Extraction</div>
-<pre class="overflow-x-auto text-[#A9A6A5]">
-<span class="text-[#9E9A98]">/**
- * Extracts true physical RSS memory from Linux kernel /proc entry
- * Bypasses inaccurate memory_get_usage() userland metrics
- */</span>
-<span class="text-[#FF6900]">public static function</span> <span class="text-[#F72B00]">get_tenant_rss_memory</span>() {
-    $pid = getmypid();
-    $status_file = "/proc/{$pid}/status";
-    
-    if (file_exists($status_file) &amp;&amp; is_readable($status_file)) {
-        $content = file_get_contents($status_file);
-        if (preg_match('/VmRSS:\s+(\d+)\s+kB/i', $content, $matches)) {
-            return round(intval($matches[1]) / 1024, 2) . ' MB';
-        }
-    }
-    return 'N/A';
-}</pre>
+<div class="text-[#9E9A98] mb-2">Site scheduler status</div>
+<pre class="overflow-x-auto text-[#A9A6A5]">sudo lsctl cron:status --json</pre>
 </div>
 </div>
 <!-- CHAPTER 7: CONTROL PLANE & INOTIFY GATEKEEPER -->
@@ -502,7 +486,7 @@ root@vps:~# sudo lsctl update
   ✔ Applying core/migrations/0002_add_cache_and_cf_settings.py
   ✔ Transaction committed (schema_migrations updated)
 <span class="text-[#FF6900]">&gt;&gt;&gt; Step 4: Reconcile Tenant Sites</span>
-  ✔ Synchronized leanstack-bridge.php, leanstack-holepunch.php
+  ✔ Synchronized leanstack-page-cache.php, leanstack-holepunch.php
   ✔ Validated 18 tenant Angie config slots
 <span class="text-[#00D084]">✔ UPGRADE SUCCESSFUL. Zero dropped requests.</span></pre>
 </div>

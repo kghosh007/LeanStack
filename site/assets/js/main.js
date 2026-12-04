@@ -886,9 +886,9 @@ function initCacheArchitectureSimulator() {
     logEl.innerHTML = `
 <span class="text-[#00D084] font-bold">[SURGICAL FASTCGI INVALIDATION]</span>
 1. WordPress hook <code class="text-[#F7F3F2]">save_post</code> triggered for post_id=1492 (/product/sneakers/).
-2. leanstack-bridge.php calculated exact Angie FastCGI MD5 key: <code class="text-[#F7F3F2]">c4ca4238a0b9238...</code>
-3. Level 1:2 cache file <code class="text-[#F7F3F2]">/var/cache/angie/sites/.../8/38/c4ca4238...</code> unlinked in 0.18ms!
-4. ZERO THUNDERING HERD: Homepage, Catalog, and About pages stayed 100% warm in memory!
+2. The page-cache MU plugin queues the affected URLs.
+3. Angie expires the matching entries in the edited site’s zone.
+4. A new request fills each expired entry with fresh content.
     `.trim();
 
     setTimeout(() => {
@@ -1160,7 +1160,7 @@ sudo lsctl wp:create \\
 [INFO] Creating POSIX user wp_shop (UID 1042)...
 [INFO] Sizing FastCGI cache zone: CACHE_shop (512MB RAM cap)...
 [INFO] Generating Let's Encrypt certificate with automated ACME renewal...
-[INFO] Deploying LeanStack Performance MU-plugins (bridge, holepunch, apcu)...
+[INFO] Deploying LeanStack Performance MU-plugins (page-cache, holepunch, apcu)...
 ✔ Site deployed in 2.8s: https://shop.example.com`,
 
     nginx: `# Per-tenant custom rules with ZERO sudo privileges
@@ -1312,15 +1312,13 @@ function initSharedInfraIsolationInspector() {
 
   purgeBtn.addEventListener('click', (e) => {
     e.preventDefault();
-    alphaStatus.innerHTML = '<span class="text-[#F72B00] animate-pulse">Bytecode Invalidated (0.2ms)</span>';
-    betaStatus.innerHTML = '<span class="text-[#00D084] font-bold">100% WARM (Unaffected)</span>';
+    alphaStatus.innerHTML = '<span class="text-[#F72B00] animate-pulse">Edited page: MISS</span>';
+    betaStatus.innerHTML = '<span class="text-[#00D084] font-bold">Neighboring page: HIT</span>';
 
     if (isolationLog) {
       isolationLog.innerHTML = `
-<span class="text-[#FF6900]">[OPCACHE]</span> opcache_reset() blocked (forbidden).
-<span class="text-[#FF6900]">[FILTER]</span> Scoped to /home/wp_alpha/htdocs/: invalidated 14 scripts via opcache_invalidate().
-<span class="text-[#00D084]">[APCU]</span> Deleted keys matching regex '^ls_9a4f...': Site Beta keys untouched.
-<span class="text-[#00D084]">✔ Multi-tenant isolation verified: Site Beta suffered ZERO performance penalty.</span>
+<span class="text-[#FF6900]">[Site Alpha]</span> First request after editing the page: MISS.
+<span class="text-[#00D084]">[Site Beta]</span> Request for the neighboring site’s warm page: HIT.
       `.trim();
     }
   });

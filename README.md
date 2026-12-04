@@ -175,6 +175,9 @@ sudo lsctl site:list --json
 
 # Inspect legacy WordPress bridge locations and ownership before retirement.
 sudo lsctl bridge:inventory
+sudo lsctl bridge:backup
+# For a confirmed origin-only site after upgrading the independent MU plugins
+sudo lsctl bridge:retire --domain=shop.example --origin-only
 ```
 
 ### 4. Inspect Site Details & Credentials
@@ -243,7 +246,7 @@ LeanStack includes an autonomous upgrade engine (`lsctl update` / `update.sh`) e
 
 * **Pre-Flight Integrity Checks:** Validates Angie configuration syntax (`angie -t`) before modifying any state.
 * **Non-Destructive Schema Migrations:** Numbered forward migrations (`core/migrations/`) executed inside SQLite transactions, maintaining `schema_migrations` tracking.
-* **Zero-Downtime Tenant Reconciliation:** Automatically updates Must-Use plugins (`leanstack-bridge`, `leanstack-holepunch`, `leanstack-apcu`, `leanstack-shield`) across all active tenant sites.
+* **Zero-Downtime Tenant Reconciliation:** Automatically updates Must-Use plugins (`leanstack-page-cache`, `leanstack-holepunch`, `leanstack-apcu`, `leanstack-shield`) across all active tenant sites.
 * **Rollback & Dry-Run Guarantees:** Supports `sudo lsctl update --dry-run` and automatically backs up `/var/lib/cpctl/sites.db` before applying changes.
 
 ```bash

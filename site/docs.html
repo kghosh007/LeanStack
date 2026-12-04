@@ -367,8 +367,8 @@ sudo lsctl site:info shop.example.com --json</code>
           </p>
 <ul>
 <li><strong>Zero Noisy-Neighbor Cache Flushing:</strong> Purging site A has zero impact on the cache hit ratio of site B.</li>
-<li><strong>Surgical Single-URL Invalidation:</strong> When a post or page is published, updated, or trashed, LeanStack's Must-Use plugin calculates the MD5 hash of the URL and deletes only that specific cache file via <code class="text-[#F7F3F2] font-mono">levels=1:2</code> directory unlinking.</li>
-<li><strong>In-Dashboard Controls:</strong> Inside WordPress Admin, navigate to <strong>Tools &gt; LeanStack Cache</strong> to toggle caching on/off, change TTL, flush the entire site cache, or invalidate a specific URL.</li>
+<li><strong>Content edits</strong> The page-cache MU plugin invalidates the changed permalink and associated listing pages in the site’s Angie cache.</li>
+<li><strong>Upgrading an existing site</strong> Run <code>lsctl bridge:inventory</code> to identify legacy copies. Back up the installed file before retiring an origin-only site.</li>
 </ul>
 <h3>5.2 Universal SSI Hole-Punching</h3>
 <p>
@@ -391,7 +391,7 @@ sudo lsctl site:info shop.example.com --json</code>
           </p>
 <h3>5.4 Cloudflare Edge CDN Integration</h3>
 <p>
-            Configure your Cloudflare <strong>Zone ID</strong> and <strong>API Token</strong> under <strong>Tools &gt; LeanStack Cache &gt; Cloudflare Edge CDN</strong>. Single post updates trigger dual invalidation: clearing local FastCGI microcache files and Cloudflare Edge caches simultaneously.
+            Existing Cloudflare deployments keep their legacy bridge and saved credentials until public edge freshness has been verified for that site.
           </p>
 </section>
 <!-- SECTION 6 -->

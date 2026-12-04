@@ -122,7 +122,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -d "${INSTALL_DIR}/core/bin" ]; then
         for template in "${INSTALL_DIR}/core/templates/"*; do
             # Keep managed tenant callers and template provenance for the checked rollout.
             case "${template##*/}" in
-                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|leanstack-holepunch.php.tpl|wp-config.php.tpl|vhost.conf.tpl|pool.conf.tpl) continue ;;
+                leanstack-cron.php.tpl|leanstack-bridge.php.tpl|leanstack-holepunch.php.tpl|leanstack-page-cache.php.tpl|wp-config.php.tpl|vhost.conf.tpl|pool.conf.tpl) continue ;;
             esac
             cp -a "$template" /etc/lsctl/templates/ 2>/dev/null || true
         done

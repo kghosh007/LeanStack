@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -15,6 +16,15 @@ REPO = Path(__file__).resolve().parents[1]
 
 class BridgeInventoryTests(unittest.TestCase):
     """Use an isolated registry and tenant tree without starting WordPress."""
+
+    @unittest.skipUnless(shutil.which("php"), "PHP CLI required for page-cache fixture")
+    def test_independent_content_hooks_and_scoped_cache_purge(self) -> None:
+        """Evict both cache namespaces and require a real provider acknowledgement."""
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run(["php", str(REPO / "tests/integration/page-cache.php"),
+                                     str(REPO / "core/templates/leanstack-page-cache.php.tpl"), temp],
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_inventory_distinguishes_ownership_and_layout_without_changes(self) -> None:
         """Inspect two sites repeatedly and preserve customized files and schedules."""

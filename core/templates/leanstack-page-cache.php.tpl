@@ -1,0 +1,163 @@
+<?php
+/**
+ * Plugin Name: LeanStack Page Cache
+ * Description: Invalidate public WordPress and WooCommerce pages after a content change.
+ */
+
+declare(strict_types=1);
+namespace LeanStack\PageCache;
+
+defined( 'ABSPATH' ) || exit;
+
+/** Register only content hooks. The old bridge can coexist during a rolling upgrade. */
+function register(): void {
+    if ( class_exists( 'LeanStackBridge', false ) ) {
+        return;
+    }
+    // Capture both permalinks when the slug changes or a post is deleted.
+    foreach ( array( 'pre_post_update', 'before_delete_post', 'save_post', 'deleted_post',
+                     'woocommerce_update_product', 'woocommerce_update_product_variation' ) as $hook ) {
+        add_action( $hook, __NAMESPACE__ . '\\queue_post', 10, 1 );
+    }
+    foreach ( array( 'woocommerce_product_set_stock', 'woocommerce_variation_set_stock' ) as $hook ) {
+        add_action( $hook, __NAMESPACE__ . '\\queue_stock', 10, 1 );
+    }
+    add_action( 'shutdown', __NAMESPACE__ . '\\flush', 1 );
+}
+add_action( 'plugins_loaded', __NAMESPACE__ . '\\register', 11 );
+
+/** Translate WooCommerce's stock-change callback to the affected product ID. */
+function queue_stock( \WC_Product $product ): void {
+    queue_post( $product->get_id() );
+}
+
+/** Collect the public post, listing pages and product parent affected by one edit. */
+function queue_post( int $post_id ): void {
+    if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
+        return;
+    }
+    $urls = array( get_permalink( $post_id ), home_url( '/' ) );
+    $posts_page = (int) get_option( 'page_for_posts' );
+    if ( $posts_page ) {
+        $urls[] = get_permalink( $posts_page );
+    }
+    $type = get_post_type( $post_id );
+    if ( 'product' === $type || 'product_variation' === $type ) {
+        $urls[] = get_post_type_archive_link( 'product' );
+        $parent = wp_get_post_parent_id( $post_id );
+        if ( $parent ) {
+            $urls[] = get_permalink( $parent );
+        }
+    }
+    foreach ( $urls as $url ) {
+        if ( is_string( $url ) && '' !== $url ) {
+            Pending::$urls[ $url ] = true;
+        }
+    }
+    // A bulk import may save thousands of posts in one process.
+    if ( count( Pending::$urls ) >= 16 ) {
+        flush();
+    }
+}
+
+/** Request-local deduplication, released after each bounded batch. */
+final class Pending {
+    /** @var array<string, true> Public URLs awaiting invalidation. */
+    public static array $urls = array();
+}
+
+/** Remove current and historical FastCGI keys inside the selected tenant cache. */
+function evict( string $directory, string $host, string $path ): bool {
+    $ok = true;
+    foreach ( array_unique( array( $path, rtrim( $path, '/' ), rtrim( $path, '/' ) . '/' ) ) as $variant ) {
+        if ( '' === $variant ) {
+            continue;
+        }
+        foreach ( array( 'http', 'https' ) as $scheme ) {
+            foreach ( array( '', 'ls-v2:' ) as $namespace ) {
+                $key = md5( $namespace . $scheme . 'GET' . $host . $variant );
+                $parent = $directory . '/' . substr( $key, -1 ) . '/' . substr( $key, -3, 2 );
+                $file = $parent . '/' . $key;
+                if ( file_exists( $file ) ) {
+                    if ( realpath( $parent ) !== $parent || is_link( $file ) || ! unlink( $file ) ) {
+                        $ok = false;
+                    }
+                }
+            }
+        }
+    }
+    return $ok;
+}
+
+/**
+ * Purge one configured Cloudflare zone. An absent integration needs no work.
+ *
+ * @param list<string> $urls Validated URLs for this site.
+ */
+function purge_edge( array $urls ): bool {
+    $zone = get_option( 'leanstack_cf_zone_id', '' );
+    $token = get_option( 'leanstack_cf_api_token', '' );
+    if ( '' === $zone && '' === $token ) {
+        return true;
+    }
+    if ( ! is_string( $zone ) || ! preg_match( '/\A[0-9a-f]{32}\z/i', $zone ) ||
+        ! is_string( $token ) || '' === $token ) {
+        return false;
+    }
+    foreach ( array_chunk( $urls, 30 ) as $batch ) {
+        $reply = wp_remote_post( 'https://api.cloudflare.com/client/v4/zones/' . $zone . '/purge_cache', array(
+            'headers' => array( 'Authorization' => 'Bearer ' . $token, 'Content-Type' => 'application/json' ),
+            'body' => wp_json_encode( array( 'files' => $batch ) ), 'timeout' => 5, 'redirection' => 0,
+        ) );
+        if ( is_wp_error( $reply ) || 200 !== wp_remote_retrieve_response_code( $reply ) ) {
+            return false;
+        }
+        $body = json_decode( wp_remote_retrieve_body( $reply ), true );
+        if ( ! is_array( $body ) || true !== ( $body['success'] ?? false ) ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Flush one batch in tenant context. Emit a diagnostic without disclosing provider credentials. */
+function flush(): void {
+    $urls = array_keys( Pending::$urls );
+    Pending::$urls = array();
+    if ( ! $urls ) {
+        return;
+    }
+    $primary = strtolower( (string) ( getenv( 'LEANSTACK_PRIMARY_DOMAIN', true ) ?: wp_parse_url( home_url(), PHP_URL_HOST ) ) );
+    if ( ! preg_match( '/\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/', $primary ) ) {
+        error_log( 'LeanStack page cache: site identity unavailable' );
+        return;
+    }
+    $directory = '/var/cache/angie/sites/' . $primary;
+    // WP-CLI can run as root. Only the tenant owner may unlink cache entries.
+    $owns_cache = function_exists( 'posix_geteuid' ) && 0 !== posix_geteuid() &&
+        realpath( $directory ) === $directory && fileowner( $directory ) === posix_geteuid();
+    $hosts = array( $primary, 'www.' . $primary );
+    $edge = array();
+    $ok = $owns_cache;
+    foreach ( $urls as $url ) {
+        $parts = wp_parse_url( $url );
+        if ( ! is_array( $parts ) || ! in_array( strtolower( $parts['host'] ?? '' ), $hosts, true ) ||
+            ! in_array( $parts['scheme'] ?? '', array( 'http', 'https' ), true ) ||
+            isset( $parts['user'] ) || isset( $parts['pass'] ) || isset( $parts['port'] ) ) {
+            continue;
+        }
+        $path = $parts['path'] ?? '/';
+        $edge[ $url ] = true;
+        if ( $owns_cache && ! isset( $parts['query'] ) ) {
+            foreach ( $hosts as $host ) {
+                $ok = evict( $directory, $host, $path ) && $ok;
+            }
+        }
+    }
+    if ( $edge && ! purge_edge( array_keys( $edge ) ) ) {
+        $ok = false;
+    }
+    if ( ! $ok ) {
+        error_log( 'LeanStack page cache: purge incomplete; verify origin and CDN freshness' );
+    }
+}

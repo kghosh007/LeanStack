@@ -23,6 +23,7 @@ KNOWN = frozenset((CRON_LEGACY_TEMPLATES[TEMPLATE], SETTINGS_LEGACY_TEMPLATES[TE
                    "f898ce02cf87c471841ac029a3c8be593bb38fa6b829360adbe5a6afae1e1fad"))
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
+    "leanstack-page-cache.php": "a2e760bffb1386760a19e489b238c577f9dd49dafa1a79a1c53c9fcdd782d8f0",
     "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
     "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",
     "leanstack-shield.php": "39a64f3ea22abbdd171ffe9ca1588d5a26a8aee1a67b3604cb9d20b1aecceb97",

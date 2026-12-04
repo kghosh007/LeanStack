@@ -42,7 +42,7 @@ _CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
 _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
 CRON_PLUGINS = ('leanstack-cron.php', 'leanstack-bridge.php')
-MANAGED_SITE_PLUGINS = (*CRON_PLUGINS, 'leanstack-holepunch.php')
+MANAGED_SITE_PLUGINS = (*CRON_PLUGINS, 'leanstack-holepunch.php', 'leanstack-page-cache.php')
 # Exact generated assets shipped before the shared cron runner (c4c10cc).
 CRON_LEGACY_TEMPLATES = {
     'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',

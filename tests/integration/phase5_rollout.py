@@ -115,18 +115,22 @@ server {{
         self.assertFalse((self.host_cache / 'cache-ttl.conf').exists())
         self.assertEqual(self.pool.read_text(), self.original_pool)
 
-    def test_legacy_installs_helper_before_bridge_and_keeps_host_lock_through_switch(self):
+    def test_legacy_installs_helper_before_bridge_and_keeps_host_lock_through_switch(self) -> None:
+        """Require the complete independent MU payload before switching callers."""
         calls, writer = [], deployment.publish_cron_tenant_file
 
-        def publish(path, *args):
+        def publish(path: Path, before: bytes | None, after: bytes, owner: tuple[int, int]) -> None:
+            """Record publication order while running the real tenant writer."""
             calls.append(path.name)
-            writer(path, *args)
+            writer(path, before, after, owner)
 
-        def switch_payload():
+        def switch_payload() -> bool:
+            """Confirm the host lease and complete plugin set at dispatch cutover."""
             with self.assertRaises(cron.QueueBusy):
                 with cron.host_lock(self.root):
                     pass
-            self.assertEqual(calls, ['leanstack-cron.php', 'leanstack-holepunch.php', 'wp-config.php', 'leanstack-bridge.php'])
+            self.assertEqual(calls, ['leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php',
+                                     'wp-config.php', 'leanstack-bridge.php'])
             return True
 
         with mock.patch.object(deployment, 'publish_cron_tenant_file', side_effect=publish), \
@@ -355,7 +359,8 @@ class BootstrapCronRollout(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ls-cron-wrapper-') as work:
             self.check_wrapper(Path(work))
 
-    def check_wrapper(self, work):
+    def check_wrapper(self, work: Path) -> None:
+        """Run the standalone updater against remapped destinations and verify ownership."""
         repo, host, stubs = (work / name for name in ('repo', 'host', 'stubs'))
         managed = {
             'core/bin/ls-cron-queue': 'usr/local/bin/ls-cron-queue',
@@ -365,7 +370,7 @@ class BootstrapCronRollout(unittest.TestCase):
             **{f'systemd/{name}': f'etc/systemd/system/{name}' for name in
                ('ls-gatekeeper.service', 'ls-watcher.service', 'ls-watcher.timer')},
             **{f'core/templates/{name}': f'etc/lsctl/templates/{name}' for name in (
-                'leanstack-cron.php.tpl', 'leanstack-bridge.php.tpl', 'leanstack-holepunch.php.tpl',
+                'leanstack-cron.php.tpl', 'leanstack-bridge.php.tpl', 'leanstack-holepunch.php.tpl', 'leanstack-page-cache.php.tpl',
                 'wp-config.php.tpl', 'vhost.conf.tpl', 'pool.conf.tpl')},
         }
         for source, target in managed.items():

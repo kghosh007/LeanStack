@@ -22,6 +22,14 @@ The inventory recognizes ordinary WordPress layouts, a configuration one directo
 
 The retained source and its digest identify the implementation reviewed for this disposition. The bridge stays active until CL-04 proves freshness and the retirement migration passes its gates. [Archive receipt](evidence/CL-01.md) · [Delivery tracker](DELIVERY-TRACKER.md)
 
+## Content freshness during cutover
+
+The separate `leanstack-page-cache.php` MU plugin registers content hooks on a bridge-free request. While the old class is loaded, its existing hooks continue to own invalidation. The replacement batches URL work within the writing request and runs in the tenant account. It evicts current and previous FastCGI key variants for affected post permalinks, the homepage, posts page, product archive and parent product. It accepts Cloudflare success only after a successful HTTP response and a positive provider acknowledgement.
+
+Use the guarded `bridge-cache` integration case with seeded fixture shops, pretty permalinks and the replacement MU loaded on shop B. It checks actual MISS, HIT, post edit, product edit, logged-in cookie bypass, persisted checkout and a neighboring site's warm HIT. The loopback origin check cannot establish CDN freshness. For an enabled CDN, verify the public cached URL before and after the change from the edge. For custom landing or archive pages that aggregate changed content, include those pages in the cutover check. If an enabled layer still serves stale content, keep that site pending until independent invalidation or a scoped bypass is verified. Preserve the last working configuration.
+
 ## Verification
 
 On 4 December 2026, two CLI regressions exercised known and changed bytes, absence, literal and dynamic custom MU paths, an extra loader, a symlink, and private and unsafe template provenance. The tests compared the registry and operator file after inventory. Full discovery ran 883 tests in the working tree based on `e4f8d4f`. There were 859 passes and 24 native fixture skips. All ten shell checks passed. Full discovery used a private disk-backed directory mounted at `/tmp` because the fixture harness rewrites literal `/var/` and `/home/` paths. The checks did not install or retire a bridge on a live tenant.
+
+For the page-cache change based on `c2565e0`, the PHP CLI fixture exercised the published hooks, isolated directory contents, old and current keys, HTTP 200 with a rejected provider result, and acknowledged single-URL purges. Both PHP files passed native lint. Full discovery ran 884 tests, with 860 passes and 24 native skips. Ten shell checks passed. Provider responses in that fixture were synthetic.

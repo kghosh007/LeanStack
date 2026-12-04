@@ -428,6 +428,82 @@ echo wp_json_encode(array_map(static function ($order) {
 PHP
 }
 
+# Check the body and Angie cache result on a fresh TLS connection to a fixture vhost.
+# Args: domain, query-free path, expected content token, expected cache status.
+# Stdout: none. Private responses remain in the guest evidence directory.
+# Returns: nonzero when the origin, content or cache state differs.
+expect_page_cache() {
+    local domain=$1 path=$2 token=$3 expected=$4
+    [[ "$path" =~ ^/[a-zA-Z0-9/_-]+$ && "$path" != //* ]]
+    http "$domain" "$path" -D "$run/cache-headers" -o "$run/cache-body"
+    grep -Fq -- "$token" "$run/cache-body"
+    grep -Eiq "^X-Microcache:[[:blank:]]*$expected[[:space:]]*$" "$run/cache-headers"
+}
+
+# Verify the replacement MU through actual content saves and subsequent public requests.
+# Args: none. Requires the seeded shops, pretty permalinks and the bridge-free canary on B.
+# Stdout: private case trace.
+# Returns: nonzero on stale content, missing invalidation, private cache reuse or tenant impact.
+bridge_cache_case() {
+    local token="cl04-$(date +%s)-$BASHPID" neighbor article product id slug
+    phase=bridge-cache-preflight
+    site "$A"
+    id=$(wp post create --post_type=post --post_status=publish --post_name="$token-neighbor" \
+        --post_title="$token-neighbor" --porcelain)
+    neighbor=$(site_wp "$id" <<'PHP'
+echo wp_make_link_relative(get_permalink((int) $args[0]));
+PHP
+)
+    expect_page_cache "$A" "$neighbor" "$token-neighbor" MISS
+    expect_page_cache "$A" "$neighbor" "$token-neighbor" HIT
+
+    site "$B"
+    wp plugin is-active woocommerce
+    wp eval 'if (class_exists("LeanStackBridge", false) || false === has_action("save_post", "LeanStack\\PageCache\\queue_post")) { exit(1); }'
+    article=$(wp post create --post_type=post --post_status=publish --post_name="$token-article" \
+        --post_title="$token-article-before" --porcelain)
+    product=$(site_wp "$token" <<'PHP'
+$product = new WC_Product_Simple();
+$product->set_name($args[0] . '-product-before');
+$product->set_slug($args[0] . '-product');
+$product->set_status('publish');
+$product->set_regular_price('9.50');
+echo $product->save();
+PHP
+)
+    for id in "$article" "$product"; do
+        [[ "$id" =~ ^[1-9][0-9]*$ ]]
+        slug=$(site_wp "$id" <<'PHP'
+echo wp_make_link_relative(get_permalink((int) $args[0]));
+PHP
+)
+        local kind=article
+        if [[ "$id" == "$product" ]]; then kind=product; fi
+        phase="bridge-cache-$kind"
+        expect_page_cache "$B" "$slug" "$token-$kind-before" MISS
+        expect_page_cache "$B" "$slug" "$token-$kind-before" HIT
+        if [[ "$kind" == product ]]; then
+            site_wp "$id" "$token-product-after" <<'PHP'
+$product = wc_get_product((int) $args[0]);
+$product->set_name($args[1]);
+$product->save();
+PHP
+        else
+            wp post update "$id" --post_title="$token-article-after"
+        fi
+        expect_page_cache "$B" "$slug" "$token-$kind-after" MISS
+        expect_page_cache "$B" "$slug" "$token-$kind-after" HIT
+        expect_page_cache "$A" "$neighbor" "$token-neighbor" HIT
+    done
+    phase=bridge-cache-private-checkout
+    http "$B" "$slug" -b 'wordpress_logged_in_cl04=fixture' -D "$run/private-headers" -o /dev/null
+    grep -Eiq '^X-Microcache:[[:blank:]]*BYPASS[[:space:]]*$' "$run/private-headers"
+    order_snapshot "$run/before-orders.json"
+    checkout
+    order_snapshot "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json"
+}
+
 checkout() {
     local product page nonce cookies
     site "$B"
@@ -666,8 +742,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast) ;;
-    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache) ;;
+    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -692,6 +768,7 @@ case "$action" in
     lifecycle) lifecycle ;;
     inspect) native_checks; snapshot "$run/installed.json" ;;
     cron) cron_case ;;
+    bridge-cache) bridge_cache_case ;;
     health) health_case ;;
     rotate|rotate-fast) rotation ;;
 esac

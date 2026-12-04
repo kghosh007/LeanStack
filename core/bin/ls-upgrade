@@ -24,6 +24,7 @@ import argparse
 import json
 import importlib.util
 from contextlib import closing, nullcontext, contextmanager
+from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
 
@@ -2344,10 +2345,13 @@ www-data hard nofile 65535
         if failed:
             raise RuntimeError('Tenant cron recovery required for ' + ', '.join(failed))
 
-    def _publish_tenant_cron_files(self, files):
-        """Publish every runner before changing any dashboard caller."""
+    def _publish_tenant_cron_files(
+        self, files: dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]]
+    ) -> list[tuple[Path, bytes | None, bytes, tuple[int, int], str]]:
+        """Publish helpers before their callers. Return before-images or restore on failure."""
         deployment = deployment_helper()
-        order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'wp-config.php': 2, 'leanstack-bridge.php': 3}
+        order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'leanstack-page-cache.php': 2,
+                 'wp-config.php': 3, 'leanstack-bridge.php': 4}
         updated = []
         for path, (before, after, owner, domain) in sorted(files.items(), key=lambda entry: order[entry[0].name]):
             if before == after:

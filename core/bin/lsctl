@@ -618,7 +618,7 @@ Commands:
   wp:create       Provision a site using an agency profile (or site:create)
   site:php        Atomic zero-downtime PHP migration (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
-  site:delete     Deep multi-tier site, database & certificate teardown
+  site:delete     Retire a site. Use --expected-site-id=ID to bind the request to a reviewed registration.
   site:list       List all registered sites (--json supported)
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
   bridge:backup     Save private, verified before-images of installed bridge copies
@@ -1535,16 +1535,37 @@ else:
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        init_db
         DOMAIN="${2:-}"
-        [ -z "$DOMAIN" ] && { echo "Usage: sudo lsctl site:delete <domain> [--force]"; exit 1; }
+        [ -z "$DOMAIN" ] && { echo "Usage: sudo lsctl site:delete <domain> [--force] [--expected-site-id=ID]"; exit 1; }
         validate_domain "$DOMAIN" || exit 1
 
         FORCE=0
-        for arg in "$@"; do
-            [ "$arg" == "--force" ] && FORCE=1
+        EXPECTED_SITE_ID=""
+        shift 2
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --force) FORCE=1 ;;
+                --expected-site-id|--expected-site-id=*)
+                    if [[ -n "$EXPECTED_SITE_ID" ]]; then
+                        echo "ERROR: Supply the reviewed registration ID once." >&2
+                        exit 2
+                    fi
+                    if [[ "$1" == --expected-site-id ]]; then
+                        shift
+                        EXPECTED_SITE_ID="${1:-}"
+                    else
+                        EXPECTED_SITE_ID="${1#*=}"
+                    fi
+                    if ! [[ "$EXPECTED_SITE_ID" =~ ^[1-9][0-9]{0,18}$ ]] ||
+                            [[ ${#EXPECTED_SITE_ID} == 19 && "$EXPECTED_SITE_ID" > 9223372036854775807 ]]; then
+                        echo "ERROR: Expected a positive SQLite registration ID." >&2
+                        exit 2
+                    fi ;;
+                *) echo "ERROR: Unknown site deletion option." >&2; exit 2 ;;
+            esac
+            shift
         done
-
+        init_db
         SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path, id FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not registered."; exit 1; }
 
@@ -1555,6 +1576,10 @@ else:
         CACHE_PREFIX=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
         SITE_ID=$(echo "$SITE_ROW" | cut -d '|' -f 7)
+        if [[ -n "$EXPECTED_SITE_ID" && "$EXPECTED_SITE_ID" != "$SITE_ID" ]]; then
+            echo "ERROR: Registration for $DOMAIN changed. Review site:info before requesting deletion." >&2
+            exit 1
+        fi
         if ! [[ "$SITE_ID" =~ ^[1-9][0-9]*$ && "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$WEB_ROOT" == "/home/${USER_NAME}/htdocs" &&
                 "$DB_NAME" =~ ^[A-Za-z0-9_-]{1,64}$ && "$DB_USER" =~ ^[A-Za-z0-9_-]{1,80}$ ]] ||
                 is_system_user "$USER_NAME" || [[ "${DB_USER,,}" == root || "${DB_NAME,,}" == mysql ||

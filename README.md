@@ -186,11 +186,14 @@ sudo lsctl site:info shop.example.com
 sudo lsctl site:info shop.example.com --json
 ```
 
-### 5. Deep Site Teardown (Zero Leftover Orphans)
+### 5. Retire a site
 ```bash
 sudo lsctl site:delete shop.example.com
 ```
-* Automatically creates a compressed pre-deletion SQL snapshot in `/var/backups/cpctl/trash/`.
+
+For a delayed or scripted request, read the registration ID with `lsctl site:info shop.example.com --json`. Pass that ID as `--expected-site-id=ID` to prevent domain reuse from redirecting the deletion. The CLI checks the ID under the host maintenance lease before tenant teardown.
+
+* Saves a compressed pre-deletion SQL snapshot in `/var/backups/lsctl/trash/`. A failed backup requires an explicit `--force` override to proceed.
 * Purges Angie vhosts, ACME Let's Encrypt certificates, tenant PHP-FPM pools, MariaDB database and user, Valkey cache keys, and Linux tenant user account.
 
 ### 6. Profile Lifecycle Management

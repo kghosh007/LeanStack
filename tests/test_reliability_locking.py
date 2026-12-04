@@ -470,6 +470,22 @@ class ControlMutationTests(LockProcessFixture):
         self.assertTrue(entry.is_file(), "watcher deleted a cache entry by modification age")
         self.assertEqual((cache.stat().st_ctime_ns, entry.stat().st_ctime_ns), before)
 
+    def test_retirement_rejects_a_reused_domain_with_a_stale_registration_id(self) -> None:
+        """A delayed deletion must retain the new registration that reused a reviewed domain."""
+        domain = "reused.example.test"
+        self.assert_ok(self.create(domain))
+        previous = json.loads(self.control("lsctl", "site:info", domain, "--json").stdout)["id"]
+        self.assert_ok(self.control("lsctl", "site:delete", domain, "--force"))
+        self.assert_ok(self.create(domain))
+        current = json.loads(self.control("lsctl", "site:info", domain, "--json").stdout)["id"]
+        self.assertNotEqual(previous, current)
+        command = ("lsctl", "site:delete", domain, "--force")
+        for option in (f"--expected-site-id={previous}", "--expected-site-id=", "--expected-site=1"):
+            result = self.control(*command, option)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(json.loads(self.control("lsctl", "site:info", domain, "--json").stdout)["id"], current)
+        self.assert_ok(self.control(*command, "--expected-site-id", str(current)))
+
     def test_list_missing_database_remains_read_only_while_busy(self):
         self.hold_maintenance()
         result = self.control("lsctl", "site:list", "--json")

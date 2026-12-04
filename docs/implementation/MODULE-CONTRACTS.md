@@ -27,6 +27,10 @@ The first caller is `lsctl bridge:retire`. Read `id` from `lsctl site:info DOMAI
 
 For this one-time operation, the existing journal digest is the idempotency key. It binds the registered ID, domain, Unix account and bridge path on this host. A completed response adds `site_id` and `operation_id` to the existing version, site, state and receipt path. A new journal records the effective host UID that began the operation. Older v1 journals remain readable and retain their original attribution. The public result omits file contents, credentials and scheduled-event arguments. Exit 1 requires operator review, 2 reports malformed input or an operational error, and 75 permits retry after contention.
 
+Tenant retirement accepts the same reviewed registration through `lsctl site:delete DOMAIN --expected-site-id=ID`. A changed registration returns 1 before confirmation, backup or tenant teardown. An invalid ID or unknown option returns 2. The interactive domain-only form remains available. The reuse regression creates a site, retires it, reuses the domain, refuses the old ID and retires the current ID.
+
+On 4 December 2026 a staged CLI based on `74c90da` on the marked Ubuntu 24.04 amd64 host received one stock shop's domain and the other shop's ID. It returned 1 before prompting for confirmation. Both registrations matched their original readbacks. The test supplied neither confirmation nor a force flag.
+
 ### Writer migration
 
 1. Keep each public caller intact. Start with the registry identity used by a real operation. Bind each new contract to a stable site generation and validate it before acquiring or mutating site-owned resources.

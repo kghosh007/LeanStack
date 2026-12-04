@@ -62,7 +62,7 @@ Capture a failing regression before each repair and record the successful check 
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Route site create, reconcile and retire through one operation per action. Resume after each cross-system checkpoint. Exercise old registry rows, repeat requests, name reuse and unaffected tenant data through existing commands. |
+| HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Retirement can bind a request to a reviewed registration. Domain reuse and stale requests passed fixture and guarded host checks. Create, reconcile and retire still need one operation per action and resumable cross-system checkpoints. [Identity checks](MODULE-CONTRACTS.md) |
 | HO-02 | Partial | Angie edge | FX-03, FX-06 | Give vhost, certificate and mutable trusted-range publication a common ownership policy. Each writer stages, validates, reloads and observes its owned resource. Cover operator edits, failed activation and rollback while a second site serves. |
 | HO-03 | Partial | PHP runtime | AR-02, AR-03 | Give each site’s pool, versioned socket and PHP settings a publication owner. Validate candidate pool limits against admission. A failed reload keeps the last working pool, and real FPM traffic confirms success. |
 | HO-04 | Partial | Install and upgrade | AR-03, AR-05, HO-01, HO-02, HO-03 | Route install, repeat install, manual and nightly upgrade through the same resource owners. Record artifact identity and required package errors. Exercise rollback, retained stock packages, supported version transitions and tenant-preserving uninstall. |

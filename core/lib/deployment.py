@@ -1186,6 +1186,8 @@ def verify_selected_background_state(before: dict[str, Any], after: dict[str, An
     if set(after['units']) != set(BACKGROUND_UNITS):
         raise RuntimeError('Background selected unit inventory is incomplete')
     for name,fields in after['units'].items():
+        if name.endswith('.timer') and fields['ActiveState'] == 'active' and fields['SubState'] not in ('waiting', 'running'):
+            raise RuntimeError('Active timer has no confirmed schedule: ' + name)
         if name == 'cp-cron.timer' and preserved_cron is not None:
             if (fields['LoadState'] != 'loaded' or fields['NeedDaemonReload'] != 'no'
                     or any(fields[key] != preserved_cron[key] for key in ('ActiveState', 'UnitFileState'))):
@@ -1193,7 +1195,6 @@ def verify_selected_background_state(before: dict[str, Any], after: dict[str, An
             continue
         if (fields['ActiveState'] != 'active' or fields['UnitFileState'] != 'enabled'
                 or fields['NeedDaemonReload'] != 'no'
-                or (name.endswith('.timer') and fields['SubState'] not in ('waiting', 'running'))
                 or (name == 'ls-gatekeeper.service' and (fields['SubState'] != 'running' or int(fields['MainPID']) <= 0))):
             raise RuntimeError('Background selected active state verification failed: ' + name)
     prior = before.get('units', {}).get('ls-gatekeeper.service', {}).get('InvocationID')

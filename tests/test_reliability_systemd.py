@@ -916,6 +916,14 @@ class SystemdRuntimeTests(unittest.TestCase):
         with mock.patch.object(deployment, 'snapshot_background_units', side_effect=observe):
             with self.assertRaisesRegex(RuntimeError, 'uncertain'): self.upgrader.activate_background_units()
 
+    def test_existing_enabled_timer_requires_a_live_schedule(self) -> None:
+        """Preserve a running timer's settings and still reject an elapsed schedule after reload."""
+        before = active_background_observation(self.target)
+        after = active_background_observation(self.target, background_only=True, restarted=True)
+        after['units']['cp-cron.timer']['SubState'] = 'elapsed'
+        with self.assertRaisesRegex(RuntimeError, 'cron|Cron'):
+            deployment.verify_selected_background_state(before, after, before['units']['cp-cron.timer'])
+
     def test_client_uses_minimal_environment_timeout_and_bounded_output(self):
         method = type(self.upgrader).run_background_command
         def run(args, **options):

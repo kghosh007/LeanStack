@@ -55,6 +55,40 @@ exit "$CURL_EXIT"''')
     def restarts(self):
         return (self.root / "calls").read_text().count("restart angie")
 
+    def test_watcher_respects_cron_timer_pause(self) -> None:
+        """Preserve operator pauses and verify recovery of the selected failed timer."""
+        source = (ROOT / "core/bin/ls-watcher").read_text()
+        function = source[source.index("check_cron_queue() {"):source.index("# 11.")]
+        self.stub("systemctl", '''case "$1" in
+  show)
+    if [[ "$2" = --property=ActiveState ]]; then echo "$ACTIVE"
+    elif [[ "$4" = ls-cron.timer ]]; then echo loaded
+    else echo "$LOAD"; fi;;
+  is-active) exit "$OBSERVED";;
+  is-enabled) echo "$ENABLEMENT";;
+  start|enable) echo "$*" >> "$FIXTURE/actions";;
+  *) exit 1;;
+esac''')
+        actions = self.root / "actions"
+        for load, active, enablement, observed, status, expected in (
+                ("loaded", "inactive", "enabled", 0, 0, ""),
+                ("loaded", "inactive", "disabled", 0, 0, ""),
+                ("loaded", "active", "enabled", 0, 0, ""),
+                ("loaded", "failed", "disabled", 0, 0, ""),
+                ("masked", "failed", "enabled", 0, 0, ""),
+                ("", "failed", "enabled", 0, 1, ""),
+                ("loaded", "failed", "enabled", 0, 0, "start cp-cron.timer\n"),
+                ("loaded", "failed", "enabled", 3, 1, "start cp-cron.timer\n"),
+                ("not-found", "failed", "enabled-runtime", 0, 0, "start ls-cron.timer\n")):
+            with self.subTest(load=load, active=active, enablement=enablement):
+                actions.write_text("")
+                env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", FIXTURE=str(self.root),
+                           LOAD=load, ACTIVE=active, ENABLEMENT=enablement, OBSERVED=str(observed))
+                result = subprocess.run(["bash", "-ec", "log() { :; }\n" + function + "\ncheck_cron_queue"],
+                                        env=env, timeout=5)
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(actions.read_text(), expected)
+
     def test_static_success_is_not_application_health(self):
         output = self.probe()
         self.assertIn("static readiness=ready", output)

@@ -498,16 +498,42 @@ cleanup_disk_and_inodes() {
     fi
 }
 
-# 10. Background Cron Queue Resilience
+# Repair a failed, enabled scheduler. An inactive timer can be an operator pause.
+# Args: none. Uses the watcher's host maintenance lease.
+# Stdout: diagnostics for a repair or an unavailable observation.
+# Returns: zero for a healthy or paused timer, nonzero for observation or repair failure.
 check_cron_queue() {
-    if type -P systemctl &>/dev/null; then
-        if [ -f "/etc/systemd/system/cp-cron.timer" ] || [ -f "/etc/systemd/system/ls-cron.timer" ] || systemctl list-unit-files cp-cron.timer &>/dev/null || systemctl list-unit-files ls-cron.timer &>/dev/null; then
-            if ! systemctl is-active --quiet cp-cron.timer 2>/dev/null && ! systemctl is-active --quiet ls-cron.timer 2>/dev/null; then
-                log "[WARN] Background cron timer is inactive. Starting cp-cron.timer..."
-                systemctl enable --now cp-cron.timer 2>/dev/null || systemctl start cp-cron.timer 2>/dev/null || true
-            fi
+    local timer load state enablement
+    type -P systemctl &>/dev/null || return 0
+    for timer in cp-cron.timer ls-cron.timer; do
+        load=$(systemctl show --property=LoadState --value "$timer" 2>/dev/null) || :
+        case "$load" in
+            not-found) continue ;;
+            masked) return 0 ;;
+            loaded) ;;
+            *) log "[WARN] Cannot observe cron timer $timer (load state: ${load:-unknown})."; return 1 ;;
+        esac
+        # The legacy name can be an alias. Only its owning unit may be repaired.
+        state=$(systemctl show --property=ActiveState --value "$timer" 2>/dev/null) || state=""
+        case "$state" in
+            failed) ;;
+            active|inactive|activating|deactivating|reloading|maintenance|refreshing) return 0 ;;
+            *) log "[WARN] Cannot observe cron timer $timer (active state: ${state:-unknown})."; return 1 ;;
+        esac
+        enablement=$(systemctl is-enabled "$timer" 2>/dev/null) || :
+        case "$enablement" in
+            enabled|enabled-runtime) ;;
+            "") log "[WARN] Cannot observe enablement for $timer."; return 1 ;;
+            *) return 0 ;;
+        esac
+        log "[WARN] Starting failed cron timer $timer."
+        if systemctl start "$timer" && systemctl is-active --quiet "$timer"; then
+            return 0
         fi
-    fi
+        log "[WARN] Cron timer $timer did not recover."
+        return 1
+    done
+    return 0
 }
 
 # 11. Expire confirmed PHP benchmark windows through the checked Gatekeeper path.
@@ -521,12 +547,12 @@ check_php_hardening_revert() {
     fi
 }
 
-# Check host services and report a retention failure after servicing the independent jobs.
+# Check host services and finish independent jobs after a retention or cron failure.
 # Args: none.
 # Stdout: health and recovery diagnostics.
 # Returns: nonzero when a required check fails or retention needs operator review.
 main() {
-    local retention_status=0
+    local retention_status=0 cron_status=0
     check_angie
     check_mariadb
     check_valkey
@@ -534,9 +560,10 @@ main() {
     heal_tenant_permissions
     # Angie owns cache expiry and size limits. Site provisioning sets cache root permissions.
     cleanup_disk_and_inodes || retention_status=$?
-    check_cron_queue
+    check_cron_queue || cron_status=$?
     check_php_hardening_revert
-    return "$retention_status"
+    if [ "$retention_status" -ne 0 ]; then return "$retention_status"; fi
+    return "$cron_status"
 }
 
 main "$@"

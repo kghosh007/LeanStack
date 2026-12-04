@@ -109,7 +109,7 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertGreaterEqual(count, 2)
         conn.close()
 
-    def test_tenant_reconciliation(self):
+    def test_tenant_reconciliation(self) -> None:
         """Verify sync_tenants pushes updated MU-plugins and scaffolding to all active sites."""
         # 1. Initialize schema and insert mock tenant site
         self.upgrader.run_migrations()
@@ -192,11 +192,15 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         with open(os.path.join(rc_includes, "object-cache.php"), "w") as f:
             f.write("<?php /* Redis Object Cache Drop-in */")
         dropin_target = os.path.join(site_root, "wp-content", "object-cache.php")
-        # Test overwrite of corrupted/empty drop-in
+        # A plugin installed by the operator owns its drop-in until explicitly removed.
         with open(dropin_target, "w") as f:
             f.write("/* corrupt or foreign drop-in */")
         self.upgrader.sync_tenants()
         self.assertTrue(os.path.exists(dropin_target))
+        with open(dropin_target, "r") as f:
+            self.assertEqual("/* corrupt or foreign drop-in */", f.read())
+        os.unlink(dropin_target)
+        self.upgrader.sync_tenants()
         with open(dropin_target, "r") as f:
             self.assertIn("Redis Object Cache Drop-in", f.read())
 

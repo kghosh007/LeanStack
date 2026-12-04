@@ -2250,13 +2250,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" is-active "$slug" --path="$WEB_ROOT"
             fi
             if [[ "$kind" == plugin && "$slug" == redis-cache ]]; then
-                DROPIN_SRC="${WEB_ROOT}/wp-content/plugins/redis-cache/includes/object-cache.php"
-                [ -f "$DROPIN_SRC" ] || DROPIN_SRC="${WEB_ROOT}/wp-content/plugins/redis-cache/object-cache.php"
-                if [ -f "$DROPIN_SRC" ]; then
-                    cp -f "$DROPIN_SRC" "${WEB_ROOT}/wp-content/object-cache.php"
-                    chown "${USER_NAME}:www-data" "${WEB_ROOT}/wp-content/object-cache.php"
-                    chmod 644 "${WEB_ROOT}/wp-content/object-cache.php"
-                fi
+                leanstack_maintenance_external python3 -I "${LIB_DIR}/tenant_file.py" --object-cache "$USER_NAME" "$WEB_ROOT"
             fi
         done <<< "$COMPONENTS"
 

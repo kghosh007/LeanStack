@@ -3126,57 +3126,12 @@ from           noreply@{domain}
                     else:
                         self.log(f"Valkey ACL for {user} unchecked: no compatible tenant credential", Colors.YELLOW)
 
-                # 6. Ensure Redis Object Cache Drop-in is enabled if redis-cache plugin exists
-                rc_plugin = os.path.join(site_path, "wp-content", "plugins", "redis-cache")
-                rc_dropin = os.path.join(site_path, "wp-content", "object-cache.php")
+                # An existing drop-in belongs to the site, including a broken or customized one.
+                rc_plugin = os.path.join(site_path, "wp-content/plugins/redis-cache")
                 if os.path.isdir(rc_plugin):
-                    needs_copy = False
-                    if not os.path.exists(rc_dropin) or os.path.getsize(rc_dropin) == 0:
-                        needs_copy = True
-                    else:
-                        try:
-                            with open(rc_dropin, "r", errors="ignore") as f_drop:
-                                if "Redis Object Cache" not in f_drop.read(500):
-                                    needs_copy = True
-                        except Exception:
-                            needs_copy = True
-
-                    if needs_copy:
-                        try:
-                            plugin_dropin = os.path.join(rc_plugin, "includes", "object-cache.php")
-                            if not os.path.isfile(plugin_dropin):
-                                plugin_dropin = os.path.join(rc_plugin, "object-cache.php")
-                            if os.path.isfile(plugin_dropin):
-                                shutil.copy2(plugin_dropin, rc_dropin)
-                                import pwd, grp
-                                try:
-                                    u_info = pwd.getpwnam(user)
-                                    w_info = grp.getgrnam("www-data")
-                                    os.chown(rc_dropin, u_info.pw_uid, w_info.gr_gid)
-                                    os.chmod(rc_dropin, 0o644)
-                                    self.log(f"Installed object-cache.php drop-in for {domain}", Colors.GREEN, prefix="  ✔")
-                                except Exception:
-                                    pass
-                        except Exception as e:
-                            self.log(f"Warning: Object-cache drop-in install for {domain}: {e}", Colors.YELLOW, prefix="  ⚠️")
-
-                    try:
-                        wp_bin = shutil.which("wp") or ("/usr/local/bin/wp" if os.path.exists("/usr/local/bin/wp") else ("/usr/bin/wp" if os.path.exists("/usr/bin/wp") else None))
-                        php_ver_str = s["php_version"] if "php_version" in s.keys() else "8.5"
-                        php_bin = f"/usr/bin/php{php_ver_str}" if os.path.exists(f"/usr/bin/php{php_ver_str}") else (shutil.which("php") or "php")
-                        if wp_bin and os.path.isdir(site_path) and os.path.exists(os.path.join(site_path, "wp-load.php")):
-                            cmd = ["sudo", "-u", user, php_bin, wp_bin, "redis", "enable", "--force", f"--path={site_path}", "--skip-plugins", "--skip-themes"]
-                            if hasattr(os, "geteuid") and os.geteuid() != 0:
-                                cmd = [php_bin, wp_bin, "redis", "enable", "--force", f"--path={site_path}", "--skip-plugins", "--skip-themes"]
-                            subprocess.run(
-                                cmd,
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=5,
-                                check=False
-                            )
-                    except Exception as e:
-                        pass
+                    worker = Path(deployment_helper().__file__).with_name("tenant_file.py")
+                    subprocess.run([sys.executable, "-I", str(worker), "--object-cache", user, site_path],
+                                   cwd="/", stdin=subprocess.DEVNULL, check=True, timeout=15)
 
                 # 7. Ensure Query Monitor db.php drop-in is properly symlinked/installed if query-monitor plugin exists
                 qm_plugin = os.path.join(site_path, "wp-content", "plugins", "query-monitor")

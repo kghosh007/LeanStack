@@ -3,9 +3,11 @@ import json
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 import unittest
@@ -149,6 +151,108 @@ exit 0""")
 
     def delete(self):
         return self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force')
+
+    def test_service_withdrawal_failures_replay_before_database_teardown(self) -> None:
+        """Fail each activation in sequence, then replay a removed second pool from the original dump."""
+        user, _, _, config = self.selected()
+        php = self.host / 'etc/php'
+        primary = php / '8.5/fpm/pool.d' / f'{user}.conf'
+        previous = php / '8.3/fpm/pool.d' / primary.name
+        previous.parent.mkdir(parents=True, exist_ok=True)
+        previous.write_bytes(primary.read_bytes())
+        neighbor = primary.with_name('neighbor.conf')
+        neighbor.write_bytes(b'; neighboring pool\n')
+        calls = self.root / 'database-called'
+        self.fixture.stub('mariadb', 'touch ' + shlex.quote(str(calls)) + '\ncat >/dev/null')
+        self.fixture.stub('mariadb-dump', 'echo "SELECT 1;"')
+        gate = self.root / 'fail-command'
+        for name in ('angie', 'systemctl'):
+            self.fixture.stub(name, 'printf "%s\\n" "$0 $*" >> ' + shlex.quote(str(self.services)) +
+                              '\n[[ "${0##*/} $*" != "$(cat ' + shlex.quote(str(gate)) + ')" ]] || exit 43')
+        snapshot = b''
+        for command in ('angie -t', 'systemctl reload angie', 'systemctl reload php8.3-fpm',
+                        'systemctl reload php8.5-fpm'):
+            with self.subTest(command=command):
+                gate.write_text(command)
+                failed = self.delete()
+                self.assertEqual(failed.returncode, 43, failed.stderr)
+                self.assertIn('selected.example.test', failed.stderr)
+                self.assertFalse(calls.exists())
+                self.assertFalse(self.user_deleted.exists())
+                self.assertTrue(config.is_file())
+                self.assertEqual(self.rows(), [('selected.example.test', user)])
+                self.assertFalse((self.host / 'etc/angie/http.d/selected.example.test.conf').exists())
+                self.assertEqual(neighbor.read_bytes(), b'; neighboring pool\n')
+                self.unchanged_other()
+                dump, = (self.host / 'var/backups/lsctl/trash').glob('*.sql.gz')
+                if snapshot:
+                    self.assertEqual(dump.read_bytes(), snapshot)
+                else:
+                    snapshot = dump.read_bytes()
+                    self.fixture.stub('mariadb-dump', 'exit 93')
+                if 'php' in command:
+                    self.assertFalse(previous.exists())
+                else:
+                    self.assertTrue(primary.is_file())
+        self.assertFalse(primary.exists())
+        self.assertNotEqual(self.fixture.create('selected.example.test').returncode, 0)
+        self.services.write_text('')
+        gate.write_text('')
+        self.fixture.assert_ok(self.delete())
+        self.assertIn('reload php8.5-fpm', self.services.read_text())
+        self.assertNotIn('reload php8.3-fpm', self.services.read_text())
+        self.assertTrue(calls.exists())
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(neighbor.read_bytes(), b'; neighboring pool\n')
+        self.unchanged_other()
+
+    def test_interrupted_pool_withdrawal_reloads_after_unlink(self) -> None:
+        """Kill the deletion process group at FPM reload and replay after the pool leaves the include set."""
+        user, _, _, _ = self.selected()
+        pool = self.host / 'etc/php/8.5/fpm/pool.d' / f'{user}.conf'
+        ready = self.root / 'reload-started'
+        self.fixture.stub('systemctl', 'if [[ "$*" == "reload php8.5-fpm" ]]; then touch ' +
+                          shlex.quote(str(ready)) + '; exec /bin/sleep 30; fi')
+        process = self.fixture.start_control('lsctl', 'site:delete', 'selected.example.test', '--force')
+        self.fixture.wait_file(ready)
+        self.fixture.stop(process)
+        self.assertFalse(pool.exists())
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual(self.rows(), [('selected.example.test', user)])
+        self.fixture.stub('systemctl', 'echo "$*" >> ' + shlex.quote(str(self.services)))
+        self.services.write_text('')
+        self.fixture.assert_ok(self.delete())
+        self.assertIn('reload php8.5-fpm', self.services.read_text())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_legacy_unlinked_listener_blocks_retirement_until_release(self) -> None:
+        """A missing pool and socket path cannot hide a live FPM listener from the retry."""
+        user, _, _, _ = self.selected()
+        pool = self.host / 'etc/php/8.5/fpm/pool.d' / f'{user}.conf'
+        pool.unlink()
+        # Keep the bound Unix address below Linux's 108-byte limit on long checkout paths.
+        with tempfile.TemporaryDirectory(dir='/tmp') as short:
+            runtime = Path(short) / 'php'
+            (self.host / 'run/php').mkdir(exist_ok=True)
+            runtime.symlink_to(self.host / 'run/php', target_is_directory=True)
+            self.fixture.env['LEANSTACK_RUN_PHP_DIR'] = str(runtime)
+            address = runtime / f'php8.5-{user}.sock'
+            address.unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(address))
+                listener.listen()
+                address.unlink()
+                failed = self.delete()
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('still accepts connections', failed.stderr)
+                self.assertFalse(self.user_deleted.exists())
+                self.assertEqual(self.rows(), [('selected.example.test', user)])
+            self.services.write_text('')
+            self.fixture.assert_ok(self.delete())
+            self.assertIn('reload php8.5-fpm', self.services.read_text())
+            self.assertEqual(self.rows(), [])
+        self.unchanged_other()
 
     def test_unix_retirement_failure_retains_registration_and_home(self) -> None:
         """Keep the identity and home after a busy or partially removed Unix account."""

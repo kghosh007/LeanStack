@@ -512,6 +512,77 @@ prepare_deletion_backup() {
         "$SITE_ID" "$DOMAIN" "$USER_NAME" "$DB_NAME" "$DB_USER" "$name" "$digest"
 }
 
+# Inspect the kernel listener even when an earlier deletion already unlinked its socket.
+# Args: $1 absolute path of the selected site's PHP-FPM Unix stream socket.
+# Stdout: 1 if a listening socket has that path, otherwise empty.
+# Returns: zero after a complete read, nonzero if the host socket inventory is unavailable.
+site_fpm_listener() {
+    awk -v path="$1" '$4 == "00010000" && $5 == "0001" && $8 ~ /^\// {
+        sub(/^[^/]+/, ""); if ($0 == path) print 1
+    }' /proc/net/unix
+}
+
+# Withdraw the selected registration's vhost and pools while the host maintenance lease is held.
+# Args: none. Uses the validated registry identity and resource paths after the dump checkpoint.
+# Stdout: native command diagnostics. The registration stays reserved until the caller finishes.
+# Returns: nonzero on validation, activation, ambiguous pool ownership or an outstanding listener.
+withdraw_site_services() {
+    local php_root version pool retiring socket listener attempt status
+    # The verified retirement checkpoint requires Angie validation and reload on every replay.
+    rm -f -- "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "$ZONE_FILE"
+    angie -t || {
+        status=$?
+        echo "ERROR: Angie validation failed during retirement of $DOMAIN. Correct the configuration and retry site:delete." >&2
+        return "$status"
+    }
+    systemctl reload angie || {
+        status=$?
+        echo "ERROR: Angie reload failed during retirement of $DOMAIN. Registration retained for retry." >&2
+        return "$status"
+    }
+    pkill -u "$USER_NAME" 2>/dev/null || true
+    php_root=$(php_pool_root)
+    for version in 8.1 8.2 8.3 8.4 8.5; do
+        pool="$php_root/$version/fpm/pool.d/${USER_NAME}.conf"
+        retiring="$pool.retiring"
+        socket="${RUN_PHP_DIR}/php${version}-${USER_NAME}.sock"
+        if [[ -L "$pool" || -L "$retiring" || ( -e "$pool" && ! -f "$pool" ) ||
+              ( -e "$retiring" && ! -f "$retiring" ) || ( -e "$pool" && -e "$retiring" ) ]]; then
+            echo "ERROR: Conflicting pool files for $DOMAIN at $pool. Reconcile the pool before retrying." >&2
+            return 1
+        fi
+        if [[ -f "$pool" ]]; then
+            # Same-directory rename records the service and withdraws its include in one operation.
+            mv -T -- "$pool" "$retiring"
+        elif [[ ! -f "$retiring" ]]; then
+            listener=$(site_fpm_listener "$socket")
+            if [[ -z "$listener" ]]; then
+                rm -f -- "$socket"
+                continue
+            fi
+            # A legacy CLI could remove both paths while FPM still owned the listening descriptor.
+            touch -- "$retiring"
+        fi
+        sync "${pool%/*}"
+        systemctl reload "php${version}-fpm" || {
+            status=$?
+            echo "ERROR: PHP $version reload failed during retirement of $DOMAIN. Retained $retiring for retry." >&2
+            return "$status"
+        }
+        # systemctl can acknowledge the signal before the FPM master has released the socket.
+        for attempt in {0..8}; do
+            listener=$(site_fpm_listener "$socket")
+            [[ -n "$listener" && "$attempt" != 8 ]] || break
+            sleep 0.5
+        done
+        if [[ -n "$listener" ]]; then
+            echo "ERROR: PHP $version still accepts connections for $DOMAIN. Retained $retiring for retry." >&2
+            return 1
+        fi
+        rm -f -- "$socket" "$retiring"
+    done
+}
+
 init_db() {
     mkdir -p "$DB_DIR"
     chmod 700 "$DB_DIR" 2>/dev/null || true
@@ -1638,25 +1709,11 @@ else:
             }
         fi
 
-        # 2. Web Server & ACME Purge
-        rm -f "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
-        rm -f "$ZONE_FILE"
+        # Withdraw serving configuration before destroying site data or its Unix identity.
+        withdraw_site_services
         rm -rf "$SITE_CACHE_DIR"
         rm -rf "${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}" 2>/dev/null || true
         rm -rf "/var/lib/angie/acme/${DOMAIN}" 2>/dev/null || true
-        angie -t &>/dev/null && systemctl reload angie 2>/dev/null || true
-
-        # 3. Terminate Tenant Processes & Remove Pools
-        pkill -u "$USER_NAME" 2>/dev/null || true
-        PHP_ROOT="$(php_pool_root)"
-        for VER in 8.1 8.2 8.3 8.4 8.5; do
-            POOL_FILE="${PHP_ROOT}/${VER}/fpm/pool.d/${USER_NAME}.conf"
-            if [ -f "$POOL_FILE" ]; then
-                rm -f "$POOL_FILE"
-                systemctl reload "php${VER}-fpm" 2>/dev/null || true
-            fi
-        done
-        rm -f "${RUN_PHP_DIR}/php"*-${USER_NAME}.sock 2>/dev/null || true
 
         # 4. Database Teardown
         if ! leanstack_maintenance_external mariadb <<EOF 2>/dev/null

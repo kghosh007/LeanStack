@@ -6,7 +6,54 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
 jobs:
+  engineering:
+    name: Changed source contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify the engineering tools and changed source
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python -m venv devtools/.venv
+          . ./devtools/.venv/bin/activate
+          plugin=devtools/plugins/leanstack-engineering
+          python -m pip install -r "$plugin/requirements-dev.txt"
+          python "$plugin/scripts/verify.py" doctor
+          python "$plugin/scripts/verify.py" unittest "$plugin/tests" --strict-skips
+          python -m mypy --config-file "$plugin/mypy.ini" "$plugin/scripts" "$plugin/tests"
+          bash devtools/test-check-changes.sh
+          # The gate begins with the reviewed tooling introduction. Earlier contracts have separate audit records.
+          adoption=45bf5e44b83ae97c3f14941fa334ffbb4610f690
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || git merge-base --is-ancestor "$BASE" "$adoption"; then
+            BASE=$adoption
+          fi
+          bash devtools/check-changes.sh "$BASE"
+          git diff --check "$BASE"
+
+  discovery:
+    name: Full Python discovery
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install pyyaml pytest
+      - name: Run all Python tests and show fixture skips
+        run: |
+          export PYTHONPYCACHEPREFIX="$RUNNER_TEMP/leanstack-bytecode"
+          python -m unittest discover -s tests -p 'test_*.py' -v
+
   verify:
     name: 10-Pillar Verification Suite
     runs-on: ubuntu-latest

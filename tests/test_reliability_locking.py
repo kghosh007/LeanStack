@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import shutil
@@ -365,7 +366,8 @@ with MaintenanceLock() as lock:
 
 class ControlMutationTests(LockProcessFixture):
     """Run real entry points with privileged paths remapped and effects stubbed."""
-    def setUp(self):
+    def setUp(self) -> None:
+        """Remap each source path once, even when the temporary host itself lives under /home."""
         super().setUp()
         self.payload = self.root / "payload"
         self.bin = self.payload / "core/bin"
@@ -376,12 +378,12 @@ class ControlMutationTests(LockProcessFixture):
         for name in ("lib", "config", "templates"):
             (self.payload / "core" / name).symlink_to(LIB.parent / name)
         (self.payload / "installer").symlink_to(LIB.parents[1] / "installer")
+        paths = {"/opt/leanstack": str(self.payload), "/usr/local/bin/": str(self.bin) + "/",
+                 **{path: str(self.host) + path for path in ("/etc/", "/var/", "/home/", "/run/")}}
+        original_paths = re.compile("|".join(map(re.escape, paths)))
         for name in getattr(self, 'binaries', ("lsctl", "ls-upgrade", "ls-db-tune", "ls-autoupdate", "ls-watcher", "ls-gatekeeper")):
             source = (LIB.parent / "bin" / name).read_text()
-            source = source.replace("/opt/leanstack", str(self.payload))
-            source = source.replace("/usr/local/bin/", str(self.bin) + "/")
-            for directory in ("/etc/", "/var/", "/home/", "/run/"):
-                source = source.replace(directory, str(self.host) + directory)
+            source = original_paths.sub(lambda match: paths[match[0]], source)
             source = source.replace("${LEANSTACK_ROOT}" + str(self.host), "${LEANSTACK_ROOT}")
             if name == "lsctl":
                 source = source.replace('require_root() {', 'require_root() { return 0;')

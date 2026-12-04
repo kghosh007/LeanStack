@@ -222,8 +222,10 @@ class InstallerFailureTests(unittest.TestCase):
             configuration = Path(root) / "etc/angie"
             (configuration / "modules.d").mkdir(parents=True)
             filter_module, static_module = provision.BROTLI_MODULES
-            main = f'include modules.d/*.conf;\nload_module "modules/{filter_module}";\n'
+            main = (f'include modules.d/*.conf;\nload_module "modules/{filter_module}";\n'
+                    'http { server { include headers.conf; } server { include headers.conf; } }\n')
             (configuration / "angie.conf").write_text(main)
+            (configuration / "headers.conf").write_text("add_header X-Test active;\n")
             operator = configuration / "operator.conf"
             operator.write_text(f"load_module modules/{static_module};\n")
             symlink = configuration / "modules.d/local.conf"
@@ -236,7 +238,8 @@ class InstallerFailureTests(unittest.TestCase):
             self.assertIn(static_module, operator.read_text())
 
     def test_brotli_conflicts_keep_operator_files(self):
-        for conflict in ("edited loader", "symlink", "duplicate", "inactive include", "planned overwrite"):
+        for conflict in ("edited loader", "symlink", "duplicate", "repeated operator loader",
+                         "repeated managed loader", "repeated future loader", "inactive include", "planned overwrite"):
             with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as root:
                 loader = Path(root) / provision.BROTLI_LOADER
                 loader.parent.mkdir(parents=True)
@@ -253,10 +256,19 @@ class InstallerFailureTests(unittest.TestCase):
                     loader.symlink_to(target)
                 elif conflict == "duplicate":
                     main.write_text(operator.read_text() + main.read_text())
+                elif conflict == "repeated operator loader":
+                    main.write_text(main.read_text() + "include modules.d/operator.conf;\n")
+                elif conflict == "repeated managed loader":
+                    loader.write_text(provision._brotli_loader(provision.BROTLI_MODULES[1:]))
+                    main.write_text(main.read_text() + f"include modules.d/{loader.name};\n")
+                elif conflict == "repeated future loader":
+                    main.write_text(main.read_text() + "include modules.d/leanstack-*.conf;\n")
                 elif conflict == "inactive include":
                     main.write_text("# include modules.d/*.conf;\n")
                 before = {path: path.read_bytes() for path in (main, operator, loader) if path.exists()}
                 expected = "duplicate Brotli declaration" if conflict == "duplicate" else "cannot reconcile Brotli loader"
+                if conflict.startswith("repeated"):
+                    expected = "duplicate Brotli"
                 files = {provision.BROTLI_LOADER: "candidate"}
                 if conflict == "planned overwrite":
                     files[str(operator.relative_to(root))] = "# candidate\n"

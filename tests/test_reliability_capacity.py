@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -215,6 +216,51 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertIn(str(zone), refused.stderr)
         self.assertIn("unbounded settings", refused.stderr)
         self.assertFalse((self.root / "etc/php").exists())
+
+    def test_second_site_with_shared_angie_includes(self) -> None:
+        angie = self.root / "etc/angie"
+        angie.mkdir(parents=True)
+        (angie / "angie.conf").write_text("http { include cache-zones/*.conf; include http.d/*.conf; }")
+        self.success(self.create("one.example"))
+        vhosts = angie / "http.d"
+        vhosts.mkdir(exist_ok=True)
+        (vhosts / "one.example.conf").write_text(
+            "server { include headers.conf; location /shop { include headers.conf; } }")
+        (angie / "headers.conf").write_text("add_header X-Test active; ssl_session_cache shared:SSL:1m;")
+        self.success(self.create("two.example"))
+        self.env["LEANSTACK_SIMULATE_RAM"] = "1024"
+        denied = self.create("three.example", "--force")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("PHP memory budget", denied.stderr)
+        with closing(sqlite3.connect(self.registry)) as conn:
+            self.assertEqual(conn.execute("SELECT domain FROM sites ORDER BY domain").fetchall(),
+                             [("one.example",), ("two.example",)])
+        config = angie / "angie.conf"
+        fallback = capacity.site_cache("unused.example", self.root / "cache", config)
+        zones, _, sources, _ = capacity._angie_inventory(self.root, config, fallback)
+        self.assertEqual(zones["SSL"][0], MIB)
+        self.assertEqual(sources, {config, angie / "headers.conf", vhosts / "one.example.conf",
+                                   angie / "cache-zones/one.example.conf", angie / "cache-zones/two.example.conf"})
+
+    def test_angie_rejects_cycles_and_repeated_zone_declarations(self) -> None:
+        config = self.root / "angie.conf"
+        snippet = self.root / "shared.conf"
+        alias = self.root / "alias.conf"
+        alias.symlink_to(config)
+        fallback = capacity.site_cache("unused.example", self.root / "cache", config)
+        for body, shared, reason in (
+            ("include angie.conf;", "", "recursive Angie include"),
+            ("include shared.conf;", "include alias.conf;", "recursive Angie include"),
+            ("include shared.conf; include shared.conf;", "limit_req_zone $host zone=site:1m rate=1r/s;",
+             "duplicate or conflicting Angie zone site"),
+            ("ssl_session_cache shared:SSL:1m; include shared.conf;", "ssl_session_cache shared:SSL:2m;",
+             "duplicate or conflicting Angie zone SSL"),
+        ):
+            with self.subTest(body=body):
+                config.write_text(body)
+                snippet.write_text(shared)
+                with self.assertRaisesRegex(ValueError, reason):
+                    capacity._angie_inventory(self.root, config, fallback)
 
     def test_tuning_checks_known_existing_tenant_reservations(self):
         self.success(self.create("shop.example"))

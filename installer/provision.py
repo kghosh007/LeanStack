@@ -10,6 +10,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections import Counter
+from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
@@ -573,16 +575,19 @@ def _missing_brotli_modules():
     return [module for module in BROTLI_MODULES if not (BROTLI_MODULE_DIR / module).is_file()]
 
 
-def _brotli_loader(modules):
+def _brotli_loader(modules: Sequence[str]) -> str:
+    """Render the managed Angie loader for the selected Brotli module filenames."""
     return "# Managed by LeanStack.\n" + "".join(
         f"load_module {BROTLI_MODULE_DIR / module};\n" for module in modules)
 
 
-def _brotli_declarations(root, sources, includes, owned_loader):
+def _brotli_declarations(root: Path, sources: list[Path], includes: Counter[Path],
+                         owned_loader: Path | None) -> dict[str, Path]:
+    """Find operator modules and reject repeated declarations or aliases to a repeated managed loader."""
     loaded = {}
-    visited = set()
+    visits: Counter[Path] = Counter()
     for config in sources:
-        for source, args in _angie_directives(root, config, visited, includes, root / "etc/angie"):
+        for source, args in _angie_directives(root, config, visits, includes, root / "etc/angie"):
             if source == owned_loader or len(args) != 2 or args[0] != "load_module":
                 continue
             module = Path(args[1]).name
@@ -591,17 +596,19 @@ def _brotli_declarations(root, sources, includes, owned_loader):
             if module in loaded:
                 raise ProvisionError("Angie module setup", "duplicate Brotli declaration", f"{module} in {source}")
             loaded[module] = source
+    if owned_loader is not None and visits[owned_loader.resolve()] > 1:
+        raise ProvisionError("Angie module setup", "duplicate Brotli loader", str(owned_loader))
     return loaded
 
 
-def reconcile_brotli(root, files):
+def reconcile_brotli(root: str | Path, files: dict[str, str]) -> None:
     """Adjust the rendered loader to complement declarations in the selected Angie config."""
     root = Path(root).resolve()
     loader = root / BROTLI_LOADER
-    includes = set()
+    includes: Counter[Path] = Counter()
     if "etc/angie/angie.conf" in files:
         pattern = loader.parent / "*.conf"
-        includes.add(pattern)
+        includes[pattern] = 1
         sources = sorted(loader.parent.glob(pattern.name))
     else:
         sources = [root / "etc/angie/angie.conf"]
@@ -617,10 +624,12 @@ def reconcile_brotli(root, files):
     for source in loaded.values():
         if source.relative_to(root).as_posix() in files:
             raise ProvisionError("Angie module setup", "Brotli declaration conflicts with managed config", str(source))
-    included = any(loader.match(str(pattern)) for pattern in includes)
-    if not missing and (not owned or not included):
+    include_count = sum(count for pattern, count in includes.items() if loader.match(str(pattern)))
+    if missing and include_count > 1:
+        raise ProvisionError("Angie module setup", "duplicate Brotli loader", str(loader))
+    if not missing and (not owned or not include_count):
         return
-    if not included or (present and not owned):
+    if not include_count or (present and not owned):
         raise ProvisionError("Angie module setup", "cannot reconcile Brotli loader", str(loader))
     body = _brotli_loader(missing)
     if current != body:

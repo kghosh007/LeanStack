@@ -10,10 +10,11 @@ import stat
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Sequence
 
 MIB = 1024 ** 2
 REFERENCE_MEMORY_LIMIT = "128M"
@@ -304,22 +305,26 @@ def _registered_sites(registry: Path) -> dict:
     return sites
 
 
-def _angie_directives(root: Path, start: Path, visited: set, includes: set, base: Path):
+def _angie_directives(root: Path, start: Path, visits: Counter[Path], includes: Counter[Path],
+                      base: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[tuple[Path, list[str]]]:
+    """Expand each include in order, counting files and patterns. Reject cycles on the current path."""
     path = _rooted(root, start)
-    if path.resolve() in visited:
-        raise ValueError(f"{path}: duplicate or recursive Angie include")
-    visited.add(path.resolve())
+    resolved = path.resolve()
+    if resolved in ancestors:
+        raise ValueError(f"{path}: recursive Angie include")
+    visits[resolved] += 1
+    ancestors = (*ancestors, resolved)
     lexer = shlex.shlex(path.read_text(encoding="utf-8"), posix=True, punctuation_chars=";{}")
     lexer.whitespace_split = True
-    statement = []
+    statement: list[str] = []
     for token in lexer:
         if token and set(token) <= set(";{}"):
             if token.startswith(";") and statement:
                 if statement[0] == "include" and len(statement) == 2:
                     pattern = _rooted(root, statement[1], base)
-                    includes.add(pattern)
+                    includes[pattern] += 1
                     for match in sorted(glob.glob(str(pattern))):
-                        yield from _angie_directives(root, Path(match), visited, includes, base)
+                        yield from _angie_directives(root, Path(match), visits, includes, base, ancestors)
                 else:
                     yield path, statement
             statement = []
@@ -345,23 +350,26 @@ def _cache_path(root: Path, source: Path, args: list, base: Path) -> CachePath:
     return CachePath(name, path, zone_bytes, max_size, zone_bytes // CACHE_KEY_BYTES, directories, source)
 
 
-def _angie_inventory(root: Path, config: Path, default_cache: CachePath):
+def _angie_inventory(root: Path, config: Path, default_cache: CachePath) -> tuple[
+    dict[str, tuple[int, Path, str]], list[CachePath], set[Path], set[Path]
+]:
+    """Collect effective reservations, distinct files and include patterns. Reject conflicting zones."""
     base = config.parent
-    includes = set()
+    includes: Counter[Path] = Counter()
     if config.exists():
         sources = [config]
         zones = {}
         caches = []
     elif root != Path("/"):
         sources = sorted((base / "cache-zones").glob("*.conf"))
-        includes.add(base / "cache-zones/*.conf")
+        includes[base / "cache-zones/*.conf"] = 1
         zones = {key: (value * MIB, config, "default") for key, value in GLOBAL_ANGIE_ZONES_MIB.items()}
         caches = [default_cache]
     else:
         raise ValueError(f"{config}: cannot determine Angie reservations")
-    visited = set()
+    visits: Counter[Path] = Counter()
     for path in sources:
-        for source, args in _angie_directives(root, path, visited, includes, base):
+        for source, args in _angie_directives(root, path, visits, includes, base):
             kind = args[0]
             if kind in {"fastcgi_cache_path", "proxy_cache_path", "uwsgi_cache_path", "scgi_cache_path"}:
                 cache = _cache_path(root, source, args, base)
@@ -380,7 +388,7 @@ def _angie_inventory(root: Path, config: Path, default_cache: CachePath):
             if name in zones and not (kind == "ssl_session_cache" and zones[name][::2] == (size, kind)):
                 raise ValueError(f"{source}: duplicate or conflicting Angie zone {name} also in {zones[name][1]}")
             zones[name] = (size, source, kind)
-    return zones, caches, visited, includes
+    return zones, caches, set(visits), set(includes)
 
 
 def _nearest_existing(path: Path) -> Path:

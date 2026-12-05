@@ -314,20 +314,16 @@ def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: 
     options += ['--databases', *databases] if databases else ['--all-databases']
     if local:
         options.insert(0, '--protocol=socket')
-    raw_path = path.with_suffix('.raw')
-    try:
-        # Disk-backed stderr avoids pipe deadlocks and never exposes SQL/credentials.
-        with open(raw_path, 'xb') as raw, tempfile.TemporaryFile() as errors:
-            os.chmod(raw_path, 0o600)
-            result = subprocess.run([dump_tool, *options], stdout=raw, stderr=errors, timeout=600)
-            if result.returncode:
-                raise RuntimeError('MariaDB dump failed')
-        with open(raw_path, 'rb') as raw, gzip.open(path, 'xb') as compressed:
+    # Keep the dump on the volume checked for capacity. The kernel owns scratch cleanup.
+    with tempfile.TemporaryFile(dir=path.parent) as raw, tempfile.TemporaryFile() as errors:
+        result = subprocess.run([dump_tool, *options], stdout=raw, stderr=errors, timeout=600)
+        if result.returncode:
+            raise RuntimeError('MariaDB dump failed')
+        raw.seek(0)
+        with gzip.open(path, 'xb') as compressed:
             os.chmod(path, 0o600)
             shutil.copyfileobj(raw, compressed, length=1024 * 1024)
-        verify_sql(path, databases)
-    finally:
-        raw_path.unlink(missing_ok=True)
+    verify_sql(path, databases)
 
 
 def create_backup(destination: Path | str, control_databases: Mapping[str, Path | str],

@@ -1601,6 +1601,17 @@ else:
         OLD_RETIRED="${OLD_POOL}.retiring"
 
         SITE_MAX_CHILDREN=$(admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET") || exit 1
+        if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
+            # A remapped switch must never validate or reload the development host.
+            fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
+            for service_command in "php-fpm${NEW_PHP}" angie systemctl; do
+                if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
+                        [[ "$executable" != "$fixture_root/"* ]]; then
+                    echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2
+                    exit 1
+                fi
+            done
+        fi
         if [[ -e "$OLD_RETIRED" || -L "$OLD_RETIRED" ]]; then
             echo "ERROR: Existing FPM recovery file '$OLD_RETIRED'; reconcile the previous switch first." >&2
             exit 1
@@ -1623,7 +1634,10 @@ else:
 
         READY=0
         for i in {1..8}; do
-            { [ -S "$NEW_SOCKET" ] || [ -n "${LEANSTACK_SKIP_SOCKET_WAIT:-}" ]; } && { READY=1; break; }
+            if [[ -S "$NEW_SOCKET" || ( -n "${LEANSTACK_ROOT:-}" && -n "${LEANSTACK_SKIP_SOCKET_WAIT:-}" ) ]]; then
+                READY=1
+                break
+            fi
             sleep 0.5
         done
         if [ $READY -ne 1 ]; then

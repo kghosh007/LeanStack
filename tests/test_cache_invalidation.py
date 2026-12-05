@@ -601,7 +601,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             f.write("global cache")
 
         # Mock systemctl and php-fpm
-        for cmd_name in ["systemctl", "php-fpm8.3", "php-fpm8.2", "valkey-cli"]:
+        for cmd_name in ["angie", "systemctl", "php-fpm8.3", "php-fpm8.2", "valkey-cli"]:
             p = os.path.join(bin_dir, cmd_name)
             with open(p, "w") as f:
                 f.write("#!/bin/sh\nexit 0\n")
@@ -636,6 +636,34 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             "global_file": global_file,
             "env": env,
         }
+
+    def test_site_php_refuses_unscoped_service_commands_before_publication(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        with tempfile.TemporaryDirectory() as outside:
+            for name in ("php-fpm8.3", "angie", "systemctl"):
+                with self.subTest(command=name):
+                    fixture = os.path.join(sb["bin_dir"], name)
+                    ambient = os.path.join(outside, name)
+                    os.rename(fixture, ambient)
+                    with open(ambient, "w") as script:
+                        script.write('#!/bin/sh\ntouch "$SERVICE_CALLS"\n')
+                    os.symlink(ambient, fixture)
+                    called = os.path.join(outside, "called")
+                    result = subprocess.run(
+                        [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"],
+                        env={**sb["env"], "SERVICE_CALLS": called}, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("fixture", result.stderr)
+                    self.assertFalse(os.path.exists(called))
+                    self.assertFalse(os.path.exists(sb["new_pool"]))
+                    with open(sb["vhost_file"]) as stream:
+                        self.assertEqual(stream.read(), sb["vhost_original"])
+                    with sqlite3.connect(sb["db_path"]) as db:
+                        self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
+                    os.unlink(fixture)
+                    os.rename(ambient, fixture)
 
     def test_site_php_stops_before_routing_when_new_fpm_reload_is_refused(self):
         sb = self._setup_sandbox()

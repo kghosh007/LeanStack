@@ -97,6 +97,8 @@ class ConfigurationRecord(ConfigurationInventory, total=False):
     """Additional fields used by the shared reader and native validation owner."""
 
     role: str
+    runtime_scope: str
+    validation_scope: str
     error_type: str
     native_validation: str
     unchanged_files: dict[str, FileSignature | None]
@@ -168,7 +170,8 @@ def _is_configuration_record(value: object) -> TypeGuard[ConfigurationRecord]:
     """
     if (not isinstance(value, dict) or not isinstance(value.get('phase'), str)
             or not all(isinstance(value.get(key), list) for key in ('files', 'links', 'new_directories'))
-            or any(not isinstance(value[key], str) for key in ('role', 'error_type', 'native_validation') if key in value)):
+            or any(not isinstance(value[key], str) for key in (
+                'role', 'runtime_scope', 'validation_scope', 'error_type', 'native_validation') if key in value)):
         return False
     for index, entry in enumerate(value['files']):
         if (not isinstance(entry, dict) or type(entry.get('index')) is not int or entry['index'] != index

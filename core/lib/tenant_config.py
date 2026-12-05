@@ -15,10 +15,12 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypeGuard, TypedDict
 
 from backup import sync_directory
 from maintenance import MaintenanceLock
@@ -28,6 +30,7 @@ ARTIFACTS = {"custom-early.conf": "rules", "custom-rules.conf": "rules", "securi
              "cache-config.conf": "cache", "php-hardening.json": "php"}
 RECEIPT_DIR = ".leanstack-status"
 FPM_BINDINGS = ("effective_mode", "revert_at", "pool_revision", "php_version", "expired_revision")
+WorkerInventory = tuple[tuple[int, ...], set[str]]
 CACHE_NAMESPACE = "ls-v2:"
 CACHE_TTL_FILE = "cache-ttl.conf"
 MAX_BYTES = 128 * 1024
@@ -55,7 +58,12 @@ class CachePolicy:
 
 
 def parse_ttl(value: str) -> int:
-    """Accept decimal seconds or a lowercase s/m/h/d duration through seven days."""
+    """Accept decimal seconds or a lowercase s/m/h/d duration through seven days.
+    Why: Angie needs a bounded lifetime in seconds.
+    Args: value is a decimal duration with an optional lowercase s, m, h or d suffix.
+    How: Parse the complete duration and enforce the configured one-second to seven-day range.
+    Returns: Lifetime in seconds. Invalid durations raise ValueError.
+    """
     match = re.fullmatch(r"([0-9]{1,9})([smhd]?)", value)
     if match:
         seconds = int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
@@ -64,8 +72,13 @@ def parse_ttl(value: str) -> int:
     raise ValueError("Cache TTL must be between 1 second and 7 days")
 
 
-def parse_cache_config(body) -> CachePolicy:
-    """Parse exactly one enable switch and one TTL from an inert cache include."""
+def parse_cache_config(body: bytes | str) -> CachePolicy:
+    """Parse exactly one enable switch and one TTL from an inert cache include.
+    Why: The gatekeeper must treat the tenant's include as data.
+    Args: body is the submitted UTF-8 text or bytes.
+    How: Read the two allowed assignments and reject duplicate, missing or unsupported directives.
+    Returns: The validated switch and TTL. Malformed input raises ValueError.
+    """
     if isinstance(body, bytes):
         body = body.decode("utf-8")
     values = {}
@@ -86,8 +99,13 @@ def parse_cache_config(body) -> CachePolicy:
     return CachePolicy(values["enabled"] == "1", parse_ttl(values["ttl"]))
 
 
-def render_cache_ttl(policy) -> str:
-    """Render the cache lifetime as Angie's required location-level literal."""
+def render_cache_ttl(policy: CachePolicy | int) -> str:
+    """Render the cache lifetime as Angie's required location-level literal.
+    Why: The FastCGI cache directive needs a literal duration.
+    Args: policy is a parsed CachePolicy or an integer number of seconds.
+    How: Recheck the duration and render a single location directive.
+    Returns: Angie configuration ending in a newline. Out-of-range values raise ValueError.
+    """
     seconds = policy.seconds if isinstance(policy, CachePolicy) else policy
     if type(seconds) is not int or not MIN_TTL <= seconds <= MAX_TTL:
         raise ValueError("Cache TTL must be between 1 second and 7 days")
@@ -105,8 +123,32 @@ class Site:
     php: str
 
 
+class TenantReceipt(TypedDict, total=False):
+    """Validated revision evidence. An empty mapping represents a missing receipt."""
+
+    version: int
+    site_id: int
+    domain: str
+    artifact: str
+    revision: str
+    applied_revision: str | None
+    status: str
+    reason: str
+    timestamp: str
+    effective_mode: str
+    revert_at: int
+    pool_revision: str
+    php_version: str
+    expired_revision: str | None
+
+
 def registry_path(root: Path) -> Path:
-    """Select the existing current or legacy registry, confined to the chosen host root."""
+    """Select the existing current or legacy registry, confined to the chosen host root.
+    Why: Current and legacy installations may store registrations in different directories.
+    Args: root is the absolute host or fixture root.
+    How: Choose the configured or existing control database and check fixture confinement.
+    Returns: The SQLite path. A redirected fixture raises ValueError.
+    """
     configured = os.environ.get("LEANSTACK_DB")
     candidates = [root / "var/lib/lsctl/sites.db", root / "var/lib/cpctl/sites.db"]
     path = Path(configured) if configured else next((path for path in candidates if path.exists()), candidates[0])
@@ -116,7 +158,12 @@ def registry_path(root: Path) -> Path:
 
 
 def read_registry(root: Path) -> list[Site]:
-    """Read the registered sites once, in stable ID order, without creating a database."""
+    """Read the registered sites once, in stable ID order, without creating a database.
+    Why: A gatekeeper pass must process a stable set of tenant identities.
+    Args: root is the absolute host or fixture root.
+    How: Open the registry read-only, validate each row and refuse duplicate domains or users.
+    Returns: Sites in ID order, or an empty list for an absent database. Invalid rows raise ValueError.
+    """
     path = registry_path(root)
     if not path.exists():
         return []
@@ -133,13 +180,24 @@ def read_registry(root: Path) -> list[Site]:
     return result
 
 
-def _valid_domain(value) -> bool:
+def _valid_domain(value: object) -> bool:
+    """Check the registered DNS name.
+    Why: Tenant paths and Angie names depend on a valid domain.
+    Args: value is the candidate registry field.
+    How: Require bounded DNS labels and an alphabetic top-level domain.
+    Returns: True for a supported domain.
+    """
     return isinstance(value, str) and len(value) < 254 and bool(re.fullmatch(
         r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", value))
 
 
-def site_inboxes(root: Path, site: Site) -> tuple:
-    """Return the canonical inbox and the supported registered WordPress fallback."""
+def site_inboxes(root: Path, site: Site) -> tuple[Path, Path]:
+    """Return the canonical inbox and the supported registered WordPress fallback.
+    Why: Historical installations can store drafts in the WordPress content directory.
+    Args: root is the host root and site supplies the registered user and web directory.
+    How: Constrain the web path and derive the canonical and historical inboxes.
+    Returns: Two paths in preference order. An unsafe registration raises GateError.
+    """
     web = Path(site.site_path)
     if not web.is_absolute() or ".." in web.parts:
         raise GateError("candidate_invalid")
@@ -149,7 +207,12 @@ def site_inboxes(root: Path, site: Site) -> tuple:
 
 
 def _open_directory(root: Path, path: Path) -> int:
-    """Return a caller-owned directory descriptor beneath root without following links."""
+    """Return a caller-owned directory descriptor beneath root without following links.
+    Why: Tenant-controlled symlinks must not redirect configuration reads.
+    Args: root is the trusted base and path is an absolute directory beneath it.
+    How: Open each component relative to its parent descriptor. Close superseded descriptors.
+    Returns: The open final descriptor. The caller closes it. Unsafe paths and I/O failures propagate.
+    """
     options = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(root, options)
     try:
@@ -166,7 +229,12 @@ def _open_directory(root: Path, path: Path) -> int:
 
 
 def selected_inbox(root: Path, site: Site) -> Path:
-    """Prefer an existing safe canonical inbox. Never redirect a malformed canonical path."""
+    """Prefer an existing safe canonical inbox. Never redirect a malformed canonical path.
+    Why: A broken canonical inbox must not silently select a different submission.
+    Args: root identifies the host and site identifies the registered tenant.
+    How: Open the canonical directory without following links. Fall back only when it is absent.
+    Returns: The selected directory. Invalid canonical paths propagate an error.
+    """
     canonical, legacy = site_inboxes(root, site)
     try:
         fd = _open_directory(root, canonical)
@@ -179,9 +247,10 @@ def selected_inbox(root: Path, site: Site) -> Path:
 
 def read_candidate(root: Path, path: Path, *, limit: int = MAX_BYTES) -> bytes | None:
     """Read a stable regular file of at most limit bytes beneath root, or None if absent.
-
-    Refuse links, unsafe metadata and concurrent writes with GateError. Callers select
-    the size limit according to the artifact. Configuration inboxes retain MAX_BYTES.
+    Why: Configuration validation needs the submitted bytes from a stable file.
+    Args: root is the trusted base, path is the selected file and limit is the maximum byte count.
+    How: Use the descriptor-based snapshot reader and discard its metadata.
+    Returns: The file bytes or None for absence. Unsafe or changing files raise GateError.
     """
     snapshot = read_candidate_snapshot(root, path, limit=limit)
     return None if snapshot is None else snapshot[0]
@@ -189,9 +258,10 @@ def read_candidate(root: Path, path: Path, *, limit: int = MAX_BYTES) -> bytes |
 
 def read_candidate_snapshot(root: Path, path: Path, *, limit: int) -> tuple[bytes, os.stat_result] | None:
     """Return bounded bytes and metadata from the same descriptor, or None if absent.
-
-    Refuse links, hard links, non-regular files and concurrent content or metadata changes.
-    The caller owns the returned bytes. This read never opens a tenant file for writing.
+    Why: File identity and contents must refer to the same bounded read.
+    Args: root is the trusted base, path is the file and limit is its maximum size in bytes.
+    How: Open relative to a trusted directory, check type and link count, then compare metadata across the read.
+    Returns: Bytes and stat metadata or None for absence. Unsafe or changing files raise GateError.
     """
     try:
         parent = _open_directory(root, path.parent)
@@ -216,8 +286,12 @@ def read_candidate_snapshot(root: Path, path: Path, *, limit: int) -> tuple[byte
 
 
 def _trusted(root: Path, path: Path, *, missing: bool = False) -> Path:
-    """Check owner, permissions and file type beneath root before privileged access."""
-    """Reject writable or redirected privileged targets before using recovery helpers."""
+    """Check owner, permissions and file type beneath root before privileged access.
+    Why: Only operator-owned files and directories may control privileged publication.
+    Args: root is the host base, path is the selected entry and missing permits absent components.
+    How: Inspect each existing component without following links and reject group or public writes.
+    Returns: The checked path. Unsafe entries raise GateError and unexpected I/O failures propagate.
+    """
     for part in reversed((path, *path.parents)):
         if part == root or not part.is_relative_to(root):
             continue
@@ -234,40 +308,106 @@ def _trusted(root: Path, path: Path, *, missing: bool = False) -> Path:
 
 
 def _digest(body: bytes) -> str:
+    """Identify an exact configuration revision.
+    Why: Retries and receipts must refer to identical candidate bytes.
+    Args: body contains the complete candidate.
+    How: Hash the bytes with SHA-256.
+    Returns: Lowercase hexadecimal digest.
+    """
     return hashlib.sha256(body).hexdigest()
 
 
 def _artifact_receipt(angie: Path, site: Site, artifact: str) -> Path:
+    """Locate the receipt for a selected setting.
+    Why: Each tenant and artifact needs its own durable outcome.
+    Args: angie is the configuration root, site is the registered tenant and artifact is the setting name.
+    How: Form the path in the tenant's managed status directory.
+    Returns: The receipt path.
+    """
     return angie / "tenant-custom" / site.domain / RECEIPT_DIR / (artifact + ".json")
 
 
-def _read_receipt(root: Path, path: Path, site: Site, artifact: str) -> dict:
+def _is_receipt(value: object, site: Site, artifact: str) -> TypeGuard[TenantReceipt]:
+    """Recognize an outcome emitted for one site, artifact and candidate.
+    Why: A malformed status must never suppress a retry or authorize a PHP mode transition.
+    Args: value is decoded JSON or a pending publication, site is the current registration and artifact names the allowlisted setting.
+    How: Check exact integer identities, outcome and revision consistency, then validate any retained PHP pool binding.
+    Returns: True for a complete matching receipt.
+    """
+    if (not isinstance(value, dict) or type(value.get("version")) is not int or value["version"] != 1
+            or type(value.get("site_id")) is not int or value["site_id"] != site.id or site.id <= 0
+            or value.get("domain") != site.domain or value.get("artifact") != artifact or artifact not in ARTIFACTS
+            or value.get("status") not in ("applied", "failed", "unconfirmed", "recovery_required")
+            or not isinstance(value.get("reason"), str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value["reason"])
+            or not isinstance(value.get("timestamp"), str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value["timestamp"])):
+        return False
+    if "applied_revision" not in value or not _revision(value.get("revision")):
+        return False
+    applied = value["applied_revision"]
+    if applied is not None and not _revision(applied) or value["status"] == "applied" and applied != value["revision"]:
+        return False
+    if not any(key in value for key in FPM_BINDINGS):
+        return artifact != "php-hardening.json" or applied is None
+    expiry = value.get("revert_at")
+    return (artifact == "php-hardening.json" and _revision(applied) and _revision(value.get("pool_revision"))
+            and isinstance(value.get("php_version"), str) and bool(re.fullmatch(r"8\.[1-5]", value["php_version"]))
+            and (value.get("expired_revision") is None or _revision(value["expired_revision"]))
+            and type(expiry) is int and ((value.get("effective_mode") == "strict" and expiry == 0)
+                                        or (value.get("effective_mode") == "benchmark" and expiry > 0)))
+
+
+def _revision(value: object) -> bool:
+    """Recognize a content digest recorded by the configuration owner.
+    Why: A receipt refers to exact bytes of a candidate or pool.
+    Args: value is a decoded revision field.
+    How: Require the full lowercase SHA-256 encoding.
+    Returns: True for a canonical digest.
+    """
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _read_receipt(root: Path, path: Path, site: Site, artifact: str) -> TenantReceipt:
+    """Load a previously published outcome.
+    Why: A retry must distinguish an absent receipt from damaged evidence.
+    Args: root is the trusted base, path is the status file, site is the current registration and artifact is the setting name.
+    How: Check path ownership, bound the JSON read and validate all fields used for replay.
+    Returns: The receipt or an empty mapping for absence. Invalid evidence raises GateError before mutation.
+    """
     try:
         _trusted(root, path)
         with path.open("rb") as stream:
             body = stream.read(4097)
-        record = json.loads(body) if len(body) <= 4096 else None
+        record: object = json.loads(body) if len(body) <= 4096 else None
     except FileNotFoundError:
         return {}
-    except (ValueError, RecursionError):
-        return {}
-    if (not isinstance(record, dict) or record.get("version") != 1 or record.get("site_id") != site.id
-            or record.get("domain") != site.domain or record.get("artifact") != artifact):
-        return {}
+    except (ValueError, RecursionError) as error:
+        raise GateError("status_unavailable") from error
+    if not _is_receipt(record, site, artifact):
+        raise GateError("status_unavailable")
     return record
 
 
-def _write_receipt(root: Path, path: Path, site: Site, artifact: str, revision: str, previous: dict,
-                   status: str, reason: str, *, retain_applied=False, **extra):
+def _write_receipt(root: Path, path: Path, site: Site, artifact: str, revision: str, previous: TenantReceipt,
+                   status: str, reason: str, *, retain_applied: bool = False, **extra: str | int | None) -> TenantReceipt:
+    """Publish a checked outcome for one revision.
+    Why: A failed attempt must preserve the last confirmed revision and PHP binding.
+    Args: root and path select the status file, site and artifact bind its identity, revision identifies the draft, previous supplies history, status and reason describe the outcome, retain_applied keeps the confirmed digest and extra supplies pool fields.
+    How: Merge permitted bindings, validate the resulting receipt, sync a temporary file and replace the destination.
+    Returns: The published receipt. Invalid evidence or a persistence failure prevents acknowledgment.
+    """
     _trusted(root, path.parent, missing=True)
     path.parent.mkdir(mode=0o755, exist_ok=True)
     _trusted(root, path.parent)
-    fields = {key: previous[key] for key in FPM_BINDINGS if key in previous}
+    prior: Mapping[str, object] = previous
+    fields = {key: prior[key] for key in FPM_BINDINGS if key in prior}
     fields.update(extra)
     applied = revision if status == "applied" and not retain_applied else previous.get("applied_revision")
     record = dict(version=1, site_id=site.id, domain=site.domain, artifact=artifact, revision=revision,
                   applied_revision=applied, status=status, reason=reason,
                   timestamp=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), **fields)
+    if not _is_receipt(record, site, artifact):
+        raise GateError("status_unavailable")
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".receipt-", delete=False) as stream:
         pending = Path(stream.name)
         try:
@@ -283,7 +423,12 @@ def _write_receipt(root: Path, path: Path, site: Site, artifact: str, revision: 
 
 
 def render_angie_revision(token: str) -> bytes:
-    """Render the managed marker without changing the original static readiness server."""
+    """Render the managed marker without changing the original static readiness server.
+    Why: A reload needs a distinguishable response from the new worker generation.
+    Args: token is a 32-character lowercase hexadecimal generation.
+    How: Validate the token and render the fixed loopback server.
+    Returns: Configuration bytes. Invalid tokens raise ValueError.
+    """
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         raise ValueError("Invalid Angie generation token")
     return (f'# LeanStack Gatekeeper activation marker\nserver {{\n    listen 127.0.0.1:9089;\n'
@@ -292,8 +437,13 @@ def render_angie_revision(token: str) -> bytes:
             f'        return 200 "leanstack-config:{token}\\n";\n    }}\n    location / {{ return 444; }}\n}}\n').encode()
 
 
-def read_angie_revision(root: Path, path: Path):
-    """Read the exact known marker token, or return None before first managed activation."""
+def read_angie_revision(root: Path, path: Path) -> bytes | None:
+    """Read the exact known marker token, or return None before first managed activation.
+    Why: A token alone cannot establish that the managed readiness server still has the expected configuration.
+    Args: root is the trusted base and path names the activation marker.
+    How: Read bounded trusted bytes and compare them against the full canonical rendering.
+    Returns: The token as ASCII bytes or None for absence. Unexpected content raises GateError.
+    """
     _trusted(root, path, missing=True)
     try:
         with path.open("rb") as stream:
@@ -306,7 +456,13 @@ def read_angie_revision(root: Path, path: Path):
     return found[1]
 
 
-def _local_response(path: str, host: str):
+def _local_response(path: str, host: str) -> tuple[int, bytes] | None:
+    """Read a bounded loopback readiness response.
+    Why: Activation must be observed through a new connection.
+    Args: path is the fixed probe URI and host selects the intended local server.
+    How: Send a GET with a short timeout, read at most 256 bytes and close the connection.
+    Returns: The HTTP status and bytes, or None on transport failure.
+    """
     connection = http.client.HTTPConnection("127.0.0.1", 9089, timeout=1)
     try:
         connection.request("GET", path, headers={"Host": host, "Connection": "close"})
@@ -318,7 +474,13 @@ def _local_response(path: str, host: str):
         connection.close()
 
 
-def _service_call(*args) -> bool:
+def _service_call(*args: str) -> bool:
+    """Request an operation from the local service manager.
+    Why: Activation needs a checked exit status and bounded wait.
+    Args: args are the systemctl command and service arguments.
+    How: Run systemctl without interaction or captured service output for at most 15 seconds.
+    Returns: True for exit zero. A missing manager, timeout or failed command returns False.
+    """
     try:
         return subprocess.run(["systemctl", "--no-ask-password", *args], stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
@@ -326,7 +488,13 @@ def _service_call(*args) -> bool:
         return False
 
 
-def _await_probe(probe, seconds=5):
+def _await_probe(probe: Callable[[], bool], seconds: float = 5) -> bool:
+    """Poll an activation predicate to a deadline.
+    Why: A successful reload can precede the first response from its workers.
+    Args: probe is a nonmutating predicate and seconds is the monotonic time budget.
+    How: Poll at 100 millisecond intervals until success or expiry.
+    Returns: True when the predicate succeeds before expiry.
+    """
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if probe():
@@ -335,8 +503,13 @@ def _await_probe(probe, seconds=5):
     return False
 
 
-def active_angie_revision(marker_token) -> bool:
-    """Confirm a new connection sees both compatibility readiness and the expected generation."""
+def active_angie_revision(marker_token: bytes | None) -> bool:
+    """Confirm a new connection sees both compatibility readiness and the expected generation.
+    Why: The original readiness check and generation-specific response must agree.
+    Args: marker_token is the expected ASCII token or None before the first managed reload.
+    How: Compare the two bounded loopback responses with their expected values.
+    Returns: True when the serving configuration matches the expected state.
+    """
     proof = _local_response(MARKER_PATH, MARKER_HOST)
     ready = _local_response(READY_PATH, "127.0.0.1") == (200, READY_BODY)
     if marker_token is None:
@@ -344,7 +517,13 @@ def active_angie_revision(marker_token) -> bool:
     return ready and proof == (200, b"leanstack-config:" + marker_token + b"\n")
 
 
-def _worker_title(pid: int):
+def _worker_title(pid: int) -> bytes | None:
+    """Inspect one process during an Angie worker transition.
+    Why: An exited worker differs from a process whose identity cannot be read.
+    Args: pid is the process ID from the master's child list.
+    How: Read the process title and check the state of an empty command line.
+    Returns: The title, empty bytes for an exited process, or None for an uncertain identity.
+    """
     try:
         process = Path('/proc') / str(pid)
         title = (process / 'cmdline').read_bytes().split(b'\0', 1)[0].strip()
@@ -357,7 +536,13 @@ def _worker_title(pid: int):
         return None
 
 
-def _old_angie_workers(*, include_udp=False):
+def _old_angie_workers(*, include_udp: bool = False) -> WorkerInventory | None:
+    """Capture the worker identities and listening sockets before activation.
+    Why: Some policy changes require proof that prior workers stopped accepting connections.
+    Args: include_udp also tracks bound datagram sockets for QUIC.
+    How: Read the manager PID, check its network namespace and classify its children before collecting sockets.
+    Returns: The worker inventory or None if a reliable observation is unavailable.
+    """
     try:
         result = subprocess.run(['systemctl', '--no-ask-password', 'show', '--value', '--property=MainPID', 'angie'],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
@@ -372,20 +557,32 @@ def _old_angie_workers(*, include_udp=False):
         prefixes = (b'angie: worker process', b'angie: cache manager process', b'angie: cache loader process')
         if any(title is None or (title and not title.startswith(prefixes)) for _, title in titles):
             return None
-        workers = tuple(pid for pid, title in titles if title.startswith(prefixes[0]))
+        workers = tuple(pid for pid, title in titles if title and title.startswith(prefixes[0]))
         return (workers, _listener_sockets(include_udp=include_udp)) if workers else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
-def _worker_drain_observed(workers) -> bool:
+def _worker_drain_observed(workers: WorkerInventory | None) -> bool:
+    """Check whether captured Angie workers have relinquished their listeners.
+    Why: Old and new workers can overlap during a graceful reload.
+    Args: workers is the pre-reload inventory or None when enumeration was optional and unavailable.
+    How: Check every recorded PID against its former listening sockets.
+    Returns: True when all observed workers stopped accepting, including an optional empty observation.
+    """
     if workers is None:
         return True
     pids, listeners = workers
     return all(_stopped_accepting(pid, listeners) for pid in pids)
 
 
-def _listener_sockets(*, include_udp=False) -> set:
+def _listener_sockets(*, include_udp: bool = False) -> set[str]:
+    """Identify listening sockets in the current network namespace.
+    Why: A draining process can remain alive after it relinquishes its listeners.
+    Args: include_udp includes bound datagram sockets alongside TCP listeners.
+    How: Read the kernel socket tables under a one-second enumeration deadline.
+    Returns: Socket inode labels. Missing required tables or timeouts raise an error.
+    """
     sockets = set()
     deadline = time.monotonic() + 1
     tables = {'tcp': '0A', 'tcp6': '0A'}
@@ -410,7 +607,13 @@ def _listener_sockets(*, include_udp=False) -> set:
     return sockets
 
 
-def _stopped_accepting(pid: int, listeners: set) -> bool:
+def _stopped_accepting(pid: int, listeners: set[str]) -> bool:
+    """Check a former worker's remaining listener references.
+    Why: A shutdown title alone cannot prove that new connections are excluded.
+    Args: pid identifies the worker and listeners contains the captured socket labels.
+    How: Check the process title, then inspect its open descriptors while tolerating descriptors closed concurrently.
+    Returns: True for an exited or drained worker. An uncertain observation returns False.
+    """
     title = _worker_title(pid)
     if title is None:
         return False
@@ -424,7 +627,7 @@ def _stopped_accepting(pid: int, listeners: set) -> bool:
                 try:
                     if os.readlink(entry.path) in listeners:
                         return False
-                except FileNotFoundError:
+                except FileNotFoundError:  # noqa: PERF203 -- descriptors can close independently during this walk.
                     continue
     except FileNotFoundError:
         return True
@@ -433,8 +636,13 @@ def _stopped_accepting(pid: int, listeners: set) -> bool:
     return True
 
 
-def reload_angie_revision(root: Path, marker: Path, expected_token, *, require_retirement=False) -> bool:
-    """Reload Angie and verify the selected marker token appears in a serving worker."""
+def reload_angie_revision(root: Path, marker: Path, expected_token: bytes | None, *, require_retirement: bool = False) -> bool:
+    """Reload Angie and verify the selected marker token appears in a serving worker.
+    Why: An accepted manager command does not establish that the desired generation serves requests.
+    Args: root is the trusted base, marker is the generation file, expected_token selects its contents and require_retirement demands a prior-worker observation.
+    How: Check the file, reload and verify service activity, worker retirement and the loopback response.
+    Returns: True after observed activation. Missing required proof returns False.
+    """
     workers = _old_angie_workers(include_udp=require_retirement)
     if workers is None:
         if require_retirement:
@@ -446,8 +654,13 @@ def reload_angie_revision(root: Path, marker: Path, expected_token, *, require_r
             and _await_probe(lambda: _worker_drain_observed(workers) and active_angie_revision(expected_token)))
 
 
-def vhost_fingerprint(root: Path, angie: Path) -> tuple:
-    """Bound direct root-managed vhost checks and ignore gatekeeper's marker."""
+def vhost_fingerprint(root: Path, angie: Path) -> tuple[tuple[str, int, int, int, int], ...]:
+    """Bound direct root-managed vhost checks and ignore gatekeeper's marker.
+    Why: External operator changes need detection without rereading every vhost body.
+    Args: root is the trusted base and angie is its configuration directory.
+    How: Inspect direct managed vhost entries and collect stable file metadata, excluding the gatekeeper marker.
+    Returns: A sorted tuple of names, inodes, sizes and modification and change times in nanoseconds.
+    """
     directory = _trusted(root, angie / 'http.d', missing=True)
     entries = []
     for path in directory.glob('*.conf'):
@@ -464,8 +677,13 @@ def vhost_fingerprint(root: Path, angie: Path) -> tuple:
     return tuple(sorted(entries))
 
 
-def reload_system_vhosts(root: Path, angie: Path, lock):
-    """Confirm activation of a direct root edit without replacing operator-authored files."""
+def reload_system_vhosts(root: Path, angie: Path, lock: MaintenanceLock) -> None:
+    """Confirm activation of a direct root edit without replacing operator-authored files.
+    Why: Direct operator edits still need observable activation.
+    Args: root is the trusted base, angie is the configuration directory and lock is the held maintenance lease.
+    How: Validate the current generation, stage a new marker and verify its live response after reload.
+    Returns: None on success. Unconfirmed activation leaves recovery evidence.
+    """
     marker = _trusted(root, angie / 'http.d' / MARKER_FILE, missing=True)
     _check_outstanding(root, 'angie')
     prior = read_angie_revision(root, marker)
@@ -481,7 +699,12 @@ def reload_system_vhosts(root: Path, angie: Path, lock):
 
 
 def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) -> None:
-    """Publish the validated proxy policy and observe its serving Angie generation under the host lease."""
+    """Publish the validated proxy policy and observe its serving Angie generation under the host lease.
+    Why: A new proxy trust list affects traffic handled by old and new workers.
+    Args: root selects the host, body contains the verified proxy directives and lock is the held maintenance lease.
+    How: Stage the list and marker in one transaction, validate syntax, then observe reload or rollback.
+    Returns: None after confirmed activation. Validation or recovery failures propagate.
+    """
     angie = root / "etc/angie"
     target = _trusted(root, angie / "snippets/cloudflare-realip.conf")
     marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
@@ -497,7 +720,12 @@ def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) ->
             angie, paths, transaction.directory, includes=(target, marker)).returncode == 0)
 
         def activate() -> bool:
-            """Check the published generation on activation and the previous generation during rollback."""
+            """Check the published generation on activation and the previous generation during rollback.
+            Why: The expected token changes when the transaction rolls back.
+            Args: None.
+            How: Select the new or prior token from the transaction phase and verify the reload.
+            Returns: True if the serving generation matches.
+            """
             expected = token.encode() if transaction.record["phase"] == "activating" else prior
             return reload_angie_revision(root, marker, expected)
 
@@ -506,14 +734,20 @@ def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) ->
 
 
 @contextmanager
-def _operation(root: Path, lock, service: str):
+def _operation(root: Path, lock: MaintenanceLock, service: str) -> Iterator[ConfigTransaction]:
+    """Open a configuration transaction under the maintenance lease.
+    Why: Failed publication must retain its files for recovery.
+    Args: root selects the host, lock is held and service identifies the affected runtime.
+    How: Create a private workspace, bind the validation scope and retire only known completed or unattempted phases.
+    Returns: Yields the transaction. Uncertain operations retain their workspace.
+    """
     directory = root / "var/backups/lsctl/operations/tenant-config"
     _trusted(root, directory, missing=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _trusted(root, directory)
     transaction = ConfigTransaction(directory / (service + "-" + uuid.uuid4().hex), lock)
-    transaction.record.update(role='tenant-config', runtime_scope='live',
-                              validation_scope='native-php-fpm' if service.startswith('php-') else 'native-angie')
+    transaction.record.update({'role': 'tenant-config', 'runtime_scope': 'live',
+                               'validation_scope': 'native-php-fpm' if service.startswith('php-') else 'native-angie'})
     try:
         yield transaction
     finally:
@@ -526,6 +760,12 @@ def _operation(root: Path, lock, service: str):
 
 
 def _check_outstanding(root: Path, service: str) -> None:
+    """Refuse to overlap an uncertain configuration change.
+    Why: A later reload could make recovery of an earlier attempt ambiguous.
+    Args: root is the trusted base and service selects the transaction namespace.
+    How: Read each bounded operation record and require a phase known to allow new work.
+    Returns: None if new work may proceed. Unreadable or unresolved records raise RecoveryRequired.
+    """
     parent = _trusted(root, root / 'var/backups/lsctl/operations/tenant-config', missing=True)
     for operation in parent.glob(service + '-*'):
         record = _trusted(root, operation / 'operation.json', missing=True)
@@ -540,6 +780,12 @@ def _check_outstanding(root: Path, service: str) -> None:
 
 
 def _check_lint(snapshot: Path, linter: Path, site: Site, artifact: str) -> None:
+    """Validate a staged tenant artifact through the installed linter.
+    Why: Tenant bytes must pass the allowlist before native configuration checks.
+    Args: snapshot names the staged file, linter names the executable, site supplies the Unix user and artifact selects the lint mode.
+    How: Run the fixed linter with bounded time and discard tenant-controlled diagnostics.
+    Returns: None on success. A missing, timed-out or rejecting linter raises GateError.
+    """
     if not linter.is_file() or not os.access(linter, os.X_OK):
         raise GateError("linter_unavailable")
     try:
@@ -552,22 +798,42 @@ def _check_lint(snapshot: Path, linter: Path, site: Site, artifact: str) -> None
 
 
 def _vhost_consumes(config: bytes, path: Path) -> bool:
+    """Check a vhost for the expected include directive.
+    Why: Unreferenced file changes cannot establish that a setting took effect.
+    Args: config contains the vhost bytes and path names the managed include.
+    How: Match the literal path in a complete Angie include directive.
+    Returns: True when the include is present.
+    """
     relative = str(path)
     return bool(re.search(rb"(?m)^\s*include[ \t]+[\"']?" + re.escape(relative.encode()) + rb"[\"']?[ \t]*;", config))
 
 
 def _cache_location_owns_ttl(config: bytes, root: Path, angie: Path, site: Site) -> bool:
+    """Check that the active cache location consumes its managed TTL.
+    Why: A matching filename elsewhere in the vhost does not prove the cache uses it.
+    Args: config contains vhost bytes, root and angie select host paths and site supplies the expected zone and socket.
+    How: Normalize the fixture path and compare against the deployment renderer's validated vhost.
+    Returns: True for the expected layout. An unsupported layout returns False.
+    """
     from deployment import managed_cache_vhost
     source = config.decode().replace(str(angie) + '/', '/etc/angie/')
     zone = "CACHE_" + re.sub(r"[^a-z0-9]", "_", site.domain.lower())
     socket_path = root / "run/php" / f"php{site.php}-{site.user}.sock"
     try:
-        return managed_cache_vhost(source, site.domain, zone, socket_path) == source
+        # The deployment renderer predates source types. Check its output at this boundary.
+        rendered: object = managed_cache_vhost(source, site.domain, zone, socket_path)  # type: ignore[no-untyped-call]
+        return isinstance(rendered, str) and rendered == source
     except ValueError:
         return False
 
 
-def _angie_targets(root, angie, site, artifact, body, live_path, virtual_host):
+def _angie_targets(root: Path, angie: Path, site: Site, artifact: str, body: bytes, live_path: Path, virtual_host: Path) -> dict[Path, bytes]:
+    """Compute the files owned by one submitted Angie change.
+    Why: Cache settings can require both a switch include and a literal TTL directive.
+    Args: root and angie select the host configuration, site binds the tenant, artifact names the setting, body contains the draft, live_path is its destination and virtual_host selects the consumer.
+    How: Render any dependent TTL and confirm all paths are consumed by the intended vhost.
+    Returns: A mapping from targets to bytes. An invalid setting or unconfirmed include raises GateError.
+    """
     directory = live_path.parent
     expected = {live_path: body}
     if artifact == "cache-config.conf":
@@ -585,12 +851,22 @@ def _angie_targets(root, angie, site, artifact, body, live_path, virtual_host):
     return expected
 
 
-def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes, lock, linter: Path):
+def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes, lock: MaintenanceLock, linter: Path) -> None:
+    """Publish an allowlisted tenant Angie revision.
+    Why: An accepted draft requires native validation and a verified reload.
+    Args: root and angie select the host configuration, site and artifact identify the setting, body holds its bytes, lock is held and linter selects the validator.
+    How: Stage tenant files and a generation marker, validate the staged view and confirm activation or rollback.
+    Returns: None when the revision serves traffic. Validation and recovery errors propagate.
+    """
     from deployment import resolve_managed_vhost
     _check_outstanding(root, 'angie')
     live_path = _trusted(root, angie / "tenant-custom" / site.domain / artifact, missing=True)
     try:
-        virtual_host = _trusted(root, resolve_managed_vhost(angie, site.domain))
+        # Accept only a path from the legacy deployment resolver before checking its ownership.
+        selected: object = resolve_managed_vhost(angie, site.domain)  # type: ignore[no-untyped-call]
+        if not isinstance(selected, Path):
+            raise ValueError("Invalid registered vhost path")
+        virtual_host = _trusted(root, selected)
     except (OSError, ValueError) as error:
         raise GateError("include_unconfirmed") from error
     marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
@@ -603,7 +879,13 @@ def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes
         transaction.record['unchanged_files'] = {str(virtual_host): signature(virtual_host)}
         for target, content in {**expected, marker: render_angie_revision(token)}.items():
             transaction.stage(target, content)
-        def activate():
+        def activate() -> bool:
+            """Check the live generation for this publication or rollback.
+            Why: The activation probe must use the token for the current transaction phase.
+            Args: None.
+            How: Read the phase and verify a reload against the new or prior token.
+            Returns: True on confirmed activation.
+            """
             expected_token = token.encode() if transaction.record['phase'] == 'activating' else prior
             return reload_angie_revision(root, marker, expected_token)
 
@@ -618,7 +900,14 @@ def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes
             raise
 
 
-def _validate_angie(angie, candidates, transaction, virtual_host, marker, expected, live_path, linter, site, artifact):
+def _validate_angie(angie: Path, candidates: Mapping[str, str], transaction: ConfigTransaction, virtual_host: Path, marker: Path,
+                    expected: Mapping[Path, bytes], live_path: Path, linter: Path, site: Site, artifact: str) -> bool:
+    """Validate the exact staged view of a tenant's configuration.
+    Why: Host syntax and tenant policy must both pass before publication.
+    Args: angie selects the configuration, candidates maps targets to staged files, transaction owns the workspace, virtual_host and marker identify required includes, expected lists tenant files, live_path is the draft target, linter selects the validator and site and artifact supply its scope.
+    How: Lint the staged draft, then run the native parser and verify every required include.
+    Returns: True on success. Rejection raises GateError with a fixed reason.
+    """
     _check_lint(Path(candidates[str(live_path)]), linter, site, artifact)
     result = validate_angie_candidates(angie, candidates, transaction.directory, includes=(virtual_host, marker, *expected))
     if result.returncode:
@@ -628,14 +917,32 @@ def _validate_angie(angie, candidates, transaction, virtual_host, marker, expect
 
 
 def _fcgi_record(kind: int, data: bytes = b"") -> bytes:
+    """Encode one FastCGI request record.
+    Why: The PHP pool uses framed request data on its Unix socket.
+    Args: kind is the FastCGI record type and data is the bounded payload.
+    How: Encode the version-one header for request ID one and append the payload.
+    Returns: The wire bytes.
+    """
     return struct.pack("!BBHHBB", 1, kind, 1, len(data), 0, 0) + data
 
 
 def _fcgi_length(length: int) -> bytes:
+    """Encode a FastCGI parameter length.
+    Why: The protocol uses distinct short and extended length fields.
+    Args: length is the nonnegative byte count for one parameter name or value.
+    How: Use one byte below 128 and a marked network-order integer otherwise.
+    Returns: The encoded length.
+    """
     return bytes((length,)) if length < 128 else struct.pack("!I", 0x80000000 | length)
 
 
-def _fcgi_params(script: Path, parameters) -> bytes:
+def _fcgi_params(script: Path, parameters: Mapping[str, str] | None) -> bytes:
+    """Encode the request parameters for a selected local PHP script.
+    Why: The probe must identify its script without a public HTTP route.
+    Args: script is the absolute probe path and parameters contains optional request fields.
+    How: Build the CGI environment and length-prefix each encoded name and value.
+    Returns: The parameter record payload.
+    """
     variables = {"SCRIPT_FILENAME": script, "SCRIPT_NAME": "/" + script.name, "REQUEST_METHOD": "GET",
                  "SERVER_PROTOCOL": "HTTP/1.1", "GATEWAY_INTERFACE": "CGI/1.1", "REDIRECT_STATUS": "200"}
     variables.update(parameters or {})
@@ -643,7 +950,13 @@ def _fcgi_params(script: Path, parameters) -> bytes:
                     for key, value in ((os.fsencode(name), os.fsencode(str(value))) for name, value in variables.items()))
 
 
-def _fcgi_receive(connection, count, deadline):
+def _fcgi_receive(connection: socket.socket, count: int, deadline: float) -> bytes:
+    """Read a bounded portion of a FastCGI response.
+    Why: A partial server response must not block the manager indefinitely.
+    Args: connection is the open socket, count is the requested byte count and deadline is an absolute monotonic time.
+    How: Recompute the socket timeout and collect chunks until the requested count or EOF.
+    Returns: Received bytes, possibly short at EOF. Deadline expiry raises TimeoutError.
+    """
     data = bytearray()
     while len(data) < count:
         remaining = deadline - time.monotonic()
@@ -657,7 +970,13 @@ def _fcgi_receive(connection, count, deadline):
     return bytes(data)
 
 
-def _fcgi_output(connection, deadline):
+def _fcgi_output(connection: socket.socket, deadline: float) -> bytes | None:
+    """Decode the bounded result of a PHP probe.
+    Why: Service errors and incomplete records cannot acknowledge activation.
+    Args: connection is the selected socket and deadline is the absolute monotonic limit.
+    How: Validate record framing, request ID, termination and CGI status within an 8192-byte budget.
+    Returns: The response body or None for an invalid response. Socket errors propagate.
+    """
     output = bytearray()
     total = 0
     while total <= 8192:
@@ -684,8 +1003,13 @@ def _fcgi_output(connection, deadline):
     return None
 
 
-def read_fpm_response(socket_path: Path, script: Path, *, parameters=None, timeout=0.5):
-    """Read a bounded PHP response from an exact Unix socket under one monotonic deadline."""
+def read_fpm_response(socket_path: Path, script: Path, *, parameters: Mapping[str, str] | None = None, timeout: float = 0.5) -> bytes | None:
+    """Read a bounded PHP response from an exact Unix socket under one monotonic deadline.
+    Why: Only the serving PHP pool can confirm its live configuration or cache generation.
+    Args: socket_path is the registered Unix socket, script is the selected PHP file, parameters adds fixed CGI fields and timeout is in seconds.
+    How: Connect, send a single FastCGI request and validate its bounded response before the deadline.
+    Returns: Response bytes or None for a failed connection or incomplete response.
+    """
     deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(max(0.01, timeout))
@@ -698,7 +1022,13 @@ def read_fpm_response(socket_path: Path, script: Path, *, parameters=None, timeo
             return None
 
 
-def _parse_hardening(body: bytes, now: int) -> tuple:
+def _parse_hardening(body: bytes, now: int) -> tuple[str, int, str]:
+    """Validate a requested PHP hardening mode and expiry.
+    Why: Relaxed benchmark mode must expire and cannot be extended beyond the permitted window.
+    Args: body is the JSON draft and now is the current Unix timestamp in seconds.
+    How: Check the mode, validate an integer expiry and choose strict mode for elapsed deadlines.
+    Returns: Mode, expiry and reason. Invalid drafts raise GateError.
+    """
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError) as error:
@@ -718,7 +1048,13 @@ def _parse_hardening(body: bytes, now: int) -> tuple:
 _DISABLE_LINE = re.compile(rb"(?m)^[ \t]*php_admin_value\[disable_functions\][ \t]*=[ \t]*([A-Za-z_, \t0-9]*)[ \t]*$")
 
 
-def _pool_identity(root: Path, site: Site):
+def _pool_identity(root: Path, site: Site) -> tuple[Path, Path, bytes, Path]:
+    """Bind a PHP pool to one registration and socket.
+    Why: A tenant setting must never reload or probe a different site's pool.
+    Args: root is the trusted base and site supplies the expected user and PHP version.
+    How: Read the trusted pool, verify its section, owner directive and unique listener, then check the socket.
+    Returns: FPM directory, pool path, pool bytes and socket. An ambiguous identity raises GateError.
+    """
     if not isinstance(site.php, str) or not re.fullmatch(r"8\.[1-5]", site.php):
         raise GateError("php_pool_unavailable")
     fpm = root / "etc/php" / site.php / "fpm"
@@ -735,7 +1071,13 @@ def _pool_identity(root: Path, site: Site):
     return fpm, pool, body, socket_path
 
 
-def _disabled_functions(body: bytes) -> tuple:
+def _disabled_functions(body: bytes) -> tuple[set[str], re.Match[bytes]]:
+    """Read the enforced disable_functions directive.
+    Why: Both PHP modes must retain the baseline set of prohibited functions.
+    Args: body contains the selected pool configuration.
+    How: Require one administrator directive and verify its comma-separated function set.
+    Returns: The set and its byte match for targeted replacement. An unsupported pool raises GateError.
+    """
     matches = list(_DISABLE_LINE.finditer(body))
     if len(matches) != 1:
         raise GateError("php_pool_unavailable")
@@ -745,7 +1087,13 @@ def _disabled_functions(body: bytes) -> tuple:
     return current, matches[0]
 
 
-def _fpm_syntax(root: Path, fpm: Path, version: str, candidates, operation) -> bool:
+def _fpm_syntax(root: Path, fpm: Path, version: str, candidates: Mapping[str, str], operation: Path) -> bool:
+    """Check the staged PHP pool configuration with its native parser.
+    Why: Activation needs the PHP version and INI tree used by the target service.
+    Args: root selects the host, fpm names its configuration directory, version selects the binary, candidates maps staged files and operation owns the validation workspace.
+    How: Run the matching FPM parser and check its exit status and reported warnings.
+    Returns: True when syntax is confirmed, otherwise False.
+    """
     binary = shutil.which("php-fpm" + version)
     if not binary:
         return False
@@ -755,7 +1103,13 @@ def _fpm_syntax(root: Path, fpm: Path, version: str, candidates, operation) -> b
     return not result.returncode and not re.search(r"\b(?:ERROR|WARNING|FATAL)\b", result.stderr, re.I)
 
 
-def _fpm_revision(socket_path: Path, probe: Path, nonce: bytes, disabled: set) -> bool:
+def _fpm_revision(socket_path: Path, probe: Path, nonce: bytes, disabled: set[str]) -> bool:
+    """Verify a serving worker's actual disable_functions value.
+    Why: A successful reload does not prove that the new policy reached PHP.
+    Args: socket_path selects the pool, probe names its private script, nonce binds this response and disabled is the expected function set.
+    How: Read the FastCGI response, check the nonce and compare the reported set.
+    Returns: True for the exact expected policy.
+    """
     raw = read_fpm_response(socket_path, probe)
     if not raw or not raw.startswith(nonce + b"\n"):
         return False
@@ -763,7 +1117,13 @@ def _fpm_revision(socket_path: Path, probe: Path, nonce: bytes, disabled: set) -
     return {value.strip() for value in values.split(",") if value.strip()} == disabled
 
 
-def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock, *, expiring=False):
+def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: MaintenanceLock, *, expiring: bool = False) -> str:
+    """Apply the selected site's hardening mode and observe it through FPM.
+    Why: A relaxed or strict policy change needs both pool ownership and runtime proof.
+    Args: root and angie select the host, site identifies the pool, mode selects the policy, lock is held and expiring requests strict expiry handling.
+    How: Probe the original, stage and validate a targeted change, then reload and confirm the selected worker.
+    Returns: Digest of the effective pool bytes. Unconfirmed activation raises an error.
+    """
     fpm, pool, body, socket_path = _pool_identity(root, site)
     before, directive = _disabled_functions(body)
     toggles = {"curl_multi_exec", "parse_ini_file"}
@@ -786,7 +1146,13 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock, *, expiring
         desired = ",".join(sorted(expected)).encode()
         candidate = body[:directive.start(1)] + desired + body[directive.end(1):]
         with _operation(root, lock, operation_service) as transaction:
-            def reload():
+            def reload() -> bool:
+                """Confirm the pool configuration following activation or rollback.
+                Why: The desired function set depends on the publication phase.
+                Args: None.
+                How: Compare disk settings, reload and poll the selected FPM socket with this operation's nonce.
+                Returns: True after the expected policy is observed.
+                """
                 configured = _disabled_functions(pool.read_bytes())[0]
                 target = expected if transaction.record['phase'] == 'activating' else before
                 return (configured == target and _service_call("reload", service)
@@ -805,7 +1171,13 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock, *, expiring
         return _digest(candidate)
 
 
-def _retained_candidate(root: Path, angie: Path, site: Site, artifact: str, body: bytes, previous: dict) -> bool:
+def _retained_candidate(root: Path, angie: Path, site: Site, artifact: str, body: bytes, previous: TenantReceipt) -> bool:
+    """Check whether an earlier applied draft still matches the managed files.
+    Why: A stored receipt alone cannot prove that a later operator edit preserved the setting.
+    Args: root and angie select the host, site and artifact identify the setting, body is the current draft and previous is its checked receipt.
+    How: Compare the applied digest and recheck the pool or include bytes, including the generated TTL.
+    Returns: True when existing applied state still matches.
+    """
     if previous.get("applied_revision") != _digest(body) or previous.get("status") == "recovery_required":
         return False
     if artifact == "php-hardening.json":
@@ -828,12 +1200,24 @@ def _retained_candidate(root: Path, angie: Path, site: Site, artifact: str, body
         return False
 
 
-def _expired(previous: dict, now: int) -> bool:
+def _expired(previous: TenantReceipt, now: int) -> bool:
+    """Check the recorded benchmark expiry.
+    Why: Only a confirmed bounded relaxation is eligible for automatic expiry.
+    Args: previous is the checked receipt and now is the Unix time in seconds.
+    How: Check effective mode and compare its positive integer expiry with the clock.
+    Returns: True when strict mode is due.
+    """
     expiry = previous.get("revert_at")
     return previous.get("effective_mode") == "benchmark" and type(expiry) is int and 0 < expiry <= now
 
 
-def _failure(error, artifact: str) -> tuple:
+def _failure(error: Exception, artifact: str) -> tuple[str, str]:
+    """Map an internal rejection to a tenant-visible outcome.
+    Why: Status receipts must exclude command output and submitted bytes.
+    Args: error is the caught exception and artifact identifies the selected setting.
+    How: Classify recovery, policy, missing-input and activation failures into fixed reason codes.
+    Returns: The status and reason for the receipt.
+    """
     if isinstance(error, RecoveryRequired):
         return "recovery_required", "recovery_required"
     if isinstance(error, GateError):
@@ -845,8 +1229,13 @@ def _failure(error, artifact: str) -> tuple:
     return "failed", "native_validation_failed"
 
 
-def expire_hardening(root: Path, angie: Path, site: Site, lock):
-    """Restore strict mode for a confirmed benchmark after its recorded deadline."""
+def expire_hardening(root: Path, angie: Path, site: Site, lock: MaintenanceLock) -> TenantReceipt:
+    """Restore strict mode for a confirmed benchmark after its recorded deadline.
+    Why: An expired relaxation must be withdrawn even when a newer draft failed.
+    Args: root and angie select the host, site identifies the registration and lock is the held lease.
+    How: Read the bound receipt, reconcile a due pool to strict mode and retain the last confirmed candidate identity.
+    Returns: The existing or updated receipt, or an empty mapping when no expiry evidence exists.
+    """
     artifact = "php-hardening.json"
     path = _artifact_receipt(angie, site, artifact)
     previous = _read_receipt(root, path, site, artifact)
@@ -869,14 +1258,19 @@ def expire_hardening(root: Path, angie: Path, site: Site, lock):
                           expired_revision=previous.get('applied_revision'))
 
 
-def _expire_legacy_hardening(root, angie, site, lock, receipt, now):
-    """Legacy tenant marker can request strict expiry but cannot confirm a benchmark."""
+def _expire_legacy_hardening(root: Path, angie: Path, site: Site, lock: MaintenanceLock, receipt: Path, now: int) -> TenantReceipt:
+    """Legacy tenant marker can request strict expiry but cannot confirm a benchmark.
+    Why: Historical markers may request expiry before a managed receipt exists.
+    Args: root and angie select the host, site identifies the registration, lock is held, receipt is its destination and now is Unix time in seconds.
+    How: Read the legacy marker, apply strict mode only for a due benchmark and write checked evidence.
+    Returns: The expiry outcome, or an empty mapping if no legacy expiry is due.
+    """
     try:
         marker = read_candidate(root, selected_inbox(root, site) / '.php-hardening-active.json')
         due = marker is not None and _parse_hardening(marker, now)[2] == 'benchmark_expired'
     except GateError:
         due = False
-    if not due:
+    if not due or marker is None:
         return {}
     artifact = 'php-hardening.json'
     revision = _digest(marker)
@@ -890,8 +1284,13 @@ def _expire_legacy_hardening(root, angie, site, lock, receipt, now):
                           expired_revision=revision)
 
 
-def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock, linter: Path, *, retry=False):
-    """Apply one allowlisted revision, independent of other submissions and notices."""
+def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock: MaintenanceLock, linter: Path, *, retry: bool = False) -> TenantReceipt | None:
+    """Apply one allowlisted revision, independent of other submissions and notices.
+    Why: Each setting needs an independently verifiable acceptance or rejection.
+    Args: root and angie select the host, site and artifact identify the setting, lock is held, linter selects the policy checker and retry permits replay of a rejected candidate.
+    How: Read the current receipt and draft, reuse proven state or stage and verify the requested change.
+    Returns: The resulting receipt or None for an absent draft. Invalid prior evidence stops publication.
+    """
     is_php = artifact == "php-hardening.json"
     receipt = _artifact_receipt(angie, site, artifact)
     previous = expire_hardening(root, angie, site, lock) if is_php else _read_receipt(root, receipt, site, artifact)

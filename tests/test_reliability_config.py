@@ -203,6 +203,30 @@ class GatekeeperTests(unittest.TestCase):
         self.manager.side_effect = self.manager_effect
         self.assertEqual(self.apply()['status'], 'applied')
 
+    def test_invalid_receipts_stop_reconciliation_before_activation(self):
+        self.site = config.Site(1, self.site.domain, self.site.user, self.site.site_path, self.site.php)
+        artifact = "custom-rules.conf"
+        (self.inbox / artifact).write_text("# verified\n")
+        accepted = self.apply()
+        receipt = self.live / config.RECEIPT_DIR / (artifact + ".json")
+        self.assertEqual(len(self.reloads), 1)
+        (self.inbox / artifact).write_text("# pending\n")
+        for patch in ({"version": True}, {"site_id": True}, {"status": "accepted"},
+                      {"revision": "x"}, {"applied_revision": None}, {"applied_revision": "0" * 64},
+                      {"reason": []}, {"status": ["failed"]}, {"effective_mode": "benchmark"},
+                      {"domain": "neighbor.example"}, {"artifact": "cache-config.conf"}):
+            with self.subTest(fields=patch):
+                raw = json.dumps({**accepted, **patch})
+                receipt.write_text(raw)
+                with self.assertRaisesRegex(config.GateError, "status_unavailable"):
+                    self.apply()
+                self.assertEqual(receipt.read_text(), raw)
+                self.assertEqual((self.live / artifact).read_text(), "# verified\n")
+                self.assertEqual(len(self.reloads), 1)
+        receipt.write_text(json.dumps(accepted))
+        self.assertEqual(self.apply()["revision"], digest(b"# pending\n"))
+        self.assertEqual(len(self.reloads), 2)
+
     def test_rollback_failure_retains_workspace_and_does_not_claim_applied(self):
         (self.inbox / 'custom-rules.conf').write_bytes(b'# desired\n')
         self.manager.side_effect = lambda *_: False

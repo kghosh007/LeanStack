@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from backup import sync_directory
+from capacity import angie_statements
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction, content_metadata, signature, write_operation
 from tenant_config import validate_fpm_candidates
@@ -154,6 +155,31 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
         sync_directory(pool.parent)
 
 
+def site_route(path: Path, old_socket: str, new_socket: str | None) -> None:
+    """Check the registered upstream or update it in a caller-owned vhost stage.
+    Why: A matching comment or account suffix cannot identify the pool serving the site.
+    Args: path is the current vhost or its staged copy, old_socket is the registered absolute path, and new_socket selects the admitted replacement or None for inspection.
+    How: Require every directly declared FastCGI upstream to match the old socket. Rewrite only complete managed directives and check the result before writing.
+    Returns: None. Missing, mixed or unrecognized routes fail without writing the file.
+    """
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Virtual host file '{path}' is missing or is not a regular file.")
+    text = path.read_bytes().decode()
+    old = "unix:" + old_socket
+    routes = [statement[1:] for statement in angie_statements(text) if statement[0] == "fastcgi_pass"]
+    if not routes or any(args != [old] for args in routes):
+        raise ValueError("Failed to update fastcgi_pass. Check each directly declared upstream against the registered PHP socket.")
+    if new_socket is None:
+        return
+    new = "unix:" + new_socket
+    directive = re.compile(r"""(?m)^([ \t]*fastcgi_pass[ \t]+)(["']?)""" + re.escape(old) + r"\2([ \t]*;)")
+    updated, count = directive.subn(lambda match: match[1] + match[2] + new + match[2] + match[3], text)
+    observed = [statement[1:] for statement in angie_statements(updated) if statement[0] == "fastcgi_pass"]
+    if count != len(routes) or observed != [[new]] * count:
+        raise ValueError("Site vhost contains a custom FastCGI directive. Review the route before switching PHP.")
+    path.write_bytes(updated.encode())
+
+
 def main(args: Sequence[str]) -> int:
     """Dispatch a staged directive edit or one phase of a site resize.
     Why: Both CLI aliases and the PHP version switch need the same pool renderer.
@@ -164,7 +190,13 @@ def main(args: Sequence[str]) -> int:
     try:
         action, path, *fields = args
         pool = Path(path)
-        if action == "edit-stage":
+        if action == "check-route":
+            old, = fields
+            site_route(pool, old, None)
+        elif action == "route-stage":
+            old, new = fields
+            site_route(pool, old, new)
+        elif action == "edit-stage":
             pool.write_bytes(revision(pool, fields))
         else:
             database, site_id, domain, mode, *settings = fields

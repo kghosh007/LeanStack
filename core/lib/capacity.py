@@ -453,6 +453,25 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
     return sites
 
 
+def angie_statements(body: str) -> Iterator[list[str]]:
+    """Read the directives declared in a single Angie configuration file.
+    Why: Admission and PHP routing both need to distinguish executable directives from comments and quoted text.
+    Args: body holds the configuration text, including nested blocks and include directives.
+    How: Tokenize with the existing Angie punctuation, quoting and comment rules. Emit semicolon-terminated statements.
+    Returns: An iterator of nonempty token lists. Unterminated quotes raise ValueError.
+    """
+    lexer = shlex.shlex(body, posix=True, punctuation_chars=";{}")
+    lexer.whitespace_split = True
+    statement: list[str] = []
+    for token in lexer:
+        if token and set(token) <= set(";{}"):
+            if token.startswith(";") and statement:
+                yield statement
+            statement = []
+        else:
+            statement.append(token)
+
+
 def _angie_directives(root: Path, start: Path, visits: Counter[Path], includes: Counter[Path],
                       base: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[tuple[Path, list[str]]]:
     """Yield Angie directives in effective include order.
@@ -467,22 +486,14 @@ def _angie_directives(root: Path, start: Path, visits: Counter[Path], includes: 
         raise ValueError(f"{path}: recursive Angie include")
     visits[resolved] += 1
     ancestors = (*ancestors, resolved)
-    lexer = shlex.shlex(path.read_text(encoding="utf-8"), posix=True, punctuation_chars=";{}")
-    lexer.whitespace_split = True
-    statement: list[str] = []
-    for token in lexer:
-        if token and set(token) <= set(";{}"):
-            if token.startswith(";") and statement:
-                if statement[0] == "include" and len(statement) == 2:
-                    pattern = _rooted(root, statement[1], base)
-                    includes[pattern] += 1
-                    for match in sorted(glob.glob(str(pattern))):
-                        yield from _angie_directives(root, Path(match), visits, includes, base, ancestors)
-                else:
-                    yield path, statement
-            statement = []
+    for statement in angie_statements(path.read_text(encoding="utf-8")):
+        if statement[0] == "include" and len(statement) == 2:
+            pattern = _rooted(root, statement[1], base)
+            includes[pattern] += 1
+            for match in sorted(glob.glob(str(pattern))):
+                yield from _angie_directives(root, Path(match), visits, includes, base, ancestors)
         else:
-            statement.append(token)
+            yield path, statement
 
 
 def _cache_path(root: Path, source: Path, args: list[str], base: Path) -> CachePath:

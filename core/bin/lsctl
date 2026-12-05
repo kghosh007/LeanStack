@@ -1938,6 +1938,7 @@ else:
                 fi
             done
             [[ -f "$OLD_POOL" && ! -L "$OLD_POOL" ]] || { echo "ERROR: Registered pool missing or redirected at $OLD_POOL." >&2; exit 1; }
+            leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" check-route "$VHOST_FILE" "$OLD_SOCKET"
             if [[ -z "${LEANSTACK_ROOT:-}" ]] && { [[ ! -S "$OLD_SOCKET" ]] || [[ "$(site_fpm_listener "$OLD_SOCKET")" != 1 ]]; }; then
                 echo "ERROR: Registered PHP socket is not listening at $OLD_SOCKET." >&2
                 exit 1
@@ -1961,10 +1962,7 @@ else:
                 fi
             done
         fi
-        if [[ ! -f "$VHOST_FILE" || -L "$VHOST_FILE" ]]; then
-            echo "ERROR: Virtual host file '$VHOST_FILE' is missing or is not a regular file." >&2
-            exit 1
-        fi
+        leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" check-route "$VHOST_FILE" "$OLD_SOCKET"
         for retained in "$OLD_RETIRED" "${NEW_POOL}.retiring" "${NEW_POOL}.staged" "$VHOST_BAK" "$VHOST_STAGED"; do
             if [[ -e "$retained" || -L "$retained" ]]; then
                 echo "ERROR: Review retained PHP switch file $retained before retrying." >&2
@@ -2003,8 +2001,7 @@ else:
 
         cp -aT -- "$VHOST_FILE" "$VHOST_BAK"
         cp -aT -- "$VHOST_FILE" "$VHOST_STAGED"
-        sed -i -E "s|fastcgi_pass[[:space:]]+unix:[^;]*${USER_NAME}\.sock[[:space:]]*;|fastcgi_pass unix:${NEW_SOCKET};|g" "$VHOST_STAGED"
-        if ! grep -Fq "fastcgi_pass unix:${NEW_SOCKET};" "$VHOST_STAGED"; then
+        if ! leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" route-stage "$VHOST_STAGED" "$OLD_SOCKET" "$NEW_SOCKET"; then
             echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
             withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
             rm -- "$VHOST_STAGED" "$VHOST_BAK"

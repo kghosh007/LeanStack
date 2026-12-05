@@ -22,6 +22,7 @@ import json
 import sqlite3
 import subprocess
 from contextlib import closing
+from pathlib import Path
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LINTER_BIN = os.path.join(BASE_DIR, "core", "bin", "cp-nginx-linter")
@@ -797,12 +798,37 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         complete = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
         self.assertEqual(complete.returncode, 0, complete.stderr)
 
+    def test_php_switch_requires_the_registered_upstream(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        vhost = Path(sb["vhost_file"])
+        current = "unix:" + sb["old_sock"]
+        # This custom socket shares the tenant suffix. The expected socket appears only in a comment.
+        foreign = current.replace("php8.2-", "custom-")
+        customized = sb["vhost_original"].replace(current, foreign) + f"# fastcgi_pass {current};\n"
+        vhost.write_text(customized)
+        for version in ("8.2", "8.3"):
+            with self.subTest(version=version):
+                result = subprocess.run([os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", version],
+                                        env=sb["env"], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(vhost.read_text(), customized)
+                self.assertFalse(os.path.lexists(sb["new_pool"]))
+                self.assertFalse(os.path.lexists(sb["vhost_file"] + ".bak"))
+                with closing(sqlite3.connect(sb["db_path"])) as db:
+                    self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
+
     def test_site_php_success_and_cache_isolation(self):
         """Verify site:php updates vhost, cleans old pool/socket, purges per-site cache files without deleting directories, and preserves global/sibling caches."""
         sb = self._setup_sandbox()
         try:
             with open(sb["old_pool"], "ab") as stream:
                 stream.write(b"; operator policy\r\nphp_admin_value[max_input_vars] = 6111 ; preserve this\r\n")
+            vhost = Path(sb["vhost_file"])
+            note = f"# operator note: fastcgi_pass unix:{sb['old_sock']};"
+            extra = f"    location /fixture {{\n        fastcgi_pass  'unix:{sb['old_sock']}'; {note}\n    }}\n"
+            vhost.write_text(sb["vhost_original"].replace("}\n", extra + "}\n"))
+            os.setxattr(vhost, "user.fixture", b"vhost metadata")
             # Mock angie success
             angie_bin = os.path.join(sb["bin_dir"], "angie")
             with open(angie_bin, "w") as f:
@@ -824,6 +850,8 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             with open(sb["vhost_file"], "r") as f:
                 current_vhost = f.read()
             self.assertIn("fastcgi_pass unix:" + sb["new_sock"] + ";", current_vhost)
+            self.assertIn(f"fastcgi_pass  'unix:{sb['new_sock']}'; {note}", current_vhost)
+            self.assertEqual(os.getxattr(vhost, "user.fixture"), b"vhost metadata")
             self.assertFalse(os.path.exists(sb["vhost_file"] + ".staged"))
             self.assertFalse(os.path.exists(sb["vhost_file"] + ".bak"))
 

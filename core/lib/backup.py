@@ -262,7 +262,8 @@ def verify_backup(folder: Path | str) -> BackupManifest:
         verify_sql(directory / sql_record['path'], [tenant['database']])
     if manifest['mariadb_required'] and not seen:
         raise RuntimeError('Required tenant database inventory is empty')
-    if manifest['mariadb_required']:
+    # The flag requires a capture. Every supplied tenant dump still needs its registry binding.
+    if seen or 'selected_tenant' in manifest:
         expected = set()
         for record in artifacts.values():
             if record['type'] == 'control_sqlite':

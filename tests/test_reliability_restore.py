@@ -107,6 +107,19 @@ class RestoreTests(unittest.TestCase):
         self.assertIn("manifest", result.stderr)
         self.assertFalse((self.root / "var/backups").exists())
 
+    def test_optional_sql_inventory_still_needs_its_control_snapshot(self):
+        path = self.backup / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["mariadb_required"] = False
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(self.cli().returncode, 0)
+        manifest["artifacts"] = [row for row in manifest["artifacts"] if row["type"] != "control_sqlite"]
+        path.write_text(json.dumps(manifest))
+        result = self.cli()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("tenant inventory", result.stderr.lower())
+        self.assertFalse((self.root / "var/backups").exists())
+
     def test_selected_checkpoint_only_dumps_one_database(self):
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
         responses = '''#!/usr/bin/env python3

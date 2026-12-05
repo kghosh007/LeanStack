@@ -35,6 +35,31 @@ def fixture_observations():
 
 
 class TestPhase8Lifecycle(unittest.TestCase):
+    def test_create_retries_only_a_preallocation_lease_conflict(self):
+        source = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        create = source.split("\ncreate() {", 1)[1].split("\n}", 1)[0]
+        script = r'''
+set -eu
+run=$1 mode=$2 php=8.5 site_password=fixture calls=0
+sleep() { :; }
+lsctl() {
+    ((calls+=1))
+    case "$mode:$calls" in
+        recover:3) return 0 ;;
+        staged:*) echo "WordPress core staging lock unavailable" >&2; return 75 ;;
+        invalid:*) return 1 ;;
+        *) echo '{"status":"busy","path":"/run/ls-maintenance.lock","fd":null}' >&2; return 75 ;;
+    esac
+}
+'''
+        script += "\ncreate() {" + create + "\n}\nrc=0; create a.test default || rc=$?; echo \"$calls $rc\""
+        with tempfile.TemporaryDirectory() as work:
+            for mode, outcome in (("recover", "3 0"), ("staged", "1 75"), ("invalid", "1 1"), ("busy", "5 75")):
+                with self.subTest(mode=mode):
+                    result = subprocess.run(["bash", "-c", script, "fixture", work, mode],
+                                            text=True, capture_output=True, check=True, timeout=5)
+                    self.assertEqual(result.stdout.strip(), outcome)
+
     def test_guard_rejects_every_guest_action_before_creating_evidence(self):
         env = os.environ | {"LEANSTACK_EXPECTED_MACHINE_ID": "", "LEANSTACK_ORIGIN_MACHINE_ID": ""}
         with tempfile.TemporaryDirectory() as directory:

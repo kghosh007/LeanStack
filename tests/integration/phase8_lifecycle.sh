@@ -274,9 +274,21 @@ site_wp() {
 }
 
 create() {
-    local domain=$1 profile=$2
-    lsctl wp:create --domain="$domain" --profile="$profile" --php="$php" \
-        --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password"
+    local domain=$1 profile=$2 delay status
+    for delay in 0 2 5 15 30; do
+        sleep "$delay"
+        status=0
+        lsctl wp:create --domain="$domain" --profile="$profile" --php="$php" \
+            --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password" \
+            2>"$run/create.stderr" || status=$?
+        cat "$run/create.stderr" >&2
+        (( status == 75 )) || return "$status"
+        # Only this response comes from acquisition of the host lease before allocation.
+        python3 -c 'import json,sys
+sys.exit(json.load(sys.stdin) != {"status":"busy","path":"/run/ls-maintenance.lock","fd":None})' \
+            < "$run/create.stderr" 2>/dev/null || return "$status"
+    done
+    return "$status"
 }
 
 # Seed site-specific database, upload and object-cache sentinels on a guarded guest.

@@ -450,7 +450,7 @@ create_publish_home() {
     identity=$(stat -c '%d-%i' -- "$directory")
     CREATE_HOME_WITNESS="$CREATE_HOME_SLOT/$identity"
     marker="$directory/.leanstack-create"
-    other=$(find "$CREATE_HOME_SLOT" -mindepth 1 -maxdepth 1 ! -name "$identity" ! -name home -printf x -quit)
+    other=$(find "$CREATE_HOME_SLOT" -mindepth 1 -maxdepth 1 ! -name "$identity" ! -name home ! -name webroot -printf x -quit)
     if [[ -n "$other" || ( "$published" == 1 && ( -e "$CREATE_HOME_SLOT/home" || -L "$CREATE_HOME_SLOT/home" ) ) ]]; then
         echo "ERROR: Tenant home identity conflict for $USER_NAME." >&2
         return 1
@@ -468,7 +468,17 @@ create_publish_home() {
         echo "ERROR: Tenant home identity conflict for $USER_NAME." >&2
         return 1
     fi
-    other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create -printf x -quit)
+    # Older releases handed the empty home to the account before creating htdocs.
+    # Reclaim only that witnessed empty home. Protect htdocs until the handoff to file provisioning.
+    if [[ ! -O "$directory" ]]; then
+        other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create -printf x -quit)
+        [[ -z "$other" ]] || { echo "ERROR: Tenant home contains unexpected files for $USER_NAME." >&2; return 1; }
+        chown -- "$EUID" "$directory"
+        chmod 750 -- "$directory"
+    fi
+    permissions=$(stat -c %a -- "$directory")
+    (( (8#$permissions & 022) == 0 )) || { echo "ERROR: Tenant home permits another writer." >&2; return 1; }
+    other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create ! -name htdocs -printf x -quit)
     if [[ -n "$other" ]]; then
         echo "ERROR: Tenant home contains unexpected files for $USER_NAME." >&2
         return 1
@@ -478,6 +488,44 @@ create_publish_home() {
         # Some supported coreutils versions report success when -n skips an occupied destination.
         [[ ! -e "$directory" ]] || { echo "ERROR: Site create path already exists: $home" >&2; return 1; }
         [[ "$(stat -c '%d-%i' -- "$home")" == "$identity" ]] || return 1
+    fi
+}
+# Publish the initial, empty document root inside the protected tenant home.
+# Args: $1 is the absolute htdocs path under the verified home. The caller holds the maintenance lease.
+# Stdout: none. Record the staged directory identity in the existing root-held home witness.
+# Returns: zero after publication or verified replay. Foreign paths and uncertain ownership fail before WordPress setup.
+create_publish_webroot() {
+    local target="$1" staged="$CREATE_HOME_SLOT/webroot" directory published=0 identity recorded other
+    directory="$staged"
+    if [[ -e "$target" || -L "$target" ]]; then
+        directory="$target"
+        published=1
+        [[ ! -e "$staged" && ! -L "$staged" ]] || { echo "ERROR: Document root publication conflict." >&2; return 1; }
+    elif [[ ! -e "$staged" && ! -L "$staged" ]]; then
+        [[ ! -s "$CREATE_HOME_WITNESS" ]] || { echo "ERROR: Reserved document root is missing." >&2; return 1; }
+        mkdir -m 750 -- "$staged"
+    fi
+    if [[ -L "$directory" || ! -d "$directory" || ! -O "$directory" || "$(stat -c %a -- "$directory")" != 750 ]]; then
+        echo "ERROR: Document root ownership conflict for $USER_NAME." >&2
+        return 1
+    fi
+    other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create -printf x -quit)
+    [[ -z "$other" ]] || { echo "ERROR: Document root contains unexpected files." >&2; return 1; }
+    identity=$(stat -c '%d:%i' -- "$directory")
+    if [[ "$published" == 0 ]]; then
+        # Both paths are private here. Never mint a receipt inside a pre-existing public directory.
+        [[ -s "$CREATE_HOME_WITNESS" ]] || printf '%s\n' "$identity" > "$CREATE_HOME_WITNESS"
+        [[ -e "$staged/.leanstack-create" ]] || ln -T -- "$CREATE_HOME_WITNESS" "$staged/.leanstack-create"
+    fi
+    recorded=$(<"$CREATE_HOME_WITNESS")
+    if [[ "$identity" != "$recorded" || -L "$directory/.leanstack-create" ||
+          ! "$directory/.leanstack-create" -ef "$CREATE_HOME_WITNESS" ]]; then
+        echo "ERROR: Document root identity conflict for $USER_NAME." >&2
+        return 1
+    fi
+    if [[ "$published" == 0 ]]; then
+        mv -nT -- "$staged" "$target"
+        [[ ! -e "$staged" ]] || { echo "ERROR: Document root publication conflict." >&2; return 1; }
     fi
 }
 
@@ -2409,13 +2457,12 @@ except (OSError, ValueError) as error:
         CREATE_PENDING=
         CREATE_STAGE="home directory creation for $USER_NAME"
         create_publish_home "/home/${USER_NAME}"
-        CREATE_STAGE="home ownership transfer for $USER_NAME"
-        chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
-        # An exclusive first child ends empty-home recovery. Keep the witness through ownership transfer.
-        mkdir -- "$WEB_ROOT"
-        rm -- "/home/${USER_NAME}/.leanstack-create" "$CREATE_HOME_WITNESS"
+        CREATE_STAGE="document root publication for $USER_NAME"
+        create_publish_webroot "$WEB_ROOT"
+        rm -- "/home/${USER_NAME}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS"
         leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
         CREATE_USER=1
+        chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
         if ! grep -Fqx "127.0.0.1 ${DOMAIN}" /etc/hosts; then
             CREATE_PENDING="hosts entry for $DOMAIN"
             echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts

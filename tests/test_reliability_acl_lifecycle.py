@@ -146,7 +146,7 @@ exec /usr/bin/getent "$@"''')
         return self.host / 'home' / user
 
     def test_retry_after_home_publication_preserves_original_directory(self):
-        home = self.interrupt_home('CREATE_STAGE="home ownership transfer for $USER_NAME"')
+        home = self.interrupt_home('CREATE_STAGE="document root publication for $USER_NAME"')
         identity = home.stat()
         self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
         self.assertEqual((home.stat().st_dev, home.stat().st_ino), (identity.st_dev, identity.st_ino))
@@ -155,8 +155,8 @@ exec /usr/bin/getent "$@"''')
         self.assertFalse((home / '.leanstack-create').exists())
         self.unchanged_other()
 
-    def test_home_retry_refuses_substitution_and_foreign_contents_after_chown(self):
-        home = self.interrupt_home('mkdir -- "$WEB_ROOT"')
+    def test_home_retry_refuses_substitution_and_foreign_contents(self):
+        home = self.interrupt_home('create_publish_webroot "$WEB_ROOT"')
         original = home.with_suffix('.original')
         home.rename(original)
         home.symlink_to(original, target_is_directory=True)
@@ -192,6 +192,38 @@ exec /usr/bin/getent "$@"''')
         staged = (slot / 'home').stat()
         self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
         self.assertEqual((home.stat().st_dev, home.stat().st_ino), (staged.st_dev, staged.st_ino))
+        self.assertFalse(slot.exists())
+        self.unchanged_other()
+
+    def test_retry_after_webroot_publication_preserves_original_directory(self):
+        home = self.interrupt_home(f'rm -- "{self.host}/home/${{USER_NAME}}/.leanstack-create"')
+        webroot = home / 'htdocs'
+        original = webroot.stat()
+        # Keep the original outside the home so the check reaches the document root itself.
+        replaced = self.root / 'htdocs-original'
+        webroot.rename(replaced)
+        webroot.mkdir(mode=0o750)
+        self.assertNotEqual(self.fixture.create('interrupted.example.test').returncode, 0)
+        self.assertFalse(self.user_deleted.exists())
+        webroot.rmdir()
+        replaced.rename(webroot)
+        operator_file = webroot / '.keep'
+        operator_file.write_bytes(b'preserve')
+        self.assertNotEqual(self.fixture.create('interrupted.example.test').returncode, 0)
+        self.assertEqual(operator_file.read_bytes(), b'preserve')
+        operator_file.unlink()
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual((webroot.stat().st_dev, webroot.stat().st_ino), (original.st_dev, original.st_ino))
+        self.assertEqual(self.rows(), [('interrupted.example.test', home.name)])
+        self.unchanged_other()
+
+    def test_retry_after_private_webroot_preparation(self):
+        home = self.interrupt_home('mv -nT -- "$staged" "$target"')
+        slot, = home.parent.glob('.leanstack-create-*')
+        original = (slot / 'webroot').stat()
+        self.assertFalse((home / 'htdocs').exists())
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual((home / 'htdocs').stat().st_ino, original.st_ino)
         self.assertFalse(slot.exists())
         self.unchanged_other()
 

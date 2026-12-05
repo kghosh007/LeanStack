@@ -182,3 +182,20 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                 backup.assert_called_once()
         self.assertEqual(states, {"shop_a": [44], "shop_b": [87]})
         self.assertFalse(paused)
+
+    def test_invalid_restore_receipt_stops_before_account_or_checkpoint_changes(self):
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            operation.directory.mkdir(parents=True, mode=0o700)
+            receipt = operation.directory / "restore.json"
+            for record, recover in (({}, False), ([], True),
+                                    ({"phase": "importing", "source": str(self.backup),
+                                      "domain": "a.example", "account": "shop_a_u",
+                                      "import_user": "lsr_" + "0" * 24}, True)):
+                with self.subTest(record=record), mock.patch.object(operation, "query") as query:
+                    receipt.write_text(json.dumps(record))
+                    receipt.chmod(0o600)
+                    with self.assertRaisesRegex(ValueError, "restore receipt"):
+                        operation.apply(self.backup, {"wp_options"}, None, recover, False)
+                    query.assert_not_called()
+                    self.assertEqual(json.loads(receipt.read_bytes()), record)

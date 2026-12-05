@@ -227,12 +227,15 @@ sudo() {
             conn.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON sites "
                          "WHEN NEW.domain='new.example.test' BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
         cleanup = "".join(self.function(name) for name in (
-            "create_require_unused_paths", "site_fpm_listener", "withdraw_fpm_pool", "create_withdraw_services",
+            "create_require_unused_paths", "site_fpm_listener", "activate_fpm_pool", "withdraw_fpm_pool", "create_withdraw_services",
             "create_cleanup_paths", "create_cleanup_databases", "create_cleanup_user", "create_finish",
         )).replace("/etc/hosts", str(host / "etc/hosts"))
         pgrep = self.work / "pgrep"
         pgrep.write_text("#!/bin/sh\nexit 1\n")
         pgrep.chmod(0o755)
+        validator = self.work / "php-fpm8.5"
+        validator.write_text('#!/bin/sh\n[ "$*" = "-t" ]\n')
+        validator.chmod(0o755)
         self.env.update(FIXTURE_HOST=str(host), LEANSTACK_ROOT=str(self.work),
                         PATH=str(self.work) + ":" + self.env["PATH"])
         stubs = """

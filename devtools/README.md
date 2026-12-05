@@ -33,7 +33,7 @@ PLUGIN_DIR="$PWD/devtools/plugins/leanstack-engineering"
 REVIEW_DIR="$(mktemp -d)"
 python3 -m venv devtools/.venv
 . ./devtools/.venv/bin/activate
-python -m pip install -r "$PLUGIN_DIR/requirements-dev.txt"
+python -m pip install -r "$PLUGIN_DIR/requirements-dev.txt" -r devtools/requirements-test.txt
 python -B "$PLUGIN_DIR/scripts/verify.py" unittest "$PLUGIN_DIR/tests" --strict-skips
 python -m mypy --config-file "$PLUGIN_DIR/mypy.ini" --cache-dir "$REVIEW_DIR/types" "$PLUGIN_DIR/scripts"
 python -m ruff check --config "$PLUGIN_DIR/ruff.toml" "$PLUGIN_DIR/scripts"

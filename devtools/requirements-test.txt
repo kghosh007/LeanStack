@@ -1,0 +1,2 @@
+# The CLI profile fixtures exercise the full YAML reader as well as the minimal-host reader.
+PyYAML==6.0.3

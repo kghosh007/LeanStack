@@ -152,6 +152,22 @@ exec /usr/bin/getent "$@"''')
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
+    def test_account_retry_requires_root_managed_gecos_field(self) -> None:
+        """An ordinary full name cannot establish ownership of a pending Unix account."""
+        account, user = self.interrupt_account_creation()
+        fields = account.read_text().strip().split(':')
+        fields[4] = fields[4].split(',')[-1]
+        self.assertRegex(fields[4], r'^LeanStack-[0-9a-f]{32}$')
+        account.write_text(':'.join(fields) + '\n')
+        result = self.fixture.create('interrupted.example.test')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Unix identity conflict', result.stderr)
+        self.assertEqual(account.read_text(), ':'.join(fields) + '\n')
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def test_failed_admin_readback_aborts_before_registration(self) -> None:
         """A failed WordPress credential check must reach the public create command."""
         captured = self.root / "verification-input"

@@ -258,7 +258,8 @@ create_check_account() {
     [[ -n "$account" || -n "$group" ]] || return 0
     if [[ -n "$CREATE_ACCOUNT_TOKEN" && "$account" =~ ^[^:]+:x:([1-9][0-9]*):([1-9][0-9]*): ]]; then
         uid=${BASH_REMATCH[1]} gid=${BASH_REMATCH[2]}
-        if [[ "$account" == "$USER_NAME:x:$uid:$gid:LeanStack-$CREATE_ACCOUNT_TOKEN:/home/$USER_NAME:/bin/false" &&
+        # The fifth GECOS field is reserved for root by chfn, including on hosts that allow full-name edits.
+        if [[ "$account" == "$USER_NAME:x:$uid:$gid:,,,,LeanStack-$CREATE_ACCOUNT_TOKEN:/home/$USER_NAME:/bin/false" &&
               ( "$group" == "$USER_NAME:x:$gid:" || "$group" == "$USER_NAME:x:$gid:$USER_NAME" ) ]]; then
             groups=$(id -Gn "$USER_NAME") || return $?
             if [[ "$groups" == "$USER_NAME tenants" || "$groups" == "tenants $USER_NAME" ]]; then
@@ -2080,7 +2081,7 @@ except (OSError, ValueError) as error:
         fi
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             CREATE_PENDING="system account and group for $USER_NAME"
-            useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c "LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
+            useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c ",,,,LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
         fi
         CREATE_USER=1 CREATE_PENDING=
         CREATE_STAGE="home directory creation for $USER_NAME"

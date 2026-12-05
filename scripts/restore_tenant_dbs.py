@@ -219,6 +219,8 @@ class Restore:
         self.lock = lock
         self.client = client
         self.database = site["db_name"]
+        # Registered restore identifiers contain only letters, digits and underscores.
+        self.grant_database = self.database.replace("_", "\\_")
         self.account = site["db_user"]
         root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
         self.directory = root / "var/backups/lsctl" / f"restore-{self.database}"
@@ -275,10 +277,13 @@ class Restore:
         exists = self.query(f"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE BINARY SCHEMA_NAME = '{database}'")
         if not exists and not recover:
             raise ValueError("The registered destination database must already exist")
-        scoped = self.query(f"SHOW GRANTS FOR '{self.account}'@'localhost'")
-        if not any(line.startswith(f"GRANT ALL PRIVILEGES ON `{name}`.* TO ")
-                   for name in (database, database.replace("_", "\\_")) for line in scoped.splitlines()):
-            raise ValueError("The selected WordPress account lacks its database grant")
+        grants = self.query(f"SHOW GRANTS FOR '{self.account}'@'localhost'").splitlines()
+        required = f"GRANT ALL PRIVILEGES ON `{self.grant_database}`.*"
+        # SHOW GRANTS can include authentication metadata. Report only the failed policy.
+        scopes = {line.partition(" TO ")[0] for line in grants}
+        if required not in scopes or scopes - {required, "GRANT USAGE ON *.*"} or any(
+                " TO " not in line or " WITH GRANT OPTION" in line for line in grants):
+            raise ValueError("Review this WordPress account's grants. Its privileges must be limited to the registered schema.")
         if self.query(target_hazards(database)) != "0":
             raise ValueError("Restore requires InnoDB tables without cross-schema dependencies, views, triggers, routines or events")
 
@@ -414,11 +419,9 @@ class Restore:
         Returns: None on success. Client failures propagate without the credential.
         """
         account = f"'{user}'@'localhost'"
-        # MariaDB database-level grants treat underscores as wildcards.
-        database = self.database.replace("_", "\\_")
         sql = (f"CREATE USER {account} IDENTIFIED BY '{password}';\n"
                "GRANT SELECT, INSERT, CREATE, DROP, ALTER, INDEX, LOCK TABLES, REFERENCES "
-               f"ON `{database}`.* TO {account};\n")
+               f"ON `{self.grant_database}`.* TO {account};\n")
         result = subprocess.run([self.client, "--protocol=socket", "--user=root", "--binary-mode", "--batch"],
                                 input=sql, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=60)

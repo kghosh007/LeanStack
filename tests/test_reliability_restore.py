@@ -155,6 +155,23 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
         self.assertIn("ephemeral-test-password", run.call_args.kwargs["input"])
         self.assertIn(r"`shop\_a`.*", run.call_args.kwargs["input"])
 
+    def test_restore_preflight_requires_an_exclusively_scoped_site_account(self):
+        operation = restore.Restore(self.site, self.database, None, "mariadb")
+        manifest = verify_backup(self.backup)
+        usage = "GRANT USAGE ON *.* TO `shop_a_u`@`localhost`"
+        scoped = r"GRANT ALL PRIVILEGES ON `shop\_a`.* TO `shop_a_u`@`localhost`"
+        for grants, valid in (([usage, scoped], True), ([scoped.replace(r"\_", "_")], False),
+                              ([usage, scoped + " WITH GRANT OPTION"], False),
+                              ([usage, scoped, "GRANT SELECT ON `accounting`.* TO `shop_a_u`@`localhost`"], False)):
+            with self.subTest(grants=grants), mock.patch.object(
+                    operation, "query", side_effect=["10.11.14-MariaDB", "shop_a", "\n".join(grants), "0"]) as query:
+                if valid:
+                    operation.validate_target(manifest, False)
+                else:
+                    with self.assertRaisesRegex(ValueError, "grant"):
+                        operation.validate_target(manifest, False)
+                self.assertFalse(any("ALTER USER" in call.args[0] for call in query.call_args_list))
+
     def test_import_failure_preserves_original_checkpoint_and_other_site(self):
         states = {"shop_a": [44], "shop_b": [87]}
         paused = set()

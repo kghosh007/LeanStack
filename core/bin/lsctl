@@ -176,6 +176,10 @@ is_system_user() {
     esac
 }
 
+# Render and publish the first pool for a newly reserved site.
+# Args: $1 destination, $2 Unix user, $3 socket, $4 mode, $5 admitted worker count, $6 web root, $7 memory limit, $8 domain.
+# Stdout: none. Uses the site's selected log paths and removes group and other write access before publication.
+# Returns: zero after renaming the staged file, or a filesystem or rendering error to the provisioning caller.
 write_pool_file() {
     local dest="$1"
     local user="$2"

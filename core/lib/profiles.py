@@ -23,6 +23,7 @@ from typing import NoReturn, TypeGuard
 from capacity import parse_memory_limit
 
 Profiles = dict[str, dict[str, object]]
+ProfileScalar = str | int | float | bool | None
 yaml: ModuleType | None
 try:
     yaml = import_module("yaml")
@@ -48,11 +49,31 @@ def profile_string(value: str) -> str:
         if not re.fullmatch(r"'(?:[^']|'')*'", value):
             raise ValueError("Invalid single-quoted profile string")
         return value[1:-1].replace("''", "'")
-    # A minimal reader cannot safely reserialize YAML's implicit dates, numbers or booleans as text.
-    if (not re.fullmatch(r"(?:[A-Za-z_/][\w./@+ -]*|[0-9]+[KMGkmg])", value)
-            or value.lower() in {"yes", "no", "true", "false", "on", "off", "null"}):
+    # Flow collections, tags and mapping separators need the full YAML parser.
+    if (not re.fullmatch(r"(?:[A-Za-z_/][\w./@+,!()'?: -]*|[0-9]+[KMGkmg])", value)
+            or ": " in value or value.endswith(":")):
         raise ValueError("Complex YAML scalars require PyYAML")
     return value
+
+
+def profile_scalar(value: str) -> ProfileScalar:
+    """Decode common plain YAML scalar types on a minimal host.
+    Why: Rewriting an unquoted number, boolean or null as text changes operator settings.
+    Args: value is one trimmed scalar from a setting or a list item.
+    How: Recognize YAML boolean and null spellings and ordinary decimal numbers, then delegate strings.
+    Returns: The decoded value. Unsupported YAML syntax raises ValueError.
+    """
+    if value in ("true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON"):
+        return True
+    if value in ("false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF"):
+        return False
+    if value in ("null", "Null", "NULL", "~"):
+        return None
+    if re.fullmatch(r"[-+]?(?:0|[1-9][0-9]*)", value):
+        return int(value)
+    if re.fullmatch(r"[-+]?[0-9]+\.[0-9]*(?:[eE][-+][0-9]+)?", value):
+        return float(value)
+    return profile_string(value)
 
 
 def _profile_mapping(value: object) -> TypeGuard[Profiles]:
@@ -90,7 +111,7 @@ def load_yaml(text: str) -> Profiles:
     profiles: Profiles = {}
     current: dict[str, object] | None = None
     list_key: str | None = None
-    items: list[str] | None = None
+    items: list[ProfileScalar] | None = None
     for number, line in enumerate(text.splitlines(), 1):
         line = line.rstrip()
         if not line or line.lstrip().startswith("#"):
@@ -102,7 +123,7 @@ def load_yaml(text: str) -> Profiles:
             if items is None:
                 items = []
                 current[list_key] = items
-            items.append(profile_string(entry[2:].strip()))
+            items.append(profile_scalar(entry[2:].strip()))
             continue
         list_key = None
         items = None
@@ -118,10 +139,8 @@ def load_yaml(text: str) -> Profiles:
                 current[key] = None
             elif raw == "[]":
                 current[key] = []
-            elif raw in ("true", "false"):
-                current[key] = raw == "true"
             else:
-                current[key] = profile_string(raw)
+                current[key] = profile_scalar(raw)
         else:
             raise ValueError(f"Unsupported profile YAML at line {number}")
     return profiles
@@ -151,13 +170,11 @@ def dump_yaml(profiles: Profiles) -> str:
     for name, p in profiles.items():
         lines.append(f"{name}:")
         for k, v in p.items():
-            if isinstance(v, bool):
-                lines.append(f"  {k}: {'true' if v else 'false'}")
-            elif isinstance(v, list):
+            if isinstance(v, list):
                 lines.append(f"  {k}:" if v else f"  {k}: []")
-                lines.extend(f'    - {json.dumps(item, ensure_ascii=False)}' for item in v)
+                lines.extend(f'    - {json.dumps(item, ensure_ascii=False, allow_nan=False)}' for item in v)
             else:
-                lines.append(f'  {k}: {json.dumps(str(v), ensure_ascii=False)}')
+                lines.append(f'  {k}: {json.dumps(v, ensure_ascii=False, allow_nan=False)}')
         lines.append("")
     rendered = "\n".join(lines)
     if load_yaml(rendered) != profiles:

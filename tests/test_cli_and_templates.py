@@ -52,6 +52,21 @@ class TestProfilesAndTemplates(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(yaml.safe_load(path.read_text())["studio"]["metadata"], metadata)
 
+    def test_minimal_host_edits_existing_plain_yaml_scalars(self):
+        from pathlib import Path
+        command = Path(BASE_DIR) / "core/lib/profiles.py"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            path.write_text("studio:\n  php: 8.3\n  workers: 4\n  enabled: yes\n"
+                            "  optional: null\n  description: Agency plan, priority support!\n"
+                            "  budgets:\n  - 128\n  - 256\n")
+            original = yaml.safe_load(path.read_text())["studio"]
+            result = subprocess.run(
+                [sys.executable, "-S", command, "create", path, "other", "--batch"], capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(yaml.safe_load(path.read_text())["studio"], original)
+
     def test_profile_publication_preserves_alias_and_failed_write(self):
         from pathlib import Path
         from unittest.mock import patch

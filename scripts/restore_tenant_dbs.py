@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shlex
@@ -29,6 +30,7 @@ for directory in (SOURCE / "core/lib", Path("/opt/leanstack/core/lib"), Path("/e
 
 # The installed CLI and the source checkout select their library directory above.
 from backup import ArtifactRecord, BackupManifest, create_backup, run_query, sync_directory, verify_backup  # noqa: E402
+from capacity import site_cache  # noqa: E402
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock  # noqa: E402
 from recovery import write_operation  # noqa: E402
 import valkey  # noqa: E402
@@ -328,7 +330,7 @@ class Restore:
         elif self.account_locked():
             raise ValueError("Site account is already locked. Check its maintenance state first")
         else:
-            self.check_object_cache(clear=False)
+            self.check_origin_caches(clear=False)
             self.record = None
             return self.save(phase="preparing", source=str(path), keep_paused=keep_paused)
 
@@ -418,7 +420,7 @@ class Restore:
         if record["phase"] == "cache_pending":
             if not self.account_locked():
                 raise ValueError("Expected the registered account to remain locked after SQL verification")
-            self.check_object_cache(clear=True)
+            self.check_origin_caches(clear=True)
         if record.get("keep_paused"):
             print(f"Site remains paused. After reconciling payments and jobs, run on local MariaDB: "
                   f"ALTER USER '{self.account}'@'localhost' ACCOUNT UNLOCK;")
@@ -430,8 +432,58 @@ class Restore:
                 if self.account_locked():
                     raise RuntimeError("Could not verify the restored account reopened")
         self.save(phase="complete")
-        print(f"Database restored and managed Valkey prefix cleared for {self.site['domain']}.")
-        print("Check FastCGI, APCu and any external caches separately before resuming traffic.")
+        print(f"Database restored and managed Valkey and FastCGI caches cleared for {self.site['domain']}.")
+        print("Check APCu and any external caches separately before resuming traffic.")
+
+    def check_origin_caches(self, *, clear: bool) -> None:
+        """Check registered cache ownership and reconcile the managed origin after SQL verification.
+        Why: WordPress and Angie can independently serve data from before a restore.
+        Args: clear requests eviction while the database login is paused.
+        How: Verify the live object-cache identity and the tenant's FastCGI zone before each requested eviction.
+        Returns: None when checks pass. Any failure leaves the restore at its current durable phase.
+        """
+        self.check_object_cache(clear=clear)
+        self.check_page_cache(clear=clear)
+
+    def check_page_cache(self, *, clear: bool) -> None:
+        """Clear only cached responses in the registered site's Angie zone.
+        Why: A stale anonymous page can outlive a successful database import and Valkey sweep.
+        Args: clear requests deletion followed by an independent empty scan. False checks configuration and traversal.
+        How: Match the root-owned zone to its fixed path and run bounded physical walks under the Angie worker's identity.
+        Returns: None on success. Unknown layouts, symlinks, failed deletion and remaining responses raise an error.
+        """
+        self.lock.require_held()
+        domain = self.site["domain"]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", domain):
+            raise ValueError("Invalid registered FastCGI site name")
+        directory = self.root / "var/cache/angie/sites" / domain
+        zone = self.root / "etc/angie/cache-zones" / (domain + ".conf")
+        for path in (zone.parent, zone, directory.parent):
+            info = path.lstat()
+            if path.resolve() != path or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("Untrusted FastCGI cache path or zone configuration")
+        if not stat.S_ISREG(zone.stat().st_mode) or zone.stat().st_size > 8192 or directory.resolve() != directory:
+            raise ValueError("Invalid FastCGI cache directory or zone configuration")
+        directives = [line.split() for line in zone.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        expected = site_cache(domain, directory, zone).name
+        if (len(directives) != 1 or directives[0][:1] != ["fastcgi_cache_path"] or len(directives[0]) < 4
+                or directives[0][1] not in {str(directory), "/var/cache/angie/sites/" + domain}
+                or "levels=1:2" not in directives[0] or not any(field.startswith("keys_zone=" + expected + ":") for field in directives[0])):
+            raise ValueError("Restore requires a dedicated FastCGI zone matching the registered site")
+        worker = pwd.getpwnam("www-data")
+        privileged = os.geteuid() == 0
+        walk = ["/usr/bin/find", "-P", ".", "-xdev", "-maxdepth", "3", "-regextype", "posix-extended"]
+        files = ["-type", "f", "-regex", r"\./[0-9a-f]/[0-9a-f]{2}/[0-9a-f]{32}"]
+        checks = [["-type", "l", "-printf", "x", "-quit"]]
+        if clear:
+            checks.extend([files + ["-delete"], files + ["-printf", "x", "-quit"]])
+        for check in checks:
+            result = subprocess.run(walk + check, cwd=directory, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+                                    user=worker.pw_uid if privileged else None, group=worker.pw_gid if privileged else None,
+                                    extra_groups=() if privileged else None)
+            if result.returncode or result.stdout:
+                raise RuntimeError("Could not verify or empty the registered FastCGI cache directory")
 
     def check_object_cache(self, *, clear: bool) -> None:
         """Check the site's Valkey access and optionally evict and verify its keys.

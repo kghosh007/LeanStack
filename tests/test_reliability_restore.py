@@ -207,7 +207,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                 raise RuntimeError("interrupted")
             with mock.patch.object(operation, "query", side_effect=query), \
                     mock.patch.object(restore, "create_backup", side_effect=capture) as backup, \
-                    mock.patch.object(operation, "verify_restored"), mock.patch.object(operation, "check_object_cache"):
+                    mock.patch.object(operation, "verify_restored"), mock.patch.object(operation, "check_origin_caches"):
                 with mock.patch.object(operation, "import_selected", side_effect=interrupted), self.assertRaises(RuntimeError):
                     operation.apply(self.backup, {"wp_options"}, None, False, False)
                 checkpoint = Path(operation.record["checkpoint"])
@@ -255,7 +255,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                 persist(directory, name, receipt, owner)
 
             with mock.patch.object(operation, "account_locked", side_effect=[True, True, False]), \
-                    mock.patch.object(operation, "check_object_cache"), \
+                    mock.patch.object(operation, "check_origin_caches"), \
                     mock.patch.object(operation, "query") as query, \
                     mock.patch.object(restore, "write_operation", side_effect=interrupt_completion):
                 with self.assertRaisesRegex(OSError, "interrupted"):
@@ -278,7 +278,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             with self.assertRaisesRegex(ValueError, "recorded backup"):
                 operation.read_state(checkpoint, recover=True)
             with mock.patch.object(operation, "account_locked", return_value=True), \
-                    mock.patch.object(operation, "check_object_cache"), \
+                    mock.patch.object(operation, "check_origin_caches"), \
                     mock.patch.object(operation, "query") as query, mock.patch.object(operation, "import_selected") as replay:
                 operation.apply(self.backup, {"wp_options"}, None, True, False)
                 replay.assert_not_called()
@@ -327,7 +327,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             record = operation.save(phase="cache_pending", source=str(self.backup), keep_paused=True,
                                     checkpoint=str(self.root / "before"))
             with mock.patch.object(operation, "account_locked", return_value=True), \
-                    mock.patch.object(operation, "query") as sql, mock.patch.object(operation, "import_selected") as replay:
+                    mock.patch.object(operation, "check_page_cache"), mock.patch.object(operation, "query") as sql, mock.patch.object(operation, "import_selected") as replay:
                 acl_path.write_text(acl + "user overlap on >unrelated ~site_a:other* -@all +get\n")
                 with self.assertRaisesRegex(RuntimeError, "overlap"):
                     operation.finish(record)
@@ -342,3 +342,37 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             self.assertEqual(cache.get_user(credentials, socket, "site_a"), initial)
             self.assertEqual(acl_path.read_text(), acl)
             self.assertEqual(operation.record["phase"], "complete")
+
+    def test_page_restore_clears_only_native_cache_files_in_the_verified_zone(self):
+        zone = self.root / "etc/angie/cache-zones/a.example.conf"
+        zone.parent.mkdir(parents=True)
+        sites = self.root / "var/cache/angie/sites"
+        selected, neighbor = sites / "a.example", sites / "b.example"
+        hashed = Path("a/bc") / ("0" * 29 + "bca")
+        for directory in (selected, neighbor):
+            (directory / hashed).parent.mkdir(parents=True)
+            (directory / hashed).write_text("cached response")
+        (selected / "operator-file").write_text("retain")
+        from capacity import render_site_cache
+        zone.write_text(render_site_cache("a.example", neighbor))
+        zone.chmod(0o644)
+        zone.parent.chmod(0o755)
+        sites.chmod(0o711)
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            with self.assertRaisesRegex(ValueError, "dedicated FastCGI zone"):
+                operation.check_page_cache(clear=True)
+            zone.write_text(render_site_cache("a.example", selected))
+            # Run the worker-side walk as the fixture owner when the suite itself is root.
+            with mock.patch.object(restore.pwd, "getpwnam", return_value=restore.pwd.getpwuid(os.geteuid())):
+                (selected / "link").symlink_to(neighbor, target_is_directory=True)
+                with self.assertRaisesRegex(RuntimeError, "FastCGI"):
+                    operation.check_page_cache(clear=True)
+                (selected / "link").unlink()
+                operation.check_page_cache(clear=False)
+                self.assertTrue((selected / hashed).exists())
+                operation.check_page_cache(clear=True)
+                operation.check_page_cache(clear=True)
+            self.assertFalse((selected / hashed).exists())
+            self.assertEqual((neighbor / hashed).read_text(), "cached response")
+            self.assertEqual((selected / "operator-file").read_text(), "retain")

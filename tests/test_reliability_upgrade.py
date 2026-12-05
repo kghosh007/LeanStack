@@ -28,6 +28,10 @@ class DatabasePermissionsTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.database = self.root / 'sites.db'
+        (self.root / 'run').mkdir()
+        environment = mock.patch.dict(os.environ, {'LEANSTACK_ROOT': str(self.root)})
+        environment.start()
+        self.addCleanup(environment.stop)
         with closing(sqlite3.connect(self.database)) as connection, connection:
             connection.execute('CREATE TABLE sites(domain TEXT, db_name TEXT, db_user TEXT, db_pass TEXT)')
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.database), quiet=True)
@@ -36,12 +40,27 @@ class DatabasePermissionsTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as connection, connection:
             connection.execute('INSERT INTO sites VALUES (?,?,?,?)', ('fixture.example', database, user, password))
 
+    def new_account(self, args, **options):
+        if "--execute" in args:
+            self.assertEqual(args[-1], "SELECT CURRENT_USER(), DATABASE()")
+            return subprocess.CompletedProcess(args, 0, "user'name@localhost\tdb`name\n")
+        sql = options["input"]
+        if "SELECT COUNT(*)" in sql:
+            output = "0"
+        elif "SHOW GRANTS" in sql:
+            output = "GRANT ALL PRIVILEGES ON `db``name`.* TO `user'name`@`localhost`"
+        elif "CREATE USER" in sql:
+            output = ""
+        else:
+            self.fail("Unexpected grant command")
+        return subprocess.CompletedProcess(args, 0, output)
+
     def test_exact_credentials_use_stdin_and_explicit_sql_mode(self):
         self.insert()
         with mock.patch.object(UPGRADE.shutil, 'which', return_value='/fixture/mariadb'), \
-             mock.patch.object(UPGRADE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+             mock.patch.object(UPGRADE.subprocess, 'run', side_effect=self.new_account) as run:
             self.assertEqual(self.upgrader.reconcile_database_permissions(), 1)
-        args, options = run.call_args
+        args, options = run.call_args_list[1]
         self.assertNotIn('-e', args[0])
         self.assertIn('--binary-mode', args[0])
         self.assertNotIn('apostrophe', ' '.join(args[0]))
@@ -58,9 +77,9 @@ class DatabasePermissionsTests(unittest.TestCase):
             run.assert_not_called()
         self.insert(password='')
         with mock.patch.object(UPGRADE.shutil, 'which', return_value='mariadb'), \
-             mock.patch.object(UPGRADE.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
+             mock.patch.object(UPGRADE.subprocess, 'run', side_effect=self.new_account) as run:
             self.assertEqual(self.upgrader.reconcile_database_permissions(), 1)
-            self.assertIn("IDENTIFIED BY ''", run.call_args.kwargs['input'])
+            self.assertIn("IDENTIFIED BY ''", run.call_args_list[1].kwargs['input'])
 
     def test_failure_or_missing_client_propagates_without_credentials(self):
         self.insert(password='do-not-print')

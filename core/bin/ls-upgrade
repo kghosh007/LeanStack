@@ -24,6 +24,7 @@ import argparse
 import json
 import importlib.util
 from contextlib import closing, nullcontext, contextmanager
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Any, List, Tuple, Optional
 
@@ -2176,47 +2177,39 @@ www-data hard nofile 65535
 
         return p_content, p_changed
 
-    def reconcile_database_permissions(self, sites=None) -> int:
-        """Reconcile only registered database accounts; never rewrite tenant files."""
+    def reconcile_database_permissions(self, sites: Sequence[sqlite3.Row | Mapping[str, object]] | None = None) -> int:
+        """Reconcile tenant database permissions without replacing operator-owned grants.
+        Why: Every upgrade entry point must use the same exact database scope and ownership evidence.
+        Args: sites optionally selects previously read registrations whose credentials must still match.
+        How: Hold the host lease, reread the complete registry and delegate verified changes to the grant owner.
+        Returns: Number of reconciled accounts. Ambiguous grants are reported. Client or verification errors propagate.
+        """
         if self.dry_run:
             self.log("[Dry-Run] Database permission reconciliation not executed.", Colors.YELLOW)
             return 0
-        if sites is None:
-            from pathlib import Path
-            with closing(sqlite3.connect(Path(self.db_file).resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as connection:
-                connection.row_factory = sqlite3.Row
-                sites = connection.execute("SELECT db_name, db_user, db_pass FROM sites").fetchall()
-        sites = list(sites)
-        if not sites:
-            return 0
-        for site in sites:
-            if (not isinstance(site["db_name"], str) or not site["db_name"]
-                    or not isinstance(site["db_user"], str) or not site["db_user"]
-                    or not isinstance(site["db_pass"], str)
-                    or any("\x00" in site[key] for key in ("db_name", "db_user", "db_pass"))):
-                raise ValueError("Invalid database permission metadata")
-        client = shutil.which("mariadb") or shutil.which("mysql")
-        if not client:
-            raise RuntimeError("Required MariaDB permission client unavailable")
-        for site in sites:
-            database = "`" + site["db_name"].replace("`", "``") + "`"
-            user = "'" + site["db_user"].replace("'", "''") + "'@'localhost'"
-            password = "'" + site["db_pass"].replace("'", "''") + "'"
-            # Explicit session mode makes quote doubling independent of server defaults.
-            sql = (
-                "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n"
-                f"CREATE DATABASE IF NOT EXISTS {database} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;\n"
-                f"CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {password};\n"
-                f"ALTER USER {user} IDENTIFIED BY {password};\n"
-                f"GRANT ALL PRIVILEGES ON {database}.* TO {user};\n"
-                "FLUSH PRIVILEGES;\n"
-            )
-            result = subprocess.run([client, "--user=root", "--binary-mode", "--default-character-set=utf8mb4"],
-                                    input=sql, text=True, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=60)
-            if result.returncode:
-                raise RuntimeError(f"Database permission reconciliation failed (exit {result.returncode})")
-        return len(sites)
+        deployment_helper()
+        from maintenance import MaintenanceLock
+        from tenant_grants import reconcile_grants, registered_grants
+        with nullcontext(self.maintenance_lock) if self.maintenance_lock is not None else MaintenanceLock() as lock:
+            lock.require_held()
+            tenants = registered_grants(Path(self.db_file))
+            selected = None
+            if sites is not None:
+                selected = set()
+                registered = {(row.database, row.account, row.password) for row in tenants}
+                for site in sites:
+                    schema, account, password = site["db_name"], site["db_user"], site["db_pass"]
+                    if not isinstance(schema, str) or not isinstance(account, str) or not isinstance(password, str):
+                        raise ValueError("Invalid database permission metadata")
+                    if (schema, account, password) not in registered:
+                        raise ValueError("Database registration changed before permission reconciliation")
+                    selected.add((schema, account))
+            if not tenants or selected == set():
+                return 0
+            client = shutil.which("mariadb") or shutil.which("mysql")
+            if not client:
+                raise RuntimeError("Required MariaDB permission client unavailable")
+            return reconcile_grants(client, tenants, lock, selected=selected)
 
     def reconcile_valkey_acls(self, updates, acl_file="/etc/valkey/users.acl",
                               credential_file="/etc/leanstack/valkey-admin.json", socket=None):

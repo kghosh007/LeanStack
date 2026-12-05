@@ -29,6 +29,7 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.fixture.env['LEANSTACK_SIMULATE_RAM'] = '8192'
         self.fixture.env['LEANSTACK_SIMULATE_CORES'] = '8'
         self.root, self.host = self.fixture.root, self.fixture.host
+        (self.host / 'home').mkdir(mode=0o755)
         self.user_deleted = self.root / 'user-deleted'
         self.user_added = self.root / 'user-added'
         self.services = self.root / 'services'
@@ -99,7 +100,7 @@ if [[ -f "$entry" ]]; then
 fi
 exec /usr/bin/getent "$@"''')
         self.fixture.stub('id', '''if [[ "$1" == -Gn ]]; then echo "$2 tenants"; else exec /usr/bin/id "$@"; fi''')
-        anchor = 'CREATE_USER=1 CREATE_PENDING='
+        anchor = 'CREATE_STAGE="home directory creation for $USER_NAME"'
         self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
         result = self.fixture.create('interrupted.example.test')
         self.assertEqual(result.returncode, -9, result.stderr)
@@ -120,6 +121,67 @@ exec /usr/bin/getent "$@"''')
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             self.assertEqual(connection.execute('SELECT * FROM pending_site_accounts').fetchall(), [])
         self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        self.unchanged_other()
+
+    def interrupt_home(self, anchor):
+        _, user = self.interrupt_account_creation()
+        script = self.fixture.bin / 'lsctl'
+        original = script.read_text()
+        self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
+        result = self.fixture.create('interrupted.example.test')
+        self.assertEqual(result.returncode, -9, result.stderr)
+        script.write_text(original)
+        self.fixture.assert_ok(self.fixture.contender())
+        return self.host / 'home' / user
+
+    def test_retry_after_home_publication_preserves_original_directory(self):
+        home = self.interrupt_home('CREATE_STAGE="home ownership transfer for $USER_NAME"')
+        identity = home.stat()
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual((home.stat().st_dev, home.stat().st_ino), (identity.st_dev, identity.st_ino))
+        self.assertEqual(self.rows(), [('interrupted.example.test', home.name)])
+        self.assertFalse(any(home.parent.glob('.leanstack-create-*')))
+        self.assertFalse((home / '.leanstack-create').exists())
+        self.unchanged_other()
+
+    def test_home_retry_refuses_substitution_and_foreign_contents_after_chown(self):
+        home = self.interrupt_home('mkdir -- "$WEB_ROOT"')
+        original = home.with_suffix('.original')
+        home.rename(original)
+        home.symlink_to(original, target_is_directory=True)
+        self.assertNotEqual(self.fixture.create('interrupted.example.test').returncode, 0)
+        self.assertTrue(home.is_symlink())
+        home.unlink()
+        home.mkdir()
+        # Even a byte-for-byte marker copy in an empty replacement is insufficient.
+        shutil.copy2(original / '.leanstack-create', home / '.leanstack-create')
+        result = self.fixture.create('interrupted.example.test')
+        self.assertIn('Tenant home identity conflict', result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((home / '.leanstack-create').is_file())
+        (home / '.leanstack-create').unlink()
+        home.rmdir()
+        original.rename(home)
+        (home / '.unexpected').write_bytes(b'preserve')
+        result = self.fixture.create('interrupted.example.test')
+        self.assertIn('unexpected files', result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((home / '.unexpected').read_bytes(), b'preserve')
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual(self.rows(), [])
+        (home / '.unexpected').unlink()
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual(self.rows(), [('interrupted.example.test', home.name)])
+        self.unchanged_other()
+
+    def test_retry_reuses_the_private_stage_before_rename(self):
+        home = self.interrupt_home('mv -nT -- "$directory" "$home"')
+        self.assertFalse(home.exists())
+        slot, = home.parent.glob('.leanstack-create-*')
+        staged = (slot / 'home').stat()
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual((home.stat().st_dev, home.stat().st_ino), (staged.st_dev, staged.st_ino))
+        self.assertFalse(slot.exists())
         self.unchanged_other()
 
     def test_account_creation_retry_refuses_a_replaced_identity(self) -> None:

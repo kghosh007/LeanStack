@@ -264,12 +264,87 @@ create_check_account() {
             groups=$(id -Gn "$USER_NAME") || return $?
             if [[ "$groups" == "$USER_NAME tenants" || "$groups" == "tenants $USER_NAME" ]]; then
                 CREATE_ACCOUNT_PRESENT=1
+                CREATE_ACCOUNT_IDS="$uid:$gid"
                 return 0
             fi
         fi
     fi
     echo "ERROR: Unix identity conflict for $USER_NAME. Inspect the account and private group before retrying." >&2
     return 1
+}
+
+# Publish the reserved account's home, or verify the same unpopulated directory on retry.
+# Args: $1 is the absolute home path derived from USER_NAME under the maintenance lease.
+# Stdout: none. Sets CREATE_HOME_SLOT and CREATE_HOME_WITNESS for the handoff to file provisioning.
+# Returns: zero on publication or verified replay. Conflicts and filesystem errors preserve the reservation.
+create_publish_home() {
+    local home="$1" parent="${1%/*}" directory identity published=0 marker other permissions marker_id witness_id
+    CREATE_HOME_SLOT="$parent/.leanstack-create-$CREATE_ACCOUNT_TOKEN"
+    [[ -d "$parent" ]] || mkdir -m 755 -- "$parent"
+    permissions=$(stat -c %a -- "$parent")
+    if [[ -L "$parent" || ! -O "$parent" ]] || (( (8#$permissions & 022) != 0 )); then
+        echo "ERROR: The tenant home parent must be administrator-owned and protected from other writers." >&2
+        return 1
+    fi
+    directory="$CREATE_HOME_SLOT/home"
+    if [[ -e "$home" || -L "$home" ]]; then
+        published=1
+        directory="$home"
+        if [[ "$CREATE_ACCOUNT_PRESENT" != 1 || -L "$home" || ! -d "$home" || ! -d "$CREATE_HOME_SLOT" ]]; then
+            echo "ERROR: Site create path already exists: $home" >&2
+            return 1
+        fi
+    fi
+    if [[ ! -e "$CREATE_HOME_SLOT" ]]; then
+        mkdir -m 700 -- "$CREATE_HOME_SLOT"
+    fi
+    if [[ -L "$CREATE_HOME_SLOT" || ! -d "$CREATE_HOME_SLOT" ||
+          "$(stat -c '%u:%a' -- "$CREATE_HOME_SLOT")" != "$EUID:700" ]]; then
+        echo "ERROR: Invalid private home staging directory for $USER_NAME." >&2
+        return 1
+    fi
+    if [[ "$published" == 0 && ! -e "$directory" ]]; then
+        other=$(find "$CREATE_HOME_SLOT" -mindepth 1 -maxdepth 1 -printf x -quit)
+        [[ -z "$other" ]] || { echo "ERROR: Reserved home directory is missing for $USER_NAME." >&2; return 1; }
+        mkdir -m 750 -- "$directory"
+    fi
+    [[ ! -L "$directory" && -d "$directory" ]] || return 1
+    if [[ ! -O "$directory" && ( "$published" == 0 || "$(stat -c '%u:%g' -- "$directory")" != "$CREATE_ACCOUNT_IDS" ) ]]; then
+        echo "ERROR: Tenant home owner conflict for $USER_NAME." >&2
+        return 1
+    fi
+    identity=$(stat -c '%d-%i' -- "$directory")
+    CREATE_HOME_WITNESS="$CREATE_HOME_SLOT/$identity"
+    marker="$directory/.leanstack-create"
+    other=$(find "$CREATE_HOME_SLOT" -mindepth 1 -maxdepth 1 ! -name "$identity" ! -name home -printf x -quit)
+    if [[ -n "$other" || ( "$published" == 1 && ( -e "$CREATE_HOME_SLOT/home" || -L "$CREATE_HOME_SLOT/home" ) ) ]]; then
+        echo "ERROR: Tenant home identity conflict for $USER_NAME." >&2
+        return 1
+    fi
+    # Only the private stage may mint proof. Never create either link for an existing public home.
+    if [[ "$published" == 0 ]]; then
+        [[ -e "$CREATE_HOME_WITNESS" ]] || (umask 077; set -o noclobber; : > "$CREATE_HOME_WITNESS")
+        [[ -e "$marker" ]] || ln -T -- "$CREATE_HOME_WITNESS" "$marker"
+    fi
+    # The protected witness name binds the directory inode. The hard link also detects inode reuse.
+    marker_id=$(stat -c '%d:%i' -- "$marker" 2>/dev/null) || marker_id=
+    witness_id=$(stat -c '%d:%i' -- "$CREATE_HOME_WITNESS" 2>/dev/null) || witness_id=
+    if [[ ! -f "$CREATE_HOME_WITNESS" || -L "$CREATE_HOME_WITNESS" || ! -O "$CREATE_HOME_WITNESS" ||
+          -z "$marker_id" || "$marker_id" != "$witness_id" ]]; then
+        echo "ERROR: Tenant home identity conflict for $USER_NAME." >&2
+        return 1
+    fi
+    other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create -printf x -quit)
+    if [[ -n "$other" ]]; then
+        echo "ERROR: Tenant home contains unexpected files for $USER_NAME." >&2
+        return 1
+    fi
+    if [[ "$published" == 0 ]]; then
+        mv -nT -- "$directory" "$home"
+        # Some supported coreutils versions report success when -n skips an occupied destination.
+        [[ ! -e "$directory" ]] || { echo "ERROR: Site create path already exists: $home" >&2; return 1; }
+        [[ "$(stat -c '%d-%i' -- "$home")" == "$identity" ]] || return 1
+    fi
 }
 
 create_cleanup_paths() {
@@ -294,11 +369,13 @@ create_cleanup_databases() {
     fi
 }
 
+# Roll back the Unix identity after a verified home has entered file provisioning.
+# Args: none. CREATE_USER records the handoff for the selected account.
+# Stdout: none.
+# Returns: zero after attempting cleanup. A userdel failure is reported without replacing the original error.
 create_cleanup_user() {
-    local options=()
     [[ "$CREATE_USER" == 1 ]] || return 0
-    [[ "$CREATE_HOME" == 0 ]] || options=(-r)
-    userdel "${options[@]}" "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
+    userdel -r "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
 }
 
 create_finish() {
@@ -1978,7 +2055,7 @@ if theme:
         CLEAN_DOMAIN=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '_')
         SHORT_SLUG=$(echo "$CLEAN_DOMAIN" | cut -c 1-14 | sed 's/_$//')
         [[ "$SHORT_SLUG" =~ ^[0-9] ]] && SHORT_SLUG="s_${SHORT_SLUG}"
-        CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN=
+        CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN= CREATE_ACCOUNT_IDS=
         ACCOUNT_BINDING=$(db_query 'SELECT domain,user,token FROM pending_site_accounts WHERE domain=?;' "$DOMAIN")
         if [[ -n "$ACCOUNT_BINDING" ]]; then
             IFS='|' read -r BOUND_DOMAIN USER_NAME CREATE_ACCOUNT_TOKEN <<< "$ACCOUNT_BINDING"
@@ -2005,7 +2082,7 @@ if theme:
         SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
         CREATE_OWNER="$BASHPID"
         CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL= CREATE_HOSTS=0
-        CREATE_USER=0 CREATE_HOME=0 CREATE_DB=0 CREATE_DB_USER=0 CREATE_FPM_RELOADED=0 CREATE_ANGIE_RELOADED=0
+        CREATE_USER=0 CREATE_DB=0 CREATE_DB_USER=0 CREATE_FPM_RELOADED=0 CREATE_ANGIE_RELOADED=0
         CREATE_STAGE="identity preflight for $DOMAIN"
         trap 'create_finish "$?"' EXIT
 
@@ -2060,8 +2137,11 @@ except (OSError, ValueError) as error:
         CACHE_KEY_SALT="${RAND_SALT}_"
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
-        create_require_unused_paths "/home/${USER_NAME}" "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
+        create_require_unused_paths "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
         create_check_account
+        if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
+            create_require_unused_paths "/home/${USER_NAME}"
+        fi
         DB_COLLISION=$(tenant_database_resources "$DB_NAME" "$DB_USER")
         if [[ -n "$DB_COLLISION" ]]; then
             echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
@@ -2083,19 +2163,23 @@ except (OSError, ValueError) as error:
             CREATE_PENDING="system account and group for $USER_NAME"
             useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c ",,,,LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
         fi
-        CREATE_USER=1 CREATE_PENDING=
+        CREATE_PENDING=
         CREATE_STAGE="home directory creation for $USER_NAME"
-        mkdir -p /home/
-        mkdir -m 750 "/home/${USER_NAME}"
-        CREATE_HOME=1
+        create_publish_home "/home/${USER_NAME}"
+        CREATE_STAGE="home ownership transfer for $USER_NAME"
         chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
+        # An exclusive first child ends empty-home recovery. Keep the witness through ownership transfer.
+        mkdir -- "$WEB_ROOT"
+        rm -- "/home/${USER_NAME}/.leanstack-create" "$CREATE_HOME_WITNESS"
+        leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
+        CREATE_USER=1
         if ! grep -Fqx "127.0.0.1 ${DOMAIN}" /etc/hosts; then
             CREATE_PENDING="hosts entry for $DOMAIN"
             echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts
             CREATE_HOSTS=1 CREATE_PENDING=
         fi
 
-        mkdir -p "$WEB_ROOT" "/home/${USER_NAME}/tmp"
+        mkdir -- "/home/${USER_NAME}/tmp"
         # Logrotate validates application logs as the tenant before PHP starts.
         mkdir -m 750 -- "$LOG_DIR"
         chown "${USER_NAME}:www-data" "$LOG_DIR"

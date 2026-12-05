@@ -260,6 +260,66 @@ exec /usr/bin/getent "$@"''')
         self.assertFalse(slot.exists())
         self.unchanged_other()
 
+    def test_interrupted_core_copy_retries_privately_and_keeps_the_completed_download(self):
+        _, user = self.interrupt_account_creation()
+        template = self.host / 'opt/templates/wordpress'
+        template.mkdir(parents=True)
+        (template / 'wp-settings.php').write_bytes(b'original core')
+        (template / 'index.php').write_bytes(b'original index')
+        self.fixture.stub('cp', f'''if [[ "$1" == -a && "$2" == {shlex.quote(str(template))}/* ]]; then
+    /usr/bin/cp -- "$2" "${{@: -1}}/"
+    kill -KILL "$PPID"
+    exit 0
+fi
+exec /usr/bin/cp "$@"''')
+        args = ('site:create', '--domain=interrupted.example.test')
+        result = self.fixture.control('lsctl', *args)
+        self.assertEqual(result.returncode, -9, result.stderr)
+        home = self.host / 'home' / user
+        self.assertFalse((home / 'htdocs').exists())
+        slot, = home.parent.glob('.leanstack-create-*')
+        inode = (slot / 'webroot').stat().st_ino
+        self.fixture.stub('cp', 'exec /usr/bin/cp "$@"')
+        anchor = f'rm -- "{home.parent}/${{USER_NAME}}/.leanstack-create"'
+        script = self.fixture.bin / 'lsctl'
+        original = script.read_text()
+        self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
+        self.assertEqual(self.fixture.control('lsctl', *args).returncode, -9)
+        script.write_text(original)
+        (template / 'index.php').write_bytes(b'later template')
+        index = home / 'htdocs/index.php'
+        index.write_bytes(b'operator edit')
+        refused = self.fixture.control('lsctl', *args)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(index.read_bytes(), b'operator edit')
+        self.assertFalse(self.user_deleted.exists())
+        index.write_bytes(b'original index')
+        retained = self.root / 'original-index'
+        index.rename(retained)
+        shutil.copy2(retained, index)
+        self.assertNotEqual(self.fixture.control('lsctl', *args).returncode, 0)
+        self.assertEqual(index.read_bytes(), retained.read_bytes())
+        retained.replace(index)
+        self.fixture.assert_ok(self.fixture.control('lsctl', *args))
+        self.assertEqual(index.read_bytes(), b'original index')
+        self.assertEqual((home / 'htdocs').stat().st_ino, inode)
+        self.assertEqual(self.rows(), [('interrupted.example.test', user)])
+        self.assertFalse(slot.exists())
+        self.unchanged_other()
+
+    def test_empty_document_root_from_older_cli_keeps_its_inode(self):
+        home = self.interrupt_home(f'rm -- "{self.host}/home/${{USER_NAME}}/.leanstack-create"')
+        slot, = home.parent.glob('.leanstack-create-*')
+        # The earlier CLI published the empty, witnessed directory before acquiring core.
+        (slot / 'core.sha256').unlink()
+        webroot = home / 'htdocs'
+        self.assertEqual([item.name for item in webroot.iterdir()], ['.leanstack-create'])
+        inode = webroot.stat().st_ino
+        self.fixture.assert_ok(self.fixture.create('interrupted.example.test'))
+        self.assertEqual(webroot.stat().st_ino, inode)
+        self.assertEqual(self.rows(), [('interrupted.example.test', home.name)])
+        self.unchanged_other()
+
     def test_account_creation_retry_refuses_a_replaced_identity(self) -> None:
         """A conflicting passwd record survives recovery without a second allocation or cleanup."""
         account, user = self.interrupt_account_creation()

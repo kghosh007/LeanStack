@@ -45,7 +45,7 @@ A pending home and its initial document root can be recovered while their owners
 
 On 6 December 2026 the project owner selected the following recovery behavior for `lsctl site:create` and `wp:create`. A retry must resume the original effective settings, including values selected from a profile or its defaults. If a profile changes between attempts, the saved settings still govern recovery. An explicit conflicting option must return a conflict before changing the pending tenant. The operator can change settings after recovery through the normal site commands.
 
-This is an open HO-01 implementation requirement. To close this part, interrupt creation after WordPress files or a database exist. Verify that retrying with the domain alone uses the original settings, that conflicting options preserve the files and database, and that a matching retry finishes the same registration once. [Lifecycle evidence](evidence/HO-01.md)
+New reservations retain their effective settings. Core acquisition uses the account's private staging directory. A retry reuses a completed core tree after checking its inode bindings and digest. Changed public contents remain available for review. The guarded VPS confirmed domain-only replay after core publication. Replay after database creation, grants and service publication remains open. [Lifecycle evidence](evidence/HO-01.md)
 
 ### Writer migration
 

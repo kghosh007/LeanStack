@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cooperative host mutation lock. See docs/implementation/MAINTENANCE_LOCK.md."""
+from collections.abc import Mapping
 import errno
 import fcntl
 import json
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 from types import TracebackType
+from typing import TypedDict
 
 
 FD_ENV = "LEANSTACK_MAINTENANCE_FD"
@@ -18,14 +20,32 @@ BUSY_EXIT = 75
 LOCK_PATH = Path("/run/ls-maintenance.lock")
 
 
+class ChildOptions(TypedDict):
+    """Subprocess options for exactly one inherited maintenance descriptor."""
+
+    env: dict[str, str]
+    pass_fds: tuple[int]
+
+
 class MaintenanceBusy(Exception):
-    def __init__(self, path):
+    def __init__(self, path: Path) -> None:
+        """Report contention for a specific maintenance file.
+        Why: CLI callers need the busy path and a distinct retryable exit status.
+        Args: path identifies the canonical lock file.
+        How: Store the path and initialize the exception message.
+        Returns: None.
+        """
         super().__init__(f"Maintenance lock is busy: {path}")
         self.path = path
 
 
-def maintenance_path(test_root=None):
-    """Use the canonical path, or an existing temporary fixture root."""
+def maintenance_path(test_root: Path | str | None = None) -> Path:
+    """Resolve the host lock or its private test equivalent.
+    Why: All cooperating processes must select the same file, including nested fixture commands.
+    Args: test_root optionally names an existing fixture directory beneath the temporary directory.
+    How: Prefer the explicit root, then LEANSTACK_ROOT. Validate a fixture and create its run directory.
+    Returns: Absolute lock path. An unsafe root or filesystem error prevents acquisition.
+    """
     root = test_root if test_root is not None else os.environ.get("LEANSTACK_ROOT") or None
     if root is None:
         return LOCK_PATH
@@ -40,7 +60,13 @@ def maintenance_path(test_root=None):
     return run / "ls-maintenance.lock"
 
 
-def _validate(fd, path):
+def _validate(fd: int, path: Path) -> None:
+    """Verify the open handle still identifies the canonical regular file.
+    Why: A lock on a replaced inode would allow another process to mutate the host.
+    Args: fd is the open descriptor and path names the expected lock file.
+    How: Compare file type, device and inode from the handle and directory entry.
+    Returns: None on a match. Raise ValueError or propagate a filesystem error otherwise.
+    """
     opened = os.fstat(fd)
     canonical = path.lstat()
     if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(canonical.st_mode)
@@ -48,7 +74,13 @@ def _validate(fd, path):
         raise ValueError("Maintenance descriptor is not the canonical regular lock file")
 
 
-def _open(path):
+def _open(path: Path) -> int:
+    """Open the canonical maintenance file without following a symlink.
+    Why: The caller needs a verified descriptor before attempting the advisory lock.
+    Args: path names the lock file in the prepared run directory.
+    How: Open or create with private initial permissions, validate the descriptor and close it on failure.
+    Returns: An owned open descriptor. Validation and filesystem errors propagate.
+    """
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         _validate(fd, path)
@@ -66,17 +98,22 @@ class MaintenanceLock:
     """
     def __init__(self, wait_seconds: float | str = 0, *, test_root: Path | str | None = None,
                  inherited_fd: int | str | None = None) -> None:
-        """Acquire or adopt the host lease within wait_seconds, raising MaintenanceBusy on contention."""
+        """Acquire or adopt the maintenance lease.
+        Why: Host writers must share one exclusive lease across nested processes.
+        Args: wait_seconds is a finite nonnegative timeout, test_root selects a fixture and inherited_fd optionally borrows an explicit descriptor.
+        How: Validate the identity, open or duplicate a descriptor and attempt flock until the monotonic deadline. Consume an environment descriptor only on success.
+        Returns: None with an owned descriptor. Contention raises MaintenanceBusy and errors close the acquired copy.
+        """
         wait_seconds = float(wait_seconds)
         if not math.isfinite(wait_seconds) or wait_seconds < 0:
             raise ValueError("Maintenance wait must be finite and nonnegative")
         self.path = maintenance_path(test_root)
-        self.fd = None
+        self.fd: int | None = None
         hint = os.environ.get(FD_ENV) if inherited_fd is None else inherited_fd
         self.inherited = hint is not None
         incoming = None
         try:
-            if self.inherited:
+            if hint is not None:
                 # No boolean/empty hint can claim ownership. Never fall back to open.
                 if isinstance(hint, bool) or not str(hint).isascii() or not str(hint).isdecimal():
                     raise ValueError("Maintenance descriptor must be an integer >= 3")
@@ -110,12 +147,23 @@ class MaintenanceLock:
             raise
 
     @property
-    def ownership(self):
+    def ownership(self) -> dict[str, str | int | None]:
+        """Describe the current lease for CLI status.
+        Why: Shell callers need to distinguish an inherited lease from a new acquisition.
+        Args: None.
+        How: Read the current path, acquisition state, descriptor and inheritance flag.
+        Returns: A fresh JSON-compatible mapping. The descriptor is None after release.
+        """
         return {"status": "acquired" if self.fd is not None else "released",
                 "path": str(self.path), "fd": self.fd, "inherited": self.inherited}
 
-    def child_options(self, env=None):
-        """Opt in only known nested control commands to descriptor inheritance."""
+    def child_options(self, env: Mapping[str, str] | None = None) -> ChildOptions:
+        """Pass the lease to a cooperating child process.
+        Why: Only designated child commands should inherit the open file description.
+        Args: env provides an optional base environment. By default copy the current process environment.
+        How: Revalidate the live descriptor, add its number and select the host or fixture root.
+        Returns: Subprocess environment and pass_fds for one descriptor. A closed or changed lease raises an error.
+        """
         if self.fd is None:
             raise ValueError("Maintenance lock is closed")
         _validate(self.fd, self.path)
@@ -127,22 +175,44 @@ class MaintenanceLock:
             environment["LEANSTACK_ROOT"] = str(self.path.parent.parent)
         return {"env": environment, "pass_fds": (self.fd,)}
 
-    def close(self):
+    def close(self) -> None:
+        """Release this object's maintenance descriptor.
+        Why: An explicit unlock would also release the lease held by a cooperating child.
+        Args: None.
+        How: Close the owned descriptor once and mark it released.
+        Returns: None. A descriptor close error propagates.
+        """
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
 
     def __enter__(self) -> "MaintenanceLock":
-        """Return the active lease until the enclosing operation exits."""
+        """Enter the scope of an acquired lease.
+        Why: Mutation callers need access to the lease throughout the with block.
+        Args: None.
+        How: Return the lease acquired during construction.
+        Returns: The same MaintenanceLock instance.
+        """
         return self
 
     def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
                  trace: TracebackType | None) -> None:
-        """Release the descriptor and propagate the operation's original result."""
+        """Release this scope's descriptor on exit.
+        Why: Normal and exceptional exits must relinquish their descriptor ownership.
+        Args: kind, error and trace describe any exception raised by the with block.
+        How: Close the owned descriptor without suppressing an exception from the caller.
+        Returns: None.
+        """
         self.close()
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch the maintenance helper used by the shell CLI.
+    Why: Host scripts use stable exit codes and machine-readable acquisition results.
+    Args: argv optionally supplies command operands. Otherwise read sys.argv.
+    How: Prepare the lock file or acquire the requested lease and report its status.
+    Returns: Status 0 on success, 75 when busy, or 1 for invalid input and operational failures.
+    """
     argv = sys.argv[1:] if argv is None else argv
     path = None
     try:

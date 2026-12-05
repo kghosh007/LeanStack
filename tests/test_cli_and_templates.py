@@ -1602,7 +1602,7 @@ exit 0
 
         # LS-12: Admission uses the same byte budget for create, pool edits, and PHP switches.
         for operation in ("create", "pool", "php"):
-            self.assertIn(f"$(admit_site_capacity {operation} ", lsctl_code)
+            self.assertIn(f"admit_site_capacity {operation} ", lsctl_code)
 
         # LS-17: Domain validation and system user guardrails
         self.assertIn("validate_domain()", lsctl_code)

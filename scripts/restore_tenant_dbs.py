@@ -449,11 +449,11 @@ class Restore:
         self.check_page_cache(clear=clear)
 
     def check_apcu(self, site: tenant_config.Site, *, clear: bool) -> None:
-        """Make pre-restore APCu values unreachable in this site's PHP workers.
-        Why: A PHP CLI process cannot observe the shared memory used by a serving FPM pool.
-        Args: site identifies the registered tenant and pool. The clear flag selects a new generation after a verified SQL import.
-        How: Publish a checkpoint-specific marker in the private status directory and read it through the registered pool.
-        Returns: None after the FPM readback or when the managed plugin is absent. An inaccessible or legacy reader raises an error.
+        """Probe or evict the managed APCu namespace in the tenant's serving FPM pool.
+        Why: PHP CLI has separate memory and ordinary WordPress requests must incur no restore work.
+        Args: site binds the tenant and PHP pool. The clear flag requests eviction during the verified SQL pause.
+        How: Match the stock literal salt and registered database, then challenge the pool over its checked Unix socket.
+        Returns: None after acknowledgment or when the managed plugin is absent. Ambiguous identity or a failed probe stops reopening.
         """
         web = self.root / site.site_path.lstrip("/")
         script = web / "wp-content/mu-plugins/leanstack-apcu.php"
@@ -464,40 +464,65 @@ class Restore:
             return
         if not script.is_file():
             raise ValueError("Invalid managed APCu plugin")
+        config = self.wordpress_config(site)
+        body = tenant_config.read_candidate(self.root, config, limit=256 * 1024)
+        if body is None:
+            raise ValueError("Missing WordPress configuration for APCu")
+        # Stock provisioning writes a fixed-width hexadecimal salt, making this namespace unique
+        # for distinct registered databases, even when two tenants deliberately choose the same salt.
+        fields = {}
+        for name, pattern in ((b"DB_NAME", rb"[a-zA-Z0-9_]{1,64}"), (b"AUTH_SALT", rb"[0-9a-fA-F]{64}")):
+            matches = re.findall(rb"(?m)^[ \t]*define\s*\(\s*(['\"])" + name +
+                                 rb"\1\s*,\s*(['\"])(" + pattern + rb")\2\s*\)\s*;", body)
+            if len(matches) != 1:
+                raise ValueError("Cannot identify the managed APCu namespace from the WordPress configuration")
+            fields[name] = matches[0][2]
+        if fields[b"DB_NAME"] != self.database.encode("ascii"):
+            raise ValueError("APCu configuration refers to a different WordPress database")
+        # This reproduces the public MU plugin's cache key format.
+        digest = hashlib.md5(fields[b"AUTH_SALT"] + fields[b"DB_NAME"], usedforsecurity=False).hexdigest()
         _, _, _, socket = tenant_config._pool_identity(self.root, site)
-        parent = self.root / "etc/angie/tenant-custom" / site.domain / tenant_config.RECEIPT_DIR
-        tenant_config._trusted(self.root, parent)
-        marker = parent / "apcu-generation"
-        generation = b""
-        if os.path.lexists(marker):
-            tenant_config._trusted(self.root, marker)
-            if not marker.is_file():
-                raise ValueError("Invalid APCu restore generation")
-            with marker.open("rb") as stream:
-                generation = stream.read(33)
-            if not re.fullmatch(rb"[0-9a-f]{32}", generation):
-                raise ValueError("Invalid APCu restore generation")
-        if clear:
-            if self.record is None or self.record["phase"] != "cache_pending":
-                raise ValueError("APCu rotation requires a verified restore checkpoint")
-            expected = hashlib.sha256(os.fsencode(self.record["checkpoint"])).hexdigest()[:32].encode("ascii")
-            if expected != generation:
-                with tempfile.NamedTemporaryFile(dir=parent, prefix=".apcu-", delete=False) as stream:
-                    pending = Path(stream.name)
-                    try:
-                        stream.write(expected)
-                        stream.flush()
-                        os.fchmod(stream.fileno(), 0o644)
-                        os.fsync(stream.fileno())
-                        os.replace(pending, marker)
-                        sync_directory(parent)
-                    finally:
-                        pending.unlink(missing_ok=True)
-                generation = expected
-        response = tenant_config.read_fpm_response(socket, script, timeout=4, parameters={
-            "LEANSTACK_APCU_PROBE": "1", "LEANSTACK_EXPECTED_DOMAIN": site.domain})
-        if response != b"apcu:" + generation:
-            raise RuntimeError("Cannot verify the APCu generation in this PHP pool. Check the managed plugin and pool configuration.")
+        nonce = secrets.token_hex(16)
+        directory = self.root / "etc/angie/tenant-custom" / site.domain / tenant_config.RECEIPT_DIR
+        tenant_config._trusted(self.root, directory)
+        # Use the same private FPM probe directory as tenant hardening. The only selectable
+        # key pattern is fixed in this file; incoming FastCGI parameters cannot change it.
+        action = "true" if clear else "false"
+        probe = f"""<?php
+if (PHP_SAPI !== 'fpm-fcgi' || getenv('LEANSTACK_PRIMARY_DOMAIN', true) !== '{site.domain}'
+    || ($_SERVER['LEANSTACK_RESTORE_NONCE'] ?? '') !== '{nonce}' || time() > {int(time.time()) + 15}) {{
+    exit;
+}}
+if (function_exists('apcu_enabled') && apcu_enabled()) {{
+    if (!class_exists('APCUIterator')) {{ exit; }}
+    if ({action}) {{
+        $pattern = '/^ls_{digest}:/';
+        apcu_delete(new APCUIterator($pattern, APC_ITER_KEY, 64));
+        $remaining = new APCUIterator($pattern, APC_ITER_KEY, 64);
+        if ($remaining->valid()) {{ exit; }}
+    }}
+}}
+echo '{nonce}';
+"""
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".restore-apcu-", suffix=".php") as stream:
+            stream.write(probe.encode("ascii"))
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            response = tenant_config.read_fpm_response(socket, Path(stream.name), timeout=8,
+                                                       parameters={"LEANSTACK_RESTORE_NONCE": nonce})
+        if response != nonce.encode("ascii"):
+            raise RuntimeError("Cannot verify the managed APCu cache in this PHP pool. Check the pool and APCu configuration.")
+
+    def wordpress_config(self, site: tenant_config.Site) -> Path:
+        """Locate the managed WordPress configuration without resolving tenant links.
+        Why: Historical sites may place wp-config.php immediately above the document root.
+        Args: site supplies the validated registered document root.
+        How: Prefer the primary entry including a dangling link so that the safe reader can reject it.
+        Returns: The selected path. The cache reader checks every component before reading.
+        """
+        web = self.root / site.site_path.lstrip("/")
+        config = web / "wp-config.php"
+        return config if os.path.lexists(config) else web.parent / "wp-config.php"
 
     def check_page_cache(self, *, clear: bool) -> None:
         """Clear only cached responses in the registered site's Angie zone.
@@ -572,10 +597,7 @@ class Restore:
         Returns: None after a successful probe or empty verification scan. Conflicting ACLs and incomplete sweeps stop reopening.
         """
         user, domain = site.user, site.domain
-        web = self.root / site.site_path.lstrip("/")
-        config = web / "wp-config.php"
-        if not os.path.lexists(config):
-            config = web.parent / "wp-config.php"
+        config = self.wordpress_config(site)
         socket = self.root / "run/valkey/valkey.sock"
         acl = self.root / "etc/valkey/users.acl"
         # The legacy Valkey owner validates these interfaces at runtime. Keep its credential parser,

@@ -6,40 +6,7 @@
  * Author: LeanStack
  */
 
-/**
- * Read the restore generation visible inside this tenant's PHP pool.
- *
- * @return string|null Empty before the first restore, a generation after restore, or null when the marker cannot be trusted.
- */
-function leanstack_apcu_generation(): ?string {
-    $domain = getenv( 'LEANSTACK_PRIMARY_DOMAIN', true );
-    if ( false === $domain || '' === $domain ) {
-        return '';
-    }
-    if ( ! preg_match( '/\A[a-z0-9][a-z0-9.-]{0,252}\z/', $domain ) ) {
-        return null;
-    }
-    $directory = '/etc/angie/tenant-custom/' . $domain . '/.leanstack-status';
-    $marker = $directory . '/apcu-generation';
-    if ( ! is_readable( $directory ) || ! is_executable( $directory ) ) {
-        return null;
-    }
-    if ( ! file_exists( $marker ) ) {
-        return '';
-    }
-    $value = file_get_contents( $marker, false, null, 0, 33 );
-    return is_string( $value ) && preg_match( '/\A[0-9a-f]{32}\z/', $value ) ? $value : null;
-}
-
 if ( ! defined( 'ABSPATH' ) ) {
-    // The local FPM probe reads the same generation without bootstrapping a paused database.
-    if ( 'fpm-fcgi' === PHP_SAPI && '1' === ( $_SERVER['LEANSTACK_APCU_PROBE'] ?? '' )
-        && ( $_SERVER['LEANSTACK_EXPECTED_DOMAIN'] ?? '' ) === getenv( 'LEANSTACK_PRIMARY_DOMAIN', true ) ) {
-        $generation = leanstack_apcu_generation();
-        if ( null !== $generation ) {
-            echo 'apcu:' . $generation;
-        }
-    }
     exit;
 }
 
@@ -58,7 +25,6 @@ class LeanStackAPCu {
         return self::$instance;
     }
 
-    /** Attach the site's APCu hooks only when its active namespace is readable. */
     private function __construct() {
         $this->enabled = ( function_exists( 'apcu_enabled' ) && apcu_enabled() )
             || ( extension_loaded( 'apcu' ) && ( 'cli' !== PHP_SAPI || ini_get( 'apc.enable_cli' ) ) );
@@ -70,14 +36,6 @@ class LeanStackAPCu {
         $salt = ( defined( 'AUTH_SALT' ) && '' !== AUTH_SALT ) ? AUTH_SALT : 'leanstack';
         $db = ( defined( 'DB_NAME' ) && '' !== DB_NAME ) ? DB_NAME : 'leanstack';
         $this->prefix = 'ls_' . md5( $salt . $db ) . ':';
-        $generation = leanstack_apcu_generation();
-        if ( null === $generation ) {
-            $this->enabled = false;
-            return;
-        }
-        if ( '' !== $generation ) {
-            $this->prefix .= $generation . ':';
-        }
 
         // 1. Hook into Transients for sub-3µs in-memory reads
         $this->register_cached_transient_hooks();

@@ -377,7 +377,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             self.assertEqual((neighbor / hashed).read_text(), "cached response")
             self.assertEqual((selected / "operator-file").read_text(), "retain")
 
-    def test_apcu_retry_observes_same_generation_in_selected_pool(self):
+    def test_apcu_restore_probes_only_the_registered_namespace(self):
         site = restore.tenant_config.Site(1, "a.example", "site_a", "/home/site_a/htdocs", "8.3")
         script = self.root / "home/site_a/htdocs/wp-content/mu-plugins/leanstack-apcu.php"
         script.parent.mkdir(parents=True)
@@ -388,23 +388,37 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             if path == self.root:
                 break
             path.chmod(0o750)
-        marker = status / "apcu-generation"
+        config = self.root / "home/site_a/htdocs/wp-config.php"
+        salt = "a" * 64
+        config.write_text(f"define('DB_NAME', 'shop_a');\ndefine('AUTH_SALT', '{salt}');\n")
         sock = self.root / "run/php/php8.3-site_a.sock"
+        captures = []
+
+        def fpm_probe(address, path, *, parameters, timeout):
+            self.assertEqual(address, sock)
+            self.assertEqual(path.parent, status)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            captures.append(path.read_text())
+            self.assertNotIn(salt, captures[-1])
+            return parameters["LEANSTACK_RESTORE_NONCE"].encode()
+
         with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
             operation = restore.Restore(self.site, self.database, lock, "mariadb")
-            operation.directory.mkdir(parents=True, mode=0o700)
-            operation.save(phase="cache_pending", source=str(self.backup), checkpoint=str(self.root / "before"), keep_paused=True)
             with mock.patch.object(restore.tenant_config, "_pool_identity", return_value=(None, None, None, sock)), \
-                    mock.patch.object(restore.tenant_config, "read_fpm_response", return_value=b"apcu:") as probe:
+                    mock.patch.object(restore.tenant_config, "read_fpm_response", side_effect=fpm_probe) as probe:
                 operation.check_apcu(site, clear=False)
-                self.assertFalse(marker.exists())
-                with self.assertRaisesRegex(RuntimeError, "APCu generation"):
-                    operation.check_apcu(site, clear=True)
-                generation = marker.read_bytes()
-                self.assertRegex(generation, rb"^[0-9a-f]{32}$")
-                inode = marker.stat().st_ino
-                probe.return_value = b"apcu:" + generation
                 operation.check_apcu(site, clear=True)
-                self.assertEqual(marker.stat().st_ino, inode)
-                probe.assert_called_with(sock, script, timeout=4, parameters={
-                    "LEANSTACK_APCU_PROBE": "1", "LEANSTACK_EXPECTED_DOMAIN": site.domain})
+                self.assertIn("if (false)", captures[0])
+                self.assertIn("if (true)", captures[1])
+                import hashlib
+                prefix = hashlib.md5((salt + "shop_a").encode(), usedforsecurity=False).hexdigest()
+                self.assertIn(f"/^ls_{prefix}:/", captures[1])
+                probe.side_effect = None
+                probe.return_value = b"wrong response"
+                with self.assertRaisesRegex(RuntimeError, "APCu cache"):
+                    operation.check_apcu(site, clear=True)
+                self.assertEqual(list(status.iterdir()), [])
+                config.write_text(config.read_text().replace("shop_a", "shop_b"))
+                with self.assertRaisesRegex(ValueError, "different WordPress database"):
+                    operation.check_apcu(site, clear=True)
+                self.assertEqual(probe.call_count, 3)

@@ -41,6 +41,12 @@ Final registration consumes the matching reservation and inserts the site in one
 
 A pending home and its initial document root can be recovered while their ownership evidence is present. The CLI prepares each directory in a private staging area on the home filesystem. A root-held hard link binds the home to its device, inode and account reservation. Before publishing `htdocs`, the CLI records the document root's device and inode in that witness and links it inside the staged directory. Replay verifies both identities and checks for unexpected contents. The handoff to file provisioning removes the markers and transfers the home to the tenant. [Interruption checks](evidence/HO-01.md#interrupted-document-root-publication)
 
+### Settings for an interrupted site installation
+
+On 6 December 2026 the project owner selected the following recovery behavior for `lsctl site:create` and `wp:create`. A retry must resume the original effective settings, including values selected from a profile or its defaults. If a profile changes between attempts, the saved settings still govern recovery. An explicit conflicting option must return a conflict before changing the pending tenant. The operator can change settings after recovery through the normal site commands.
+
+This is an open HO-01 implementation requirement. To close this part, interrupt creation after WordPress files or a database exist. Verify that retrying with the domain alone uses the original settings, that conflicting options preserve the files and database, and that a matching retry finishes the same registration once. [Lifecycle evidence](evidence/HO-01.md)
+
 ### Writer migration
 
 1. Keep each public caller intact. Start with the registry identity used by a real operation. Bind each new contract to a stable site generation and validate it before acquiring or mutating site-owned resources.

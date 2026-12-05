@@ -152,6 +152,83 @@ class SiteAdmissionTests(unittest.TestCase):
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_placement_reserves_an_existing_pool_once_and_binds_retries(self):
+        self.success(self.create("one.example", "--max-children=4", "--memory-limit=128M"))
+        self.success(self.create("two.example", "--placement=dedicated", "--max-children=1"))
+        with closing(sqlite3.connect(self.registry)) as conn:
+            site_id, = conn.execute("SELECT id FROM sites WHERE domain='one.example'").fetchone()
+            self.assertEqual(conn.execute("SELECT reserved_workers FROM sites ORDER BY id").fetchall(), [(0,), (1,)])
+            conn.execute("ALTER TABLE sites DROP COLUMN reserved_workers")
+            conn.commit()
+        proposal = ("site:placement", "one.example", "--placement=dedicated", "--workers=4")
+        before = self.registry.read_bytes()
+        preview = self.invoke(*proposal)
+        self.success(preview)
+        result = json.loads(preview.stdout)
+        self.assertEqual((result["site_id"], result["current_reserved_workers"]), (site_id, 0))
+        self.assertEqual((result["reserved_bytes"], result["additional_bytes"]), (640 * MIB, 0))
+        self.assertEqual(self.registry.read_bytes(), before)
+        apply = (*proposal, "--apply", f"--expected-site-id={site_id}")
+        for _ in range(2):
+            self.success(self.invoke(*apply))
+        refused = self.invoke("site:pool", "one.example", "--max-children=3", "--force")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("reserved worker floor", refused.stderr)
+        self.success(self.invoke("site:pool", "one.example", "--mode=static"))
+        self.success(self.invoke("site:pool", "two.example", "--max-children=1"))
+        self.success(self.invoke("site:delete", "one.example", "--force"))
+        self.success(self.create("one.example", "--max-children=1"))
+        self.assertNotEqual(self.invoke(*apply).returncode, 0)
+        with closing(sqlite3.connect(self.registry)) as conn:
+            self.assertEqual(conn.execute("SELECT reserved_workers FROM sites ORDER BY id").fetchall(), [(0,), (0,)])
+
+    def test_dedicated_capacity_refuses_unfunded_or_inconsistent_promises(self):
+        self.assertNotEqual(self.create("shop.example", "--placement=dedicated").returncode, 0)
+        self.success(self.create("shop.example", "--placement=dedicated", "--max-children=2"))
+        proposal = ("site:placement", "shop.example", "--placement=dedicated", "--workers=3")
+        refused = self.invoke(*proposal)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("site:pool", refused.stderr)
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        pool.write_text(pool.read_text().replace("pm.max_children = 2", "pm.max_children = 1"))
+        self.assertIn("reserved worker floor", self.create("other.example").stderr)
+        with mock.patch.dict(os.environ, self.env):
+            with self.assertRaisesRegex(ValueError, "reserved worker floor"):
+                capacity.guard_tuning(self.root, self.registry)
+        with closing(sqlite3.connect(self.registry)) as conn:
+            self.assertEqual(conn.execute("SELECT domain, reserved_workers FROM sites").fetchall(), [("shop.example", 2)])
+
+    def test_placement_preserves_both_sites_on_refusal_and_releases_the_floor(self):
+        self.success(self.create("one.example", "--max-children=2", "--memory-limit=128M"))
+        self.success(self.create("two.example", "--placement=dedicated", "--max-children=1"))
+        with closing(sqlite3.connect(self.registry)) as conn:
+            site_id = conn.execute("SELECT id FROM sites WHERE domain='one.example'").fetchone()[0]
+        proposal = ("site:placement", "one.example", "--placement=dedicated", "--workers=2")
+        apply = ("--apply", f"--expected-site-id={site_id}")
+        self.env["LEANSTACK_SIMULATE_RAM"] = "1024"
+        for flags in ((), apply):
+            denied = self.invoke(*proposal, *flags)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("overcommitted", denied.stderr)
+        self.env["LEANSTACK_SIMULATE_RAM"] = "8192"
+        with closing(sqlite3.connect(self.registry)) as conn:
+            self.assertEqual(conn.execute("SELECT reserved_workers FROM sites ORDER BY id").fetchall(), [(0,), (1,)])
+            conn.execute("CREATE TRIGGER reject_floor BEFORE UPDATE OF reserved_workers ON sites BEGIN SELECT RAISE(ABORT,'fixture refusal'); END")
+            conn.commit()
+        self.assertIn("fixture refusal", self.invoke(*proposal, *apply).stderr)
+        with closing(sqlite3.connect(self.registry)) as conn:
+            self.assertEqual(conn.execute("SELECT reserved_workers FROM sites ORDER BY id").fetchall(), [(0,), (1,)])
+            conn.execute("DROP TRIGGER reject_floor")
+        self.success(self.invoke(*proposal, *apply))
+        self.success(self.invoke("site:placement", "one.example", "--placement=shared", *apply))
+        self.success(self.invoke("site:pool", "one.example", "--max-children=1"))
+        with closing(sqlite3.connect(self.registry)) as conn:
+            conn.execute("CREATE TABLE pending_site_deletions (domain TEXT UNIQUE, site_id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO pending_site_deletions VALUES ('one.example', ?)", (site_id,))
+            conn.commit()
+        for flags in ((), apply):
+            self.assertIn("retirement is pending", self.invoke(*proposal, *flags).stderr)
+
     def test_pool_keeps_configuration_and_registry_together_on_refused_update(self):
         self.success(self.create("one.example", "--max-children=1"))
         self.success(self.create("two.example", "--max-children=1"))
@@ -185,6 +262,11 @@ class SiteAdmissionTests(unittest.TestCase):
                 retained.write_bytes(b"retained before the request")
                 result = self.invoke("site:pool", "one.example", "--mode=static")
                 self.assertNotEqual(result.returncode, 0)
+                for args in (("site:placement", "one.example", "--placement=dedicated", "--workers=1"),
+                             ("site:create", "--domain=two.example", "--admin-email=ops@example.net")):
+                    refusal = self.invoke(*args)
+                    self.assertNotEqual(refusal.returncode, 0)
+                    self.assertIn(str(retained), refusal.stderr)
                 self.assertEqual(retained.read_bytes(), b"retained before the request")
                 self.assertEqual(pool.read_bytes(), original)
                 retained.unlink()

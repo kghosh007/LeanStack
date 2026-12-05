@@ -229,13 +229,46 @@ def cron_sites(db_path: str, domain_filter: str | None = None) -> int:
     return 0
 
 
-def finish_site_creation(db_path: str, token: str, fields: Sequence[str]) -> None:
+def ensure_site_columns(conn: sqlite3.Connection) -> None:
+    """Bring older site registries up to the columns used by the local CLI.
+    Why: The standalone CLI also runs before a full upgrade applies migrations.
+    Args: conn is the caller's registry connection under the host maintenance lease.
+    How: Inspect column names and add only absent fields, with zero reserved workers for every legacy site.
+    Returns: None. SQLite errors propagate to the owning transaction.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
+    if "cache_prefix" not in columns:
+        conn.execute("ALTER TABLE sites ADD COLUMN cache_prefix TEXT DEFAULT ''")
+    if "reserved_workers" not in columns:
+        conn.execute("ALTER TABLE sites ADD COLUMN reserved_workers INTEGER NOT NULL DEFAULT 0 "
+                     "CHECK(typeof(reserved_workers)='integer' AND reserved_workers BETWEEN 0 AND 999999999)")
+
+
+def set_reserved_workers(conn: sqlite3.Connection, site_id: int, domain: str, workers: int) -> None:
+    """Set an admitted worker floor on the registration within the caller's transaction.
+    Why: Retirement must release the reservation with the site and domain reuse must start with a fresh identity.
+    Args: conn owns an active write transaction, site_id and domain identify the registration, workers is zero for shared or a positive admitted count.
+    How: Upgrade an older row layout on first use and verify the bound update and its readback.
+    Returns: None. Invalid counts, changed identities or refused writes abort the caller's transaction.
+    """
+    if not conn.in_transaction or type(workers) is not int or not 0 <= workers <= 999_999_999:
+        raise ValueError("Expected an active registration transaction and a valid worker reservation")
+    ensure_site_columns(conn)
+    changed = conn.execute("UPDATE sites SET reserved_workers=? WHERE id=? AND domain=?", (workers, site_id, domain))
+    row = conn.execute("SELECT reserved_workers FROM sites WHERE id=? AND domain=?", (site_id, domain)).fetchone()
+    if changed.rowcount != 1 or row is None or row[0] != workers:
+        raise ValueError("Could not verify the reservation for the selected registration")
+
+
+def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserved_workers: int = 0) -> None:
     """Commit a new site registration under the caller's maintenance lease.
     Why: A failed insert or changed account reservation must leave the pending checkpoint available.
-    Args: db_path selects the registry, token binds the pending account and fields contains 18 values in registration order.
+    Args: db_path selects the registry, token binds the pending account, fields contains 18 registration values and reserved_workers is the admitted dedicated count or zero.
     How: Delete the matching pending claim and insert the new site in one SQLite transaction.
     Returns: None on commit. Invalid fields, a stale claim or a database error abort registration.
     """
+    if type(reserved_workers) is not int or not 0 <= reserved_workers <= 999_999_999:
+        raise ValueError("Invalid reserved worker count for registration")
     if len(fields) != 18:
         raise ValueError("Expected all 18 site registration fields")
     with closing(get_connection(db_path)) as conn, conn:
@@ -243,10 +276,14 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str]) -> Non
                              (fields[0], fields[1], token))
         if claim.rowcount != 1:
             raise ValueError("Pending Unix account changed before registration")
-        conn.execute("""INSERT INTO sites
+        site_id = conn.execute("""INSERT INTO sites
             (domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
              site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", fields)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", fields).lastrowid
+        if reserved_workers:
+            if site_id is None:
+                raise ValueError("Missing new registration ID")
+            set_reserved_workers(conn, site_id, fields[0], reserved_workers)
 
 
 def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
@@ -296,14 +333,20 @@ def main() -> None:
         print(result)
         sys.exit(0)
 
+    elif cmd == "ensure-site-columns":
+        with closing(get_connection(db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ensure_site_columns(conn)
+
     elif cmd == "finish-site-creation":
-        if len(sys.argv) != 4:
+        if len(sys.argv) not in (4, 5):
             sys.exit("Usage: db.py finish-site-creation <db_path> <account_token> (NUL-terminated fields on stdin)")
         try:
             fields = sys.stdin.buffer.read().split(b'\0')
             if fields.pop() != b'':
                 raise ValueError("Incomplete site registration input")
-            finish_site_creation(db_path, sys.argv[3], [field.decode() for field in fields])
+            finish_site_creation(db_path, sys.argv[3], [field.decode() for field in fields],
+                                 int(sys.argv[4]) if len(sys.argv) == 5 else 0)
         except (sqlite3.Error, ValueError) as error:
             sys.exit(f"ERROR: Could not commit site creation: {error}")
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Calculate memory reservations for LeanStack planning and admission."""
 
+import argparse
 import glob
+import json
 import os
 import re
 import shlex
@@ -14,7 +16,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Mapping, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Sequence, TypedDict
 
 MIB = 1024 ** 2
 REFERENCE_MEMORY_LIMIT = "128M"
@@ -30,8 +32,31 @@ CACHE_KEY_BYTES = 128  # Angie documents about 8,000 keys per MiB.
 SITE_CACHE_DISK_BYTES = SITE_CACHE_KEYS * 16 * 1024
 
 
-def parse_memory_limit(value, source: str) -> int:
-    """Read positive decimal bytes or a binary K/M/G quantity, case insensitive, up to 1 TiB."""
+IniSettings = dict[str, tuple[str, Path]]
+HostProfile = dict[str, dict[str, object]]
+AngieZones = dict[str, tuple[int, Path, str]]
+
+
+class MemoryBudget(TypedDict):
+    """Host reservation report with byte quantities and an additional whole-worker count."""
+
+    total_bytes: int
+    current_reservations_bytes: dict[str, int]
+    reservations_bytes: dict[str, int]
+    current_usage_bytes: int
+    proposed_usage_bytes: int
+    surplus_bytes: int
+    requested_worker_bytes: int
+    workers_fit: int
+
+
+def parse_memory_limit(value: object, source: str) -> int:
+    """Parse a positive PHP memory quantity up to one TiB.
+    Why: Every memory comparison uses binary bytes.
+    Args: value is decimal bytes or a K/M/G quantity and source identifies the setting in errors.
+    How: Match an ASCII quantity and apply the binary unit multiplier.
+    Returns: Positive bytes, or ValueError for an invalid or out-of-range limit.
+    """
     match = re.fullmatch(r"([1-9][0-9]{0,12})([KMGkmg]?)", str(value))
     if match:
         unit = {"": 1, "K": 1024, "M": MIB, "G": 1024 * MIB}[match[2].upper()]
@@ -70,8 +95,13 @@ class MemoryState:
 
 
 def service_reservations(total_bytes: int, cores: int, database: Mapping[str, int],
-                         valkey_cap: int, angie_zones: int) -> dict:
-    """Return fixed service inputs plus estimated OS, DB, cache and web-server overhead."""
+                         valkey_cap: int, angie_zones: int) -> dict[str, int]:
+    """Estimate fixed host service costs.
+    Why: Worker admission must preserve room for host services.
+    Args: total_bytes is physical RAM, cores is the CPU count, database maps named buffers to bytes, valkey_cap and angie_zones are bytes.
+    How: Combine configured buffers with the host safety margin and service working estimates.
+    Returns: Named service reservations in bytes.
+    """
     return {
         "os_and_control": 128 * MIB,
         "safety_headroom": max(64 * MIB, total_bytes // 20),
@@ -84,7 +114,13 @@ def service_reservations(total_bytes: int, cores: int, database: Mapping[str, in
     }
 
 
-def _itemize(state: MemoryState) -> dict:
+def _itemize(state: MemoryState) -> dict[str, int]:
+    """Itemize all costs in a memory snapshot.
+    Why: Each configured worker consumes the PHP limit and a native allowance.
+    Args: state contains host services, FPM masters, pools and CLI cron limits.
+    How: Count each master once and admit the largest concurrently runnable cron tasks.
+    Returns: Byte totals by category. Unknown masters raise ValueError.
+    """
     for pool in state.pools:
         if pool.instance not in state.instances:
             raise ValueError(f"Pool references unknown FPM instance {pool.instance}")
@@ -102,8 +138,13 @@ def _itemize(state: MemoryState) -> dict:
 
 
 def calculate_memory(total_bytes: int, current: MemoryState, requested_limit: int,
-                     proposed: Optional[MemoryState] = None) -> dict:
-    """Compare two host states and return their byte costs, surplus, and additional worker cap."""
+                     proposed: Optional[MemoryState] = None) -> MemoryBudget:
+    """Calculate host headroom and the additional worker count.
+    Why: Placement preview, admission and tuning need identical accounting.
+    Args: total_bytes is host RAM, current is the baseline, requested_limit is positive PHP bytes per worker and proposed is an optional replacement state.
+    How: Compare itemized costs with total RAM and divide remaining headroom by the worker estimate.
+    Returns: Current and proposed byte totals, signed headroom and a nonnegative additional worker count.
+    """
     baseline = _itemize(current)
     reservations = _itemize(proposed) if proposed is not None else baseline
     proposed_usage = sum(reservations.values())
@@ -135,7 +176,12 @@ class CachePath:
 
 
 def site_cache(domain: str, directory: Path, source: Path) -> CachePath:
-    """Size a new site zone at two times expected metadata, rounded to 1–8 MiB."""
+    """Size an isolated FastCGI cache for a new tenant.
+    Why: Disk and memory admission must agree with the published zone.
+    Args: domain names the site, directory selects its data path and source identifies the owning configuration.
+    How: Derive the zone name, key capacity and directory allowance from the site cache constants.
+    Returns: One bounded cache declaration.
+    """
     zone_mib = min(8, max(1, (SITE_CACHE_KEYS * CACHE_KEY_BYTES * 2 + MIB - 1) // MIB))
     name = "CACHE_" + re.sub(r"[^a-z0-9]", "_", domain.lower())
     return CachePath(name, directory, zone_mib * MIB, SITE_CACHE_DISK_BYTES, zone_mib * MIB // CACHE_KEY_BYTES,
@@ -143,13 +189,24 @@ def site_cache(domain: str, directory: Path, source: Path) -> CachePath:
 
 
 def render_site_cache(domain: str, path: Path) -> str:
-    """Render the same new-cache limits that admission uses."""
+    """Render the FastCGI cache path for a tenant.
+    Why: The published configuration must match capacity admission.
+    Args: domain identifies the tenant and path is its selected cache directory.
+    How: Render the admitted cache dimensions as an Angie directive.
+    Returns: One newline-terminated configuration line.
+    """
     cache = site_cache(domain, path, Path("site cache"))
     return (f'fastcgi_cache_path {path} levels=1:2 keys_zone={cache.name}:{cache.zone_bytes // MIB}m '
             f'inactive=60m max_size={cache.disk_bytes // MIB}m use_temp_path=off;\n')
 
 
-def _rooted(root: Path, path, base: Optional[Path] = None) -> Path:
+def _rooted(root: Path, path: str | Path, base: Optional[Path] = None) -> Path:
+    """Resolve a host path inside the selected root.
+    Why: Fixture inventory must stay within the selected host tree.
+    Args: root is an absolute host root, path is a host path or pattern and base optionally resolves relative names.
+    How: Map host paths beneath root and verify the resolved target remains inside it.
+    Returns: The selected path. Escaping the root raises ValueError.
+    """
     value = Path(path)
     if not value.is_absolute():
         value = (base or root) / value
@@ -160,7 +217,13 @@ def _rooted(root: Path, path, base: Optional[Path] = None) -> Path:
     return value
 
 
-def _settings(path: Path, data: Optional[str] = None, *, unique: bool = False) -> dict:
+def _settings(path: Path, data: Optional[str] = None, *, unique: bool = False) -> dict[str, str]:
+    """Read key-value settings from an INI-like source.
+    Why: Admission needs the configured values and loaded PHP extensions.
+    Args: path identifies the source, data optionally supplies its text, and unique rejects duplicate keys.
+    How: Discard comments, normalize keys and record named extensions alongside settings.
+    Returns: Effective string values. Duplicate keys in unique mode raise ValueError.
+    """
     result = {}
     for line in (path.read_text(encoding="utf-8") if data is None else data).splitlines():
         plain = line.split(";", 1)[0].split("#", 1)[0].strip()
@@ -176,13 +239,25 @@ def _settings(path: Path, data: Optional[str] = None, *, unique: bool = False) -
 
 
 def _positive_count(value: str, source: str) -> int:
+    """Parse a bounded positive integer count.
+    Why: Worker caps and simulation inputs must be finite and unambiguous.
+    Args: value is one to nine ASCII decimal digits without leading zeros and source identifies the field.
+    How: Match the whole string before converting to an integer.
+    Returns: A count from 1 through 999999999. Invalid input raises ValueError.
+    """
     if not re.fullmatch(r"[1-9][0-9]{0,8}", value):
         raise ValueError(f"{source}: expected a positive integer, received {value!r}")
     return int(value)
 
 
-def _php_ini(root: Path, directory: Path, changes: Mapping[Path, str]) -> dict:
-    settings = {}
+def _php_ini(root: Path, directory: Path, changes: Mapping[Path, str]) -> IniSettings:
+    """Read effective settings for one PHP SAPI.
+    Why: Admission and tuning must see identical override order.
+    Args: root identifies the host, directory selects a SAPI and changes maps candidate paths to replacement text.
+    How: Read php.ini first and then ordered conf.d entries, resolving candidate overrides and links.
+    Returns: Each effective value and its source path. File and path errors propagate.
+    """
+    settings: IniSettings = {}
     ini = directory / "php.ini"
     paths = {ini, *(directory / "conf.d").glob("*.ini")}
     paths.update(path for path in changes if path == ini or path.parent == directory / "conf.d")
@@ -196,14 +271,26 @@ def _php_ini(root: Path, directory: Path, changes: Mapping[Path, str]) -> dict:
     return settings
 
 
-def _ini_memory(settings: dict, key: str, fallback: str, *, zero: bool = False) -> int:
+def _ini_memory(settings: IniSettings, key: str, fallback: str, *, zero: bool = False) -> int:
+    """Read a memory setting with a PHP fallback.
+    Why: Missing optional settings have known defaults.
+    Args: settings maps keys to values and paths, key selects the option, fallback supplies the default and zero permits a disabled buffer.
+    How: Resolve the effective source and parse its memory quantity.
+    Returns: Bytes including an allowed zero. Invalid quantities raise ValueError.
+    """
     value, path = settings.get(key, (fallback, "PHP default"))
     if zero and re.fullmatch(r"0[KMGkmg]?", value):
         return 0
     return parse_memory_limit(value, f"{path}: {key}")
 
 
-def _enabled(value: str, path, directive: str) -> bool:
+def _enabled(value: str, path: str | Path, directive: str) -> bool:
+    """Decode a boolean PHP option.
+    Why: Unknown option values cannot safely bound shared memory.
+    Args: value is the raw setting, path names its source and directive identifies the option.
+    How: Match PHP boolean spellings case-insensitively.
+    Returns: True or False. Ambiguous values raise ValueError.
+    """
     value = value.lower()
     if value in {"on", "1", "true", "yes"}:
         return True
@@ -212,8 +299,13 @@ def _enabled(value: str, path, directive: str) -> bool:
     raise ValueError(f"{path}: ambiguous {directive} value {value!r}")
 
 
-def fpm_instance(settings: dict, version: str) -> FpmInstance:
-    """Bound enabled OPcache, JIT and APCu using the supplied effective INI settings."""
+def fpm_instance(settings: IniSettings, version: str) -> FpmInstance:
+    """Calculate the shared caches of one FPM master.
+    Why: Workers in a master share OPcache, JIT and APCu allocations.
+    Args: settings contains effective INI values with sources and version is the selected PHP version.
+    How: Check extension loading, cache switches, shared segment count and configured sizes.
+    Returns: Shared buffer estimates in bytes. Unbounded settings raise ValueError.
+    """
     opcode_loaded = tuple(map(int, version.split("."))) >= (8, 5) or "loaded:opcache" in settings
     opcache, opc_path = settings.get("opcache.enable", (str(int(opcode_loaded)), "PHP default"))
     apcu, apc_path = settings.get("apc.enabled", (str(int("loaded:apcu" in settings)), "PHP default"))
@@ -230,7 +322,13 @@ def fpm_instance(settings: dict, version: str) -> FpmInstance:
     return FpmInstance(opcode_bytes, jit_bytes, apcu_bytes * segments)
 
 
-def _read_pool(path: Path, version: str, ini: dict):
+def _read_pool(path: Path, version: str, ini: IniSettings) -> tuple[Pool, str, str, str, str]:
+    """Read one bounded FPM pool declaration.
+    Why: Admission must identify the Unix owner, socket, worker cap and maximum PHP allocation.
+    Args: path is the resolved pool file, version selects its master and ini contains effective SAPI defaults.
+    How: Parse the single pool section and combine the worker cap with the largest applicable memory limit.
+    Returns: Pool, section name, owner, listen address and mode. Invalid declarations raise ValueError.
+    """
     body = path.read_text(encoding="utf-8")
     names = re.findall(r"(?m)^\s*\[([^]\n]+)\]\s*(?:;.*)?$", body)
     if len(names) != 1:
@@ -250,6 +348,12 @@ def _read_pool(path: Path, version: str, ini: dict):
 
 
 def _pool_includes(root: Path, directory: Path) -> Sequence[Path]:
+    """Resolve the configured include patterns for an FPM master.
+    Why: An unpublished pool cannot serve an admitted tenant.
+    Args: root identifies the host and directory contains the FPM master configuration.
+    How: Read explicit includes or use the package layout in a simplified fixture.
+    Returns: Ordered include patterns. An unbounded native inventory raises ValueError.
+    """
     config = directory / "php-fpm.conf"
     if not config.is_file():
         if root == Path("/"):
@@ -262,18 +366,36 @@ def _pool_includes(root: Path, directory: Path) -> Sequence[Path]:
 
 
 def _pool_files(config: Path, includes: Sequence[Path]) -> Sequence[Path]:
+    """Expand the pools included by an FPM master.
+    Why: Duplicate includes would count one pool twice.
+    Args: config identifies the master and includes contains its ordered glob patterns.
+    How: Expand each pattern in order and check resolved paths for duplicates.
+    Returns: Paths to configured pools. Duplicate targets raise ValueError.
+    """
     paths = [Path(name) for pattern in includes for name in sorted(glob.glob(str(pattern)))]
     if len({path.resolve() for path in paths}) != len(paths):
         raise ValueError(f"{config}: duplicate FPM pool includes")
     return paths
 
 
-def _version_directories(php_root: Path) -> dict:
+def _version_directories(php_root: Path) -> dict[str, Path]:
+    """Identify installed FPM version directories.
+    Why: Only configured PHP masters contribute to pool inventory.
+    Args: php_root is the host PHP configuration directory.
+    How: Select numbered version directories containing an FPM subdirectory.
+    Returns: Version names mapped to paths. An empty installation gives an empty mapping.
+    """
     return {path.name: path for path in sorted(php_root.glob("*"))
             if re.fullmatch(r"[0-9]+\.[0-9]+", path.name) and (path / "fpm").is_dir()}
 
 
-def _running_masters(root: Path, directories: dict) -> None:
+def _running_masters(root: Path, directories: dict[str, Path]) -> None:
+    """Check running FPM masters against the configuration inventory.
+    Why: An unknown or duplicate master would leave memory use unaccounted.
+    Args: root supplies procfs and directories maps known versions to configuration paths.
+    How: Read process titles and compare resolved FPM configurations with known masters.
+    Returns: None. Ambiguous masters raise ValueError. Vanished or unreadable process entries are skipped.
+    """
     known = {(path / "fpm/php-fpm.conf").resolve() for path in directories.values()}
     seen = set()
     for path in (root / "proc").glob("[0-9]*/cmdline"):
@@ -290,24 +412,55 @@ def _running_masters(root: Path, directories: dict) -> None:
         seen.add(config)
 
 
-def _registered_sites(registry: Path) -> dict:
+@dataclass(frozen=True)
+class RegisteredSite:
+    """Registry identity, effective PHP policy and the operator's worker reservation."""
+
+    site_id: int
+    owner: str
+    version: str
+    mode: str
+    memory_limit: int
+    reserved_workers: int
+
+
+def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
+    """Read registered PHP policy from a current or legacy registry.
+    Why: A historical dedicated pool identifies isolation only. Its reservation starts at zero.
+    Args: registry is the selected host's SQLite file.
+    How: Open read-only, validate site IDs, owner identities and limits, and default the absent floor to zero.
+    Returns: Sites by domain, or an empty mapping for an absent registry. Invalid rows raise ValueError.
+    """
     if not registry.exists():
         return {}
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
-        rows = conn.execute("SELECT domain, user, php_version, pool_mode, memory_limit FROM sites").fetchall()
-    sites, users = {}, set()
-    for domain, user, version, mode, limit in rows:
-        if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user or "") or
-                not re.fullmatch(r"[0-9]+\.[0-9]+", version or "") or domain in sites or user in users):
-            raise ValueError(f"{registry}: ambiguous registered PHP identity for {domain}")
-        sites[domain] = (user, version, mode, parse_memory_limit(limit, f"{registry}: {domain} memory_limit"))
-        users.add(user)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
+        floor = "reserved_workers" if "reserved_workers" in columns else "0"
+        rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor} FROM sites")
+        sites: dict[str, RegisteredSite] = {}
+        users: set[str] = set()
+        for key, domain, user, version, mode, limit, workers in rows:
+            if (type(key) is not int or key < 1 or not isinstance(domain, str) or not domain or
+                    not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) or
+                    not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", version) or
+                    mode not in {"ondemand", "dynamic", "static"} or domain in sites or user in users):
+                raise ValueError(f"{registry}: ambiguous registered PHP identity for {domain}")
+            if type(workers) is not int or not 0 <= workers <= 999_999_999:
+                raise ValueError(f"{registry}: invalid reserved worker floor for {domain}")
+            sites[domain] = RegisteredSite(key, user, version, mode,
+                parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers)
+            users.add(user)
     return sites
 
 
 def _angie_directives(root: Path, start: Path, visits: Counter[Path], includes: Counter[Path],
                       base: Path, ancestors: tuple[Path, ...] = ()) -> Iterator[tuple[Path, list[str]]]:
-    """Expand each include in order, counting files and patterns. Reject cycles on the current path."""
+    """Yield Angie directives in effective include order.
+    Why: Reservations can appear in included files and shared snippets.
+    Args: root bounds paths, start is the next file, visits and includes collect counts, base resolves patterns and ancestors tracks the active stack.
+    How: Tokenize configuration and recursively expand includes while rejecting active cycles.
+    Returns: An iterator of source paths and directive tokens. Cycles or file errors stop iteration.
+    """
     path = _rooted(root, start)
     resolved = path.resolve()
     if resolved in ancestors:
@@ -332,7 +485,13 @@ def _angie_directives(root: Path, start: Path, visits: Counter[Path], includes: 
             statement.append(token)
 
 
-def _cache_path(root: Path, source: Path, args: list, base: Path) -> CachePath:
+def _cache_path(root: Path, source: Path, args: list[str], base: Path) -> CachePath:
+    """Parse a bounded Angie disk cache declaration.
+    Why: Each enabled cache needs byte and inode allowances.
+    Args: root bounds host paths, source names the config, args are directive tokens and base resolves relative cache paths.
+    How: Parse zone and disk bounds and sum directory fanout from the levels option.
+    Returns: Cache dimensions and source. Ambiguous or unbounded declarations raise ValueError.
+    """
     fields = dict(field.split("=", 1) for field in args[2:] if "=" in field)
     name, _, zone_size = fields.get("keys_zone", "").partition(":")
     if len(fields) != len(args) - 2 or not name or "max_size" not in fields:
@@ -353,7 +512,12 @@ def _cache_path(root: Path, source: Path, args: list, base: Path) -> CachePath:
 def _angie_inventory(root: Path, config: Path, default_cache: CachePath) -> tuple[
     dict[str, tuple[int, Path, str]], list[CachePath], set[Path], set[Path]
 ]:
-    """Collect effective reservations, distinct files and include patterns. Reject conflicting zones."""
+    """Inventory active Angie caches and shared zones.
+    Why: Host admission must account for other tenants and operator configuration.
+    Args: root is the host root, config is the main Angie file and default_cache supplies fixture defaults.
+    How: Expand includes, collect shared zones and validate duplicate definitions.
+    Returns: Zone metadata, caches, visited files and include patterns. Conflicts raise ValueError.
+    """
     base = config.parent
     includes: Counter[Path] = Counter()
     if config.exists():
@@ -392,6 +556,12 @@ def _angie_inventory(root: Path, config: Path, default_cache: CachePath) -> tupl
 
 
 def _nearest_existing(path: Path) -> Path:
+    """Locate the existing directory backing a cache path.
+    Why: Proposed cache paths may not exist when checking disk space.
+    Args: path is the absolute existing or proposed cache directory.
+    How: Walk to the first existing ancestor and check its file type.
+    Returns: Backing directory. An existing non-directory raises ValueError.
+    """
     while not path.exists():
         path = path.parent
     if not path.is_dir():
@@ -399,7 +569,13 @@ def _nearest_existing(path: Path) -> Path:
     return path
 
 
-def _cache_usage(path: Path, device: int, deadline: float) -> tuple:
+def _cache_usage(path: Path, device: int, deadline: float) -> tuple[int, int]:
+    """Measure already allocated cache blocks and entries.
+    Why: A borderline disk admission must credit allocations already paid for.
+    Args: path is the cache directory, device is its filesystem and deadline is the monotonic time limit.
+    How: Scan regular files and directories without following links, checking device, ownership of blocks and timeout.
+    Returns: Allocated bytes and visited entries. Unexpected file types, mounts or timeout raise ValueError.
+    """
     used_bytes, used_nodes = 0, 0
     directories = [path] if path.exists() else []
     while directories:
@@ -423,12 +599,17 @@ def _cache_usage(path: Path, device: int, deadline: float) -> tuple:
 
 
 def check_cache_storage(caches: Sequence[CachePath], proposed: CachePath) -> None:
-    """Check pending cache allocation against free bytes and inodes on the proposed device."""
+    """Check space and inodes for a new cache.
+    Why: Tenant caches must leave the host filesystem reserve available.
+    Args: caches lists existing configured caches and proposed is the requested cache.
+    How: Reject overlapping paths, sum device-local reservations and scan actual blocks only for borderline proposals.
+    Returns: None on admission. Insufficient space, inodes or uncertain ownership raises ValueError.
+    """
     parent = _nearest_existing(proposed.path)
     device = parent.stat().st_dev
     sizes = os.statvfs(parent)
     local = []
-    directories = set()
+    directories: set[Path] = set()
     for cache in (*caches, proposed):
         if any(old == cache.path or old in cache.path.parents or cache.path in old.parents for old in directories):
             raise ValueError(f"{cache.source}: overlapping Angie cache path {cache.path}")
@@ -460,19 +641,31 @@ MARIADB_BUFFERS = {"innodb_buffer_pool": "innodb_buffer_pool_size", "innodb_log_
                   "key_buffer": "key_buffer_size"}
 
 
-def _mariadb_buffer_bytes(options: dict, source) -> dict:
+def _mariadb_buffer_bytes(options: Mapping[str, object], source: Path) -> dict[str, int]:
+    """Normalize the MariaDB global buffer sizes.
+    Why: Admission needs the configured byte cost of each known buffer.
+    Args: options maps MariaDB variable names to values and source identifies the configuration.
+    How: Read the known buffers and parse nonzero quantities.
+    Returns: Byte totals by accounting category. Invalid quantities raise ValueError.
+    """
     return {key: 0 if str(options.get(name, 0)).lower() in {"0", "0k", "0m", "0g"} else
             parse_memory_limit(options[name], f"{source}: {name}") for key, name in MARIADB_BUFFERS.items()}
 
 
-def _mariadb_reservations(root: Path, defaults: dict) -> dict:
+def _mariadb_reservations(root: Path, defaults: Mapping[str, object]) -> dict[str, int]:
+    """Read MariaDB buffer reservations for this host.
+    Why: The running service may supersede package defaults.
+    Args: root identifies the host and defaults supplies calculator values for fixtures.
+    How: Query effective variables locally or overlay the selected fixture configuration.
+    Returns: Global buffer sizes in bytes. Incomplete native output or failed queries propagate.
+    """
     options = dict(defaults)
     source = root / "etc/mysql"
     if root == Path("/"):
         query = "SHOW GLOBAL VARIABLES WHERE Variable_name IN (" + ",".join(repr(name) for name in MARIADB_BUFFERS.values()) + ")"
         result = subprocess.run(["mariadb", "--batch", "--skip-column-names", "-e", query],
                                 capture_output=True, text=True, timeout=5, check=True)
-        options = dict(line.split("\t", 1) for line in result.stdout.splitlines())
+        options = {key: value for key, value in (line.split("\t", 1) for line in result.stdout.splitlines())}
         if not all(name in options for name in MARIADB_BUFFERS.values()):
             raise ValueError(f"{source}: incomplete MariaDB effective buffer settings")
     else:
@@ -487,6 +680,12 @@ def _mariadb_reservations(root: Path, defaults: dict) -> dict:
 
 
 def _valkey_reservation(root: Path, fallback: int) -> int:
+    """Find the bounded memory cost of the host Valkey instance.
+    Why: Cache memory shares the same host budget as tenant PHP workers.
+    Args: root selects the host and fallback is the fixture default in bytes.
+    How: Parse maxmemory and check the live cap when the administration profile allows it.
+    Returns: Cap in bytes. Unbounded or unverifiable state raises ValueError.
+    """
     path = root / "etc/valkey/valkey.conf"
     if not path.is_file():
         if root != Path("/"):
@@ -503,22 +702,29 @@ def _valkey_reservation(root: Path, fallback: int) -> int:
     if root == Path("/"):
         import valkey
         try:
-            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")
+            # The legacy client validates its private credential file and returned ACL fields.
+            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")  # type: ignore[no-untyped-call]
             socket = "/run/valkey/valkey.sock"
-            user = valkey.get_user(credentials, socket, credentials["username"])
+            user = valkey.get_user(credentials, socket, credentials["username"])  # type: ignore[no-untyped-call]
             baseline = {"-@all", "+acl|load", "+acl|getuser", "+ping"}
             commands = (user or {}).get("commands")
             if not isinstance(commands, str):
                 raise ValueError(f"{path}: cannot verify the authenticated Valkey administration profile")
             if set(commands.split()) != baseline:
-                cap = max(cap, parse_memory_limit(valkey.get_maxmemory(credentials, socket), f"{path}: live maxmemory"))
+                live = valkey.get_maxmemory(credentials, socket)  # type: ignore[no-untyped-call]
+                cap = max(cap, parse_memory_limit(live, f"{path}: live maxmemory"))
         except valkey.AdminUnavailable as error:
             raise ValueError(f"{path}: {error}") from None
     return cap
 
 
-def host_profile(root: Path):
-    """Read host memory and CPU settings and calculate estimated fresh-host service defaults."""
+def host_profile(root: Path) -> tuple[int, int, HostProfile]:
+    """Calculate the reference settings for the selected host.
+    Why: Capacity checks and host tuning reuse the installer hardware model.
+    Args: root selects the native host or a fixture with optional RAM and core overrides.
+    How: Locate the installer probe and calculate service settings using selected hardware.
+    Returns: Physical RAM in bytes, core count and the four service profiles. Probe errors propagate.
+    """
     for repository in (Path(__file__).resolve().parents[2], root / "opt/leanstack", Path("/opt/leanstack")):
         if (repository / "installer/probe.py").is_file():
             sys.path.insert(0, str(repository))
@@ -540,6 +746,12 @@ def host_profile(root: Path):
 
 
 def _cron_limit(root: Path, php_dir: Path, user: str, changes: Mapping[Path, str]) -> int:
+    """Bound the PHP memory of one tenant cron job.
+    Why: Concurrent cron runs share RAM with FPM workers.
+    Args: root selects the host, php_dir is its PHP version, user owns the site and changes supplies proposed INI files.
+    How: Combine CLI defaults, active CLI configuration and literal WordPress memory constants.
+    Returns: Maximum applicable limit in bytes. Unbounded WordPress values raise ValueError.
+    """
     settings = _php_ini(root, php_dir / "cli", changes)
     limit = max(DEFAULT_CLI_LIMIT, _ini_memory(settings, "memory_limit", "256M"))
     config = root / "home" / user / "htdocs/wp-config.php"
@@ -559,21 +771,32 @@ def _cron_limit(root: Path, php_dir: Path, user: str, changes: Mapping[Path, str
 class PhpInventory:
     """Known PHP instances and pools plus ambiguity that blocks growth."""
 
-    instances: dict = field(default_factory=dict)
-    pools: dict = field(default_factory=dict)
-    registered: dict = field(default_factory=dict)
-    includes: dict = field(default_factory=dict)
-    errors: list = field(default_factory=list)
+    instances: dict[str, FpmInstance] = field(default_factory=dict)
+    pools: dict[Path, Pool] = field(default_factory=dict)
+    registered: dict[str, Path] = field(default_factory=dict)
+    includes: dict[str, Sequence[Path]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
 
 
-def _inventory_pools(root: Path, directories: dict, sites: dict,
+def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, RegisteredSite],
                      changes: Mapping[Path, str]) -> PhpInventory:
+    """Match active FPM configuration to registered sites.
+    Why: Admission must see all configured workers and identify broken dedicated reservations.
+    Args: root bounds paths, directories maps PHP versions to roots, sites holds registered policies and changes overlays candidate INI files.
+    How: Read each master and pool, compare owner, socket, memory, mode and worker floor, and collect conflicts.
+    Returns: Master and pool inventory with diagnostics that block capacity growth.
+    """
     current = PhpInventory()
     sockets = set()
     for version, directory in directories.items():
         fpm = directory / "fpm"
-        for retiring in sorted((fpm / "pool.d").glob("*.conf.retiring")):
-            current.errors.append(f"{retiring}: unfinished PHP pool retirement; verify the old service after cutover")
+        for retained in sorted((fpm / "pool.d").glob("*.conf.*")):
+            if retained.with_suffix("").suffix != ".conf":
+                continue
+            if retained.suffix == ".retiring":
+                current.errors.append(f"{retained}: unfinished PHP pool retirement; verify the old service after cutover")
+            elif retained.suffix in {".staged", ".bak"}:
+                current.errors.append(f"{retained}: review retained PHP pool publication before admitting capacity")
         try:
             ini = _php_ini(root, fpm, changes)
             current.instances[version] = fpm_instance(ini, version)
@@ -592,22 +815,32 @@ def _inventory_pools(root: Path, directories: dict, sites: dict,
                 names.add(name)
                 sockets.add(listen)
                 current.pools[resolved] = pool
-                for domain, (owner, php, expected_mode, limit) in sites.items():
+                for domain, site in sites.items():
+                    owner = site.owner
                     if owner not in (name, user, path.stem):
                         continue
-                    if (owner, owner, php, expected_mode, limit) != (name, user, version, mode, pool.memory_limit) or (
+                    if (owner, owner, site.version, site.mode, site.memory_limit) != (name, user, version, mode, pool.memory_limit) or (
                             path != fpm / "pool.d" / f"{owner}.conf" or Path(listen).name != f"php{version}-{owner}.sock"):
                         raise ValueError(f"{path}: pool conflicts with registered site {domain}")
+                    if pool.children < site.reserved_workers:
+                        current.errors.append(f"{domain}: configured cap {pool.children} is below reserved worker floor {site.reserved_workers}")
                     current.registered[domain] = resolved
             except (OSError, ValueError) as error:
                 current.errors.append(str(error))
-    for domain, (owner, version, _, _) in sites.items():
+    for domain, site in sites.items():
         if domain not in current.registered:
-            current.errors.append(f"{root / 'etc/php' / version / 'fpm/pool.d' / (owner + '.conf')}: no verified pool for {domain}")
+            current.errors.append(f"{root / 'etc/php' / site.version / 'fpm/pool.d' / (site.owner + '.conf')}: no verified pool for {domain}")
     return current
 
 
-def _host_services(root: Path, total: int, cores: int, profile: dict, angie: Path, sites: dict):
+def _host_services(root: Path, total: int, cores: int, profile: HostProfile, angie: Path, sites: Mapping[str, RegisteredSite]) -> tuple[
+        dict[str, int], AngieZones, list[CachePath], set[Path]]:
+    """Calculate service reservations and inventory cache paths.
+    Why: Placement needs the full host cost before committing a worker floor.
+    Args: root selects the host, total is RAM in bytes, cores is the CPU count, profile contains defaults, angie is the main config and sites identifies tenants.
+    How: Verify cache includes and names, then combine database, Valkey and web server costs.
+    Returns: Service bytes, shared zones, caches and include patterns. Inconsistent configuration raises ValueError.
+    """
     fallback = CachePath("WORDPRESS", root / "var/cache/angie/fastcgi", 100 * MIB,
                          parse_memory_limit(profile["angie"]["fastcgi_cache_max_size"], "WORDPRESS max_size"),
                          100 * MIB // CACHE_KEY_BYTES, 1 + 16 + 4096, angie)
@@ -623,13 +856,19 @@ def _host_services(root: Path, total: int, cores: int, profile: dict, angie: Pat
         if cache.name != expected:
             raise ValueError(f"{cache.source}: cache zone {cache.name} conflicts with the registered site; expected {expected}")
     database = _mariadb_reservations(root, profile["mariadb"])
-    valkey_bytes = _valkey_reservation(root, profile["valkey"]["maxmemory_mb"] * MIB)
+    valkey_bytes = _valkey_reservation(root, _positive_count(str(profile["valkey"]["maxmemory_mb"]), "Valkey maxmemory MiB") * MIB)
     services = service_reservations(total, cores, database, valkey_bytes, sum(zone[0] for zone in zones.values()))
     return services, zones, caches, includes
 
 
 def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, limit: int, cap: int,
                       action: str) -> None:
+    """Refuse a proposal that exceeds the modeled host budget.
+    Why: Operators need a safe cap and the size of the deficit.
+    Args: total is physical RAM in bytes, current and proposed are snapshots, limit is PHP bytes per worker, cap is the requested count and action names the operation.
+    How: Calculate the surplus and derive a whole-worker cap when the proposal exceeds it.
+    Returns: None if the proposal fits. Otherwise raise ValueError with byte costs and the largest safe cap.
+    """
     result = calculate_memory(total, current, limit, proposed)
     if result["surplus_bytes"] < 0:
         worker = result["requested_worker_bytes"]
@@ -642,7 +881,13 @@ def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, l
 
 
 def _requested_pool(action: str, domain: str, version: str, limit: int, requested: str,
-                    sites: dict, current: PhpInventory) -> tuple:
+                    sites: dict[str, RegisteredSite], current: PhpInventory) -> tuple[Path | None, Pool]:
+    """Build the worker proposal for a CLI operation.
+    Why: A resize or PHP switch must start with the verified existing pool.
+    Args: action selects create, pool or php, domain names the site, version is the target, limit is PHP bytes, requested is a cap or empty, sites and current hold host inventory.
+    How: For new sites use the default cap, otherwise retain the old cap unless the caller supplies one.
+    Returns: Old pool path when present and the proposed pool. Invalid identity or cap raises ValueError.
+    """
     old_path = None
     if action == "create":
         if domain in sites:
@@ -659,7 +904,14 @@ def _requested_pool(action: str, domain: str, version: str, limit: int, requeste
 
 
 def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket: Path, registry: Path,
-                   version: str, raw_limit: str, requested: str):
+                   version: str, raw_limit: str, requested: str) -> tuple[
+                       dict[str, Path], dict[str, RegisteredSite], PhpInventory, Path | None, Pool]:
+    """Bind an operator proposal to its source and target paths.
+    Why: A pool or socket collision must stop admission before publication.
+    Args: root and registry select the host, action and domain identify the operation, pool_path and socket select targets, version, raw_limit and requested describe the proposed workers.
+    How: Read the inventory and check the proposed identity, existing paths and configured includes.
+    Returns: Directories, registered sites, current inventory, old path and proposal. Unsafe targets raise ValueError.
+    """
     limit = parse_memory_limit(raw_limit, f"{domain}: memory_limit")
     if not re.fullmatch(r"8\.[1-5]", version):
         raise ValueError(f"{domain}: unsupported PHP version {version!r}")
@@ -679,13 +931,25 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
     return directories, sites, current, old_path, addition
 
 
-def _reference_instance(profile: dict) -> FpmInstance:
+def _reference_instance(profile: HostProfile) -> FpmInstance:
+    """Estimate shared PHP caches from installation defaults.
+    Why: Simplified fixture hosts may lack an effective FPM configuration.
+    Args: profile contains calculated PHP cache settings.
+    How: Apply the JIT switch and use the computed OPcache and reference APCu sizes.
+    Returns: Estimated per-master shared cache costs in bytes. Invalid sizes raise ValueError.
+    """
     php = profile["php"]
     jit = 0 if php["opcache_jit"] == "disable" else parse_memory_limit(php["opcache_jit_buffer_size"], "JIT")
-    return FpmInstance(php["opcache_memory_consumption"] * MIB, jit, DEFAULT_APCU_BYTES)
+    return FpmInstance(_positive_count(str(php["opcache_memory_consumption"]), "OPcache MiB") * MIB, jit, DEFAULT_APCU_BYTES)
 
 
-def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, profile: dict) -> dict:
+def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, profile: HostProfile) -> dict[str, FpmInstance]:
+    """Project FPM masters after the requested change.
+    Why: A migration can temporarily require two independent masters.
+    Args: root selects the host, action is the CLI operation, version is its target, current is the FPM inventory and profile supplies fixture defaults.
+    How: Retain current masters, apply reference settings to empty fixtures and validate the target.
+    Returns: Projected master cache estimates by version. A missing native instance raises ValueError.
+    """
     instances = dict(current.instances)
     if root != Path("/"):
         for name in instances:
@@ -704,11 +968,18 @@ def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, 
 def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
                cache_path: Path) -> int:
-    """Admit one operator proposal from a snapshot taken under the caller's maintenance lock."""
+    """Admit a site create, resize or PHP migration under the CLI lease.
+    Why: Mutations must preserve existing reservations and budget both sides of a PHP switch.
+    Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources.
+    How: Verify the inventory and worker floor, then compare current and proposed host costs including any overlap.
+    Returns: Admitted worker cap. Conflicts and exhausted budgets raise ValueError before mutation.
+    """
     root = root.resolve(strict=True)
     directories, sites, current, old_path, addition = _admitted_pool(
         root, action, domain, pool_path, socket, registry, version, raw_limit, requested)
-    if action == "pool" and addition.children <= current.pools[old_path].children:
+    if action == "pool" and addition.children < sites[domain].reserved_workers:
+        raise ValueError(f"{domain}: requested cap is below reserved worker floor {sites[domain].reserved_workers}")
+    if action == "pool" and old_path is not None and addition.children <= current.pools[old_path].children:
         return addition.children
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]) + "; reconcile configuration before growing capacity")
@@ -716,7 +987,7 @@ def admit_site(root: Path, registry: Path, action: str, domain: str, version: st
     total, cores, profile = host_profile(root)
     services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
-    cron = {site: _cron_limit(root, root / "etc/php" / php, user, {}) for site, (user, php, _, _) in sites.items()}
+    cron = {site: _cron_limit(root, root / "etc/php" / row.version, row.owner, {}) for site, row in sites.items()}
     baseline = MemoryState(services, {name: proposed_instances[name] for name in current.instances},
                            list(current.pools.values()), list(cron.values()))
     next_services = dict(services)
@@ -737,9 +1008,75 @@ def admit_site(root: Path, registry: Path, action: str, domain: str, version: st
     return addition.children
 
 
+def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str]) -> None:
+    """Preview or commit a reservation inside an existing site's admitted pool.
+    Why: The operator must see the current registration, full host costs and the effect of a conversion.
+    Args: root selects the host, registry identifies its database, angie is the main config and arguments are site:placement options.
+    How: Verify inventory and available RAM under the CLI lease. Apply only to the reviewed registration in one transaction.
+    Returns: None after printing the JSON receipt. Invalid or unfunded proposals raise ValueError before committing.
+    """
+    from db import set_reserved_workers
+
+    parser = argparse.ArgumentParser(prog="lsctl site:placement", allow_abbrev=False)
+    parser.add_argument("domain")
+    parser.add_argument("--placement", choices=("shared", "dedicated"))
+    parser.add_argument("--workers", help="Dedicated worker floor within the configured site:pool cap")
+    parser.add_argument("--expected-site-id", type=int, help="Registration ID from the preview, required for --apply")
+    parser.add_argument("--apply", action="store_true")
+    options = parser.parse_args(arguments)
+    if options.apply and (options.placement is None or options.expected_site_id is None):
+        raise ValueError("--apply requires --placement and --expected-site-id from preview")
+    if (options.workers is not None) != (options.placement == "dedicated"):
+        raise ValueError("Supply --workers only and always with --placement=dedicated")
+    root = root.resolve(strict=True)
+    sites = _registered_sites(registry)
+    site = sites.get(options.domain)
+    if site is None or options.expected_site_id is not None and site.site_id != options.expected_site_id:
+        raise ValueError("Selected site registration is absent or changed")
+    with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'").fetchone():
+            retiring = conn.execute("SELECT 1 FROM pending_site_deletions WHERE site_id=? OR domain=?", (site.site_id, options.domain))
+            if retiring.fetchone():
+                raise ValueError("Site retirement is pending for the selected registration")
+    floor = site.reserved_workers if options.placement is None else 0
+    if options.workers is not None:
+        floor = _positive_count(options.workers, "--workers")
+    directories = _version_directories(root / "etc/php")
+    _running_masters(root, directories)
+    current = _inventory_pools(root, directories, sites, {})
+    if current.errors:
+        raise ValueError("; ".join(current.errors[:3]))
+    pool = current.pools[current.registered[options.domain]]
+    if floor > pool.children:
+        raise ValueError(f"{options.domain}: site:pool must admit at least {floor} workers first (current cap {pool.children})")
+    total, cores, profile = host_profile(root)
+    services, _, _, _ = _host_services(root, total, cores, profile, angie, sites)
+    instances = _proposed_fpm(root, "pool", site.version, current, profile)
+    cron = [_cron_limit(root, directories[row.version], row.owner, {}) for row in sites.values()]
+    state = MemoryState(services, instances, list(current.pools.values()), cron)
+    budget = calculate_memory(total, state, pool.memory_limit)
+    if floor > site.reserved_workers and budget["surplus_bytes"] < 0:
+        raise ValueError(f"PHP memory budget is overcommitted by {-budget['surplus_bytes']} bytes; free capacity before reserving workers")
+    if options.apply:
+        with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=rw", uri=True, timeout=2)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            set_reserved_workers(conn, site.site_id, options.domain, floor)
+    print(json.dumps({"site_id": site.site_id, "domain": options.domain, "applied": options.apply,
+                      "placement": "dedicated" if floor else "shared", "current_reserved_workers": site.reserved_workers,
+                      "reserved_workers": floor, "pool_workers": pool.children, "cpu": "shared",
+                      "worker_bytes": budget["requested_worker_bytes"], "reserved_bytes": floor * budget["requested_worker_bytes"],
+                      "additional_bytes": 0, "host_headroom_bytes": budget["surplus_bytes"],
+                      "host_reservations_bytes": budget["reservations_bytes"]}))
+
+
 def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Path, str]] = None,
                  database: Optional[str] = None, valkey_cap: Optional[int] = None) -> bool:
-    """Refuse a tuning increase outside the tenant budget. Return whether registered tenants exist."""
+    """Verify host tuning against current tenant reservations.
+    Why: Changes to shared services or PHP can consume already admitted RAM.
+    Args: root and registry select the host, php_changes overlays INI files, database supplies proposed MariaDB options and valkey_cap is an optional byte limit.
+    How: Reconcile both inventories, estimate service changes and reject growth that exceeds the host budget.
+    Returns: True for a checked populated host, False for no tenants. Ambiguity or unsafe growth raises ValueError.
+    """
     root = root.resolve(strict=True)
     sites = _registered_sites(registry)
     if not sites:
@@ -760,8 +1097,8 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
         version, sapi, *_ = path.relative_to(php_root).parts
         if version not in after.instances and sapi == "fpm":
             after.instances[version] = fpm_instance(_php_ini(root, php_root / version / sapi, changes), version)
-    cron = [_cron_limit(root, directories[php], user, {}) for user, php, _, _ in sites.values() if php in directories]
-    new_cron = [_cron_limit(root, directories[php], user, changes) for user, php, _, _ in sites.values() if php in directories]
+    cron = [_cron_limit(root, directories[site.version], site.owner, {}) for site in sites.values() if site.version in directories]
+    new_cron = [_cron_limit(root, directories[site.version], site.owner, changes) for site in sites.values() if site.version in directories]
     updated = _tuning_services(total, cores, services, database, valkey_cap)
     result = calculate_memory(total, MemoryState(services, before.instances, list(before.pools.values()), cron),
                               DEFAULT_CLI_LIMIT, MemoryState(updated, after.instances, list(after.pools.values()), new_cron))
@@ -773,7 +1110,13 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
     return True
 
 
-def _tuning_services(total: int, cores: int, services: dict, database: Optional[str], valkey_cap: Optional[int]) -> dict:
+def _tuning_services(total: int, cores: int, services: dict[str, int], database: Optional[str], valkey_cap: Optional[int]) -> dict[str, int]:
+    """Recalculate service costs for a tuning proposal.
+    Why: Capacity checks need the same service model before and after tuning.
+    Args: total is host RAM in bytes, cores is the CPU count, services contains baseline costs, database supplies proposed configuration and valkey_cap optionally replaces its byte cap.
+    How: Overlay only specified buffer and cache settings on the measured baseline.
+    Returns: Updated service costs in bytes. Invalid settings raise ValueError.
+    """
     buffers = {name: services[name] for name in MARIADB_BUFFERS}
     if database is not None:
         source = Path("MariaDB tuning candidate")
@@ -787,13 +1130,27 @@ def _tuning_services(total: int, cores: int, services: dict, database: Optional[
 
 
 def main(args: Sequence[str]) -> int:
-    """Dispatch capacity operations for the control CLI without writing host state."""
+    """Dispatch one capacity operation for the operator CLI.
+    Why: Host commands need a stable exit status and a bounded error message.
+    Args: args holds the operation name and positional or named CLI arguments.
+    How: Parse the operation, acquire the placement lease when needed and call the owning capacity check.
+    Returns: Status 0 on success, 75 on placement contention or 1 for operational errors. Argument help and errors use argparse status.
+    """
     try:
         action, *values = args
         if action == "memory-limit":
             print(parse_memory_limit(*values))
         elif action == "site-zone":
             print(render_site_cache(values[0], Path(values[1])), end="")
+        elif action == "placement":
+            root, registry, angie, *options = values
+            from maintenance import MaintenanceBusy, MaintenanceLock
+            try:
+                with MaintenanceLock(test_root=None if root == "/" else root):
+                    placement(Path(root), Path(registry), Path(angie), options)
+            except MaintenanceBusy as error:
+                print(str(error), file=sys.stderr)
+                return 75
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
             print(admit_site(Path(root), Path(registry), mutation, domain, version, memory, cap, *map(Path, paths)))

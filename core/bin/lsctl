@@ -850,7 +850,7 @@ withdraw_site_services() {
     done
 }
 
-# Initialize the private control registry and add the legacy cache-prefix column when needed.
+# Initialize the private control registry and reconcile columns used by the local CLI.
 # Args: none. The caller resolves DB_DIR and DB_FILE before initialization.
 # Stdout: none.
 # Returns: nonzero if directory creation or required schema initialization fails.
@@ -892,20 +892,7 @@ CREATE TABLE IF NOT EXISTS pending_site_accounts (
     token TEXT UNIQUE NOT NULL
 );
 "
-    leanstack_maintenance_external python3 -c "
-import sqlite3
-try:
-    conn = sqlite3.connect('$DB_FILE')
-    cur = conn.cursor()
-    cur.execute('PRAGMA table_info(sites)')
-    cols = [r[1] for r in cur.fetchall()]
-    if 'cache_prefix' not in cols:
-        cur.execute('ALTER TABLE sites ADD COLUMN cache_prefix TEXT DEFAULT \"\"')
-        conn.commit()
-    conn.close()
-except Exception:
-    pass
-" 2>/dev/null || true
+    leanstack_maintenance_external python3 "${LIB_DIR}/db.py" ensure-site-columns "$DB_FILE"
     [ -f "$DB_FILE" ] && chmod 600 "$DB_FILE" 2>/dev/null || true
 }
 
@@ -965,6 +952,7 @@ Commands:
   wp:create       Provision a site using an agency profile (or site:create)
   site:php        Atomic zero-downtime PHP migration (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
+  site:placement  Inspect or reserve worker slots for an existing site (use --help for options)
   site:delete     Retire a site. Use --expected-site-id=ID to bind and safely retry a reviewed retirement.
   site:list       List all registered sites (--json supported)
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
@@ -1007,8 +995,13 @@ Options for wp:create:
     --admin-pass=secret          (Auto-generates if omitted)
     --memory-limit=512M          (Overrides profile default)
     --max-children=2             (Starting PHP worker cap per site, subject to capacity)
+    --placement=shared|dedicated (Dedicated reserves --max-children workers and their RAM budget)
     --cf                         (Enables Cloudflare Proxy & SSL headers)
     --site-title="My Store"      (Default: Domain name)
+
+Options for site:placement:
+  sudo lsctl site:placement example.com [--placement=dedicated --workers=N | --placement=shared]
+  Add --apply --expected-site-id=ID to commit the previewed choice. CPU scheduling stays shared.
 
 Options for site:pool:
   sudo lsctl site:pool example.com [--mode=ondemand|dynamic|static] [--max-children=N]
@@ -1030,7 +1023,7 @@ require_root() {
 # Decide ownership before any state-dependent mutation read.
 MAINTENANCE_REQUIRED=0
 case "$COMMAND" in
-    wp:create|site:create|site:delete|site:php|site:pool|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup|bridge:retire)
+    wp:create|site:create|site:delete|site:php|site:pool|site:placement|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup|bridge:retire)
         MAINTENANCE_REQUIRED=1 ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
@@ -1828,6 +1821,14 @@ else:
         exit 0
         ;;
 
+    site:placement)
+        [[ -n "${LEANSTACK_ROOT:-}" ]] || require_root
+        shift
+        ANGIE_CONF_DIR="${LEANSTACK_ANGIE_DIR:-${LEANSTACK_ROOT:-}/etc/angie}"
+        exec python3 "${LIB_DIR}/capacity.py" placement \
+            "${LEANSTACK_ROOT:-/}" "$DB_FILE" "${ANGIE_CONF_DIR}/angie.conf" "$@"
+        ;;
+
     site:pool)
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
@@ -2115,6 +2116,7 @@ EOF
         CLI_POOL_MODE=""
         unset CLI_MEM_LIMIT
         CLI_MAX_CHILDREN=""
+        PLACEMENT=shared
         CLI_CF=""
         CLI_TITLE=""
 
@@ -2127,6 +2129,7 @@ EOF
                 --admin-email=*) CLI_ADMIN_EMAIL="${arg#*=}" ;;
                 --admin-pass=*) CLI_ADMIN_PASS="${arg#*=}" ;;
                 --php=*) CLI_PHP="${arg#*=}" ;;
+                --placement=*) PLACEMENT="${arg#--placement=}" ;;
                 --pool-mode=*) CLI_POOL_MODE="${arg#*=}" ;;
                 --memory-limit=*) CLI_MEM_LIMIT="${arg#*=}" ;;
                 --max-children=*) CLI_MAX_CHILDREN="${arg#*=}"; [ -n "$CLI_MAX_CHILDREN" ] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
@@ -2152,6 +2155,12 @@ EOF
             echo "ERROR: Invalid admin username format." >&2
             exit 1
         fi
+
+        case "$PLACEMENT" in
+            shared) ;;
+            dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; exit 1; } ;;
+            *) echo "ERROR: --placement must be shared or dedicated." >&2; exit 1 ;;
+        esac
 
         # Parse YAML Profile safely using Python Helper (LS-20)
         PROFILE_DATA=""
@@ -2297,6 +2306,8 @@ if theme:
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
         SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
+        RESERVED_WORKERS=0
+        if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"
         CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL= CREATE_HOSTS=0
         CREATE_USER=0 CREATE_ACME_STATE=0 CREATE_DB=0 CREATE_DB_USER=0 FPM_RELOAD_UNIT="" CREATE_ANGIE_RELOADED=0
@@ -2325,7 +2336,7 @@ if theme:
             create_claim_file "$ZONE_FILE"
             leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
             CREATE_STAGE="registration for $DOMAIN"
-            db_exec "INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix) VALUES ('${DOMAIN}', '${USER_NAME}', '${PHP_VER}', 'dedicated', '${POOL_MODE}', '${MEMORY_LIMIT}', 'wp_', ${IS_CF}, '${PROFILE}', '${WEB_ROOT}', '${USER_NAME}_db', '${USER_NAME}_u', 'fixture', '${ADMIN_USER}', 'fixture', '${ADMIN_EMAIL}', 'latest', '${CACHE_KEY_SALT:-ls_${USER_NAME}_}');"
+            db_exec "INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix, reserved_workers) VALUES ('${DOMAIN}', '${USER_NAME}', '${PHP_VER}', 'dedicated', '${POOL_MODE}', '${MEMORY_LIMIT}', 'wp_', ${IS_CF}, '${PROFILE}', '${WEB_ROOT}', '${USER_NAME}_db', '${USER_NAME}_u', 'fixture', '${ADMIN_USER}', 'fixture', '${ADMIN_EMAIL}', 'latest', '${CACHE_KEY_SALT:-ls_${USER_NAME}_}', ${RESERVED_WORKERS});"
             echo ">>> Pool: ${POOL_MODE} max_children=${SITE_MAX_CHILDREN}"
             exit 0
         fi
@@ -2774,7 +2785,7 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         printf '%s\0' "$DOMAIN" "$USER_NAME" "$PHP_VER" "dedicated" "$POOL_MODE" "$MEMORY_LIMIT" \
             "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
             "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT" |
-            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN"
+            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN" "$RESERVED_WORKERS"
 
         trap leanstack_maintenance_release EXIT
 

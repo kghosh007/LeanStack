@@ -537,9 +537,11 @@ fi''')
                         continue
                     with connection:
                         try:
-                            with context.wrap_socket(connection, server_side=True):
-                                pass
-                        except ssl.SSLError:
+                            with context.wrap_socket(connection, server_side=True) as tls:
+                                # The probe reads to EOF. Send close_notify so a full handshake ends cleanly.
+                                tls.settimeout(2)
+                                tls.unwrap().close()
+                        except OSError:
                             pass
 
             worker = threading.Thread(target=serve)

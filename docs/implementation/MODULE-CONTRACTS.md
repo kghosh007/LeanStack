@@ -33,6 +33,12 @@ After verified teardown, one SQLite transaction removes the registration, clears
 
 On 4 December 2026 a staged CLI based on `74c90da` on the marked Ubuntu 24.04 amd64 host received one stock shop's domain and the other shop's ID. It returned 1 before prompting for confirmation. Both registrations matched their original readbacks. The test supplied neither confirmation nor a force flag.
 
+### Interrupted account creation
+
+Under the maintenance lease, `lsctl site:create` and `wp:create` reserve a domain, Unix name and random operation token in `pending_site_accounts` before calling `useradd`. A retry checks admission again. An unused reservation permits account allocation. An existing account must have the expected login, home, disabled shell, private primary group, tenant membership and operation marker in the root-managed fifth GECOS field. An unexpected account, group or occupied home stops the command before it claims or removes those resources.
+
+Final registration consumes the matching reservation and inserts the site in one SQLite transaction. The registration helper receives NUL-terminated fields through standard input. A failed insert retains the reservation. A failed creation can leave one row for retry or inspection. Existing registered sites need no migration. An interrupted development build that put the marker in the editable full-name field requires operator review of the account before retry. [Native and fixture evidence](evidence/HO-01.md#interrupted-account-creation)
+
 ### Writer migration
 
 1. Keep each public caller intact. Start with the registry identity used by a real operation. Bind each new contract to a stable site generation and validate it before acquiring or mutating site-owned resources.

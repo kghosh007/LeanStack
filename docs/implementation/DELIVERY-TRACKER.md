@@ -2,7 +2,7 @@
 
 **Current milestone — consolidate tenant lifecycle operations and their recovery checkpoints.** The bridge is archived and removed from the release. Each CDN-enabled or customized installation stays pending until its own cutover conditions hold. [Installed cutover](evidence/CL-06.md) · [Archive](evidence/CL-01.md) · [Architecture](../audits/2026-12-04/MODULAR-ARCHITECTURE.md)
 
-**Progress on 4 December 2026.** 22 of 53 tasks are complete within their recorded scope. One additional task passed locally and awaits hosted CI. Of the remaining 30 tasks, 16 are partial, seven are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
+**Progress on 5 December 2026.** 22 of 53 tasks are complete within their recorded scope. One additional task passed locally and awaits hosted CI. Of the remaining 30 tasks, 16 are partial, seven are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
 
 ## Product commitment
 
@@ -63,7 +63,7 @@ Capture a failing regression before each repair and record the successful check 
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Codex, candidate `f5b383c`. Retirement checkpoints service withdrawal, verifies Unix teardown and commits a replay receipt with deregistration. Create and reconcile still need resumable operations. [Service failures and replay](evidence/HO-01.md) · [Busy account and retry](evidence/WP-06.md) |
+| HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Retirement supports verified service withdrawal and registration-bound replay. Creation resumes the same Unix account after process death at `useradd`. Home and later allocations, and interrupted reconcile, remain open. [Lifecycle evidence](evidence/HO-01.md) · [Busy account and retry](evidence/WP-06.md) |
 | HO-02 | Partial | Angie edge | FX-03, FX-06 | Give vhost, certificate and mutable trusted-range publication a common ownership policy. Each writer stages, validates, reloads and observes its owned resource. Cover operator edits, failed activation and rollback while a second site serves. |
 | HO-03 | Partial | PHP runtime | AR-02, AR-03 | Give each site’s pool, versioned socket and PHP settings a publication owner. Validate candidate pool limits against admission. A failed reload keeps the last working pool, and real FPM traffic confirms success. |
 | HO-04 | Partial | Install and upgrade | AR-03, AR-05, HO-01, HO-02, HO-03 | Route install, repeat install, manual and nightly upgrade through the same resource owners. Record artifact identity and required package errors. Exercise rollback, retained stock packages, supported version transitions and tenant-preserving uninstall. |

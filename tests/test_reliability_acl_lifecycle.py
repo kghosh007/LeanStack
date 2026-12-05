@@ -91,7 +91,7 @@ exec /usr/bin/openssl "$@"''')
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             return connection.execute('SELECT domain,user FROM sites').fetchall()
 
-    def interrupt_account_creation(self) -> tuple[Path, str]:
+    def interrupt_account_creation(self, *settings: str) -> tuple[Path, str]:
         """Kill the CLI after useradd publishes its passwd entry and before the shell records success."""
         account = self.root / 'passwd-entry'
         calls = self.root / 'useradd-calls'
@@ -113,7 +113,8 @@ exec /usr/bin/getent "$@"''')
         self.fixture.stub('id', '''if [[ "$1" == -Gn ]]; then echo "$2 tenants"; else exec /usr/bin/id "$@"; fi''')
         anchor = 'CREATE_STAGE="home directory creation for $USER_NAME"'
         self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
-        result = self.fixture.create('interrupted.example.test')
+        result = self.fixture.control('lsctl', 'wp:create', '--domain=interrupted.example.test',
+                                      '--admin-email=fixture@example.test', '--memory-limit=256M', *settings)
         self.assertEqual(result.returncode, -9, result.stderr)
         self.fixture.edit('lsctl', 'kill -KILL "$BASHPID"\n        ' + anchor, anchor)
         user = account.read_text().split(':')[0]
@@ -121,6 +122,26 @@ exec /usr/bin/getent "$@"''')
         self.assertEqual(self.rows(), [])
         self.fixture.assert_ok(self.fixture.contender())
         return account, user
+
+    def test_pending_create_resumes_original_settings_and_rejects_conflicts(self):
+        _, user = self.interrupt_account_creation('--admin-user=original_admin', '--admin-pass=fixture-original',
+                                                  '--max-children=1', '--placement=dedicated',
+                                                  '--php=8.5', '--cf=on', '--acme-staging')
+        args = ('site:create', '--domain=interrupted.example.test')
+        # Recovery must remain possible even when the source profile is removed.
+        self.fixture.env['LEANSTACK_PROFILES'] = str(self.root / 'removed-profiles.yaml')
+        for option in ('--placement=shared', '--php=8.4', '--profile=woocommerce', '--admin-pass=fixture-changed'):
+            result = self.fixture.control('lsctl', *args, option)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('conflict', result.stderr.lower())
+            self.assertNotIn('fixture-changed', result.stderr)
+            self.assertFalse((self.host / 'home' / user).exists())
+            self.assertEqual(self.rows(), [])
+        self.fixture.assert_ok(self.fixture.control('lsctl', *args))
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
+            row = db.execute('SELECT user,php_version,admin_user,admin_pass,admin_email,is_cf,reserved_workers FROM sites').fetchone()
+            self.assertEqual(row, (user, '8.5', 'original_admin', 'fixture-original', 'fixture@example.test', 1, 1))
+        self.unchanged_other()
 
     def test_account_creation_retry_reuses_the_published_identity(self) -> None:
         """Retry the other public spelling and register the original Unix account exactly once."""

@@ -244,6 +244,74 @@ def ensure_site_columns(conn: sqlite3.Connection) -> None:
                      "CHECK(typeof(reserved_workers)='integer' AND reserved_workers BETWEEN 0 AND 999999999)")
 
 
+# The CLI transports effective settings in this order through a private pipe. Only the
+# first twelve fields can be overridden explicitly. The rest come from the selected profile.
+CREATE_FIELDS = ("profile", "admin-user", "admin-email", "admin-pass", "php", "pool-mode",
+                 "memory-limit", "max-children", "cf", "site-title", "placement", "acme-staging",
+                 "cache", "timezone", "components")
+CREATE_INPUT_LIMIT = 1024 * 1024
+
+
+def create_input() -> list[str]:
+    """Read one bounded local CLI request without putting credentials in subprocess arguments.
+    Why: WordPress passwords and multi-line profile values must survive a retry byte for byte.
+    Args: None.
+    How: Read up to one MiB of NUL-terminated UTF-8 fields from standard input.
+    Returns: The decoded fields. Incomplete or oversized input raises ValueError.
+    """
+    data = sys.stdin.buffer.read(CREATE_INPUT_LIMIT + 1)
+    if len(data) > CREATE_INPUT_LIMIT or not data.endswith(b"\0"):
+        raise ValueError("Invalid or oversized site creation request")
+    return data[:-1].decode().split("\0")
+
+
+def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: list[str]) -> None:
+    """Reserve a Unix identity and its original site configuration together.
+    Why: A process can stop as soon as useradd publishes the new identity.
+    Args: db_path is the private registry, domain and user are validated tenant names, token is its nonce, fields are resolved settings in CREATE_FIELDS order.
+    How: Store one versioned settings blob in the same INSERT as the account reservation under the caller's host lease.
+    Returns: None after commit. A duplicate reservation or invalid field count fails before resource allocation.
+    """
+    if len(fields) != len(CREATE_FIELDS):
+        raise ValueError("Incomplete site creation settings")
+    data = b"v1\0" + "\0".join(fields).encode()
+    with closing(get_connection(db_path)) as conn, conn:
+        conn.execute("INSERT INTO pending_site_accounts(domain,user,token,settings) VALUES(?,?,?,?)",
+                     (domain, user, token, data))
+
+
+def original_creation(db_path: str, domain: str, options: list[str]) -> list[str]:
+    """Select the original settings or request normal resolution of a fresh or legacy reservation.
+    Why: A changed profile or explicit override must not silently change a pending installation.
+    Args: db_path is the private registry, domain is the validated name, options are the retry's raw CLI arguments.
+    How: Check the stored version and fields, then compare supplied settings with the saved values. Report only the conflicting option name.
+    Returns: Saved values in CREATE_FIELDS order, or an empty list for fresh and pre-snapshot rows. Invalid snapshots and conflicts raise ValueError.
+    """
+    rows = query(db_path, "SELECT settings FROM pending_site_accounts WHERE domain=?", [domain])
+    if not rows or rows[0][0] is None:
+        return []
+    data: object = rows[0][0]
+    if not isinstance(data, bytes) or not data.startswith(b"v1\0") or len(data) > CREATE_INPUT_LIMIT + 3:
+        raise ValueError("Invalid pending site settings")
+    fields = data[3:].decode().split("\0")
+    if len(fields) != len(CREATE_FIELDS):
+        raise ValueError("Incomplete pending site settings")
+    saved = dict(zip(CREATE_FIELDS, fields, strict=True))
+    supplied: dict[str, str] = {}
+    for option in options:
+        key, separator, value = option.removeprefix("--").partition("=")
+        if option == "--acme-staging":
+            supplied[key] = "1"
+        elif option == "--cf" or (key == "cf" and separator):
+            supplied[key] = "1" if option == "--cf" or value == "on" else "0"
+        elif separator and key in CREATE_FIELDS[:12]:
+            supplied[key] = value
+    for key, value in supplied.items():
+        if saved[key] != value:
+            raise ValueError(f"Site creation settings conflict for --{key}. Resume with the original settings.")
+    return fields
+
+
 def set_reserved_workers(conn: sqlite3.Connection, site_id: int, domain: str, workers: int) -> None:
     """Set an admitted worker floor on the registration within the caller's transaction.
     Why: Retirement must release the reservation with the site and domain reuse must start with a fresh identity.
@@ -337,6 +405,22 @@ def main() -> None:
         with closing(get_connection(db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             ensure_site_columns(conn)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_site_accounts)")}
+            if columns and "settings" not in columns:
+                conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN settings BLOB")
+
+    elif cmd in ("reserve-creation", "original-creation"):
+        try:
+            if cmd == "reserve-creation" and len(sys.argv) == 6:
+                reserve_creation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], create_input())
+            elif cmd == "original-creation" and len(sys.argv) == 4:
+                original = original_creation(db_path, sys.argv[3], create_input())
+                # The trailing record proves the producer finished before the shell consumes any values.
+                sys.stdout.buffer.write(("\0".join([*original, "complete", ""])).encode())
+            else:
+                raise ValueError("Invalid site creation registry arguments")
+        except (ValueError, sqlite3.Error) as error:
+            sys.exit(f"ERROR: {error}")
 
     elif cmd == "finish-site-creation":
         if len(sys.argv) not in (4, 5):

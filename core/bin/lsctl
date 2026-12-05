@@ -407,6 +407,129 @@ create_check_account() {
     return 1
 }
 
+# Resolve the settings for a new installation using its selected profile and CLI overrides.
+# Args: none. The caller sets the domain and CLI variables and holds the maintenance lease.
+# Stdout: none. Populates effective WordPress, runtime and placement settings for reservation.
+# Returns: zero after validating the request. An invalid profile, failed admission prerequisite or missing email stops creation.
+create_resolve_settings() {
+    case "$PLACEMENT" in
+        shared) ;;
+        dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; exit 1; } ;;
+        *) echo "ERROR: --placement must be shared or dedicated." >&2; exit 1 ;;
+    esac
+
+    # Parse YAML Profile safely using Python Helper (LS-20)
+    PROFILE_DATA=""
+    if [ -f "${LIB_DIR}/profiles.py" ]; then
+        if ! PROFILE_DATA=$(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" get "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
+            echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
+            exit 1
+        fi
+    else
+        if ! PROFILE_DATA=$(leanstack_maintenance_external python3 -c "
+import sys, json
+try:
+    import yaml
+    with open(sys.argv[1], 'r') as f:
+        data = yaml.safe_load(f) or {}
+    p = data.get(sys.argv[2])
+    if not p: sys.exit(2)
+    print(json.dumps(p))
+except Exception:
+    sys.exit(1)
+" "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
+            echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
+            exit 1
+        fi
+    fi
+
+    # Parse the selected profile once. Keep passwords out of child process arguments.
+    local -a values
+    mapfile -d '' -t values < <(leanstack_maintenance_external python3 -c '
+import json, re, sys
+profile = json.load(sys.stdin)
+plugins = profile.get("plugins") or []
+required = profile.get("required_plugins", [])
+theme = profile.get("theme") or ""
+require_theme = profile.get("require_theme", False)
+slug = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+if not isinstance(plugins, list) or not isinstance(required, list) or any(
+        not isinstance(item, str) or not slug.fullmatch(item) for item in [*plugins, *required]):
+    sys.exit("ERROR: Profile plugins and required_plugins must be lists of WordPress slugs.")
+if not set(required) <= set(plugins):
+    sys.exit("ERROR: Every required plugin must also appear in plugins.")
+if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
+        (theme or require_theme) and not slug.fullmatch(theme)):
+    sys.exit("ERROR: Expected a theme slug and a boolean require_theme.")
+components = [f"plugin\t{item}\t{int(item in required)}" for item in dict.fromkeys(plugins)]
+if theme:
+    components.append(f"theme\t{theme}\t{int(require_theme)}")
+fields = [profile.get("admin_user", ""), profile.get("admin_email", ""), profile.get("admin_pass", ""),
+          profile.get("php", "8.5"), profile.get("pool_mode", "ondemand"), profile.get("memory_limit", "256M"),
+          profile.get("timezone", "UTC"), profile.get("cache", "on"), int(bool(profile.get("cf", False))),
+          "\n".join(components)]
+values = [str(field) for field in fields]
+if any("\0" in value for value in values):
+    sys.exit("ERROR: NUL in site profile settings")
+sys.stdout.buffer.write(("\0".join(values) + "\0").encode())
+' <<< "$PROFILE_DATA")
+    (( ${#values[@]} == 10 )) || { echo "ERROR: Could not resolve site profile settings." >&2; exit 1; }
+    P_ADMIN_USER=${values[0]} P_ADMIN_EMAIL=${values[1]} P_ADMIN_PASS=${values[2]} P_PHP=${values[3]}
+    P_POOL_MODE=${values[4]} P_MEM=${values[5]} P_TIMEZONE=${values[6]} P_CACHE=${values[7]}
+    P_CF=${values[8]} COMPONENTS=${values[9]}
+
+    ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
+    if [ -z "$ADMIN_USER" ]; then
+        RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
+        ADMIN_USER="admin_${RAND_ADMIN_SUFFIX}"
+    fi
+
+    ADMIN_EMAIL="${CLI_ADMIN_EMAIL:-$P_ADMIN_EMAIL}"
+    if [ -z "$ADMIN_EMAIL" ]; then
+        if [ -n "${LEANSTACK_ROOT:-}" ]; then
+            ADMIN_EMAIL="admin@test.local"
+        elif [ -t 0 ]; then
+            while true; do
+                read -r -p "? Enter WordPress Admin Email for ${DOMAIN}: " INPUT_EMAIL
+                INPUT_EMAIL=$(echo "$INPUT_EMAIL" | tr -d '[:space:]')
+                if [[ "$INPUT_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+                    ADMIN_EMAIL="$INPUT_EMAIL"
+                    break
+                else
+                    echo "  ✖ Invalid email address format. Please enter a valid email (e.g. admin@${DOMAIN}):" >&2
+                fi
+            done
+        else
+            echo "ERROR: Admin email is required. Please specify --admin-email=<email> when running in non-interactive mode." >&2
+            exit 1
+        fi
+    else
+        if ! [[ "$ADMIN_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+            echo "ERROR: Invalid admin email format '$ADMIN_EMAIL'." >&2
+            exit 1
+        fi
+    fi
+
+    ADMIN_PASS="${CLI_ADMIN_PASS:-$P_ADMIN_PASS}"
+    PHP_VER="${CLI_PHP:-$P_PHP}"
+    POOL_MODE="${CLI_POOL_MODE:-$P_POOL_MODE}"
+    case "$POOL_MODE" in
+        ondemand|dynamic|static) ;;
+        *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
+    esac
+    MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
+    MEMORY_SOURCE="profile ${PROFILE} memory_limit"
+    if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
+    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
+        "$MEMORY_SOURCE" >/dev/null || exit 1
+    SITE_TITLE="${CLI_TITLE:-$DOMAIN}"
+    [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
+    CACHE_ARG="$P_CACHE"
+    TIMEZONE="$P_TIMEZONE"
+
+    if [[ -z "$ADMIN_PASS" ]]; then ADMIN_PASS=$(openssl rand -hex 12); fi
+}
+
 # Publish the reserved account's home, or verify the same unpopulated directory on retry.
 # Args: $1 is the absolute home path derived from USER_NAME under the maintenance lease.
 # Stdout: none. Sets CREATE_HOME_SLOT and CREATE_HOME_WITNESS for the handoff to file provisioning.
@@ -938,7 +1061,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS pending_site_accounts (
     domain TEXT PRIMARY KEY COLLATE NOCASE NOT NULL,
     user TEXT UNIQUE NOT NULL,
-    token TEXT UNIQUE NOT NULL
+    token TEXT UNIQUE NOT NULL,
+    settings BLOB
 );
 "
     leanstack_maintenance_external python3 "${LIB_DIR}/db.py" ensure-site-columns "$DB_FILE"
@@ -2220,120 +2344,27 @@ EOF
             exit 1
         fi
 
-        case "$PLACEMENT" in
-            shared) ;;
-            dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; exit 1; } ;;
-            *) echo "ERROR: --placement must be shared or dedicated." >&2; exit 1 ;;
-        esac
-
-        # Parse YAML Profile safely using Python Helper (LS-20)
-        PROFILE_DATA=""
-        if [ -f "${LIB_DIR}/profiles.py" ]; then
-            if ! PROFILE_DATA=$(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" get "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
-                echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
-                exit 1
-            fi
+        # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
+        create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
+                       IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS)
+        mapfile -d '' -t saved < <(printf '%s\0' "$@" | leanstack_maintenance_external python3 "${LIB_DIR}/db.py" original-creation "$DB_FILE" "$DOMAIN")
+        if (( ${#saved[@]} == 0 )) || [[ "${saved[-1]}" != complete ]]; then
+            echo "ERROR: Could not read original site creation settings." >&2
+            exit 1
+        fi
+        if (( ${#saved[@]} == 1 )); then
+            create_resolve_settings
         else
-            if ! PROFILE_DATA=$(leanstack_maintenance_external python3 -c "
-import sys, json
-try:
-    import yaml
-    with open(sys.argv[1], 'r') as f:
-        data = yaml.safe_load(f) or {}
-    p = data.get(sys.argv[2])
-    if not p: sys.exit(2)
-    print(json.dumps(p))
-except Exception:
-    sys.exit(1)
-" "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
-                echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
-                exit 1
+            (( ${#saved[@]} == ${#create_fields[@]} + 1 )) || { echo "ERROR: Incomplete pending site settings." >&2; exit 1; }
+            for i in "${!create_fields[@]}"; do
+                printf -v "${create_fields[i]}" '%s' "${saved[i]}"
+            done
+            CLI_MAX_CHILDREN=$SITE_MAX_CHILDREN
+            MEMORY_SOURCE="original site creation settings"
+            if [[ "$ACME_STAGING" == 1 ]]; then
+                ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory
             fi
         fi
-
-        P_ADMIN_USER=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_user', ''))" "$PROFILE_DATA")
-        P_ADMIN_EMAIL=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_email', ''))" "$PROFILE_DATA")
-        P_ADMIN_PASS=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('admin_pass', ''))" "$PROFILE_DATA")
-        P_PHP=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('php', '8.5'))" "$PROFILE_DATA")
-        P_POOL_MODE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('pool_mode', 'ondemand'))" "$PROFILE_DATA")
-        P_MEM=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('memory_limit', '256M'))" "$PROFILE_DATA")
-        P_TIMEZONE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('timezone', 'UTC'))" "$PROFILE_DATA")
-        P_CACHE=$(leanstack_maintenance_external python3 -c "import json, sys; print(json.loads(sys.argv[1]).get('cache', 'on'))" "$PROFILE_DATA")
-        P_CF=$(leanstack_maintenance_external python3 -c "import json, sys; print('1' if json.loads(sys.argv[1]).get('cf', False) else '0')" "$PROFILE_DATA")
-        # Parse component requirements before allocating any tenant resources.
-        COMPONENTS=$(leanstack_maintenance_external python3 -c '
-import json, re, sys
-profile = json.loads(sys.argv[1])
-plugins = profile.get("plugins") or []
-required = profile.get("required_plugins", [])
-theme = profile.get("theme") or ""
-require_theme = profile.get("require_theme", False)
-slug = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
-if not isinstance(plugins, list) or not isinstance(required, list) or any(
-        not isinstance(item, str) or not slug.fullmatch(item) for item in [*plugins, *required]):
-    sys.exit("ERROR: Profile plugins and required_plugins must be lists of WordPress slugs.")
-if not set(required) <= set(plugins):
-    sys.exit("ERROR: Every required plugin must also appear in plugins.")
-if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
-        (theme or require_theme) and not slug.fullmatch(theme)):
-    sys.exit("ERROR: Expected a theme slug and a boolean require_theme.")
-for item in dict.fromkeys(plugins):
-    print("plugin", item, int(item in required), sep="\t")
-if theme:
-    print("theme", theme, int(require_theme), sep="\t")
-' "$PROFILE_DATA")
-
-
-        ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
-        if [ -z "$ADMIN_USER" ]; then
-            RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
-            ADMIN_USER="admin_${RAND_ADMIN_SUFFIX}"
-        fi
-
-        ADMIN_EMAIL="${CLI_ADMIN_EMAIL:-$P_ADMIN_EMAIL}"
-        if [ -z "$ADMIN_EMAIL" ]; then
-            if [ -n "${LEANSTACK_ROOT:-}" ]; then
-                ADMIN_EMAIL="admin@test.local"
-            elif [ -t 0 ]; then
-                while true; do
-                    read -r -p "? Enter WordPress Admin Email for ${DOMAIN}: " INPUT_EMAIL
-                    INPUT_EMAIL=$(echo "$INPUT_EMAIL" | tr -d '[:space:]')
-                    if [[ "$INPUT_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-                        ADMIN_EMAIL="$INPUT_EMAIL"
-                        break
-                    else
-                        echo "  ✖ Invalid email address format. Please enter a valid email (e.g. admin@${DOMAIN}):" >&2
-                    fi
-                done
-            else
-                echo "ERROR: Admin email is required. Please specify --admin-email=<email> when running in non-interactive mode." >&2
-                exit 1
-            fi
-        else
-            if ! [[ "$ADMIN_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
-                echo "ERROR: Invalid admin email format '$ADMIN_EMAIL'." >&2
-                exit 1
-            fi
-        fi
-
-        ADMIN_PASS="${CLI_ADMIN_PASS:-$P_ADMIN_PASS}"
-        PHP_VER="${CLI_PHP:-$P_PHP}"
-        POOL_MODE="${CLI_POOL_MODE:-$P_POOL_MODE}"
-        case "$POOL_MODE" in
-            ondemand|dynamic|static) ;;
-            *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
-        esac
-        MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
-        MEMORY_SOURCE="profile ${PROFILE} memory_limit"
-        if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
-        leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
-            "$MEMORY_SOURCE" >/dev/null || exit 1
-        SITE_TITLE="${CLI_TITLE:-$DOMAIN}"
-        [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
-        CACHE_ARG="$P_CACHE"
-        TIMEZONE="$P_TIMEZONE"
-
-        [ -z "$ADMIN_PASS" ] && ADMIN_PASS=$(openssl rand -hex 12)
 
         EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
         [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
@@ -2449,7 +2480,8 @@ except (OSError, ValueError) as error:
         groupadd -f valkey
         if [[ -z "$CREATE_ACCOUNT_TOKEN" ]]; then
             CREATE_ACCOUNT_TOKEN=$(openssl rand -hex 16)
-            db_exec 'INSERT INTO pending_site_accounts(domain,user,token) VALUES(?,?,?);' "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
+            for field in "${create_fields[@]}"; do printf '%s\0' "${!field}"; done |
+                leanstack_maintenance_external python3 "${LIB_DIR}/db.py" reserve-creation "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
         fi
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             CREATE_PENDING="system account and group for $USER_NAME"

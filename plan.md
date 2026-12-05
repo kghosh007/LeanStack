@@ -8,9 +8,11 @@ The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual c
 
 Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
+**Local CLI release scope.** Deliver the 20 outstanding rows in phases 1 through 6 below. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 46/53. Phase 7 is outside this implementation. Ubuntu 22.04 on amd64 and arm64 and Ubuntu 24.04 on arm64 remain pending until test runners are available.
+
 ### 1. Make tenant retirement and runtime changes recoverable · 4 remaining · target 30/53
 
-**First change, issue #0220.** In `lsctl site:delete`, failure of Angie validation, Angie reload or PHP-FPM reload can be discarded. Removal of the pool file also erases the clue the retry uses to decide which FPM service to reload. Returning a nonzero status alone would leave that retry unsafe. [Retirement entry point](core/bin/lsctl) · [Existing CLI failure fixtures](tests/test_reliability_acl_lifecycle.py)
+**Next implementation on 6 December 2026.** HO-01 resumes the original effective site settings. Save them with the account reservation and reject conflicting retries before touching tenant resources. Exercise a changed profile, interrupted WordPress file and database provisioning, and a neighboring shop. Existing evidence covers retirement and the empty document root. [Recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation)
 
 | Task | Proposed commit sequence | Evidence to close |
 | --- | --- | --- |

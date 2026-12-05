@@ -35,6 +35,30 @@ def fixture_observations():
 
 
 class TestPhase8Lifecycle(unittest.TestCase):
+    def test_duplicate_case_requires_the_selected_domain_conflict(self):
+        source = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        lifecycle = source.split("\nlifecycle() {", 1)[1].split("\n}", 1)[0]
+        script = r'''
+set -eu
+run=$1 A=fixture-a.example.test php=8.5 account=test site_php=8.5
+snapshot() { if [[ "$1" == "$run/duplicate.json" ]]; then exit 0; fi; }
+order_snapshot() { :; }
+site() { :; }
+create() { printf '%s\n' "$message"; return "$status"; }
+fail() { exit 1; }
+'''
+        script += '\nmessage=$2 status=$3\nlifecycle() {' + lifecycle + '\n}\nlifecycle'
+        with tempfile.TemporaryDirectory() as directory:
+            for message, status, expected in (
+                ("ERROR: Domain fixture-a.example.test is already registered.", "1", 0),
+                ("ERROR: Domain fixture-b.example.test is already registered.", "1", 1),
+                ("busy", "75", 1), ("unrelated failure", "1", 1), ("success", "0", 1),
+            ):
+                with self.subTest(message=message):
+                    result = subprocess.run(["bash", "-c", script, "case", directory, message, status],
+                                            capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, expected)
+
     def test_create_retries_only_a_preallocation_lease_conflict(self):
         source = (INTEGRATION / "phase8_lifecycle.sh").read_text()
         create = source.split("\ncreate() {", 1)[1].split("\n}", 1)[0]

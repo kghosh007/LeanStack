@@ -849,7 +849,7 @@ seed() {
 }
 
 lifecycle() {
-    local old_account old_php target
+    local old_account old_php target duplicate_status=0
     phase=lifecycle-baseline
     snapshot "$run/before.json"
     order_snapshot "$run/before-orders.json"
@@ -857,7 +857,10 @@ lifecycle() {
     old_account=$account old_php=$site_php target=${P8_MIGRATE_PHP:-$php}
     [[ "$target" =~ ^8\.[1-5]$ ]]
     phase=duplicate-and-pool
-    if create "$A" default; then fail 'duplicate site was accepted'; fi
+    create "$A" default >"$run/duplicate.stdout" || duplicate_status=$?
+    if [[ "$duplicate_status" != 1 ]] || ! grep -Fxq "ERROR: Domain $A is already registered." "$run/duplicate.stdout"; then
+        fail 'the CLI did not report the expected duplicate registration'
+    fi
     snapshot "$run/duplicate.json"
     check compare "$run/before.json" "$run/duplicate.json" both
     lsctl site:pool "$A" --mode=dynamic --max-children=2

@@ -7,19 +7,16 @@ import os
 from pathlib import Path
 import sys
 
-for directory in (Path(__file__).resolve().parents[1] / "lib", Path("/opt/leanstack/core/lib"), Path("/etc/lsctl/lib")):
-    if (directory / "tenant_config.py").is_file():
-        sys.path.insert(0, str(directory))
-        break
-
-from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
-from tenant_config import publish_cloudflare_ranges
-
 MAX_FEED_BYTES = 64 * 1024
 
 
 def render_ranges(body: bytes) -> bytes:
-    """Require one complete successful API response and canonical public CIDRs from both families."""
+    """Render Angie's trusted proxy list from a complete Cloudflare response.
+    Why: A partial feed would discard valid proxies from the working configuration.
+    Args: body contains at most 64 KiB of JSON from the public ranges endpoint.
+    How: Validate success, both address families and each distinct canonical public network.
+    Returns: Deterministically ordered Angie directives, or ValueError on invalid input.
+    """
     if len(body) > MAX_FEED_BYTES:
         raise ValueError("Cloudflare response exceeds 64 KiB")
     feed = json.loads(body)
@@ -44,7 +41,12 @@ def render_ranges(body: bytes) -> bytes:
 
 
 def fetch_ranges() -> bytes:
-    """Fetch a bounded response over authenticated HTTPS without redirects. Raise on incomplete transfer."""
+    """Fetch Cloudflare's published network ranges.
+    Why: Only a verified HTTPS response from the configured endpoint may update proxy trust.
+    Args: None.
+    How: Require HTTP 200, read at most 64 KiB plus one byte, validate the body and close the connection.
+    Returns: Rendered Angie configuration. Transport, HTTP and validation errors propagate.
+    """
     connection = http.client.HTTPSConnection("api.cloudflare.com", timeout=8)
     try:
         connection.request("GET", "/client/v4/ips", headers={"Accept": "application/json", "User-Agent": "LeanStack"})
@@ -61,7 +63,20 @@ def fetch_ranges() -> bytes:
 
 
 def main() -> int:
-    """Return zero after checked activation, 75 on contention, or one with a diagnostic on failure."""
+    """Refresh proxy trust for the CLI and scheduled service.
+    Why: A single maintenance owner must validate and activate the updated Angie generation.
+    Args: None.
+    How: Locate the installed libraries, acquire the lease, fetch the feed and delegate publication.
+    Returns: Exit status 0 on activation, 75 on contention or 1 on operational failure.
+    """
+    for directory in (Path(__file__).resolve().parents[1] / "lib", Path("/opt/leanstack/core/lib"), Path("/etc/lsctl/lib")):
+        if (directory / "tenant_config.py").is_file():
+            sys.path.insert(0, str(directory))
+            break
+
+    from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
+    from tenant_config import publish_cloudflare_ranges
+
     try:
         with MaintenanceLock() as lock:
             if os.environ.get("LEANSTACK_ROOT"):

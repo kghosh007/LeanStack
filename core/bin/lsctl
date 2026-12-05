@@ -2590,12 +2590,7 @@ CREATE USER '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
 EOF
         CREATE_DB_USER=1 CREATE_PENDING=
         CREATE_STAGE="database grant for ${DB_USER}@localhost"
-        # The generated identifier contains only letters, digits and underscores.
-        # MariaDB treats underscores as wildcards specifically in database-level grants.
-        GRANT_DATABASE=${DB_NAME//_/\\_}
-        mariadb <<EOF
-GRANT ALL PRIVILEGES ON \`${GRANT_DATABASE}\`.* TO '${DB_USER}'@'localhost';
-EOF
+        command python3 "${LIB_DIR}/tenant_grants.py" "$DB_NAME" "$DB_USER"
 
         # PHP-FPM pool from the host budget and this site's memory_limit.
         CREATE_STAGE="PHP pool publication for $USER_NAME"

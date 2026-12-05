@@ -1132,7 +1132,7 @@ exit 0""")
 
     def test_create_grants_only_the_registered_schema(self):
         grant = self.root / "create-grant"
-        self.fixture.stub("mariadb", "sed -n '/^GRANT /p' >> " + shlex.quote(str(grant)))
+        self.fixture.stub("mariadb", "sed -n '/^GRANT /p' | tee -a " + shlex.quote(str(grant)))
         self.fixture.assert_ok(self.fixture.create("grants.example.test"))
         with closing(sqlite3.connect(self.fixture.env["LEANSTACK_DB"])) as db:
             schema, user = db.execute("SELECT db_name, db_user FROM sites WHERE domain = ?",
@@ -1142,9 +1142,18 @@ exit 0""")
         self.assertEqual(grant.read_text().strip(), f"GRANT ALL PRIVILEGES ON `{literal}`.* TO '{user}'@'localhost';")
         self.unchanged_other()
 
+    def test_create_requires_database_grant_readback_before_publishing_php(self):
+        self.fixture.stub("mariadb", "cat >/dev/null")
+        result = self.fixture.create("unverified.example.test")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("grant", result.stderr.lower())
+        self.assertEqual(self.rows(), [])
+        self.assertFalse(list((self.host / "etc/php").glob("*/fpm/pool.d/*.conf")))
+        self.unchanged_other()
+
     def test_create_keeps_tenant_resources_when_service_withdrawal_is_unconfirmed(self):
         calls = self.root / 'sql-calls'
-        self.fixture.stub('mariadb', 'echo "$*" >> ' + shlex.quote(str(calls)) + '\ncat >/dev/null')
+        self.fixture.stub('mariadb', 'echo "$*" >> ' + shlex.quote(str(calls)) + "\nsed -n '/^GRANT /s/;$//p'")
         self.fixture.stub('systemctl', '[[ "$*" != "reload php8.5-fpm" ]] || exit 43')
         result = self.fixture.create('unconfirmed.example.test')
         self.assertEqual(result.returncode, 43, result.stderr)
@@ -1196,7 +1205,7 @@ exit 0""")
 [[ "$*" != *'CREATE DATABASE'* ]] || exit 19
 cat >/dev/null''')
         self.assert_rollback(19, 'database creation', True)
-        self.fixture.stub('mariadb', 'cat >/dev/null')
+        self.fixture.stub("mariadb", "sed -n '/^GRANT /s/;$//p'")
         self.fixture.stub('php-fpm8.5', 'exit 20')
         self.assert_rollback(20, 'PHP-FPM validation', True)
         self.fixture.stub('php-fpm8.5', 'exit 0')

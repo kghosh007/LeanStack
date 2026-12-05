@@ -97,6 +97,16 @@ class TestIntegrationGuard(unittest.TestCase):
     def test_rejects_development_host_identity(self):
         self.assert_rejected(self.run_guard(origin=VM_ID))
 
+    def test_mariadb_patch_refuses_before_allocating_evidence(self):
+        evidence = Path(self.work) / "evidence"
+        result = subprocess.run(
+            ["bash", str(GUARD.with_name("mariadb_patch.sh")), "unused.deb", str(evidence)],
+            env=dict(os.environ, LEANSTACK_EXPECTED_MACHINE_ID=VM_ID, LEANSTACK_ORIGIN_MACHINE_ID=VM_ID),
+            cwd=self.work, capture_output=True, text=True, timeout=5,
+        )
+        self.assert_rejected(result)
+        self.assertFalse(evidence.exists())
+
     def test_rejects_missing_or_invalid_expected_identity(self):
         for arguments in [[], [VM_ID], [VM_ID, ORIGIN_ID, OTHER_ID]]:
             with self.subTest(argument_count=len(arguments)):

@@ -2,17 +2,17 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 25 open tasks, 18 lead to the local CLI release and seven belong to later milestones. Each phase target assumes that all earlier open tasks have passed.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 24 open tasks, 17 lead to the local CLI release and seven belong to later milestones. Each phase target assumes that all earlier open tasks have passed.
 
-**Update on 6 December 2026.** Delivery is 28/53. Two of the 20 local CLI outcomes are complete. Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
+**Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
 Local worker reservations, named staging certificate issuance and origin TLS reporting on vendor packages are qualified. [Placement](docs/implementation/evidence/PL-01.md) · [Certificates](docs/implementation/evidence/SC-01.md) · [TLS groups](docs/implementation/evidence/SC-02.md)
 
 Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
-**Local CLI release scope.** The original release batch contains 20 rows in phases 1 through 6 below. WP-05 has passed on the origin and HO-06 has passed on the installed offline CLI. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 46/53. Phase 7 is outside this implementation. Ubuntu 22.04 on amd64 and arm64 and Ubuntu 24.04 on arm64 remain pending until test runners are available.
+**Local CLI release scope.** The original release batch contains 20 rows in phases 1 through 6 below. WP-05 has passed on the origin, HO-06 has passed on the installed offline CLI, and HO-05 has passed for the qualified MariaDB patch. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 46/53. Phase 7 is outside this implementation. Ubuntu 22.04 on amd64 and arm64 and Ubuntu 24.04 on arm64 remain pending until test runners are available.
 
-### 1. Make tenant retirement and runtime changes recoverable · 4 remaining · target 32/53
+### 1. Make tenant retirement and runtime changes recoverable · 4 remaining · target 33/53
 
 **HO-01 on 6 December 2026.** New reservations retain the effective settings. The marked VPS resumed with the original UID, PHP version and document root after the profile disappeared. Next, verify recovery after WordPress files, database grants and runtime configuration are published. [Recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation)
 
@@ -23,11 +23,11 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 | HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
 | AR-05 | Repair cumulative Ruff, mypy and callable findings against the adoption base. Run all three local jobs on the same candidate before recording hosted CI. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |
 
-### 2. Route host entry points through their owners · 3 remaining · target 35/53
+### 2. Route host entry points through their owners · 2 remaining · target 35/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| HO-05 | `refactor(db): unify tenant database and grant reconciliation` | Create, retire and restore one tenant. Read back grants and durable defaults. Preserve explicit host overrides and the other tenant's writes across retry and a compatible DB transition. |
+| HO-05 | Completed for MariaDB 10.11.13 to 10.11.14 on Ubuntu 24.04 amd64. [Evidence](docs/implementation/evidence/HO-05.md) | Create, retire and restore one tenant. Read back grants and durable defaults. Preserve explicit host overrides and the other tenant's writes across retry and a compatible DB transition. |
 | HO-06 | Completed through the two installed command names. [CLI evidence](docs/implementation/evidence/HO-06.md) | Check installed `lsctl` and `cpctl` offline. Compare exit codes and supported JSON for success, busy, conflict, partial completion and missing dependencies. Preserve existing flags and redaction. |
 | HO-04 | `refactor(deploy): reuse resource owners on install and upgrade`. Migrate bootstrap/reinstall, manual/nightly upgrade, and rollback/uninstall in reviewable commits. Include #0203, where recovery after a failed WP-CLI download encounters package-owned PHP module links. | Observe package failure, retry, artifact identity, repeat install, supported transitions and a tenant-preserving uninstall. Existing sites and package-owned links must survive recovery. |
 | QA-01 | `test(release): qualify fresh and populated Ubuntu 24.04 amd64 journeys` | Run the shipped entry points on two independent fixtures. Verify named HTTPS checkout, durable orders, reboot, scheduled cron and timer-driven log rotation. If the historical image cannot be seeded, record its exact blocker and keep the fresh result. [Pilot procedure](docs/implementation/phase-8-validation.md) |

@@ -414,7 +414,7 @@ class ControlMutationTests(LockProcessFixture):
         self.stub("systemctl", "exit 0")
         self.stub("angie", "exit 0")
         self.stub("chown", "exit 0")
-        self.stub("mariadb", "cat >/dev/null")
+        self.stub("mariadb", "sed -n '/^GRANT /s/;$//p'")
         self.stub("mariadb-dump", "exit 1")
         self.stub("pkill", "exit 0")
         self.stub("userdel", "exit 0")

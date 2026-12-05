@@ -13,7 +13,7 @@ import sys
 import tempfile
 from typing import Literal
 
-from maintenance import MaintenanceLock
+from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 
 GrantState = Literal["exact", "historical", "both", "review"]
 
@@ -69,6 +69,20 @@ def grant_state(database: str, grants: str) -> GrantState:
     return "review"
 
 
+class GrantCommandError(RuntimeError):
+    """A MariaDB failure whose exit status can reach the CLI without revealing SQL or authentication metadata."""
+
+    def __init__(self, status: int) -> None:
+        """Retain the database client's failed exit status.
+        Why: Site creation must propagate ordinary database failures through its rollback path.
+        Args: status is the nonzero subprocess return code.
+        How: Keep the numeric status and generate a credential-free diagnostic.
+        Returns: None.
+        """
+        super().__init__(f"Database permission reconciliation failed (exit {status})")
+        self.status = status
+
+
 def _database_command(client: str, sql: str) -> str:
     """Execute local privilege maintenance without exposing SQL in the process list.
     Why: Grant output can contain authentication metadata.
@@ -81,7 +95,7 @@ def _database_command(client: str, sql: str) -> str:
                             input="SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n" + sql,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
     if result.returncode:
-        raise RuntimeError(f"Database permission reconciliation failed (exit {result.returncode})")
+        raise GrantCommandError(result.returncode)
     return result.stdout.rstrip("\n")
 
 
@@ -249,3 +263,48 @@ def reconcile_grants(client: str, tenants: Sequence[GrantTenant], lock: Maintena
                 raise RuntimeError("Reconciled tenant database grant or login failed readback")
         completed += 1
     return completed
+
+
+def grant_new_site(database: str, account: str, lock: MaintenanceLock) -> None:
+    """Grant the newly created local account access to its single tenant database.
+    Why: PHP publication must wait for proof that MariaDB installed exactly the intended grant.
+    Args: database and account are the generated schema and login for the same Unix owner, and lock is the held host lease.
+    How: Check both names, issue the literal grant and read the actual scopes on the same administrator connection.
+    Returns: None for an exact scope. Invalid names, ambiguous privileges and database failures abort site creation.
+    """
+    owner = account.removesuffix("_u")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", owner) or account != owner + "_u" or database != owner + "_db":
+        raise ValueError("Invalid database identity for the new tenant")
+    grantee = f"'{account}'@'localhost'"
+    lock.require_held()
+    rows = _database_command("mariadb", f"GRANT ALL PRIVILEGES ON {schema_scope(database)} TO {grantee};\n"
+                             f"SHOW GRANTS FOR {grantee};")
+    if grant_state(database, rows) != "exact":
+        raise RuntimeError("New tenant database grant failed exact-scope readback")
+
+
+def main(args: Sequence[str]) -> int:
+    """Apply and verify the grant for the site being created under the CLI lease.
+    Why: Both installed create commands use the same grant policy as upgrade and restore.
+    Args: args contains the generated database and login names.
+    How: Adopt the host lease, invoke the grant owner and report only credential-free errors.
+    Returns: Zero on success, 75 on contention, the client exit status on database failure, or one for other failures.
+    """
+    try:
+        database, account = args
+        with MaintenanceLock() as lock:
+            grant_new_site(database, account, lock)
+    except MaintenanceBusy as error:
+        print(str(error), file=sys.stderr)
+        return BUSY_EXIT
+    except GrantCommandError as error:
+        print(str(error), file=sys.stderr)
+        return error.status if error.status > 0 else 128 - error.status
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1123,7 +1123,10 @@ exit 0
         self.assertIn('Repository is up to date with remote.', content)
         self.assertIn('def sanitize_cron_logs(self', content)
 
-        upgrader = ls_upgrade_mod.LeanStackUpgrader(repo_dir=BASE_DIR, db_file=":memory:")
+        checkout = tempfile.TemporaryDirectory()
+        self.addCleanup(checkout.cleanup)
+        os.mkdir(os.path.join(checkout.name, ".git"))
+        upgrader = ls_upgrade_mod.LeanStackUpgrader(repo_dir=checkout.name, db_file=":memory:")
 
         # 1. Simulate up-to-date repo (behind_count == 0): must return False
         def mock_run_uptodate(cmd, *args, **kwargs):

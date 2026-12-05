@@ -64,10 +64,11 @@ fail() { exit 1; }
         create = source.split("\ncreate() {", 1)[1].split("\n}", 1)[0]
         script = r'''
 set -eu
-run=$1 mode=$2 php=8.5 site_password=fixture calls=0
+run=$1 mode=$2 pool_budget=$3 php=8.5 site_password=fixture calls=0
 sleep() { :; }
 lsctl() {
     ((calls+=1))
+    printf '%s\n' "$@" > "$run/arguments"
     case "$mode:$calls" in
         recover:3) return 0 ;;
         staged:*) echo "WordPress core staging lock unavailable" >&2; return 75 ;;
@@ -76,13 +77,20 @@ lsctl() {
     esac
 }
 '''
-        script += "\ncreate() {" + create + "\n}\nrc=0; create a.test default || rc=$?; echo \"$calls $rc\""
+        script += "\ncreate() {" + create + "\n}\nrc=0; create a.test \"$4\" || rc=$?; echo \"$calls $rc\""
         with tempfile.TemporaryDirectory() as work:
             for mode, outcome in (("recover", "3 0"), ("staged", "1 75"), ("invalid", "1 1"), ("busy", "5 75")):
                 with self.subTest(mode=mode):
-                    result = subprocess.run(["bash", "-c", script, "fixture", work, mode],
+                    result = subprocess.run(["bash", "-c", script, "fixture", work, mode, "stock", "default"],
                                             text=True, capture_output=True, check=True, timeout=5)
                     self.assertEqual(result.stdout.strip(), outcome)
+                    self.assertNotIn("--max-children=", (Path(work) / "arguments").read_text())
+            for profile, memory in (("default", "128M"), ("agency_woocommerce", "256M")):
+                subprocess.run(["bash", "-c", script, "fixture", work, "recover", "compact", profile],
+                               check=True, capture_output=True, timeout=5)
+                args = (Path(work) / "arguments").read_text().splitlines()
+                self.assertIn("--max-children=1", args)
+                self.assertIn("--memory-limit=" + memory, args)
 
     def test_guard_rejects_every_guest_action_before_creating_evidence(self):
         env = os.environ | {"LEANSTACK_EXPECTED_MACHINE_ID": "", "LEANSTACK_ORIGIN_MACHINE_ID": ""}

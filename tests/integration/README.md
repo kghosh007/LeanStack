@@ -108,7 +108,7 @@ Use only synthetic data. Fixture A and B must remain distinct through create/cha
 | Field | Fixture A | Fixture B |
 |---|---|---|
 | Domain | fixture-a.example.test | fixture-b.example.test |
-| Profile / primary PHP | default / selected PHP (initially 8.5) | default / selected PHP (initially 8.5) |
+| Profile / primary PHP | default / selected PHP (initially 8.5) | agency_woocommerce / selected PHP (initially 8.5) |
 | OS user / DB / DB user | Record generated values from site metadata | Record generated values; must differ from A |
 | File sentinel | uploads/leanstack-fixture-a.txt, bytes `fixture-a-v1\n` | uploads/leanstack-fixture-b.txt, bytes `fixture-b-v1\n` |
 | DB sentinel | One row in a fixture-owned table using its actual WP prefix: id=1, value=fixture-a-v1 | Same schema in its own DB: id=1, value=fixture-b-v1 |
@@ -118,6 +118,8 @@ Use only synthetic data. Fixture A and B must remain distinct through create/cha
 | Callback evidence | Append/count in A's own fixture table | Append/count in B's own fixture table |
 
 Current site creation generates random user suffixes, DB identities, table prefixes and cache prefixes. Discover and record them; never assume a fixed user such as fixture_a. Use `site:info --json` with default credential redaction and inspect actual WP config privately for fields not exposed. Do not commit credentials or full config.
+
+Phase 8 uses stock profile limits by default. When a stock run refuses a tenant on capacity grounds, preserve its result. A separate run on a fresh overlay can set `P8_POOL_BUDGET=compact` to exercise the remaining lifecycle with one worker per site. It requests 128 MiB for A and 256 MiB for B. Use the same setting for recreation. Each case records the chosen budget. Only the stock run measures stock-profile admission.
 
 Later P8 seed scripts must create the specified fixture tables/files/hooks and assert them. P0.3 only defines the contract; it does not ship a partial seeder. Route fixture email to a test sink and exclude production integrations.
 

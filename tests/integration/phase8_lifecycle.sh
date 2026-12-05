@@ -12,6 +12,7 @@ B=fixture-b.example.test
 baseline=bb4e9b408804d13161a8087014b637c1b667fd00
 candidate=${P8_CANDIDATE:-26a37af5782a1f55f9c95e0005a90ae369795591}
 php=${P8_PHP:-8.5}
+pool_budget=${P8_POOL_BUDGET-stock}
 root=/opt/leanstack
 action=${1:-}
 run=${2:-}
@@ -54,11 +55,13 @@ gate() {
     source /etc/os-release
     [[ "$ID" == ubuntu && "$VERSION_ID" =~ ^(22|24|26)\.04$ ]] || fail 'expected a candidate Ubuntu guest'
     [[ "$candidate" =~ ^[0-9a-f]{40}$ && "$php" =~ ^8\.[1-5]$ ]] || fail 'invalid candidate SHA or PHP version'
+    [[ "$pool_budget" == stock || "$pool_budget" == compact ]] || fail 'expected stock or compact fixture pools'
 }
 
 record_platform() {
     date -u --iso-8601=seconds
     printf '%s %s %s\n' "$PRETTY_NAME" "$(uname -m)" "$(dpkg --print-architecture)"
+    printf 'Fixture pool budget: %s\n' "$pool_budget"
     cat /proc/sys/kernel/random/boot_id
     systemd --version
     df -h / /home /var/log
@@ -275,11 +278,19 @@ site_wp() {
 
 create() {
     local domain=$1 profile=$2 delay status
+    local -a budget=()
+    if [[ "$pool_budget" == compact ]]; then
+        case "$profile" in
+            default) budget=(--max-children=1 --memory-limit=128M) ;;
+            agency_woocommerce) budget=(--max-children=1 --memory-limit=256M) ;;
+            *) fail 'unknown profile for the compact fixture' ;;
+        esac
+    fi
     for delay in 0 2 5 15 30; do
         sleep "$delay"
         status=0
         lsctl wp:create --domain="$domain" --profile="$profile" --php="$php" \
-            --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password" \
+            --admin-user=p8administrator --admin-email="fixture@$domain" --admin-pass="$site_password" "${budget[@]}" \
             2>"$run/create.stderr" || status=$?
         cat "$run/create.stderr" >&2
         (( status == 75 )) || return "$status"

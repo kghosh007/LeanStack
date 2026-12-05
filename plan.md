@@ -4,6 +4,8 @@
 
 **Baseline at `f8e4443` on 4 December 2026.** 22 of 53 tracker tasks are complete in their stated scope. Of the 31 open tasks, 24 lead to the qualified local CLI release and seven belong to later milestones. The phase totals below are projections if all preceding rows close. Actual progress comes from dated evidence in the [delivery tracker](docs/implementation/DELIVERY-TRACKER.md).
 
+**Update on 5 December 2026.** Delivery is 25/53. Local worker reservations and named staging certificate issuance are qualified. The package and client combination determines hybrid TLS support. [Placement](docs/implementation/evidence/PL-01.md) · [Certificates](docs/implementation/evidence/SC-01.md) · [TLS groups](docs/implementation/evidence/SC-02.md)
+
 Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
 ### 1. Make tenant retirement and runtime changes recoverable · 4 tasks · target 26/53
@@ -39,14 +41,14 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| PL-01 | `feat(placement): preview and persist site reservations` after owner review of the hosting promise | Preview shared, dedicated and mixed operation independently of application profile. Recommend reserving worker slots and estimated RAM under admission control, with shared CPU scheduling. Four workers at 128 MiB plus 32 MiB overhead each cost 640 MiB. Credit capacity already charged to an existing pool. Check migration, refusal and release after verified retirement. [Placement proposal](docs/implementation/MODULE-CONTRACTS.md#recommended-first-dedicated-placement) |
+| PL-01 | Completed in `4988dce` and `cc82b41`. | The CLI previews and persists a per-site worker floor and credited RAM allocation under shared CPU scheduling. The marked host passed conversion, refusal, retry, retirement and domain reuse. [Qualification](docs/implementation/evidence/PL-01.md) |
 | PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants, Valkey scope and any offered SFTP boundary. |
 | PL-03 | `test(placement): exercise reservations on a mixed host` | Exercise concurrent admission, exhausted capacity and single-site changes under contention. Verify refusal precedes allocation, reservations reconcile once and the neighboring tenant continues serving. Publish only the capacity demonstrated. |
-| SC-01 | `test(tls): qualify Angie certificate issuance and renewal` | Use authorized names and Let's Encrypt staging. Observe hardened configuration, named chain, fallback, renewal, expiry reporting and continuity through failed renewal and recovery. |
+| SC-01 | Completed for the staging CA in `b9441a9`. | Named issuance, expiry, failed renewal, recovery, site-owned state retirement and neighboring shops passed on the marked VPS. [Qualification](docs/implementation/evidence/SC-01.md) |
 | SC-02 | `test(tls): verify negotiated hybrid key exchange` | Record client, Angie, TLS library and negotiated group. Exercise the conventional client policy and report an unavailable hybrid group accurately. |
 | SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
 
-SC-01 and SC-03 can proceed once HO-02 closes. SC-02 follows SC-01. Placement policy review affects PL-01 and its dependants. Independent work can advance while an input is pending.
+SC-03 still depends on HO-02. SC-02 has handshake evidence for both runtimes. PL-02 and PL-03 retain their isolation and contention checks.
 
 ### 5. Prove operations and recovery · 3 tasks · target 43/53
 

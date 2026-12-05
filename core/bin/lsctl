@@ -213,6 +213,23 @@ write_pool_file() {
     mv "$staged" "$dest"
 }
 
+# Restore one PHP pool after failed validation, activation or registration.
+# Args: $1 is the admitted pool path, $2 its retained backup and $3 the FPM unit to reload, or empty before activation.
+# Stdout: none. Write the retained backup path to stderr if recovery fails.
+# Returns: zero after restoring the previous bytes and requested reload, or nonzero with the backup retained.
+restore_pool_revision() {
+    local pool="$1" backup="$2" unit="$3"
+    if ! cp -aT -- "$backup" "${pool}.staged" || ! mv -fT -- "${pool}.staged" "$pool"; then
+        echo "ERROR: Could not restore the PHP pool. Previous configuration retained at $backup." >&2
+        return 1
+    fi
+    if [[ -n "$unit" ]] && ! systemctl reload "$unit"; then
+        echo "ERROR: Previous pool bytes restored but $unit reload failed. Retained $backup." >&2
+        return 1
+    fi
+    rm -- "$backup"
+}
+
 valkey_acl() {
     local action="$1"
     shift
@@ -1673,24 +1690,26 @@ else:
                 *) echo "ERROR: invalid pool mode '$NEW_MODE'." >&2; exit 1 ;;
             esac
         fi
-        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, site_path FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, site_path, id FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
-        USER_NAME=$(echo "$SITE_ROW" | cut -d '|' -f 1)
-        PHP_VER=$(echo "$SITE_ROW" | cut -d '|' -f 2)
-        POOL_MODE=$(echo "$SITE_ROW" | cut -d '|' -f 3)
-        MEMORY_LIMIT=$(echo "$SITE_ROW" | cut -d '|' -f 4)
-        WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 5)
-        [ -n "$NEW_MODE" ] && POOL_MODE="$NEW_MODE"
+        IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT WEB_ROOT SITE_ID <<< "$SITE_ROW"
+        [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
+        POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         SITE_MAX_CHILDREN=$(admit_site_capacity pool "$PHP_VER" "$NEW_MAX" "$POOL_FILE" "$SOCKET_PATH") || exit 1
-        BACKUP=""
-        if [ -f "$POOL_FILE" ]; then
-            BACKUP="${POOL_FILE}.bak"
-            cp -a "$POOL_FILE" "$BACKUP"
-        fi
+        BACKUP="${POOL_FILE}.bak"
+        [[ -f "$POOL_FILE" && ! -L "$POOL_FILE" ]] || { echo "ERROR: Expected regular pool file $POOL_FILE." >&2; exit 1; }
+        for retained in "$BACKUP" "${POOL_FILE}.staged"; do
+            if [[ -e "$retained" || -L "$retained" ]]; then
+                echo "ERROR: Review retained PHP pool publication file $retained before retrying." >&2
+                exit 1
+            fi
+        done
+        cp -aT -- "$POOL_FILE" "$BACKUP"
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+        FPM_UNIT=""
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             FPM_BIN="php-fpm${PHP_VER}"
             if ! type -P "$FPM_BIN" &>/dev/null; then
@@ -1701,22 +1720,34 @@ else:
                 fi
             fi
             if ! leanstack_maintenance_external "$FPM_BIN" -t &>/dev/null; then
-                if [ -n "$BACKUP" ]; then
-                    mv "$BACKUP" "$POOL_FILE"
-                else
-                    rm -f "$POOL_FILE"
-                fi
+                restore_pool_revision "$POOL_FILE" "$BACKUP" ""
                 echo "ERROR: PHP syntax check failed." >&2
                 exit 1
             fi
-            if ! systemctl reload "php${PHP_VER}-fpm" 2>/dev/null; then
-                mv "$BACKUP" "$POOL_FILE"
-                echo "ERROR: PHP-FPM reload failed. Restored previous pool '$POOL_FILE'." >&2
+            FPM_UNIT="php${PHP_VER}-fpm"
+            if ! systemctl reload "$FPM_UNIT"; then
+                restore_pool_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
+                echo "ERROR: PHP-FPM reload failed. Restored and reloaded previous pool '$POOL_FILE'." >&2
                 exit 1
             fi
         fi
-        rm -f "$BACKUP"
-        db_exec "UPDATE sites SET pool_mode='${POOL_MODE}' WHERE domain='${DOMAIN}';"
+        # A lost write acknowledgement and an ignored SQLite UPDATE need independent readback.
+        DB_STATUS=0
+        if [[ "$OLD_MODE" != "$POOL_MODE" ]]; then
+            db_exec "UPDATE sites SET pool_mode='${POOL_MODE}' WHERE domain='${DOMAIN}' AND id=${SITE_ID};" || DB_STATUS=$?
+        fi
+        if ! OBSERVED_MODE=$(db_query "SELECT pool_mode FROM sites WHERE domain='${DOMAIN}' AND id=${SITE_ID};") ||
+                [[ "$OBSERVED_MODE" != "$POOL_MODE" && "$OBSERVED_MODE" != "$OLD_MODE" ]]; then
+            echo "ERROR: Could not confirm the registration for $DOMAIN. Retained $BACKUP for recovery." >&2
+            exit 1
+        fi
+        if [[ "$OBSERVED_MODE" != "$POOL_MODE" ]]; then
+            restore_pool_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
+            echo "ERROR: SQLite did not commit the new pool mode for $DOMAIN. Previous configuration restored." >&2
+            (( DB_STATUS != 0 )) || DB_STATUS=1
+            exit "$DB_STATUS"
+        fi
+        rm -- "$BACKUP"
         echo ">>> Pool: ${POOL_MODE} max_children=${SITE_MAX_CHILDREN}"
         exit 0
         ;;

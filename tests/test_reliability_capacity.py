@@ -152,6 +152,43 @@ class SiteAdmissionTests(unittest.TestCase):
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_pool_keeps_configuration_and_registry_together_on_refused_update(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        self.success(self.create("two.example", "--max-children=1"))
+        directory = self.root / "etc/php/8.5/fpm/pool.d"
+        before = {pool: pool.read_bytes() for pool in directory.glob("*.conf")}
+        self.assertEqual(len(before), 2)
+        for refusal in ("ABORT, 'fixture refused mode'", "IGNORE"):
+            with self.subTest(refusal=refusal):
+                with sqlite3.connect(self.registry) as db:
+                    db.execute(f"CREATE TRIGGER refuse_mode BEFORE UPDATE OF pool_mode ON sites "
+                               f"BEGIN SELECT RAISE({refusal}); END")
+                failed = self.invoke("site:pool", "one.example", "--mode=static")
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(before, {pool: pool.read_bytes() for pool in directory.glob("*.conf")})
+                with sqlite3.connect(self.registry) as db:
+                    self.assertEqual(db.execute("SELECT DISTINCT pool_mode FROM sites").fetchall(), [("ondemand",)])
+                    db.execute("DROP TRIGGER refuse_mode")
+        self.success(self.invoke("site:pool", "one.example", "--mode=static"))
+        self.assertEqual(len(list(directory.glob("*.bak"))), 0)
+        with sqlite3.connect(self.registry) as db:
+            self.assertEqual(db.execute("SELECT domain,pool_mode FROM sites ORDER BY domain").fetchall(),
+                             [("one.example", "static"), ("two.example", "ondemand")])
+
+    def test_pool_retains_existing_publication_files(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        original = pool.read_bytes()
+        for suffix in (".bak", ".staged"):
+            retained = pool.with_name(pool.name + suffix)
+            with self.subTest(suffix=suffix):
+                retained.write_bytes(b"retained before the request")
+                result = self.invoke("site:pool", "one.example", "--mode=static")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(retained.read_bytes(), b"retained before the request")
+                self.assertEqual(pool.read_bytes(), original)
+                retained.unlink()
+
     def test_real_site_create_refusal_reduction_delete_and_recreate(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
         self.success(self.create("one.example", "--memory-limit=262144k"))

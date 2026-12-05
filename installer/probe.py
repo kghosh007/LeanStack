@@ -3,7 +3,7 @@
 LeanStack Hardware Probing & Deterministic Auto-Tuning Engine
 Probes host CPU, RAM, storage, and networking, and calculates
 mathematically optimized parameters for MariaDB, Valkey, PHP-FPM, Angie, and Linux kernel.
-Zero external dependencies; runs on standard Python 3.8+.
+Runs on standard Python 3.10 and newer.
 """
 
 import os
@@ -13,34 +13,197 @@ import glob
 import re
 import platform
 import subprocess
-from typing import Dict, Any, List
+from collections.abc import Sequence
+from typing import TypedDict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
 from db_policy import FLUSH, PolicyError, RELAXED_RISK, resolve_policy
 from capacity import (DEFAULT_APCU_BYTES, GLOBAL_ANGIE_ZONES_MIB, MIB, REFERENCE_MEMORY_LIMIT,
-                      FpmInstance, MemoryState, calculate_memory, parse_memory_limit,
+                      FpmInstance, MemoryBudget, MemoryState, calculate_memory, parse_memory_limit,
                       service_reservations)
 
-def run_cmd(cmd: List[str], timeout: int = 3) -> str:
+TLS_CIPHERS = (
+    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
+)
+CONVENTIONAL_GROUPS = "x25519:prime256v1:secp384r1"
+HYBRID_GROUPS = "X25519MLKEM768:" + CONVENTIONAL_GROUPS
+
+class CpuInfo(TypedDict):
+    """CPU identity and instruction flags supplied to the installer."""
+
+    arch: str
+    model: str
+    cores: int
+    flags: list[str]
+    features: dict[str, bool]
+
+
+class RamInfo(TypedDict):
+    """Physical and available RAM, swap and zram observations."""
+
+    total_mb: int
+    total_bytes: int
+    available_mb: int
+    swap_total_mb: int
+    has_zram: bool
+
+
+class StorageInfo(TypedDict):
+    """Root volume observations used when selecting database I/O defaults."""
+
+    root_disk: str
+    is_nvme: bool
+    is_rotational: bool
+    disk_type: str
+    total_gb: float
+    free_gb: float
+
+
+class HardwareInfo(TypedDict):
+    """Minimum hardware measurements required for a capacity calculation."""
+
+    cpu: CpuInfo
+    ram: RamInfo
+    storage: StorageInfo
+
+
+class TlsInfo(TypedDict):
+    """Local OpenSSL observations and the installer policy offered to native validation."""
+
+    openssl_version: str
+    tls_groups_observed: bool
+    pqc_supported: bool
+    tls13_supported: bool
+    tls12_ecdhe_supported: bool
+    prime256v1_supported: bool
+    x25519_supported: bool
+    recommended_ecdh_curve: str
+    recommended_ciphers: str
+
+
+class FullHardwareInfo(HardwareInfo):
+    """Complete installer inventory including optional-service observations."""
+
+    network: dict[str, str | bool]
+    tls: TlsInfo
+    os: dict[str, str]
+
+
+class PhpSettings(TypedDict, total=False):
+    """PHP defaults and the capacity fields populated after choosing FPM versions."""
+
+    opcache_memory_consumption: int
+    opcache_interned_strings_buffer: int
+    opcache_max_accelerated_files: int
+    opcache_jit: str
+    opcache_jit_buffer_size: str
+    apcu_shm_size: str
+    capacity: MemoryBudget
+    reference_worker_memory_limit: str
+    php_available_ram_mb: int
+    pm_max_children: int
+    host_budget_children: int
+    worker_rss_mb: int
+    pm_start_servers: int
+    pm_min_spare_servers: int
+    pm_max_spare_servers: int
+
+
+class ValkeySettings(TypedDict):
+    """Memory, persistence and socket settings for the shared Valkey service."""
+
+    maxmemory: str
+    maxmemory_mb: int
+    maxmemory_policy: str
+    port: int
+    unixsocket: str
+    unixsocketperm: str
+    tcp_backlog: int
+    save: str
+
+
+class AngieSettings(TypedDict):
+    """Worker, cache and TLS settings for the Angie renderer."""
+
+    worker_processes: str
+    worker_cpu_affinity: str
+    worker_rlimit_nofile: int
+    worker_connections: int
+    fastcgi_cache_max_size: str
+    shared_zones_mib: dict[str, int]
+    brotli_comp_level: int
+    brotli_static_comp_level: int
+    pqc_curve: str
+    ecdh_fallback_curve: str
+    ssl_ciphers: str
+    ssl_protocols: str
+    tls12_ecdhe_enabled: bool
+    http2_enabled: bool
+    http3_enabled: bool
+
+
+class TuningDocument(TypedDict):
+    """Installer profile shared by the CLI, TUI and native configuration renderers."""
+
+    hardware: HardwareInfo
+    mariadb: dict[str, int | str]
+    valkey: ValkeySettings
+    php: PhpSettings
+    angie: AngieSettings
+    kernel: dict[str, int | str]
+
+
+def run_cmd(cmd: list[str], timeout: int = 3) -> str:
+    """Read one optional local capability probe.
+
+    Why: Failed or unavailable commands must not advertise a capability.
+    Args: cmd is an executable and its arguments. timeout is the maximum wait in seconds.
+    How: Run the command directly and accept stdout only on a successful exit.
+    Returns: Trimmed text, or an empty string on failure, timeout or undecodable output.
+    """
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-        return res.stdout.strip()
-    except Exception:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=timeout)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return ""
 
 class HardwareProbe:
     """Probes the physical and virtual hardware environment."""
 
-    def __init__(self, sim_ram_mb: int = None, sim_cores: int = None, *, root="/"):
+    def __init__(self, sim_ram_mb: int | None = None, sim_cores: int | None = None, *, root: str | os.PathLike[str] = "/") -> None:
+        """Select the inventory root and optional simulated capacity.
+
+        Why: Installer previews and fixtures use the same calculations as a real installation.
+        Args: sim_ram_mb overrides RAM in MiB. sim_cores overrides the logical CPU count. root anchors filesystem probes.
+        How: Keep the overrides and resolve the supplied root to an absolute path.
+        Returns: None.
+        """
         self.sim_ram_mb = sim_ram_mb
         self.sim_cores = sim_cores
         self.root = os.path.abspath(root)
 
-    def _path(self, name):
+    def _path(self, name: str) -> str:
+        """Resolve a host inventory path.
+
+        Why: Filesystem probes must read the selected root in remapped installations.
+        Args: name is a probe-owned path relative to the filesystem root.
+        How: Drop leading slashes and join the remaining path to the root.
+        Returns: An absolute path without opening it.
+        """
         return os.path.join(self.root, name.lstrip("/"))
 
-    def probe_cpu(self) -> Dict[str, Any]:
-        info = {
+    def probe_cpu(self) -> CpuInfo:
+        """Collect CPU identity, count and instruction flags.
+
+        Why: PHP JIT and service sizing depend on CPU features and core count.
+        Args: None.
+        How: Read procfs when available, respecting the configured count override.
+        Returns: CPU identity and feature flags with conservative defaults for unreadable procfs.
+        """
+        info: CpuInfo = {
             "arch": platform.machine(),
             "model": "Generic CPU",
             "cores": (os.cpu_count() or 1) if self.root == "/" else 1,
@@ -82,9 +245,17 @@ class HardwareProbe:
         info["features"]["neon"] = "neon" in flags_set or "asimd" in flags_set
         return info
 
-    def probe_ram(self) -> Dict[str, Any]:
-        info = {
+    def probe_ram(self) -> RamInfo:
+        """Measure physical memory and observe swap.
+
+        Why: Admission and tuning need physical RAM before allocating service budgets.
+        Args: None.
+        How: Read meminfo and swaps, or synthesize measurements for a simulated RAM size.
+        Returns: RAM in bytes and MiB, swap in MiB and zram presence. Missing totals use the installer's fallback.
+        """
+        info: RamInfo = {
             "total_mb": 0,
+            "total_bytes": 0,
             "available_mb": 0,
             "swap_total_mb": 0,
             "has_zram": False
@@ -126,8 +297,15 @@ class HardwareProbe:
             info["total_bytes"] = info["total_mb"] * MIB
         return info
 
-    def probe_storage(self) -> Dict[str, Any]:
-        info = {
+    def probe_storage(self) -> StorageInfo:
+        """Estimate root volume capacity and classify its storage.
+
+        Why: MariaDB chooses its I/O defaults from the backing storage class.
+        Args: None.
+        How: Use statvfs, the root mount and available block-device rotation indicators.
+        Returns: Volume sizes in GiB and estimated disk class. Unavailable measurements retain defaults.
+        """
+        info: StorageInfo = {
             "root_disk": "Unknown",
             "is_nvme": False,
             "is_rotational": False,
@@ -207,19 +385,39 @@ class HardwareProbe:
                 pass
         return info
 
-    def probe_network(self) -> Dict[str, Any]:
-        info = {
+    def probe_network(self) -> dict[str, str | bool]:
+        """Report the system hostname and network tuning defaults.
+
+        Why: The installer profile includes its intended TCP settings.
+        Args: None.
+        How: Read the platform hostname and attach the installer's BBR and fast-open defaults.
+        Returns: The hostname and two policy flags. These flags do not measure active kernel settings.
+        """
+        info: dict[str, str | bool] = {
             "hostname": platform.node(),
             "bbr_supported": os.path.exists("/lib/modules") or True,
             "tcp_fastopen": True
         }
         return info
 
-    def check_pqc_and_tls13(self) -> Dict[str, Any]:
-        """Probes OpenSSL for PQC (X25519MLKEM768), TLS 1.3, and TLS 1.2 ECDHE AEAD support."""
+    def check_pqc_and_tls13(self) -> TlsInfo:
+        """Include the executing system's OpenSSL inventory in a hardware report.
+
+        Why: Consumers of the probe object use the same TLS checks as standalone callers.
+        Args: None.
+        How: Delegate to the local OpenSSL capability probe.
+        Returns: Observed capabilities and the recommended cipher and group lists.
+        """
         return check_pqc_and_tls13()
 
-    def probe_all(self) -> Dict[str, Any]:
+    def probe_all(self) -> FullHardwareInfo:
+        """Collect the installer's host inventory.
+
+        Why: The profile records the measurements used to choose service defaults.
+        Args: None.
+        How: Combine the hardware, network, local TLS and OS probes.
+        Returns: A fresh inventory for the selected root with observations from the executing platform.
+        """
         return {
             "cpu": self.probe_cpu(),
             "ram": self.probe_ram(),
@@ -234,6 +432,13 @@ class HardwareProbe:
         }
 
     def _get_ubuntu_version(self) -> str:
+        """Read the target distribution's release identifier.
+
+        Why: Installer output distinguishes release-dependent defaults.
+        Args: None.
+        How: Read VERSION_ID from etc/os-release below the target root.
+        Returns: The unquoted version, or Unknown when it cannot be read.
+        """
         if os.path.exists(self._path("/etc/os-release")):
             try:
                 with open(self._path("/etc/os-release")) as f:
@@ -245,72 +450,47 @@ class HardwareProbe:
         return "Unknown"
 
 
-def check_pqc_and_tls13() -> Dict[str, Any]:
-    """
-    Verifies OpenSSL support for Post-Quantum X25519MLKEM768, TLS 1.3,
-    and TLS 1.2 ECDHE AEAD cipher suites and elliptic curves (x25519, prime256v1, secp384r1).
+def check_pqc_and_tls13() -> TlsInfo:
+    """Inventory the local OpenSSL command's groups and enabled cipher suites.
+
+    Why: The installer can recommend a curve list before Angie is installed.
+    Args: None.
+    How: Match complete names from successful OpenSSL listings. Older releases lack the TLS group listing.
+    Returns: Capabilities observed locally and policy strings. An origin handshake is required to report the negotiated group.
     """
     ver_out = run_cmd(["openssl", "version"])
-    kem_out = run_cmd(["openssl", "list", "-kem-algorithms"])
+    groups = set(run_cmd(["openssl", "list", "-tls-groups"]).lower().split(":")) - {""}
     curves_out = run_cmd(["openssl", "ecparam", "-list_curves"])
-    ciphers_out = run_cmd([
-        "openssl", "ciphers", "-v",
-        "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
-    ])
-
-    pqc_supported = bool(
-        re.search(r"ML-KEM-768|X25519MLKEM768", kem_out, re.I)
-        or re.search(r"X25519MLKEM768", curves_out, re.I)
-    )
-    if not pqc_supported and ver_out:
-        m_ver = re.search(r"OpenSSL\s+(\d+)\.(\d+)", ver_out)
-        if m_ver and (int(m_ver.group(1)), int(m_ver.group(2))) >= (3, 5):
-            pqc_supported = True
-
-    tls13_supported = bool(
-        "TLSv1.3" in ciphers_out
-        or "TLS_AES_256_GCM_SHA384" in ciphers_out
-        or bool(ver_out)
-    )
-    tls12_ecdhe_supported = bool(
-        ("ECDHE-ECDSA-AES128-GCM-SHA256" in ciphers_out or "ECDHE-RSA-AES128-GCM-SHA256" in ciphers_out)
-        or "TLSv1.2" in ciphers_out
-        or bool(ver_out)
-    )
-    prime256v1_supported = bool("prime256v1" in curves_out or bool(ver_out))
-    x25519_supported = bool(ver_out) or True
-
-    recommended_curve = (
-        "X25519MLKEM768:x25519:prime256v1:secp384r1"
-        if pqc_supported
-        else "x25519:prime256v1:secp384r1"
-    )
-    recommended_ciphers = (
-        "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
-        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
-        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
-    )
+    cipher_rows = [line.split() for line in run_cmd(["openssl", "ciphers", "-s", "-v", TLS_CIPHERS]).splitlines()]
+    enabled = {(row[0], row[1]) for row in cipher_rows if len(row) >= 2}
+    policy = TLS_CIPHERS.split(":")
+    pqc_supported = "x25519mlkem768" in groups
 
     return {
-        "openssl_version": ver_out or "OpenSSL",
+        "openssl_version": ver_out or "unknown",
+        "tls_groups_observed": bool(groups),
         "pqc_supported": pqc_supported,
-        "tls13_supported": tls13_supported,
-        "tls12_ecdhe_supported": tls12_ecdhe_supported,
-        "prime256v1_supported": prime256v1_supported,
-        "x25519_supported": x25519_supported,
-        "recommended_ecdh_curve": recommended_curve,
-        "recommended_ciphers": recommended_ciphers,
+        "tls13_supported": any((name, "TLSv1.3") in enabled for name in policy if name.startswith("TLS_")),
+        "tls12_ecdhe_supported": any((name, "TLSv1.2") in enabled for name in policy if name.startswith("ECDHE-")),
+        "prime256v1_supported": bool(groups & {"p-256", "secp256r1", "prime256v1"})
+        or bool(re.search(r"(?m)^\s*prime256v1\s*:", curves_out)),
+        "x25519_supported": "x25519" in groups,
+        "recommended_ecdh_curve": HYBRID_GROUPS if pqc_supported else CONVENTIONAL_GROUPS,
+        "recommended_ciphers": TLS_CIPHERS,
     }
 
 
 class TuningCalculator:
     """Calculates deterministic tuning parameters based on probed hardware."""
 
-    def __init__(self, hardware: Dict[str, Any], *, root=None):
+    def __init__(self, hardware: HardwareInfo, *, root: str | os.PathLike[str] | None = None) -> None:
+        """Bind the hardware inventory and host policy root.
+
+        Why: Service sizing must use one consistent inventory.
+        Args: hardware contains CPU, RAM and storage observations. root overrides LEANSTACK_ROOT or the system root.
+        How: Retain the inventory and cache the measurements used in multiple calculations.
+        Returns: None.
+        """
         self.hw = hardware
         self.root = root or os.environ.get("LEANSTACK_ROOT") or "/"
         self.ram_mb = hardware["ram"]["total_mb"]
@@ -318,9 +498,13 @@ class TuningCalculator:
         self.features = hardware["cpu"]["features"]
         self.is_nvme = hardware["storage"]["is_nvme"]
 
-    def calculate_mariadb(self, *, include_durability=True) -> Dict[str, Any]:
+    def calculate_mariadb(self, *, include_durability: bool = True) -> dict[str, int | str]:
         """
-        MariaDB High-QPS Tuning
+        Calculate MariaDB tuning defaults.
+        Why: Bound buffers and disk activity to host capacity while respecting persistence policy.
+        Args: include_durability selects whether to resolve and include the host's transaction flush setting.
+        How: Select RAM and storage tiers, preserving an existing positive table cache instance count.
+        Returns: MariaDB settings. Policy lookup errors propagate when durability is requested.
         Addresses the 237 QPS bottleneck:
         - Per-query buffers dynamically sized (1M-4M) to keep filesort and group operations in RAM without on-disk spills.
         - READ-COMMITTED isolation eliminates InnoDB gap locks.
@@ -385,7 +569,7 @@ class TuningCalculator:
         max_conn = 150 if self.ram_mb <= 2048 else (300 if self.ram_mb <= 8192 else 500)
 
         # Storage-aware I/O capacity and thread scaling
-        is_rotational = self.hw.get("storage", {}).get("is_rotational", False)
+        is_rotational = self.hw["storage"].get("is_rotational", False)
         if self.is_nvme:
             io_capacity = 4000 if self.cores <= 2 else (8000 if self.cores <= 8 else 15000)
             io_capacity_max = io_capacity * 2
@@ -408,7 +592,8 @@ class TuningCalculator:
             "innodb_buffer_pool_instances": instances,
             "innodb_log_file_size": f"{log_file_size_mb}M",
             "innodb_log_buffer_size": "64M",
-            **({FLUSH: resolve_policy(self.root).flush} if include_durability else {}),
+            # The legacy resolver validates the selected configuration and returns its flush policy.
+            **({FLUSH: resolve_policy(self.root).flush} if include_durability else {}),  # type: ignore[no-untyped-call]
             "innodb_flush_method": "O_DIRECT",
             "innodb_adaptive_hash_index": 1,
             "innodb_change_buffering": "all",
@@ -439,8 +624,14 @@ class TuningCalculator:
             "innodb_flush_neighbors": flush_neighbors
         }
 
-    def calculate_valkey(self) -> Dict[str, Any]:
-        """Valkey (Redis fork) memory cap: 10% of RAM, LRU eviction, unix socket."""
+    def calculate_valkey(self) -> ValkeySettings:
+        """Size the host Valkey object cache.
+
+        Why: The shared cache needs a bounded memory allowance for admission.
+        Args: None.
+        How: Reserve ten percent of RAM clamped to 128 through 2048 MiB and select the local socket.
+        Returns: Valkey limits, eviction policy, socket and persistence settings.
+        """
         valkey_mb = max(128, int(self.ram_mb * 0.10))
         # Cap at 2048MB unless huge enterprise node
         valkey_mb = min(valkey_mb, 2048)
@@ -455,8 +646,14 @@ class TuningCalculator:
             "save": ""  # Disable RDB snapshots to prevent disk stalls
         }
 
-    def calculate_php_settings(self) -> Dict[str, Any]:
-        """PHP-FPM worker bounds, OPcache, and JIT compiler configuration."""
+    def calculate_php_settings(self) -> PhpSettings:
+        """Select fixed memory settings for a PHP runtime.
+
+        Why: Each selected FPM instance consumes shared memory before workers start.
+        Args: None.
+        How: Size OPcache from RAM and select JIT settings from CPU features.
+        Returns: PHP cache and JIT settings used in the worker budget.
+        """
         opcache_mb = max(128, min(512, int(self.ram_mb * 0.05)))
         has_jit_hw = self.features.get("avx2", False) or self.features.get("sse4_2", False) or self.features.get("neon", False)
         return {
@@ -468,8 +665,14 @@ class TuningCalculator:
             "apcu_shm_size": f"{DEFAULT_APCU_BYTES // MIB}M",
         }
 
-    def calculate_angie(self) -> Dict[str, Any]:
-        """Angie web server worker processes, connections, Brotli level, and TLS parameters."""
+    def calculate_angie(self) -> AngieSettings:
+        """Prepare Angie configuration defaults for native validation.
+
+        Why: Web workers, cache zones and TLS policy must use consistent installer values.
+        Args: None.
+        How: Choose connection and cache bounds from CPU and RAM, then attach the configured transport policies.
+        Returns: Angie settings including the candidate hybrid group list and its conventional fallback.
+        """
         worker_conn = 4096 if self.cores <= 2 else (8192 if self.cores <= 4 else 16384)
         cache_max = "256m" if self.ram_mb <= 4096 else ("512m" if self.ram_mb <= 8192 else "1024m")
         return {
@@ -481,22 +684,23 @@ class TuningCalculator:
             "shared_zones_mib": dict(GLOBAL_ANGIE_ZONES_MIB),
             "brotli_comp_level": 4,  # Dynamic PHP responses (balance CPU vs ratio)
             "brotli_static_comp_level": 6,
-            "pqc_curve": "X25519MLKEM768:x25519:prime256v1:secp384r1",
-            "ecdh_fallback_curve": "x25519:prime256v1:secp384r1",
-            "ssl_ciphers": (
-                "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
-                "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-                "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
-                "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
-            ),
+            "pqc_curve": HYBRID_GROUPS,
+            "ecdh_fallback_curve": CONVENTIONAL_GROUPS,
+            "ssl_ciphers": TLS_CIPHERS,
             "ssl_protocols": "TLSv1.2 TLSv1.3",
             "tls12_ecdhe_enabled": True,
             "http2_enabled": True,
             "http3_enabled": True
         }
 
-    def calculate_kernel(self) -> Dict[str, Any]:
-        """Kernel sysctls: BBR, TCP Fast Open, swappiness, ZRAM sizing."""
+    def calculate_kernel(self) -> dict[str, int | str]:
+        """Select kernel tuning defaults.
+
+        Why: The installer needs a reproducible network, memory and zram configuration.
+        Args: None.
+        How: Use the common sysctl profile and size zram at half of RAM in MiB.
+        Returns: Desired settings without changing the running kernel.
+        """
         zram_size_mb = int(self.ram_mb * 0.50)
         return {
             "tcp_congestion_control": "bbr",
@@ -513,9 +717,15 @@ class TuningCalculator:
             "zram_comp_algo": "zstd"
         }
 
-    def to_document(self) -> Dict[str, Any]:
-        """Build a fresh-install tuning document with the reference worker estimate."""
-        document = {
+    def to_document(self) -> TuningDocument:
+        """Build a fresh-install tuning document.
+
+        Why: Installer and operator reports require the same service budgets.
+        Args: None.
+        How: Combine per-service settings and apply the initial single-version FPM estimate.
+        Returns: The completed profile. Host policy or sizing errors propagate.
+        """
+        document: TuningDocument = {
             "hardware": self.hw,
             "mariadb": self.calculate_mariadb(),
             "valkey": self.calculate_valkey(),
@@ -526,16 +736,35 @@ class TuningCalculator:
         update_php_capacity(document, ("8.5",))
         return document
 
-    def calculate_php(self) -> Dict[str, Any]:
-        """Return FPM configuration and its reference-worker capacity estimate."""
+    def calculate_php(self) -> PhpSettings:
+        """Return PHP configuration with the reference worker estimate.
+
+        Why: Existing callers request the PHP section directly.
+        Args: None.
+        How: Select the PHP section after calculating the complete service budget.
+        Returns: The PHP settings from a newly calculated profile.
+        """
         return self.to_document()["php"]
 
-    def generate_full_profile(self) -> Dict[str, Any]:
+    def generate_full_profile(self) -> TuningDocument:
+        """Generate the service profile for installer and terminal callers.
+
+        Why: Both entry points share one tuning calculation.
+        Args: None.
+        How: Delegate to the complete document builder.
+        Returns: The profile with its initial worker estimate.
+        """
         return self.to_document()
 
 
-def update_php_capacity(document: Dict[str, Any], php_versions) -> None:
-    """Refresh a tuning document's estimate for the selected independent FPM instances."""
+def update_php_capacity(document: TuningDocument, php_versions: Sequence[str]) -> None:
+    """Refresh the worker budget for the selected FPM instances.
+
+    Why: Each PHP version consumes its own OPcache, APCu and JIT reservations.
+    Args: document is the generated service profile to update. php_versions contains the selected version names.
+    How: Subtract service and per-version memory from physical RAM, then calculate reference worker limits.
+    Returns: None. The PHP section receives the estimate. Invalid memory values raise a capacity error.
+    """
     hw, php = document["hardware"], document["php"]
     total = hw["ram"].get("total_bytes", hw["ram"]["total_mb"] * MIB)
     maria = document["mariadb"]
@@ -569,8 +798,14 @@ def update_php_capacity(document: Dict[str, Any], php_versions) -> None:
     })
 
 
-def format_summary_card(profile: Dict[str, Any]) -> str:
-    """Renders a formatted visual telemetry card."""
+def format_summary_card(profile: TuningDocument) -> str:
+    """Render the installer summary.
+
+    Why: Operators review the calculated budgets and any relaxed durability policy.
+    Args: profile is the completed tuning document with its worker estimate and flush setting.
+    How: Format measured and calculated settings into rows and append the durability warning when applicable.
+    Returns: The multiline display text without writing to the terminal.
+    """
     hw = profile["hardware"]
     c = profile["mariadb"]
     v = profile["valkey"]
@@ -579,6 +814,13 @@ def format_summary_card(profile: Dict[str, Any]) -> str:
     k = profile["kernel"]
 
     def row(label: str, val: str) -> str:
+        """Format one summary row.
+
+        Why: Label and value columns share a fixed layout.
+        Args: label names the measurement. val is its formatted display value.
+        How: Pad the columns and wrap them in the summary border.
+        Returns: One line without a newline.
+        """
         line = f" {label:<19} {val}"
         return f"│{line:<72}│"
 

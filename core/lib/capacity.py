@@ -33,7 +33,7 @@ SITE_CACHE_DISK_BYTES = SITE_CACHE_KEYS * 16 * 1024
 
 
 IniSettings = dict[str, tuple[str, Path]]
-HostProfile = dict[str, dict[str, object]]
+HostProfile = Mapping[str, Mapping[str, object]]
 AngieZones = dict[str, tuple[int, Path, str]]
 
 
@@ -729,7 +729,7 @@ def host_profile(root: Path) -> tuple[int, int, HostProfile]:
         if (repository / "installer/probe.py").is_file():
             sys.path.insert(0, str(repository))
             break
-    from installer.probe import HardwareProbe, TuningCalculator
+    from installer.probe import HardwareInfo, HardwareProbe, TuningCalculator
 
     simulations = {}
     if root != Path("/"):
@@ -737,7 +737,7 @@ def host_profile(root: Path) -> tuple[int, int, HostProfile]:
             if os.environ.get(name):
                 simulations[option] = _positive_count(os.environ[name], name)
     probe = HardwareProbe(root=root, **simulations)
-    hardware = {"ram": probe.probe_ram(), "cpu": probe.probe_cpu(), "storage": probe.probe_storage()}
+    hardware: HardwareInfo = {"ram": probe.probe_ram(), "cpu": probe.probe_cpu(), "storage": probe.probe_storage()}
     total, cores = hardware["ram"]["total_bytes"], hardware["cpu"]["cores"]
     calculator = TuningCalculator(hardware, root=root)
     return total, cores, {"mariadb": calculator.calculate_mariadb(include_durability=False),

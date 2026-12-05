@@ -5,6 +5,7 @@ Verifies deterministic mathematical scaling across various VPS hardware tiers.
 """
 
 import unittest
+from unittest import mock
 import os
 import sys
 import json
@@ -96,6 +97,32 @@ class TestHardwareTuning(unittest.TestCase):
                 self.assertIn(sort_buf, ["1M", "2M", "4M"])
                 self.assertNotEqual(sort_buf, "16M")
 
+    def test_hybrid_report_requires_an_enabled_tls_group(self):
+        from probe import check_pqc_and_tls13
+
+        outputs = {("version",): "OpenSSL 3.5.5",
+                   ("list", "-kem-algorithms"): "ML-KEM-768",
+                   ("list", "-tls-groups"): "X25519:P-256:X25519MLKEM768draft"}
+        with mock.patch("probe.run_cmd", side_effect=lambda args: outputs.get(tuple(args[1:]), "")):
+            inventory = check_pqc_and_tls13()
+            self.assertFalse(inventory["pqc_supported"])
+            self.assertTrue(inventory["x25519_supported"])
+            self.assertFalse(inventory["tls13_supported"])
+            outputs[("list", "-tls-groups")] += ":X25519MLKEM768"
+            self.assertTrue(check_pqc_and_tls13()["pqc_supported"])
+            del outputs[("list", "-tls-groups")]
+            inventory = check_pqc_and_tls13()
+            self.assertFalse(inventory["tls_groups_observed"])
+            self.assertFalse(inventory["pqc_supported"])
+            self.assertFalse(inventory["x25519_supported"])
+            self.assertFalse(inventory["prime256v1_supported"])
+            self.assertFalse(inventory["tls12_ecdhe_supported"])
+
+    def test_failed_openssl_command_discards_partial_stdout(self):
+        from probe import run_cmd
+
+        self.assertEqual(run_cmd([sys.executable, "-c", "print('X25519MLKEM768'); raise SystemExit(1)"]), "")
+
     def test_angie_tls_ecdhe_and_pqc_probing(self):
         """Verify Angie tuning profile and check_pqc_and_tls13 include TLS 1.2 ECDHE AEAD ciphers, prime256v1, and HTTP/2."""
         from probe import check_pqc_and_tls13
@@ -122,7 +149,8 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertTrue(tls_info["tls13_supported"])
         self.assertTrue(tls_info["tls12_ecdhe_supported"])
         self.assertTrue(tls_info["prime256v1_supported"])
-        self.assertTrue(tls_info["x25519_supported"])
+        if tls_info["tls_groups_observed"]:
+            self.assertTrue(tls_info["x25519_supported"])
         self.assertIn("prime256v1", tls_info["recommended_ecdh_curve"])
         self.assertIn("ECDHE-ECDSA-AES128-GCM-SHA256", tls_info["recommended_ciphers"])
 

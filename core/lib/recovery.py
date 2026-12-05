@@ -93,6 +93,38 @@ class ConfigurationInventory(TypedDict):
     new_directories: list[CreatedDirectory]
 
 
+class NativeNode(TypedDict, total=False):
+    """Fingerprint of a file, symlink or mask in systemd's lookup path."""
+
+    kind: str
+    target: str
+    link: LinkSignature | OtherEntry | None
+    file: FileSignature | None
+
+
+class NativeBase(TypedDict):
+    """Located base unit on which a packaged drop-in depends."""
+
+    path: str
+    node: NativeNode
+
+
+class NativeInputs(TypedDict):
+    """External systemd inputs checked again before publication and recovery."""
+
+    bases: dict[str, NativeBase | None]
+    dropins: dict[str, NativeNode]
+
+
+class ManagerObservation(TypedDict):
+    """Checked systemctl properties for the named units during one boot."""
+
+    schema_version: int
+    scope: str
+    boot_id: str
+    units: dict[str, dict[str, str]]
+
+
 class ConfigurationRecord(ConfigurationInventory, total=False):
     """Additional fields used by the shared reader and native validation owner."""
 
@@ -101,6 +133,19 @@ class ConfigurationRecord(ConfigurationInventory, total=False):
     validation_scope: str
     error_type: str
     native_validation: str
+    source_hashes: dict[str, str]
+    manager_activation: str
+    unit_directory: str
+    unit_provenance: str
+    unit_source_names: list[str]
+    unit_owned_names: list[str]
+    validated_units: list[str]
+    deferred_units: dict[str, str]
+    native_inputs: NativeInputs
+    native_search_paths: list[str]
+    manager_before_publication: ManagerObservation
+    manager_observations: list[ManagerObservation]
+    source_publication: str
     unchanged_files: dict[str, FileSignature | None]
 
 
@@ -1121,8 +1166,7 @@ class ConfigTransaction:
                                                       'unit_provenance', 'unit_source_names', 'unit_owned_names'))):
             from deployment import verify_unit_record
             # Deployment owns the v3 namespace and returns true only after checking its native inputs.
-            verify: Callable[[Mapping[str, object]], bool] = verify_unit_record
-            if not verify(self.record):
+            if not verify_unit_record(self.record):
                 raise RuntimeError('Native unit scope could not be verified')
 
     def _rollback_link_owned(self, entry: LinkChange) -> bool:

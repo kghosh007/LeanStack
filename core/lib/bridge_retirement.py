@@ -97,7 +97,12 @@ class Location:
 
 
 def known_digests(root: Path) -> frozenset[str]:
-    """Extend release hashes with a validated host-owned template receipt, if present."""
+    """Extend release hashes with a validated host-owned template receipt, if present.
+    Why: A host can have a previously shipped bridge identified by private provenance.
+    Args: root is the selected host root.
+    How: Merge release hashes with the exact bridge entry from a trusted version-one template receipt.
+    Returns: Recognized hashes. Malformed provenance raises ValueError.
+    """
     path = root / "etc/lsctl/template-state.json"
     _trusted(root, path, missing=True)
     raw = read_candidate(root, path, limit=LIMIT)
@@ -119,7 +124,12 @@ def known_digests(root: Path) -> frozenset[str]:
 
 
 def classify(root: Path, path: Path, known: frozenset[str], site: str | None) -> Location:
-    """Classify a stable file by its bytes. Unsafe or inaccessible paths need review."""
+    """Classify a stable file by its bytes. Unsafe or inaccessible paths need review.
+    Why: Retirement decisions depend on exact content ownership.
+    Args: root confines reads, path selects the file, known contains accepted digests and site identifies an optional tenant.
+    How: Read a stable bounded file and classify its SHA-256 or absence.
+    Returns: Location containing the ownership state or an unresolved reason.
+    """
     try:
         body = read_candidate(root, path, limit=LIMIT)
     except (OSError, GateError, ValueError):
@@ -132,7 +142,12 @@ def classify(root: Path, path: Path, known: frozenset[str], site: str | None) ->
 
 
 def configured_path(text: str, key: str, default: Path, bases: dict[str, Path], root: Path) -> Path:
-    """Resolve a literal WordPress path without executing PHP. Reject other expressions."""
+    """Resolve a literal WordPress path without executing PHP. Reject other expressions.
+    Why: Inventory must respect supported WordPress paths without loading tenant PHP.
+    Args: text is wp-config source, key selects a constant, default is its stock path, bases contains allowed constants and root confines absolute paths.
+    How: Parse one supported literal or concatenation and reject ambiguous expressions and traversal components.
+    Returns: Resolved path. Unsupported definitions raise ValueError.
+    """
     if not re.search(r"""\bdefine\s*\(\s*['"]""" + key + r"""['"]""", text):
         return default
     matches = re.findall(r"""\bdefine\s*\(\s*['"]""" + key + r"""['"]\s*,\s*([^;]+?)\s*\)\s*;""", text)
@@ -153,7 +168,12 @@ def configured_path(text: str, key: str, default: Path, bases: dict[str, Path], 
 
 
 def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
-    """Inspect registered WordPress files only. Preserve custom locations for review."""
+    """Inspect registered WordPress files only. Preserve custom locations for review.
+    Why: An unknown MU loader could continue loading a withdrawn bridge.
+    Args: root confines filesystem access, site is the registered tenant and known supplies bridge hashes.
+    How: Resolve the site's configured MU directory and check each visible PHP entry point against reviewed releases.
+    Returns: Location describing the bridge, a custom file or an unresolved dependency.
+    """
     web = Path(site.site_path)
     path = web
     try:
@@ -216,7 +236,12 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
 
 
 def installed_templates(root: Path) -> list[Path]:
-    """Return the installed host template paths, accounting for the supported compatibility symlink."""
+    """Return the installed host template paths, accounting for the supported compatibility symlink.
+    Why: Both historical control directory names may hold a bridge template.
+    Args: root is the selected host root.
+    How: Include the legacy location only when it is distinct from the canonical template path.
+    Returns: List of candidate host template paths.
+    """
     paths = [root / "etc/lsctl/templates" / TEMPLATE]
     legacy = root / "etc/cpctl"
     if not legacy.is_symlink() or os.readlink(legacy) not in ("/etc/lsctl", "lsctl"):
@@ -225,7 +250,12 @@ def installed_templates(root: Path) -> list[Path]:
 
 
 def inventory(root: Path, known: frozenset[str] | None = None) -> list[Location]:
-    """Return host templates and one static inventory result per registered site."""
+    """Return host templates and one static inventory result per registered site.
+    Why: An operator must see all registered locations before cutover.
+    Args: root is the host root and known optionally supplies an already validated digest set.
+    How: Inspect host templates and each registered site's MU directory.
+    Returns: Locations with classified ownership or explicit conflicts.
+    """
     if known is None:
         known = known_digests(root)
     paths = [*installed_templates(root), root / "opt/leanstack/core/templates" / TEMPLATE]
@@ -235,7 +265,12 @@ def inventory(root: Path, known: frozenset[str] | None = None) -> list[Location]
 
 
 def archive_directory(root: Path, *, on_home_volume: bool = False) -> Path:
-    """Create the host-owned recovery directory outside all tenant roots and persist each new entry."""
+    """Create the host-owned recovery directory outside all tenant roots and persist each new entry.
+    Why: Before-images and parked inodes need private directories outside tenant control.
+    Args: root is the host root and on_home_volume selects the same-volume quarantine under home.
+    How: Validate ancestors, create missing components and persist each new directory entry.
+    Returns: Private archive directory. Unexpected permissions or filesystem errors stop the operation.
+    """
     target = root / ("home/.leanstack-bridge-retirement" if on_home_volume else "var/backups/lsctl/bridge-retirement")
     _trusted(root, target, missing=True)
     directory = root
@@ -250,7 +285,12 @@ def archive_directory(root: Path, *, on_home_volume: bool = False) -> Path:
 
 
 def archive_copy(root: Path, row: Location, known: frozenset[str], lock: MaintenanceLock) -> Path:
-    """Persist one classified bridge and its restore metadata. Refuse changed or corrupt evidence on retry."""
+    """Persist one classified bridge and its restore metadata. Refuse changed or corrupt evidence on retry.
+    Why: Withdrawal requires a recoverable, independently verified before-image.
+    Args: root confines reads, row selects the inventoried location, known supplies managed hashes and lock is the maintenance lease.
+    How: Capture stable bytes and metadata, key the record by digest and verify the private copy on readback.
+    Returns: Archive path. Inconsistent identity or damaged evidence raises ValueError.
+    """
     path = Path(row.path)
     if row.state not in ("managed", "modified") or path.name != (BRIDGE if row.site else TEMPLATE):
         raise ValueError("Expected an inventoried bridge file")
@@ -298,7 +338,12 @@ class RetirementResult(TypedDict):
 def wordpress_events(root: Path, site: Site, mu: Path, action: Literal["before", "inspect", "clear"],
                      expected: list[list[int | str | bool]] | None = None
                      ) -> list[list[int | str | bool]]:
-    """Observe or clear only the legacy hook in a fresh tenant PHP process. Bound time and returned metadata."""
+    """Observe or clear only the legacy hook in a fresh tenant PHP process. Bound time and returned metadata.
+    Why: A live cutover must account for scheduled optimization callbacks under the tenant identity.
+    Args: root is the host root, site the registration, mu the plugin directory, action the requested check and expected the previously observed schedule.
+    How: Run bounded jailed PHP and parse its dedicated result descriptor with size and occurrence limits.
+    Returns: Validated list of events. Conflicts, timeouts and malformed replies stop cutover.
+    """
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         tenant = cron.Site(site.id, site.domain, site.user, site.site_path, site.php)
@@ -333,7 +378,12 @@ def wordpress_events(root: Path, site: Site, mu: Path, action: Literal["before",
 
 
 def verified_before_image(root: Path, path: Path, directory: Path, archive: str, uid: int) -> dict[str, object]:
-    """Recheck private restore bytes and their metadata digest before withdrawal or acknowledgement of a retry."""
+    """Recheck private restore bytes and their metadata digest before withdrawal or acknowledgement of a retry.
+    Why: A retry must bind its archive to the exact path and owner.
+    Args: root confines reads, path selects the original, directory holds archive, archive is its digest-based name and uid identifies the owner.
+    How: Verify private permissions, content digest, metadata digest, original path and UID.
+    Returns: Verified metadata. Missing or inconsistent evidence raises CutoverError.
+    """
     if (uid < 0 or uid == 0 and path not in installed_templates(root)
             or not re.fullmatch(r"[a-f0-9]{64}\.json", archive)):
         raise CutoverError("Missing verified tenant archive or account")
@@ -355,6 +405,10 @@ def verified_before_image(root: Path, path: Path, directory: Path, archive: str,
 
 def withdraw_bridge(root: Path, path: Path, directory: Path, archive: str, uid: int) -> None:
     """Atomically park the selected inode outside the webroot and verify its contents and owner after rename.
+    Why: Withdrawal must preserve the original inode and detect concurrent edits.
+    Args: root confines access, path is the bridge, directory and archive locate its verified before-image and uid identifies the owner.
+    How: Park the file on its filesystem and recheck metadata and contents before accepting withdrawal.
+    Returns: None. On conflict attempt a no-clobber restore and retain private evidence if restoration fails.
 
     A simultaneous edit is restored without overwriting a new file. Keep the original inode privately
     available for rollback and for late writes through a descriptor opened before withdrawal.
@@ -395,7 +449,12 @@ def withdraw_bridge(root: Path, path: Path, directory: Path, archive: str, uid: 
 
 
 def retire_installed_templates(root: Path, lock: MaintenanceLock) -> list[Location]:
-    """Archive and withdraw recognized host templates under the upgrade lease. Return paths left for review."""
+    """Archive and withdraw recognized host templates under the upgrade lease. Return paths left for review.
+    Why: Automatic withdrawal needs exact evidence of host ownership.
+    Args: root selects the installed host and lock is its current maintenance lease.
+    How: Classify each present template and archive, withdraw and recheck only recognized files.
+    Returns: Locations still requiring review. Unhandled filesystem failures propagate.
+    """
     paths = [path for path in installed_templates(root) if os.path.lexists(path)]
     if not paths:
         return []
@@ -422,6 +481,10 @@ def retire_installed_templates(root: Path, lock: MaintenanceLock) -> list[Locati
 def retire_site(root: Path, domain: str, lock: MaintenanceLock, *,
                 expected_site_id: int | None = None) -> RetirementResult:
     """Retire an origin-only registration under host and cron leases and return its verified receipt.
+    Why: Domain reuse and concurrent WordPress activity must not redirect a cutover.
+    Args: root selects the host, domain selects the tenant, lock is the maintenance lease and expected_site_id optionally binds the reviewed registration.
+    How: Check origin status, archive the bridge, withdraw it and reconcile the captured schedule under a private journal.
+    Returns: Versioned retirement receipt. Ambiguous state or changed ownership stops the operation.
 
     A supplied SQLite registration ID must still own the domain. A conflict raises CutoverError
     before tenant inspection. Retry an interrupted cutover using the same domain and ID.
@@ -499,7 +562,12 @@ def retire_site(root: Path, domain: str, lock: MaintenanceLock, *,
 
 
 def main() -> int:
-    """Report locations and optional archives. Return 1 for conflicts, 2 for errors, 75 for a busy lease."""
+    """Report locations and optional archives. Return 1 for conflicts, 2 for errors, 75 for a busy lease.
+    Why: Inventory, backup and retirement need distinct operator exit statuses.
+    Args: None.
+    How: Parse CLI selection, acquire the required leases, run the operation and print its result.
+    Returns: Zero for success, one for pending review, two for errors or 75 for a busy lease.
+    """
     parser = argparse.ArgumentParser(prog="lsctl bridge", description=__doc__)
     parser.add_argument("operation", nargs="?", default="inventory", choices=("inventory", "backup", "retire"))
     parser.add_argument("--domain")

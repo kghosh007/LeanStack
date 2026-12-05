@@ -8,11 +8,12 @@ import stat
 import re
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Callable, TYPE_CHECKING
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from maintenance import MaintenanceLock
-    from recovery import ConfigTransaction
+    from recovery import ConfigurationRecord, ConfigTransaction, FileSignature, LinkSignature, OtherEntry, ManagerObservation, NativeBase, NativeInputs, NativeNode
 
 
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
@@ -68,8 +69,13 @@ LEGACY_BRIDGE_DIGESTS = frozenset((
 ))
 
 
-def managed_cron_vhost(content, domain, site_path):
-    """Add the exact HTTP blocker only to recognized LeanStack server blocks."""
+def managed_cron_vhost(content: str, domain: str, site_path: Path | str) -> str:
+    """Add the exact HTTP blocker only to recognized LeanStack server blocks.
+    Why: Web requests must not start a second cron runner.
+    Args: content is the installed vhost, domain the registration and site_path its document root.
+    How: Match recognized server blocks and insert the blocker once per matching root.
+    Returns: Updated vhost text. Ambiguous routes or identities raise ValueError.
+    """
     if not re.search(r'^# LeanStack Virtual Host Configuration for: ' + re.escape(domain) + r'(?:[ \t]|$)', content, re.M | re.I):
         raise ValueError('Unrecognized tenant vhost')
     if _CRON_ROUTE.search('\n'.join(line.split('#', 1)[0] for line in content.replace(_CRON_BLOCK, '').splitlines())):
@@ -90,8 +96,13 @@ def managed_cron_vhost(content, domain, site_path):
     return content
 
 
-def managed_cron_wp_config(content):
-    """Keep literal DISABLE_WP_CRON enabled and support the standard WordPress bootstrap."""
+def managed_cron_wp_config(content: str) -> str:
+    """Keep literal DISABLE_WP_CRON enabled and support the standard WordPress bootstrap.
+    Why: Existing cron declarations can be custom PHP expressions.
+    Args: content is the current wp-config.php text.
+    How: Enable a single literal declaration or insert one before the recognized bootstrap.
+    Returns: Updated text. Ambiguous PHP raises ValueError before any write.
+    """
     declaration = re.compile(r'''(?im)^([ \t]*define[ \t]*\([ \t]*['"]DISABLE_WP_CRON['"][ \t]*,[ \t]*)(true|false|1|0)([ \t]*\)[ \t]*;)''')
     uncommented = '\n'.join(line for line in content.splitlines() if not line.lstrip().startswith(('//', '#', '*')))
     if re.search(r'\bDISABLE_WP_CRON\b', uncommented):
@@ -106,8 +117,13 @@ def managed_cron_wp_config(content):
     return content[:offset] + "define( 'DISABLE_WP_CRON', true );\n" + content[offset:]
 
 
-def cron_route_conflict(paths):
-    """Return a custom include with an explicit wp-cron route, if present."""
+def cron_route_conflict(paths: Iterable[Path]) -> Path | None:
+    """Return a custom include with an explicit wp-cron route, if present.
+    Why: A custom route can bypass the managed cron endpoint.
+    Args: paths enumerates tenant configuration files.
+    How: Inspect bounded regular files and discard comments before matching directives.
+    Returns: First conflicting path or None. Excess files or unsafe input raise ValueError.
+    """
     for index, path in enumerate(paths):
         if index >= 128:
             raise ValueError('Too many tenant includes for checked cron rollout')
@@ -120,8 +136,13 @@ def cron_route_conflict(paths):
     return None
 
 
-def alternate_cron_trigger(root, domain, user, site_path):
-    """Return the local scheduler file that already dispatches this site's WP cron."""
+def alternate_cron_trigger(root: Path, domain: str, user: str, site_path: Path) -> Path | None:
+    """Return the local scheduler file that already dispatches this site's WP cron.
+    Why: Two schedulers can run tenant events twice.
+    Args: root is the host root, domain and user identify the registration, and site_path is its document root.
+    How: Inspect tenant crontabs and site-bound entries in system cron and service files.
+    Returns: First scheduler path requiring review, or None.
+    """
     spool = root / 'var/spool/cron'
     tenant_jobs = {spool / 'crontabs' / user, spool / user}
     system_jobs = {root / 'etc/crontab', spool / 'crontabs/root', spool / 'root'}
@@ -143,7 +164,12 @@ def alternate_cron_trigger(root, domain, user, site_path):
 
 
 def _cron_read(path: Path, limit: int = 1024 * 1024) -> bytes:
-    """Read up to limit bytes from one regular file. Refuse links and oversized payloads."""
+    """Read up to limit bytes from one regular file. Refuse links and oversized payloads.
+    Why: Special files or unbounded reads can block rollout.
+    Args: path is the rollout input and limit is its maximum size in bytes.
+    How: Open without following the final symlink and check file type and size before and after reading.
+    Returns: Bounded bytes. An unsafe input raises ValueError or OSError.
+    """
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, 'rb') as stream:
         info = os.fstat(stream.fileno())
@@ -157,7 +183,12 @@ def _cron_read(path: Path, limit: int = 1024 * 1024) -> bytes:
 
 def cron_sources(templates: Path, root: Path | None = None
                  ) -> tuple[dict[str, bytes], dict[str, set[str]]]:
-    """Read the independent MU payload and accepted digests for safe upgrade of installed copies."""
+    """Read the independent MU payload and accepted digests for safe upgrade of installed copies.
+    Why: An upgrade needs a reviewed predecessor before replacing tenant PHP.
+    Args: templates is the candidate directory and root selects optional private host provenance.
+    How: Read managed sources, verify required entries and combine their hashes with known generations and recorded hashes.
+    Returns: Payload bytes and accepted SHA-256 sets by basename. Invalid sources or provenance fail preflight.
+    """
     content = {name: _cron_read(templates / (name + '.tpl')) for name in MANAGED_SITE_PLUGINS}
     if any(not value.startswith(b'<?php') for value in content.values()):
         raise ValueError('Incomplete cron MU-plugin templates')
@@ -176,7 +207,11 @@ def cron_sources(templates: Path, root: Path | None = None
         info = record.lstat()
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError('Cron template provenance is not private and owned')
-        previous = json.loads(_cron_read(record)).get('templates', {})
+        receipt = json.loads(_cron_read(record))
+        if (not isinstance(receipt, dict) or type(receipt.get('schema_version')) is not int
+                or receipt['schema_version'] != 1 or not isinstance(receipt.get('templates'), dict)):
+            raise ValueError('Unsupported cron template provenance')
+        previous = receipt['templates']
         for name in content:
             digest = previous.get(name + '.tpl')
             if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
@@ -185,7 +220,12 @@ def cron_sources(templates: Path, root: Path | None = None
 
 
 def require_site_settings_templates(templates: Path) -> None:
-    """Refuse a partial template payload before installing tenant callers."""
+    """Refuse a partial template payload before installing tenant callers.
+    Why: The vhost, pool and SSI probe share a deployment contract.
+    Args: templates is the candidate template directory.
+    How: Check cron sources and the expected cache key, includes, environment and receipt directory.
+    Returns: None. An incomplete payload raises ValueError.
+    """
     from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR
     cron_sources(templates)
     vhost = _cron_read(templates / 'vhost.conf.tpl').decode()
@@ -197,8 +237,13 @@ def require_site_settings_templates(templates: Path) -> None:
         raise ValueError('Managed tenant vhost or PHP pool template is incomplete')
 
 
-def resolve_managed_vhost(angie, domain):
-    """Resolve one registered site's installed Angie file without following an outside target."""
+def resolve_managed_vhost(angie: Path, domain: str) -> Path:
+    """Resolve one registered site's installed Angie file without following an outside target.
+    Why: An alias or symlink can resolve to another configuration tree.
+    Args: angie is the host configuration directory and domain is the registered name.
+    How: Resolve all supported filenames and require one destination within angie.
+    Returns: The installed vhost path. Missing or conflicting candidates raise ValueError.
+    """
     if not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', domain):
         raise ValueError('Invalid registered site identity')
     paths = {entry.resolve(strict=True) for directory in ('http.d', 'sites-available', 'sites-enabled')
@@ -211,7 +256,13 @@ def resolve_managed_vhost(angie, domain):
     return path
 
 
-def _cron_site_vhost(angie, domain, site_path):
+def _cron_site_vhost(angie: Path, domain: str, site_path: Path) -> tuple[Path, tuple[str, str]]:
+    """Read and plan the registered vhost's cron blocker.
+    Why: Rollout needs the exact old bytes as well as the proposed configuration.
+    Args: angie is the host configuration tree, domain the registration and site_path the document root.
+    How: Resolve one vhost, decode its bounded contents and plan the managed route.
+    Returns: Vhost path and its before/after text. Unsafe inputs raise before mutation.
+    """
     path = resolve_managed_vhost(angie, domain)
     before = _cron_read(path).decode('utf-8')
     return path, (before, managed_cron_vhost(before, domain, site_path))
@@ -219,7 +270,12 @@ def _cron_site_vhost(angie, domain, site_path):
 
 def cron_site_plan(root: Path, domain: str, user: str, site_path: Path | str, sources: dict[str, bytes],
                    accepted: dict[str, set[str]]) -> tuple[dict[Path, tuple[bytes | None, bytes]], Path, tuple[str, str]]:
-    """Plan MU, configuration and vhost updates for a registered site. Refuse ambiguous ownership."""
+    """Plan MU, configuration and vhost updates for a registered site. Refuse ambiguous ownership.
+    Why: Tenant-owned changes need explicit ownership evidence.
+    Args: root is the host root, domain, user and site_path identify the tenant, sources supplies replacement bytes and accepted lists permitted hashes.
+    How: Validate layout and scheduler, classify installed files and calculate configuration edits in memory.
+    Returns: Planned tenant writes, vhost path and before/after text. Conflicts raise ValueError.
+    """
     if (not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', domain)
             or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', user)):
         raise ValueError('Invalid registered site identity')
@@ -257,8 +313,13 @@ def cron_site_plan(root: Path, domain: str, user: str, site_path: Path | str, so
     return files, vhost, vhost_content
 
 
-def managed_cache_vhost(content, domain, zone, socket):
-    """Switch only the recognized tenant's cached PHP location and native purge key."""
+def managed_cache_vhost(content: str, domain: str, zone: str, socket: Path) -> str:
+    """Switch only the recognized tenant's cached PHP location and native purge key.
+    Why: Only the registered PHP location should receive the cache namespace.
+    Args: content is the vhost, domain and zone identify the cache and socket is the tenant FPM socket.
+    How: Validate the location, includes, upstream, TTL and purge key before replacing known directives.
+    Returns: Rewritten vhost text. Custom directives raise ValueError.
+    """
     from tenant_config import CACHE_NAMESPACE
     block = re.compile(r'(?ms)^([ \t]+)location[ \t]+~[ \t]+\\\.php\$[ \t]*\{\n.*?^\1\}')
     selected = [item for item in block.finditer(content)
@@ -303,10 +364,15 @@ def managed_cache_vhost(content, domain, zone, socket):
     return after.replace(old_purge, new_purge)
 
 
-def tenant_receipt_pool(content, user, domain, status_dir, socket):
-    """Add only the site receipt directory and pinned primary domain to a managed pool."""
-    settings = lambda name: list(re.finditer(r'(?m)^[ \t]*' + re.escape(name) + r'[ \t]*=[ \t]*([^\n;]+)[ \t]*$', content))
-    values = {name: settings(name) for name in ('user', 'listen', 'php_admin_value[open_basedir]',
+def tenant_receipt_pool(content: str, user: str, domain: str, status_dir: Path, socket: Path) -> str:
+    """Add only the site receipt directory and pinned primary domain to a managed pool.
+    Why: PHP needs access to its own configuration receipt directory.
+    Args: content is the pool text, user and domain identify the site, status_dir is its receipt directory and socket its FPM endpoint.
+    How: Verify the pool name, user and listener, then extend its allowed paths and environment.
+    Returns: New pool text. Conflicting identity or broader receipt access raises ValueError.
+    """
+    values = {name: list(re.finditer(r'(?m)^[ \t]*' + re.escape(name) + r'[ \t]*=[ \t]*([^\n;]+)[ \t]*$', content))
+              for name in ('user', 'listen', 'php_admin_value[open_basedir]',
                                                'env[LEANSTACK_PRIMARY_DOMAIN]')}
     if (re.findall(r'(?m)^[ \t]*\[([^]\n]+)\]', content) != [user]
             or any(len(values[key]) != 1 for key in ('user', 'listen', 'php_admin_value[open_basedir]'))
@@ -336,19 +402,25 @@ class SiteSettings:
     """Read-only plan for one registered site's cache and PHP receipt wiring."""
     domain: str
     version: str
-    owner: tuple
+    owner: tuple[int, int]
     plugin: Path
     socket: Path
     status: Path
     pool: Path
-    pool_text: tuple
+    pool_text: tuple[str, str]
     ttl: Path
-    ttl_text: tuple
+    ttl_text: tuple[str | None, str]
     switches_key: bool
 
 
-def site_settings_plan(root, domain, user, site_path, version, owner, vhost, content):
-    """Compile the applied flags and plan a registry-bound cache namespace migration."""
+def site_settings_plan(root: Path, domain: str, user: str, site_path: Path | str, version: str, owner: tuple[int, int],
+                       vhost: Path, content: str) -> tuple[str, SiteSettings]:
+    """Compile the applied flags and plan a registry-bound cache namespace migration.
+    Why: A cache migration must agree with the active configuration on disk.
+    Args: root is the host root, domain and user identify site_path, version is its PHP version, owner is its UID/GID, and vhost and content describe its installed configuration.
+    How: Check the applied flags, zone, pool and vhost and compute the proposed files.
+    Returns: Vhost text plus a SiteSettings plan. Inconsistent inputs raise ValueError.
+    """
     from capacity import site_cache
     from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR, parse_cache_config, render_cache_ttl
     if not re.fullmatch(r'8\.[1-5]', version):
@@ -385,8 +457,13 @@ def site_settings_plan(root, domain, user, site_path, version, owner, vhost, con
                                  f'fastcgi_cache_key "{CACHE_NAMESPACE}' not in content)
 
 
-def prepare_receipt_access(settings):
-    """Expose receipts to the registered PHP group without exposing sibling sites."""
+def prepare_receipt_access(settings: SiteSettings) -> None:
+    """Expose receipts to the registered PHP group without exposing sibling sites.
+    Why: The selected FPM group must be able to read its receipts.
+    Args: settings is the verified site plan including status path and owner.
+    How: Open each directory without following links, check ownership and apply the required group and permissions.
+    Returns: None. Untrusted metadata or filesystem errors stop publication.
+    """
     import grp
     allowed = {settings.owner[1], os.getegid()}
     try:
@@ -409,12 +486,17 @@ def prepare_receipt_access(settings):
             os.close(descriptor)
 
 
-def verify_fpm_revision(address, plugin, domain, status_dir, *, timeout=12):
-    """Verify the fixed managed SSI revision on the site's private FPM socket."""
+def verify_fpm_revision(address: Path, plugin: Path, domain: str, status_dir: Path, *, timeout: float = 12) -> bool:
+    """Verify the fixed managed SSI revision on the site's private FPM socket.
+    Why: A valid pool file alone cannot confirm that running workers can read the revision.
+    Args: address is the private socket, plugin the SSI script, domain the tenant, status_dir its receipt directory and timeout the deadline in seconds.
+    How: Send the fixed CGI parameters and compare response bytes with the expected revision until the deadline.
+    Returns: True after confirmation. A timeout raises RuntimeError.
+    """
     import time
     from tenant_config import CACHE_NAMESPACE, read_fpm_response
-    params = {'LEANSTACK_ESI_INTERNAL': 1, 'LEANSTACK_FPM_REVISION_PROBE': 1,
-              'LEANSTACK_EXPECTED_DOMAIN': domain, 'LEANSTACK_EXPECTED_STATUS_DIR': status_dir}
+    params = {'LEANSTACK_ESI_INTERNAL': '1', 'LEANSTACK_FPM_REVISION_PROBE': '1',
+              'LEANSTACK_EXPECTED_DOMAIN': domain, 'LEANSTACK_EXPECTED_STATUS_DIR': str(status_dir)}
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         if address.is_socket() and not address.is_symlink():
@@ -426,18 +508,26 @@ def verify_fpm_revision(address, plugin, domain, status_dir, *, timeout=12):
     raise RuntimeError(f'{domain}: PHP-FPM did not serve the managed SSI revision and receipt sandbox')
 
 
-def preflight_cron_install(core, root):
-    """Require ordered upgrade before the installer changes an unreconciled live queue."""
+def preflight_cron_install(core: Path, root: Path) -> bool:
+    """Require ordered upgrade before the installer changes an unreconciled live queue.
+    Why: Installation cannot safely replace a live unreconciled scheduler.
+    Args: core is the candidate payload and root the target host root.
+    How: Read registered sites, check the queue binary and compare planned tenant changes with installed state.
+    Returns: False for an empty registry, True for a reconciled host. Other states require upgrade.
+    """
     import sqlite3
     from contextlib import closing
     databases = {path.resolve() for name in ('lsctl', 'cpctl')
                  if (path := root / 'var/lib' / name / 'sites.db').is_file()}
-    sites = []
+    sites: list[tuple[str, str, str, str]] = []
     try:
         for database in sorted(databases):
             with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as connection:
                 if connection.execute("SELECT 1 FROM sqlite_master WHERE name='sites' AND type='table'").fetchone():
-                    sites.extend(connection.execute('SELECT domain,user,site_path,php_version FROM sites'))
+                    for row in connection.execute('SELECT domain,user,site_path,php_version FROM sites'):
+                        if not all(isinstance(value, str) for value in row):
+                            raise ValueError('Invalid registered cron site')
+                        sites.append((row[0], row[1], row[2], row[3]))
         if not sites:
             return False
         sources, accepted = cron_sources(core / 'templates')
@@ -458,26 +548,38 @@ def preflight_cron_install(core, root):
 
 
 def publish_cron_tenant_file(path: Path, before: bytes | None, after: bytes | None, owner: tuple[int, int]) -> None:
-    """Publish a tenant file without giving its writable ancestors control of root I/O."""
+    """Publish a tenant file without giving its writable ancestors control of root I/O.
+    Why: A tenant controls the directories above its WordPress files.
+    Args: path is the target, before and after are optional file bytes, and owner is the tenant UID/GID.
+    How: Pass expected and desired bytes on stdin to the isolated worker running as the selected tenant.
+    Returns: None on success. Refuse root ownership, an unavailable identity or failed publication.
+    """
     import subprocess
     import sys
     uid, gid = owner
     if uid == 0:
         raise ValueError('Registered WordPress site cannot run as root')
-    identity = {'user': uid, 'group': gid, 'extra_groups': []} if os.geteuid() == 0 else {}
-    if not identity and (uid, gid) != (os.geteuid(), os.getegid()):
+    privileged = os.geteuid() == 0
+    if not privileged and (uid, gid) != (os.geteuid(), os.getegid()):
         raise ValueError('Cannot establish tenant identity')
     payload = json.dumps([None if value is None else value.hex() for value in (before, after)])
     # Load the trusted worker before dropping privileges. A tenant needs access
     # only to its own destination. The file contents travel on stdin.
     code = _cron_read(Path(__file__).with_name('tenant_file.py')).decode()
     result = subprocess.run([sys.executable, '-I', '-c', code, str(path)], input=payload, text=True, cwd='/',
-                            capture_output=True, timeout=15, **identity)
+                            capture_output=True, timeout=15, user=uid if privileged else None,
+                            group=gid if privileged else None, extra_groups=[] if privileged else None)
     if result.returncode:
         raise RuntimeError('Tenant cron file ownership or publication failed')
 
 
-def install_file(source, destination, mode=None):
+def install_file(source: Path | str, destination: Path | str, mode: int | None = None) -> None:
+    """Install one verified payload file.
+    Why: Partial copies must never become the installed command or helper.
+    Args: source is the packaged regular file, destination its target and mode an optional permission override.
+    How: Copy to an adjacent temporary file, verify SHA-256, rename and recheck the installed and source bytes.
+    Returns: None. Invalid input and filesystem or integrity failures propagate.
+    """
     source, destination = Path(source), Path(destination)
     metadata = source.lstat()
     if not stat.S_ISREG(metadata.st_mode):
@@ -502,7 +604,12 @@ def install_file(source, destination, mode=None):
 
 
 def install_angie_snippets(source: Path, destination: Path) -> None:
-    """Deploy packaged snippets under the host lease. Seed the mutable proxy policy once."""
+    """Deploy packaged snippets under the host lease. Seed the mutable proxy policy once.
+    Why: Operators can change the seeded proxy trust policy.
+    Args: source is the packaged snippet directory and destination the host snippet directory.
+    How: Install regular configuration snippets and preserve an existing regular Cloudflare policy.
+    Returns: None. Unexpected policy types or deployment errors stop installation.
+    """
     for snippet in sorted(source.glob("*.conf")):
         target = destination / snippet.name
         if snippet.name == "cloudflare-realip.conf" and os.path.lexists(target):
@@ -512,7 +619,13 @@ def install_angie_snippets(source: Path, destination: Path) -> None:
         install_file(snippet, target, 0o644)
 
 
-def install_helpers(source, destination):
+def install_helpers(source: Path | str, destination: Path | str) -> None:
+    """Deploy the complete host helper set.
+    Why: Missing dependencies must be discovered before overwriting helpers.
+    Args: source is the packaged helper directory and destination its installed counterpart.
+    How: Check all required regular files before publishing each verified copy.
+    Returns: None. Missing or invalid required files fail deployment.
+    """
     source = Path(source)
     # Validate the complete required set before replacing any helper.
     for name in HELPERS:
@@ -522,7 +635,13 @@ def install_helpers(source, destination):
         install_file(source / name, Path(destination) / name)
 
 
-def validate_source(core):
+def validate_source(core: Path | str) -> None:
+    """Check required host commands and libraries.
+    Why: Installation and upgrade both depend on the packaged control payload.
+    Args: core is the candidate core directory.
+    How: Check the file type of every required command and helper without following its final link.
+    Returns: None. Missing or nonregular files raise an error.
+    """
     core = Path(core)
     required = [*(core / "lib" / name for name in HELPERS),
                 *(core / "bin" / name for name in COMMANDS)]
@@ -531,10 +650,15 @@ def validate_source(core):
             raise ValueError(f"Required payload is not a regular file: {path.name}")
 
 
-def control_payload_paths(source, root="/"):
-    """Inventory source and every registered installed command/helper location."""
+def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Path]:
+    """Inventory source and every registered installed command/helper location.
+    Why: Backups must cover both canonical and historical install locations.
+    Args: source is the checkout and root is the host filesystem root.
+    How: Enumerate source files, packaged commands and the two installed helper directories.
+    Returns: Sorted distinct paths, including prospective missing destinations.
+    """
     source, root = Path(source).resolve(), Path(root).resolve()
-    paths = set()
+    paths: set[Path] = set()
     for directory in ("core", "installer", "systemd"):
         paths.update(path for path in (source / directory).rglob("*")
                      if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc")
@@ -546,14 +670,19 @@ def control_payload_paths(source, root="/"):
     return sorted(paths)
 
 
-def verify_payload(core, binary_target, helper_target, *, template_target=None):
-    """Check installed helpers and commands, plus cron templates when installing them."""
+def verify_payload(core: Path | str, binary_target: Path | str, helper_target: Path | str, *,
+                   template_target: Path | str | None = None) -> None:
+    """Check installed helpers and commands, plus cron templates when installing them.
+    Why: A partially deployed toolchain can mix incompatible generations.
+    Args: core is the package, binary_target and helper_target are installed directories and template_target optionally selects installed templates.
+    How: Compare SHA-256 for tools and compare managed template bytes when requested.
+    Returns: None. Mismatched files raise OSError and invalid sources fail validation.
+    """
     core = Path(core)
     validate_source(core)
     pairs = [(core / "lib" / name, Path(helper_target) / name) for name in HELPERS]
-    for entry in (core / "bin").iterdir():
-        if entry.is_file() and not entry.is_symlink() and not entry.name.startswith((".", "cp-")) and entry.name != "cpctl":
-            pairs.append((entry, Path(binary_target) / entry.name))
+    pairs.extend((entry, Path(binary_target) / entry.name) for entry in (core / "bin").iterdir()
+                 if entry.is_file() and not entry.is_symlink() and not entry.name.startswith((".", "cp-")) and entry.name != "cpctl")
     for source, destination in pairs:
         if hashlib.sha256(source.read_bytes()).digest() != hashlib.sha256(destination.read_bytes()).digest():
             raise OSError(f"Installed payload does not match source: {source.name}")
@@ -564,8 +693,13 @@ def verify_payload(core, binary_target, helper_target, *, template_target=None):
                 raise OSError(f'Installed managed cron template does not match source: {name}')
 
 
-def unit_payload(source):
-    """Inventory canonical units and drop-ins before any publication."""
+def unit_payload(source: Path | str) -> dict[str, Path]:
+    """Inventory canonical units and drop-ins before any publication.
+    Why: The manager needs canonical units and matching service overrides.
+    Args: source is the package unit directory.
+    How: Check all required units and enumerate regular units and drop-ins without following links.
+    Returns: Map of relative installation names to packaged paths.
+    """
     source = Path(source)
     for name in REQUIRED_UNITS:
         if not stat.S_ISREG((source / name).lstat().st_mode):
@@ -582,7 +716,13 @@ def unit_payload(source):
     return files
 
 
-def unit_dropin_names(names):
+def unit_dropin_names(names: Collection[str]) -> set[str]:
+    """Enumerate systemd drop-in families.
+    Why: A unit can inherit type-wide and dashed-prefix configuration.
+    Args: names contains service or timer basenames.
+    How: Expand each basename using the type and successive dash prefixes.
+    Returns: Set of matching drop-in directory names.
+    """
     result = {name + '.d' for name in names}
     for name in names:
         stem, kind = name.rsplit('.', 1)
@@ -592,8 +732,13 @@ def unit_dropin_names(names):
     return result
 
 
-def unit_search_paths():
-    """Ask the installed system loader for its ordered system-unit paths."""
+def unit_search_paths() -> list[Path]:
+    """Ask the installed system loader for its ordered system-unit paths.
+    Why: Unit precedence depends on the installed systemd loader.
+    Args: None.
+    How: Run systemd-analyze unit-paths with a deadline and validate ordered absolute paths.
+    Returns: Distinct search paths in lookup order. An unavailable or invalid response raises RuntimeError.
+    """
     import subprocess
     binary = shutil.which('systemd-analyze')
     if not binary:
@@ -607,8 +752,23 @@ def unit_search_paths():
     return list(dict.fromkeys(Path(value) for value in values))
 
 
-def native_unit_plan(files, destination):
-    """Select available drop-ins and fingerprint unowned inputs without changing them."""
+class UnitPlan(TypedDict):
+    """Selected package files, canonical units and external inputs for one loader."""
+
+    files: dict[str, Path]
+    units: list[str]
+    deferred: dict[str, str]
+    inputs: "NativeInputs"
+    search_paths: list[str]
+
+
+def native_unit_plan(files: Mapping[str, Path], destination: Path) -> UnitPlan:
+    """Select available drop-ins and fingerprint unowned inputs without changing them.
+    Why: Installation must preserve masks, shadowing and external configuration.
+    Args: files maps packaged names to sources and destination is the managed systemd directory.
+    How: Check native search order, fingerprint outside inputs and defer drop-ins for absent or masked units.
+    Returns: Selected files, unit names, deferrals and fingerprints. Conflicts require operator review.
+    """
     from recovery import link_signature, signature
     paths = unit_search_paths()
     if destination not in paths:
@@ -616,8 +776,17 @@ def native_unit_plan(files, destination):
     rank = paths.index(destination)
     canonical = {name for name in files if '/' not in name}
     provided = canonical | {name for name,target in UNIT_ALIASES.items() if target in canonical}
-    selected, units, deferred, bases = dict(files), set(canonical), {}, {}
-    def node(path):
+    selected = dict(files)
+    units = set(canonical)
+    deferred: dict[str, str] = {}
+    bases: "dict[str, NativeBase | None]" = {}
+    def node(path: Path) -> "NativeNode":
+        """Fingerprint one external lookup entry.
+        Why: A mask, symlink and regular fragment have different ownership semantics.
+        Args: path is the observed loader entry.
+        How: Read link metadata and resolve its fragment or identify the null-device mask.
+        Returns: Recorded entry kind and applicable identities. Unresolvable entries raise RuntimeError.
+        """
         try:
             if path.is_symlink():
                 identity = link_signature(path)
@@ -664,14 +833,25 @@ def native_unit_plan(files, destination):
             'inputs':{'bases':bases, 'dropins':dropins}, 'search_paths':[str(path) for path in paths]}
 
 
-def verify_unit_record(record):
-    """Bind native recovery to the recorded namespace and unchanged external inputs."""
+def verify_unit_record(record: "ConfigurationRecord") -> bool:
+    """Bind native recovery to the recorded namespace and unchanged external inputs.
+    Why: Recovery cannot rely on stale loader inputs or unbound files.
+    Args: record is the shared configuration journal for native unit publication.
+    How: Validate paths, aliases and ownership inventory and compare current loader inputs with the recorded selection.
+    Returns: True when the same scope is verified. Invalid or changed inputs raise.
+    """
     if (record.get('role') != 'systemd-files' or record.get('kind') != 'configuration'
             or type(record.get('schema_version')) is not int or record['schema_version'] != 3
             or record.get('native_validation') != 'selected-verified'
             or record.get('runtime_scope') != 'files-only'):
         raise ValueError('Native unit record is not a verified file transaction')
-    def bound_path(value):
+    def bound_path(value: object) -> Path:
+        """Resolve a canonical path from the unit journal.
+        Why: Replay must reject redirected or relative destinations.
+        Args: value is a recorded pathname.
+        How: Require a nonempty absolute string matching its canonical resolution.
+        Returns: Validated path. Malformed or redirected paths raise ValueError.
+        """
         if not isinstance(value, str) or not value or '\0' in value:
             raise ValueError('Invalid recorded native path')
         path = Path(value)
@@ -684,7 +864,13 @@ def verify_unit_record(record):
     if (directory.parts[-3:] != ('etc', 'systemd', 'system')
             or provenance != anchor / 'lsctl/systemd-state.json'):
         raise ValueError('Native unit record has an unexpected root or provenance path')
-    def source_name(name):
+    def source_name(name: object) -> bool:
+        """Recognize a selectable unit or drop-in name.
+        Why: Journal entries must not escape the unit directory.
+        Args: name is a decoded source basename or relative drop-in path.
+        How: Check canonical spelling, suffix and the permitted service drop-in layout.
+        Returns: True only for a supported source name.
+        """
         if not isinstance(name, str) or not name or '\0' in name or str(Path(name)) != name:
             return False
         parts = name.split('/')
@@ -693,13 +879,18 @@ def verify_unit_record(record):
         return (len(parts) == 2 and parts[0].endswith('.service.d')
                 and re.fullmatch(r'[A-Za-z0-9_.-]+\.service', parts[0][:-2]) is not None
                 and parts[1] not in ('.', '..') and parts[1].endswith('.conf'))
-    def names(field):
-        values = record[field]
+    def names(values: object) -> set[str]:
+        """Validate a native source inventory.
+        Why: Duplicate or unsupported entries would make a recovery scope ambiguous.
+        Args: values is the recorded name list.
+        How: Check membership syntax and uniqueness and reject an empty list.
+        Returns: Set of validated names. Invalid inventory raises ValueError.
+        """
         if (not isinstance(values, list) or not values or any(not source_name(name) for name in values)
                 or len(values) != len(set(values))):
             raise ValueError('Invalid recorded native source inventory')
         return set(values)
-    payload, owned = names('unit_source_names'), names('unit_owned_names')
+    payload, owned = names(record['unit_source_names']), names(record['unit_owned_names'])
     if not set(REQUIRED_UNITS).issubset(owned) or not owned.issubset(payload):
         raise ValueError('Native unit inventory is incomplete')
     allowed = {str(directory / name) for name in owned} | {str(provenance)}
@@ -719,7 +910,7 @@ def verify_unit_record(record):
     if (len(directories) != len(set(directories)) or not set(directories).issubset(parents)
             or any(type(entry.get(key)) is not int for entry in created for key in ('device', 'inode'))):
         raise ValueError('Native record contains unbound created directories')
-    current = native_unit_plan(dict.fromkeys(payload), directory)
+    current = native_unit_plan({name: directory / name for name in payload}, directory)
     observed = dict(names=sorted(current['files']), units=current['units'], deferred=current['deferred'],
                     inputs=current['inputs'], search_paths=current['search_paths'])
     expected = dict(names=sorted(owned), units=record['validated_units'], deferred=record['deferred_units'],
@@ -730,8 +921,13 @@ def verify_unit_record(record):
     return True
 
 
-def validate_unit_candidates(directory, candidates, operation, units, lock, timeout=30, *, restore=False):
+def validate_unit_candidates(directory: Path | str, candidates: Mapping[str, str | None], operation: Path | str,
+                             units: Sequence[str], lock: "MaintenanceLock", timeout: float = 30, *, restore: bool = False) -> bool:
     """Parse a private unit search view; never invoke generators, man or services.
+    Why: A configuration transaction needs native syntax validation before activation.
+    Args: directory is the installed unit tree, candidates maps targets to staged paths or absence, operation holds private artifacts, units selects names, lock is held, timeout is seconds and restore selects original lookup order.
+    How: Construct a private lookup view and run bounded systemd-analyze verification with generators disabled.
+    Returns: True after native validation. Unsafe inputs, relevant diagnostics or a deadline failure raise.
 
     Restoration accepts None for absence and replaces the exact native lookup rank.
     """
@@ -753,7 +949,7 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
         raise ValueError('Systemd validation requires a private owned operation directory')
     if directory.is_symlink() or operation.resolve().is_relative_to(directory.resolve()):
         raise ValueError('Systemd validation operation overlaps or redirects the unit directory')
-    lookup = unit_search_paths() if restore else None
+    lookup = unit_search_paths() if restore else []
     if restore and (directory.resolve() != directory or directory not in lookup):
         raise ValueError('Systemd restoration requires the original native lookup directory')
     units = list(units)
@@ -764,7 +960,13 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     selected = set(units) | {UNIT_ALIASES.get(name, name) for name in units}
     selected.update(name for name,target in UNIT_ALIASES.items() if target in selected)
     scope_complete = False
-    def unrelated_diagnostic(line):
+    def unrelated_diagnostic(line: str) -> bool:
+        """Identify a diagnostic outside the complete selected unit scope.
+        Why: Some systemd versions print unrelated system unit diagnostics during verification.
+        Args: line is a single diagnostic without its newline.
+        How: Accept only recognized file and line diagnostics for units outside every selected drop-in family.
+        Returns: True when the caller may discard the diagnostic.
+        """
         if not scope_complete:
             return False
         match = re.fullmatch(r'(/[^:\n]+):[0-9]+: .+', line)
@@ -781,7 +983,13 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
         raise RuntimeError('Native unit validation requires systemd-analyze')
     parent_pid = os.getpid()
     libc = ctypes.CDLL(None, use_errno=True)
-    def limits():
+    def limits() -> None:
+        """Limit the isolated validator child before exec.
+        Why: Parsing native configuration needs bounded resources and parent-death cleanup.
+        Args: None.
+        How: Bind child lifetime to the launching PID and set memory, CPU, file, descriptor and core limits.
+        Returns: None. Failure aborts the validator launch.
+        """
         if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
             raise OSError('Cannot establish systemd validator parent-death cleanup')
         if os.getppid() != parent_pid:
@@ -814,13 +1022,13 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                 continue
             if restore and relative.name in UNIT_ALIASES:
                 raise ValueError('Compatibility aliases require recorded links, not file candidates')
-            candidate = Path(candidate)
-            info = candidate.lstat()
+            staged = Path(candidate)
+            info = staged.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_size > 1024**2:
                 raise ValueError('Systemd candidate must be a bounded regular file')
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.unlink(missing_ok=True)
-            shutil.copy2(candidate, destination)
+            shutil.copy2(staged, destination)
         for name,target in UNIT_ALIASES.items():
             path = view / name
             if os.path.lexists(path):
@@ -832,7 +1040,7 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
                 path.symlink_to(target)
             elif target in selected and not restore:
                 path.symlink_to(target)
-        paths = [view if path == directory else path for path in lookup] if restore else None
+        paths = [view if path == directory else path for path in lookup]
         if restore:
             present = []
             restored_units = set(units) | {name for name in UNIT_ALIASES
@@ -853,16 +1061,16 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
             if not units:
                 return True
         scope_complete = True
-        for name in units:
-            try:
+        try:
+            for name in units:
                 fragment = (view / name).resolve(strict=True)
                 if not fragment.is_file():
                     scope_complete = False
                 else:
                     selected.add(fragment.name)
-            except (OSError, RuntimeError):
-                # Vendor/default-path fragments are not captured in this view.
-                scope_complete = False
+        except (OSError, RuntimeError):
+            # An unresolved fragment makes diagnostic filtering unsafe for the entire view.
+            scope_complete = False
         selected_dropins = unit_dropin_names(selected)
         # Publication retains defaults; restoration replaces the original lookup rank exactly.
         environment = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C',
@@ -903,8 +1111,13 @@ def validate_unit_candidates(directory, candidates, operation, units, lock, time
     return True
 
 
-def validate_unit_restoration(transaction, timeout=30):
-    """Validate original unit files in private; does not authorize runtime recovery."""
+def validate_unit_restoration(transaction: "ConfigTransaction", timeout: float = 30) -> bool:
+    """Validate original unit files in private; does not authorize runtime recovery.
+    Why: Safe file rollback requires parser confirmation in the original native lookup order.
+    Args: transaction is the leased configuration operation and timeout is the validation deadline in seconds.
+    How: Verify native inputs, validate original files in a private view and recheck rollback candidates and fallback units.
+    Returns: True if file restoration is supported. Changed inputs raise before rollback.
+    """
     from recovery import require_lock
     require_lock(transaction.lock)
     verify_unit_record(transaction.record)
@@ -916,7 +1129,13 @@ def validate_unit_restoration(transaction, timeout=30):
     directory = Path(transaction.record['unit_directory'])
     absent = {Path(path).name for path,original in candidates.items()
               if original is None and Path(path).parent == directory}
-    def check_fallbacks():
+    def check_fallbacks() -> None:
+        """Check for unrecorded fallback units.
+        Why: Removing a managed file could expose a lower-priority unit.
+        Args: None.
+        How: Recheck the lease and search recorded lookup directories for absent unit names.
+        Returns: None. Any newly exposed unit requires operator review.
+        """
         require_lock(transaction.lock)
         # Older records did not fingerprint lower units hidden by the managed file.
         if any(os.path.lexists(Path(root) / name) for root in transaction.record['native_search_paths']
@@ -934,8 +1153,15 @@ def validate_unit_restoration(transaction, timeout=30):
     return True
 
 
-def publish_unit_files(source, destination, state, lock, transaction_factory, *, native=False, observe_before_publish=None):
-    """Record selected file/link changes; manager activation is a separate boundary."""
+def publish_unit_files(source: Path | str, destination: Path | str, state: Path | str, lock: "MaintenanceLock",
+                       transaction_factory: "Callable[[str, str, list[str], bool], ConfigTransaction]", *, native: bool = False,
+                       observe_before_publish: "Callable[[ConfigTransaction], bool] | None" = None) -> bool:
+    """Record selected file/link changes; manager activation is a separate boundary.
+    Why: Installation must preserve operator changes and retain evidence for interrupted updates.
+    Args: source is the package, destination the unit directory, state the provenance file, lock the host lease, transaction_factory creates the journal, native enables parser checks and observe_before_publish can record manager state.
+    How: Plan exact file and alias changes, stage, validate, publish, verify and attempt bounded rollback on failure.
+    Returns: True on verified publication. Failures distinguish prepublication, restored files and required recovery.
+    """
     from recovery import link_signature, require_lock, signature
     require_lock(lock)
     if observe_before_publish is not None and not native:
@@ -943,7 +1169,13 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
     destination, state = Path(destination).absolute(), Path(state).absolute()
     payload = unit_payload(source)
     files = payload
-    def check_parents():
+    def check_parents() -> None:
+        """Reject redirected publication directories.
+        Why: A systemd parent link can change the destination namespace.
+        Args: None.
+        How: Check every ancestor of the selected payload files and provenance path.
+        Returns: None. A symlink raises RuntimeError.
+        """
         for path in (destination / '_unit', state, *(destination / name for name in payload)):
             if any(parent.is_symlink() for parent in path.parents):
                 raise RuntimeError('Systemd parent symlink requires operator review')
@@ -954,7 +1186,7 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
                 or stat.S_IMODE(metadata.st_mode) != 0o600 or metadata.st_nlink != 1 or metadata.st_size > 1024**2):
             raise RuntimeError('Systemd provenance requires operator review: expected private owned bounded regular file')
     state_before = signature(state)
-    previous = {}
+    previous: dict[str, str] = {}
     if state_before is not None:
         if (state_before['uid'] != os.geteuid() or state_before['mode'] != 0o600
                 or state_before['ctime_ns'] != metadata.st_ctime_ns):
@@ -973,9 +1205,15 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         except (ValueError, KeyError, TypeError):
             raise RuntimeError('Systemd provenance requires operator review') from None
     native_plan = native_unit_plan(payload, destination) if native else None
-    if native:
+    if native_plan is not None:
         files = native_plan['files']
-    def verify_native_inputs():
+    def verify_native_inputs() -> None:
+        """Recheck the systemd lookup plan.
+        Why: External input changes invalidate native validation.
+        Args: None.
+        How: Recompute the native plan when enabled and compare it with the original.
+        Returns: None. Drift raises RuntimeError.
+        """
         if native and native_unit_plan(payload, destination) != native_plan:
             raise RuntimeError('Systemd native inputs changed during publication')
     # Old enable links may represent a second active timer. Do not disable by name.
@@ -984,11 +1222,11 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
     links = {}
     for name,target in UNIT_ALIASES.items():
         path = destination / name
-        before = link_signature(path)
-        if before is not None and (before['kind'] != 'symlink'
-                or os.path.normpath(path.parent / before['target']) != os.path.normpath(destination / target)):
+        link_before = link_signature(path)
+        if link_before is not None and (link_before['kind'] != 'symlink'
+                or os.path.normpath(path.parent / link_before['target']) != os.path.normpath(destination / target)):
             raise RuntimeError('Unknown systemd alias requires operator review')
-        links[path] = before
+        links[path] = link_before
     before_files, modes, sources, planned = {}, {}, {}, {}
     next_state = dict(previous)
     for name,source_path in files.items():
@@ -996,22 +1234,31 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         if path.is_symlink():
             raise RuntimeError('Systemd mask or file symlink requires operator review')
         before = signature(path)
-        content = source_path.read_bytes(); digest = hashlib.sha256(content).hexdigest()
+        content = source_path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
         if before is not None and before['sha256'] not in (digest, previous.get(name)):
             raise RuntimeError('Unknown or modified systemd file requires operator review')
         before_files[path] = before
         modes[path] = before['mode'] if before is not None else stat.S_IMODE(source_path.stat().st_mode)
-        sources[str(source_path)] = digest; next_state[name] = digest
+        sources[str(source_path)] = digest
+        next_state[name] = digest
         if before is None or before['sha256'] != digest:
             planned[path] = content
     content = (json.dumps({'schema_version':1, 'files':next_state}, sort_keys=True, indent=2) + '\n').encode()
     if len(content) > 1024**2:
         raise RuntimeError('Systemd provenance exceeds the supported size bound')
-    before_files[state] = state_before; modes[state] = 0o600
+    before_files[state] = state_before
+    modes[state] = 0o600
     if state_before is None or state.read_bytes() != content:
         planned[state] = content
     unchanged = {path:value for path,value in before_files.items() if path not in planned}
-    def verify_inputs():
+    def verify_inputs() -> None:
+        """Recheck ownership and immutable inputs around publication.
+        Why: Concurrent file changes can invalidate a staged unit configuration.
+        Args: None.
+        How: Check the lease, paths, source digests, native inventory and unchanged destinations.
+        Returns: None. Any mismatch stops publication.
+        """
         require_lock(lock)
         check_parents()
         verify_native_inputs()
@@ -1028,39 +1275,45 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
     transaction = None
     try:
         scope = 'native-selected-unit-configuration-and-provenance' if native else 'source-byte-integrity-and-unit-provenance'
-        transaction = transaction_factory('systemd', scope, [], False)
-        transaction.record.update(role='systemd-files', runtime_scope='files-only', source_hashes=sources,
-                                  native_validation='pending', manager_activation='pending',
-                                  unchanged_files={str(path):value for path,value in unchanged.items()})
-        if native:
-            transaction.record.update(validated_units=native_plan['units'], deferred_units=native_plan['deferred'],
-                                      native_inputs=native_plan['inputs'], native_search_paths=native_plan['search_paths'],
-                                      unit_directory=str(destination), unit_provenance=str(state),
-                                      unit_source_names=sorted(payload), unit_owned_names=sorted(files))
+        active = transaction = transaction_factory('systemd', scope, [], False)
+        transaction.record.update({'role': 'systemd-files', 'runtime_scope': 'files-only', 'source_hashes': sources,
+                                   'native_validation': 'pending', 'manager_activation': 'pending',
+                                   'unchanged_files': {str(path): value for path, value in unchanged.items()}})
+        if native_plan is not None:
+            transaction.record.update({'validated_units': native_plan['units'], 'deferred_units': native_plan['deferred'],
+                                       'native_inputs': native_plan['inputs'], 'native_search_paths': native_plan['search_paths'],
+                                       'unit_directory': str(destination), 'unit_provenance': str(state),
+                                       'unit_source_names': sorted(payload), 'unit_owned_names': sorted(files)})
         transaction._write_record()
         for path,content in planned.items():
             transaction.stage(path, content, mode=modes[path])
             entry = transaction.record['files'][-1]
             if entry['path'] != str(path) or entry['before'] != before_files[path]:
                 raise RuntimeError('Systemd destination changed before staging')
-        for path,before in links.items():
-            transaction.stage_link(path, UNIT_ALIASES[path.name], before=before)
+        for path,link_before in links.items():
+            transaction.stage_link(path, UNIT_ALIASES[path.name], before=link_before)
         if native:
             transaction.record['schema_version'] = 3
             transaction._write_record()
-        def validate(candidates):
+        def validate(candidates: dict[str, str]) -> bool:
+            """Verify staged unit candidates before publication.
+            Why: The transaction may publish only the bytes and unit set selected during planning.
+            Args: candidates maps destination strings to staged files.
+            How: Compare bytes and, for native publication, verify the private view and persist the successful validation scope.
+            Returns: True for verified candidates, False for a mismatch. Invalid native inputs raise.
+            """
             verify_inputs()
             if not all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items()):
                 return False
-            if native:
+            if native_plan is not None:
                 unit_candidates = {path:candidate for path,candidate in candidates.items() if Path(path) != state}
-                if validate_unit_candidates(destination, unit_candidates, transaction.directory,
+                if validate_unit_candidates(destination, unit_candidates, active.directory,
                                             native_plan['units'], lock) is not True:
                     return False
                 verify_inputs()
-                transaction.record['native_validation'] = 'selected-verified'
-                verify_unit_record(transaction.record)
-                transaction._write_record()
+                active.record['native_validation'] = 'selected-verified'
+                verify_unit_record(active.record)
+                active._write_record()
             return True
         transaction.validate(validate)
         if observe_before_publish is not None:
@@ -1073,8 +1326,8 @@ def publish_unit_files(source, destination, state, lock, transaction_factory, *,
         verify_inputs()
         if any(path.read_bytes() != content for path,content in planned.items()):
             raise RuntimeError('Published systemd bytes do not match')
-        for entry in transaction.record['links']:
-            if link_signature(entry['path']) != (entry['before'] if entry['before'] is not None else entry['created']):
+        for link in transaction.record['links']:
+            if link_signature(link['path']) != (link['before'] if link['before'] is not None else link['created']):
                 raise RuntimeError('Published systemd alias changed externally')
         transaction.record['phase'] = 'unit_files_active'
         transaction._write_record()
@@ -1101,15 +1354,26 @@ MANAGER_PROPERTIES = ('Id', 'Names', 'LoadState', 'ActiveState', 'SubState', 'Fr
                       'UnitFileState', 'Job', 'NeedDaemonReload', 'InvocationID')
 
 
-def manager_boot_id():
+def manager_boot_id() -> str:
+    """Read the running kernel boot identity.
+    Why: Observations of systemd state cannot be replayed across boots.
+    Args: None.
+    How: Read and validate the Linux boot UUID.
+    Returns: Canonical UUID string. Invalid data raises RuntimeError.
+    """
     value = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value):
         raise RuntimeError('Manager boot identity is unavailable')
     return value
 
 
-def _validate_manager_unit(record: dict[str, Any], name: str, fields: dict[str, str]) -> None:
-    """Validate systemd's observation against the verified file journal. Reject unstable or foreign unit state."""
+def _validate_manager_unit(record: "ConfigurationRecord", name: str, fields: dict[str, str]) -> None:
+    """Validate systemd's observation against the verified file journal. Reject unstable or foreign unit state.
+    Why: Only stable properties bound to the expected fragment can establish ownership.
+    Args: record contains the verified unit scope, name selects one unit and fields contains manager properties.
+    How: Validate exact property keys, identities, paths, enablement and the relationship between process and active state.
+    Returns: None. Inconsistent properties raise ValueError or RuntimeError.
+    """
     required = set(MANAGER_PROPERTIES) | ({'MainPID'} if name.endswith('.service') else set())
     if (not isinstance(fields, dict) or set(fields) != required
             or any(not isinstance(value, str) or any(char in value for char in ('\0','\r','\n')) for value in fields.values())):
@@ -1152,19 +1416,33 @@ def _validate_manager_unit(record: dict[str, Any], name: str, fields: dict[str, 
         raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
 
 
-def _validate_manager_observation(record, observation, names, boot):
+def _validate_manager_observation(record: "ConfigurationRecord", observation: object, names: Collection[str], boot: str) -> "ManagerObservation":
+    """Validate a boot-bound manager snapshot.
+    Why: Activation evidence needs observations of every selected unit on the same boot.
+    Args: record identifies the native file scope, observation is the decoded snapshot, names selects units and boot is the expected UUID.
+    How: Check the envelope and validate each unit's properties against the journal.
+    Returns: Checked observation or an exception for an invalid envelope or properties.
+    """
     if (not isinstance(observation, dict) or set(observation) != {'schema_version','scope','boot_id','units'}
             or type(observation.get('schema_version')) is not int
             or observation['schema_version'] != 1 or observation.get('scope') != 'background-manager-observation-only'
             or observation.get('boot_id') != boot or not isinstance(observation.get('units'), dict)
             or set(observation['units']) != set(names)):
         raise ValueError('Invalid bound manager observation')
-    for name,fields in observation['units'].items():
+    checked: dict[str, dict[str, str]] = {}
+    for name, fields in observation['units'].items():
         _validate_manager_unit(record, name, fields)
+        checked[name] = fields
+    return {'schema_version': 1, 'scope': 'background-manager-observation-only', 'boot_id': boot, 'units': checked}
 
 
 def background_activation_units(cron: dict[str, str]) -> tuple[str, ...]:
-    """Select units to enable and start. Reject an unstable or unknown timer before replacing its files."""
+    """Select units to enable and start. Reject an unstable or unknown timer before replacing its files.
+    Why: A previously configured cron timer has operator-owned enablement and runtime state.
+    Args: cron contains the observed properties of the cron timer.
+    How: Include all units for a new timer and preserve a recognized existing timer's policy.
+    Returns: Tuple of units eligible for activation. Unstable state raises RuntimeError.
+    """
     if cron.get('LoadState') == 'not-found':
         return BACKGROUND_UNITS
     if (cron.get('LoadState') != 'loaded' or cron.get('ActiveState') not in ('active', 'inactive')
@@ -1175,14 +1453,24 @@ def background_activation_units(cron: dict[str, str]) -> tuple[str, ...]:
 
 
 def background_wants(directory: Path, units: tuple[str, ...]) -> dict[Path, str]:
-    """Map each selected canonical unit to its single managed boot link and relative target."""
+    """Map each selected canonical unit to its single managed boot link and relative target.
+    Why: Native enablement must produce exactly the authorized boot links.
+    Args: directory is the installed system unit directory and units selects canonical names.
+    How: Derive timer and service target-wants paths and relative targets.
+    Returns: Map of permitted link paths to target text.
+    """
     return {directory / ('timers.target.wants' if name.endswith('.timer') else 'multi-user.target.wants') / name:
             '../' + name for name in units}
 
 
-def verify_selected_background_state(before: dict[str, Any], after: dict[str, Any],
+def verify_selected_background_state(before: "ManagerObservation", after: "ManagerObservation",
                                      preserved_cron: dict[str, str] | None = None) -> bool:
-    """Require the observed run and boot policy after reload. Raise on an unconfirmed change."""
+    """Require the observed run and boot policy after reload. Raise on an unconfirmed change.
+    Why: A successful systemctl exit does not establish the selected manager state.
+    Args: before and after are manager observations and preserved_cron optionally supplies the existing cron timer's policy.
+    How: Check the observed service invocation, timer schedules and selected enablement against recorded expectations.
+    Returns: True after independent confirmation. Mismatched state raises RuntimeError.
+    """
     if set(after['units']) != set(BACKGROUND_UNITS):
         raise RuntimeError('Background selected unit inventory is incomplete')
     for name,fields in after['units'].items():
@@ -1203,11 +1491,40 @@ def verify_selected_background_state(before: dict[str, Any], after: dict[str, An
     return True
 
 
-def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> dict[str, Any]:
-    """Validate bound history without dispatching or authorizing recovery commands."""
+class RuntimeReceipt(TypedDict, total=False):
+    """Validated runtime history. After and error_type are present only in their recorded phases."""
+
+    schema_version: int
+    kind: str
+    scope: str
+    phase: str
+    parent: str
+    source_publication: str
+    enablement: str
+    boot_id: str
+    units: list[str]
+    before: "ManagerObservation"
+    after: "ManagerObservation"
+    attempts: list[dict[str, object]]
+    error_type: str
+
+
+def read_background_runtime(directory: str | Path, lock: "MaintenanceLock") -> RuntimeReceipt:
+    """Validate bound history without dispatching or authorizing recovery commands.
+    Why: Historical manager attempts require validation before recovery inspection.
+    Args: directory identifies the operation and lock is the acquired maintenance lease.
+    How: Validate bounded private JSON, parent operation, boot, unit publication, enablement, command sequence and observed states.
+    Returns: Verified runtime receipt, preserving optional fields. Invalid or changed history raises.
+    """
     from recovery import ConfigTransaction, require_lock
     require_lock(lock)
-    def bound(value):
+    def bound(value: object) -> Path:
+        """Bind a path read from runtime context.
+        Why: An operation may refer only to canonical local journal paths.
+        Args: value is the decoded path field.
+        How: Reject empty, relative, redirected or noncanonical names.
+        Returns: Absolute path. Invalid input raises ValueError.
+        """
         if not isinstance(value, str) or not value or '\0' in value:
             raise ValueError('Invalid runtime context path')
         path = Path(value)
@@ -1215,7 +1532,13 @@ def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> d
             raise ValueError('Runtime context path is not canonical')
         return path
     directory = bound(str(directory))
-    def private_json(path):
+    def private_json(path: Path) -> object:
+        """Read a stable private runtime document.
+        Why: Recovery must detect redirected, oversized or concurrently replaced journals.
+        Args: path names a file under its private journal directory.
+        How: Check ownership, bounds and file identity, then decode JSON with duplicate-key rejection.
+        Returns: Decoded JSON value. Unsafe files or invalid JSON raise.
+        """
         metadata = path.parent.lstat()
         if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
             raise ValueError('Runtime context directory must be private and owned')
@@ -1230,10 +1553,17 @@ def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> d
             keys = ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')
             if len(data) > 2 * 1024**2 or any(getattr(before,key) != getattr(after,key) for key in keys):
                 raise RuntimeError('Runtime context changed while reading')
-        def unique(pairs):
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            """Decode a JSON object with unique keys.
+            Why: A later duplicate could change the interpretation of stored history.
+            Args: pairs contains the decoded members in source order.
+            How: Build a dictionary and reject any previously seen key.
+            Returns: Dictionary of unique fields. Duplicate keys raise ValueError.
+            """
             result = {}
             for key,value in pairs:
-                if key in result: raise ValueError('Duplicate runtime context key')
+                if key in result:
+                    raise ValueError('Duplicate runtime context key')
                 result[key] = value
             return result
         return json.loads(data, object_pairs_hook=unique)
@@ -1283,7 +1613,7 @@ def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> d
             or len(linked.record['links']) != len(expected)
             or {entry['path']:entry['target'] for entry in linked.record['links']} != expected):
         raise ValueError('Runtime enablement scope is invalid')
-    _validate_manager_observation(unit.record, record['before'], (*REQUIRED_UNITS, *UNIT_ALIASES), record['boot_id'])
+    before = _validate_manager_observation(unit.record, record['before'], (*REQUIRED_UNITS, *UNIT_ALIASES), record['boot_id'])
     commands = [['systemctl','--system','--no-ask-password','daemon-reload'],
                 ['systemctl','--system','--no-ask-password','start', *[name for name in selected if name.endswith('.timer')]],
                 ['systemctl','--system','--no-ask-password','restart','ls-gatekeeper.service']]
@@ -1321,15 +1651,28 @@ def read_background_runtime(directory: str | Path, lock: 'MaintenanceLock') -> d
             or (phase == 'selected_active_verified' and (outcomes != ['acknowledged'] * 3 or 'after' not in record))
             or ('after' in record and phase not in ('selected_active_verified','manager_uncertain'))):
         raise ValueError('Runtime phase contradicts its durable attempts')
+    result: RuntimeReceipt = {
+        'schema_version': record['schema_version'], 'kind': record['kind'], 'scope': record['scope'],
+        'phase': phase, 'parent': str(parent), 'source_publication': str(source), 'enablement': str(directory),
+        'boot_id': record['boot_id'], 'units': list(BACKGROUND_UNITS), 'before': before, 'attempts': attempts,
+    }
+    if 'error_type' in record:
+        result['error_type'] = record['error_type']
     if 'after' in record:
-        _validate_manager_observation(unit.record, record['after'], BACKGROUND_UNITS, record['boot_id'])
-        verify_selected_background_state(record['before'], record['after'], cron if 'cp-cron.timer' not in selected else None)
+        after = _validate_manager_observation(unit.record, record['after'], BACKGROUND_UNITS, record['boot_id'])
+        verify_selected_background_state(before, after, cron if 'cp-cron.timer' not in selected else None)
+        result['after'] = after
     require_lock(lock)
-    return record
+    return result
 
 
-def _read_background_units(transaction, *, background_only=False):
-    """Read bounded current manager facts without writing an operation journal."""
+def _read_background_units(transaction: "ConfigTransaction", *, background_only: bool = False) -> "ManagerObservation":
+    """Read bounded current manager facts without writing an operation journal.
+    Why: Manager observations must correspond to the validated files and boot.
+    Args: transaction supplies the native scope and lease, and background_only limits the set to activation units.
+    How: Read bounded systemctl properties, validate each identity and recheck boot and file inputs.
+    Returns: Verified manager observation. A query error or changed scope raises.
+    """
     import subprocess
     from recovery import require_lock
     require_lock(transaction.lock)
@@ -1368,8 +1711,14 @@ def _read_background_units(transaction, *, background_only=False):
     return {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':boot, 'units':observed}
 
 
-def snapshot_background_units(transaction, *, background_only=False, before_publication=False):
-    """Record read-only manager identities; this does not provide runtime recovery."""
+def snapshot_background_units(transaction: "ConfigTransaction", *, background_only: bool = False,
+                              before_publication: bool = False) -> "ManagerObservation":
+    """Record read-only manager identities; this does not provide runtime recovery.
+    Why: A stored observation must identify the publication phase that supplied its inputs.
+    Args: transaction is the leased configuration operation, background_only limits unit selection and before_publication selects the validated staging phase.
+    How: Require the expected phase and append the verified manager snapshot to the journal.
+    Returns: Stored observation. Phase, query or write errors propagate.
+    """
     from recovery import require_lock
     require_lock(transaction.lock)
     record = transaction.record
@@ -1385,8 +1734,13 @@ def snapshot_background_units(transaction, *, background_only=False, before_publ
     return observation
 
 
-def inspect_background_recovery(directory, lock):
-    """Check current ownership prerequisites only; never authorize or dispatch replay."""
+def inspect_background_recovery(directory: Path | str, lock: "MaintenanceLock") -> "ManagerObservation":
+    """Check current ownership prerequisites only; never authorize or dispatch replay.
+    Why: Changing manager state requires stable ownership evidence.
+    Args: directory identifies the activation history and lock is the host maintenance lease.
+    How: Check publication and link evidence, validate original files and compare two independent manager observations.
+    Returns: Final observation. Uncertain ownership or changed inputs raise.
+    """
     from recovery import ConfigTransaction, content_metadata, link_signature, require_lock, signature
     runtime = read_background_runtime(directory, lock)
     if runtime['phase'] != 'selected_active_verified':
@@ -1394,10 +1748,16 @@ def inspect_background_recovery(directory, lock):
     unit = ConfigTransaction.load(runtime['source_publication'], lock)
     linked = ConfigTransaction.load(runtime['enablement'], lock)
     expected = [json.dumps(transaction.record, sort_keys=True) for transaction in (unit,linked)]
-    def check_inputs():
+    def check_inputs() -> dict[str, object]:
+        """Fingerprint the recorded files and links.
+        Why: Recovery inspection must detect changes across independent manager reads.
+        Args: None.
+        How: Reload both journals and compare physical entries with the published generations.
+        Returns: Map of paths to current fingerprints. Drift raises RuntimeError.
+        """
         require_lock(lock)
-        physical = {}
-        for transaction,saved in zip((unit,linked), expected):
+        physical: dict[str, object] = {}
+        for transaction,saved in zip((unit, linked), expected, strict=True):
             loaded = ConfigTransaction.load(transaction.directory, lock)
             if json.dumps(loaded.record, sort_keys=True) != saved:
                 raise RuntimeError('Background recovery configuration journal changed')
@@ -1409,14 +1769,20 @@ def inspect_background_recovery(directory, lock):
                         or content_metadata(current) != content_metadata(candidate)):
                     raise RuntimeError('Background recovery candidate changed; ownership unknown')
                 physical[entry['path']] = current
-            for entry in loaded.record['links']:
-                owned = entry['before'] if entry['before'] is not None else entry['created']
-                current = link_signature(entry['path'])
-                if owned is None or current != owned:
+            for link in loaded.record['links']:
+                owned = link['before'] if link['before'] is not None else link['created']
+                current_link = link_signature(link['path'])
+                if owned is None or current_link != owned:
                     raise RuntimeError('Background recovery link ownership changed')
-                physical[entry['path']] = current
+                physical[link['path']] = current_link
         return physical
-    def check_current(observation):
+    def check_current(observation: "ManagerObservation") -> None:
+        """Check the observed manager state for recovery eligibility.
+        Why: A busy child or replaced service invalidates the recorded ownership.
+        Args: observation contains current properties for canonical units and aliases.
+        How: Compare the selected units with the verified final receipt and require idle children and consistent aliases.
+        Returns: None. Stale or busy state raises RuntimeError.
+        """
         _validate_manager_observation(unit.record, observation, (*REQUIRED_UNITS,*UNIT_ALIASES), runtime['boot_id'])
         values = observation['units']
         if any(fields['LoadState'] != 'loaded' or fields['NeedDaemonReload'] != 'no' for fields in values.values()):
@@ -1448,9 +1814,14 @@ def inspect_background_recovery(directory, lock):
 
 
 def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, str]:
-    """Check actual install rules in a private root before bounded live link creation."""
+    """Check actual install rules in a private root before bounded live link creation.
+    Why: Unexpected install rules must never create arbitrary links on the host.
+    Args: transaction is the native unit publication under the current lease.
+    How: Project fragments into a private root, run systemctl enable there and compare changes with the allowed boot links.
+    Returns: Validated map of live link paths to relative targets. Conflicts or native failures raise.
+    """
     import subprocess
-    from recovery import link_signature, require_lock, signature
+    from recovery import _is_link_signature, link_signature, require_lock, signature
     require_lock(transaction.lock)
     record = transaction.record
     if record.get('phase') != 'unit_files_active':
@@ -1474,7 +1845,13 @@ def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, s
             (private_units / Path(entry['path']).name).symlink_to(entry['target'])
         for name in ('timers.target', 'multi-user.target'):
             (private_units / name).write_text('[Unit]\nDescription=Private install-rule target\n')
-        def inventory():
+        def inventory() -> "dict[str, FileSignature | LinkSignature | OtherEntry | None]":
+            """Fingerprint the private enablement view.
+            Why: The comparison must distinguish added links from modified existing entries.
+            Args: None.
+            How: Walk files and links under the private root and collect their separate signatures.
+            Returns: Map of relative names to filesystem signatures.
+            """
             return {str(path.relative_to(view)):link_signature(path) if path.is_symlink() else signature(path)
                     for path in view.rglob('*') if path.is_symlink() or not path.is_dir()}
         before = inventory()
@@ -1487,7 +1864,8 @@ def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, s
                 oversized = False
                 for stream in (output, errors):
                     oversized = oversized or stream.tell() > 8192
-                    stream.seek(0); diagnostics.append(stream.read(8192))
+                    stream.seek(0)
+                    diagnostics.append(stream.read(8192))
                 with tempfile.NamedTemporaryFile(prefix='enablement-', suffix='.log',
                                                  dir=transaction.directory, delete=False) as log:
                     log.write(b''.join(diagnostics))
@@ -1501,7 +1879,7 @@ def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, s
             raise RuntimeError('Native background enablement differs from the bounded link plan; operator review required')
         for relative,path in wanted.items():
             node = after[relative]
-            if (node is None or node.get('kind') != 'symlink'
+            if (not _is_link_signature(node)
                     or os.path.normpath(Path('/') / Path(relative).parent / node['target'])
                     != str(Path('/') / directory.relative_to(anchor) / path.name)):
                 raise RuntimeError('Native background enablement produced an unexpected target')
@@ -1510,7 +1888,13 @@ def plan_background_enablement(transaction: 'ConfigTransaction') -> dict[Path, s
     return expected
 
 
-def install_units(source, destination, run):
+def install_units(source: Path | str, destination: Path | str, run: Callable[[list[str]], object]) -> None:
+    """Install canonical units and their supported aliases.
+    Why: Legacy unit names can otherwise leave a second cron timer enabled.
+    Args: source is the package unit directory, destination the installation directory and run executes manager commands.
+    How: Stop a conflicting legacy timer, remove its old enable link, publish units and recreate the defined aliases.
+    Returns: None. Failed commands or filesystem operations propagate.
+    """
     source, destination = Path(source), Path(destination)
     files = unit_payload(source)
     # Stop the old identity before replacing it; never disable a different timer by alias afterward.
@@ -1534,7 +1918,12 @@ def install_units(source, destination, run):
 
 
 def activate_units(run: Callable[[list[str]], object], units: tuple[str, ...] = BACKGROUND_UNITS) -> None:
-    """Reload installed files and activate selected units. The caller verifies preserved cron settings."""
+    """Reload installed files and activate selected units. The caller verifies preserved cron settings.
+    Why: File publication is separate from starting manager units.
+    Args: run executes systemctl commands and units selects activation targets.
+    How: Reload the manager, enable and start the selected units and restart the gatekeeper.
+    Returns: None. Command failures propagate through run.
+    """
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "--force", "--now", *units])
     run(["systemctl", "restart", "ls-gatekeeper.service"])

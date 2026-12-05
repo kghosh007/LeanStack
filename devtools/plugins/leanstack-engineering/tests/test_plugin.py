@@ -32,6 +32,20 @@ class PluginTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(SCRIPTS / tool), *args], cwd=self.root,
                               capture_output=True, text=True, timeout=30, check=False)
 
+    def test_discovery_imports_the_candidate_checkout(self):
+        (self.root / "tests").mkdir()
+        self.write("candidate_settings.py", "VALUE = 23\n")
+        self.write("tests/test_candidate.py",
+                   "import unittest\nfrom candidate_settings import VALUE\n"
+                   "class Candidate(unittest.TestCase):\n"
+                   "    def test_value(self): self.assertEqual(VALUE, 23)\n")
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPTS / "verify.py"), "unittest", "tests"],
+            cwd=self.root, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["passed"], 1)
+
     def test_languages_and_missing_types(self) -> None:
         """Check named contracts in PHP, JS and an extensionless Bash entry point."""
         self.write("sample.php", """<?php

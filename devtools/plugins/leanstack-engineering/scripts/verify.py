@@ -38,11 +38,17 @@ class Options(argparse.Namespace):
 
 def tests(root: Path, pattern: str, strict_skips: bool) -> int:
     """Run selected tests; report counts and require at least one successful test."""
-    with contextlib.redirect_stdout(sys.stderr):
-        suite = unittest.TestLoader().discover(str(root), pattern=pattern)
-        selected = suite.countTestCases()
-        result = Result()
-        suite.run(result)
+    # Match python -m unittest when the plugin script lives outside the candidate checkout.
+    search_path = sys.path.copy()
+    try:
+        sys.path.insert(0, str(Path.cwd()))
+        with contextlib.redirect_stdout(sys.stderr):
+            suite = unittest.TestLoader().discover(str(root), pattern=pattern)
+            selected = suite.countTestCases()
+            result = Result()
+            suite.run(result)
+    finally:
+        sys.path[:] = search_path
     for _, traceback in [*result.errors, *result.failures]:
         print(traceback, file=sys.stderr)
     passed = result.wasSuccessful() and result.successes > 0 and not (strict_skips and result.skipped)

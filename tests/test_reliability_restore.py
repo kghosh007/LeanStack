@@ -20,6 +20,7 @@ restore = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(restore)
 from backup import artifact_record, create_backup, verify_backup
 from maintenance import MaintenanceLock
+from test_redis_acl import acl_server
 
 
 class RestoreTests(unittest.TestCase):
@@ -206,7 +207,7 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                 raise RuntimeError("interrupted")
             with mock.patch.object(operation, "query", side_effect=query), \
                     mock.patch.object(restore, "create_backup", side_effect=capture) as backup, \
-                    mock.patch.object(operation, "verify_restored"):
+                    mock.patch.object(operation, "verify_restored"), mock.patch.object(operation, "check_object_cache"):
                 with mock.patch.object(operation, "import_selected", side_effect=interrupted), self.assertRaises(RuntimeError):
                     operation.apply(self.backup, {"wp_options"}, None, False, False)
                 checkpoint = Path(operation.record["checkpoint"])
@@ -239,3 +240,105 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                         operation.apply(self.backup, {"wp_options"}, None, recover, False)
                     query.assert_not_called()
                     self.assertEqual(json.loads(receipt.read_bytes()), record)
+
+    def test_retry_after_unlock_preserves_later_writes_without_importing_again(self):
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            operation.directory.mkdir(parents=True, mode=0o700)
+            record = operation.save(phase="cache_pending", keep_paused=False, source=str(self.backup),
+                                    checkpoint=str(self.root / "before"))
+            persist = restore.write_operation
+
+            def interrupt_completion(directory, name, receipt, owner):
+                if receipt["phase"] == "complete":
+                    raise OSError("receipt write interrupted")
+                persist(directory, name, receipt, owner)
+
+            with mock.patch.object(operation, "account_locked", side_effect=[True, True, False]), \
+                    mock.patch.object(operation, "check_object_cache"), \
+                    mock.patch.object(operation, "query") as query, \
+                    mock.patch.object(restore, "write_operation", side_effect=interrupt_completion):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    operation.finish(record)
+                query.assert_called_once_with("ALTER USER 'shop_a_u'@'localhost' ACCOUNT UNLOCK")
+            retry = restore.Restore(self.site, self.database, lock, "mariadb")
+            with mock.patch.object(retry, "account_locked", return_value=False), \
+                    mock.patch.object(retry, "query") as query, mock.patch.object(retry, "import_selected") as replay:
+                retry.apply(self.backup, {"wp_options"}, None, True, False)
+                replay.assert_not_called()
+                query.assert_not_called()
+            self.assertEqual(retry.record["phase"], "complete")
+
+    def test_cache_retry_uses_verified_input_and_preserves_requested_pause(self):
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            operation.directory.mkdir(parents=True, mode=0o700)
+            checkpoint = self.root / "before"
+            operation.save(phase="cache_pending", keep_paused=True, source=str(self.backup), checkpoint=str(checkpoint))
+            with self.assertRaisesRegex(ValueError, "recorded backup"):
+                operation.read_state(checkpoint, recover=True)
+            with mock.patch.object(operation, "account_locked", return_value=True), \
+                    mock.patch.object(operation, "check_object_cache"), \
+                    mock.patch.object(operation, "query") as query, mock.patch.object(operation, "import_selected") as replay:
+                operation.apply(self.backup, {"wp_options"}, None, True, False)
+                replay.assert_not_called()
+                query.assert_not_called()
+            self.assertTrue(operation.record["keep_paused"])
+            self.assertEqual(operation.record["phase"], "complete")
+
+    def test_cache_failure_retains_pause_and_retry_evicts_only_registered_prefix(self):
+        server = shutil.which("valkey-server") or shutil.which("redis-server")
+        if not server or not (shutil.which("valkey-cli") or shutil.which("redis-cli")):
+            self.skipTest("Valkey-compatible server and client required")
+        cache = restore.valkey
+        credentials = cache.new_admin()
+        a = {"schema_version": 1, "username": "site_a", "password": "testA123"}
+        b = {"schema_version": 1, "username": "site_b", "password": "testB123"}
+        acl = ("user default off\n" + cache.admin_acl_line(credentials) + "\n" +
+               cache.tenant_acl_line("site_a", a["password"], "site_a:") + "\n" +
+               cache.tenant_acl_line("site_b", b["password"], "site_b:") + "\n")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            for name in ("id", "user", "site_path", "cache_prefix"):
+                db.execute(f"ALTER TABLE sites ADD COLUMN {name}")
+            for number, label in enumerate(("a", "b"), 1):
+                user = f"site_{label}"
+                db.execute("UPDATE sites SET id=?,user=?,site_path=?,cache_prefix=? WHERE domain=?",
+                           (number, user, f"/home/{user}/htdocs", user + ":", label + ".example"))
+        config = self.root / "home/site_a/htdocs/wp-config.php"
+        config.parent.mkdir(parents=True)
+        config.write_text("define('WP_REDIS_USERNAME', 'site_a');\ndefine('WP_REDIS_PREFIX', 'site_a:');\n"
+                          "define('WP_REDIS_PASSWORD', 'testA123');\n")
+        admin = self.root / cache.ADMIN_CREDENTIAL
+        admin.parent.mkdir(parents=True)
+        admin.write_text(json.dumps(credentials))
+        admin.chmod(0o600)
+        acl_path = self.root / "etc/valkey/users.acl"
+        acl_path.parent.mkdir()
+        acl_path.write_text(acl)
+        with acl_server(server, acl) as (_, socket_path, _), mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            socket = self.root / "run/valkey/valkey.sock"
+            socket.parent.mkdir(parents=True)
+            socket.symlink_to(socket_path)
+            self.assertEqual(cache.command(a, socket, "SET", "site_a:options:alloptions", "after"), "OK")
+            self.assertEqual(cache.command(b, socket, "SET", "site_b:options:alloptions", "neighbor"), "OK")
+            initial = cache.get_user(credentials, socket, "site_a")
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            operation.directory.mkdir(parents=True, mode=0o700)
+            record = operation.save(phase="cache_pending", source=str(self.backup), keep_paused=True,
+                                    checkpoint=str(self.root / "before"))
+            with mock.patch.object(operation, "account_locked", return_value=True), \
+                    mock.patch.object(operation, "query") as sql, mock.patch.object(operation, "import_selected") as replay:
+                acl_path.write_text(acl + "user overlap on >unrelated ~site_a:other* -@all +get\n")
+                with self.assertRaisesRegex(RuntimeError, "overlap"):
+                    operation.finish(record)
+                self.assertEqual(operation.record["phase"], "cache_pending")
+                self.assertEqual(cache.command(a, socket, "GET", "site_a:options:alloptions"), "after")
+                acl_path.write_text(acl)
+                operation.apply(self.backup, {"wp_options"}, None, True, False)
+                sql.assert_not_called()
+                replay.assert_not_called()
+            self.assertIsNone(cache.command(a, socket, "GET", "site_a:options:alloptions"))
+            self.assertEqual(cache.command(b, socket, "GET", "site_b:options:alloptions"), "neighbor")
+            self.assertEqual(cache.get_user(credentials, socket, "site_a"), initial)
+            self.assertEqual(acl_path.read_text(), acl)
+            self.assertEqual(operation.record["phase"], "complete")

@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import BinaryIO, TypeGuard, TypedDict
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -30,6 +31,7 @@ for directory in (SOURCE / "core/lib", Path("/opt/leanstack/core/lib"), Path("/e
 from backup import ArtifactRecord, BackupManifest, create_backup, run_query, sync_directory, verify_backup  # noqa: E402
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock  # noqa: E402
 from recovery import write_operation  # noqa: E402
+import valkey  # noqa: E402
 
 
 class Site(TypedDict):
@@ -55,6 +57,7 @@ class RestoreReceipt(ReceiptIdentity, total=False):
 
     checkpoint: str
     import_user: str | None
+    keep_paused: bool
 
 
 class RestoreArguments(argparse.Namespace):
@@ -81,6 +84,8 @@ def _is_receipt(value: object) -> TypeGuard[RestoreReceipt]:
         return False
     phase = value["phase"]
     user = value.get("import_user")
+    if "keep_paused" in value and type(value["keep_paused"]) is not bool:
+        return False
     if phase == "preparing":
         return "checkpoint" not in value and user is None
     checkpoint = value.get("checkpoint")
@@ -88,6 +93,8 @@ def _is_receipt(value: object) -> TypeGuard[RestoreReceipt]:
         return False
     if phase == "importing":
         return isinstance(user, str) and re.fullmatch(r"lsr_[0-9a-f]{24}", user) is not None
+    if phase in {"cache_pending", "reopening"}:
+        return "keep_paused" in value and user is None and (phase != "reopening" or not value["keep_paused"])
     return phase in ("verified", "complete") and user is None
 
 
@@ -222,8 +229,8 @@ class Restore:
         # Registered restore identifiers contain only letters, digits and underscores.
         self.grant_database = self.database.replace("_", "\\_")
         self.account = site["db_user"]
-        root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
-        self.directory = root / "var/backups/lsctl" / f"restore-{self.database}"
+        self.root = Path(os.environ.get("LEANSTACK_ROOT") or "/")
+        self.directory = self.root / "var/backups/lsctl" / f"restore-{self.database}"
         self.record: RestoreReceipt | None = None
 
     def query(self, sql: str) -> str:
@@ -235,7 +242,7 @@ class Restore:
         """
         return run_query(self.client, sql, local=True)
 
-    def save(self, **fields: str | None) -> RestoreReceipt:
+    def save(self, **fields: str | bool | None) -> RestoreReceipt:
         """Persist the write-pause and safety-copy state before advancing.
         Why: A continuation can use only a durable checkpoint.
         Args: fields supplies a phase and any changed source, checkpoint or temporary account.
@@ -287,10 +294,10 @@ class Restore:
         if self.query(target_hazards(database)) != "0":
             raise ValueError("Restore requires InnoDB tables without cross-schema dependencies, views, triggers, routines or events")
 
-    def read_state(self, path: Path, recover: bool) -> RestoreReceipt:
+    def read_state(self, path: Path, recover: bool, keep_paused: bool = False) -> RestoreReceipt:
         """Start a fresh restore or explicitly recover an interrupted one.
         Why: An interrupted import may already have removed the destination schema.
-        Args: path is the absolute backup path and recover requests continuation.
+        Args: path is the absolute backup path, recover requests continuation and keep_paused retains the site login lock.
         How: Validate the private receipt before binding its checkpoint or starting a fresh journal.
         Returns: The active receipt. Invalid state, conflicting work and incorrect selections raise errors.
         """
@@ -306,19 +313,36 @@ class Restore:
                 raise ValueError("Invalid restore receipt")
             previous = decoded
         if recover:
-            if (previous is None or previous["phase"] not in {"preparing", "importing", "verified"}
+            if (previous is None or previous["phase"] not in {"preparing", "importing", "verified", "cache_pending", "reopening"}
                     or previous["domain"] != self.site["domain"] or previous["account"] != self.account
-                    or (previous.get("checkpoint") or previous["source"]) != str(path)):
+                    or self.recovery_path(previous) != str(path)):
                 raise ValueError("Recovery must use the recorded backup for this site's interrupted restore")
             self.record = previous
+            if keep_paused and not previous.get("keep_paused"):
+                if previous["phase"] == "reopening":
+                    raise ValueError("Reopening already began. Recover the recorded operation before starting another pause")
+                return self.save(keep_paused=True)
             return previous
         elif previous and previous.get("phase") != "complete":
             raise ValueError(f"Interrupted restore exists. Read {state} and use --recover with its recorded backup")
         elif self.account_locked():
             raise ValueError("Site account is already locked. Check its maintenance state first")
         else:
+            self.check_object_cache(clear=False)
             self.record = None
-            return self.save(phase="preparing", source=str(path))
+            return self.save(phase="preparing", source=str(path), keep_paused=keep_paused)
+
+    @staticmethod
+    def recovery_path(record: RestoreReceipt) -> str:
+        """Select the operator's recovery input for this durable phase.
+        Why: Once SQL is verified, replaying the safety copy would undo the chosen restore.
+        Args: record is a validated receipt read under the maintenance lease.
+        How: Resume finalization against the imported source and earlier interruptions against the safety copy.
+        Returns: Absolute path to the required backup.
+        """
+        if record["phase"] in {"cache_pending", "reopening"}:
+            return record["source"]
+        return record.get("checkpoint") or record["source"]
 
     def pause(self) -> None:
         """Keep new site logins out and end existing sessions for this dedicated account.
@@ -362,7 +386,10 @@ class Restore:
         How: Pause writes, capture or reuse the checkpoint, import, verify and persist completion.
         Returns: None on success. Failures preserve the durable phase and available checkpoint.
         """
-        record = self.read_state(path, recover)
+        record = self.read_state(path, recover, keep_paused)
+        if record["phase"] in {"cache_pending", "reopening"}:
+            self.finish(record)
+            return
         self.pause()
         self.remove_import_account()
         if self.query(target_hazards(self.database)) != "0":
@@ -378,14 +405,76 @@ class Restore:
         self.import_selected(sql_file, user)
         self.remove_import_account()
         self.verify_restored(tables)
-        self.save(phase="verified", import_user=None)
-        if keep_paused:
+        self.finish(self.save(phase="cache_pending", source=str(path), import_user=None,
+                              keep_paused=record.get("keep_paused", False)))
+
+    def finish(self, record: RestoreReceipt) -> None:
+        """Finish a verified import and respect its recorded login policy.
+        Why: Losing the receipt write after unlocking must never cause another database import.
+        Args: record identifies the verified source and requested final account state.
+        How: Reconcile the site's object cache while paused, persist intent before unlocking and verify the login state.
+        Returns: None on success. Failure retains a replayable receipt.
+        """
+        if record["phase"] == "cache_pending":
+            if not self.account_locked():
+                raise ValueError("Expected the registered account to remain locked after SQL verification")
+            self.check_object_cache(clear=True)
+        if record.get("keep_paused"):
             print(f"Site remains paused. After reconciling payments and jobs, run on local MariaDB: "
                   f"ALTER USER '{self.account}'@'localhost' ACCOUNT UNLOCK;")
         else:
-            self.query(f"ALTER USER '{self.account}'@'localhost' ACCOUNT UNLOCK")
+            if record["phase"] != "reopening":
+                self.save(phase="reopening")
+            if self.account_locked():
+                self.query(f"ALTER USER '{self.account}'@'localhost' ACCOUNT UNLOCK")
+                if self.account_locked():
+                    raise RuntimeError("Could not verify the restored account reopened")
         self.save(phase="complete")
-        print(f"Database restored and checked for {self.site['domain']}.")
+        print(f"Database restored and managed Valkey prefix cleared for {self.site['domain']}.")
+        print("Check FastCGI, APCu and any external caches separately before resuming traffic.")
+
+    def check_object_cache(self, *, clear: bool) -> None:
+        """Check the site's Valkey access and optionally evict and verify its keys.
+        Why: A SQL restore leaves persistent WordPress options from the later database in Valkey.
+        Args: clear selects eviction during the verified write pause. False checks access before a fresh import.
+        How: Bind the registered identity to its literal prefix, check live ACL ownership, then sweep using the tenant login.
+        Returns: None after an empty verification scan. Missing identity, conflicting ACLs and incomplete sweeps stop reopening.
+        """
+        self.lock.require_held()
+        domain = self.site["domain"]
+        with closing(sqlite3.connect(self.registry.as_uri() + "?mode=ro", uri=True)) as connection:
+            columns = {entry[1] for entry in connection.execute("PRAGMA table_info(sites)")}
+            if not {"id", "user", "site_path", "cache_prefix"} <= columns:
+                raise ValueError("Upgrade the site registry before restoring a database with managed cache state")
+            row = connection.execute("SELECT user,site_path,cache_prefix FROM sites WHERE domain=?", (domain,)).fetchone()
+        if row is None:
+            raise ValueError("Restore needs a registered WordPress cache identity")
+        user, site_path, registered_prefix = row
+        if (not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)
+                or site_path != f"/home/{user}/htdocs" or not isinstance(registered_prefix, str)):
+            raise ValueError("Restore needs a registered WordPress cache identity and its managed home")
+        web = self.root / site_path.lstrip("/")
+        config = web / "wp-config.php"
+        if not os.path.lexists(config):
+            config = web.parent / "wp-config.php"
+        socket = self.root / "run/valkey/valkey.sock"
+        acl = self.root / "etc/valkey/users.acl"
+        # The legacy Valkey owner validates these interfaces at runtime. Keep its credential parser,
+        # ownership checks and binary-safe cursor shared with retirement. No admin data commands are used.
+        credentials = valkey.check_acl(acl, self.root / valkey.ADMIN_CREDENTIAL, socket, self.lock)  # type: ignore[no-untyped-call]
+        password, prefix = valkey._tenant_cache_settings(config, user, registered_prefix)  # type: ignore[no-untyped-call]
+        valkey._registered_cache(self.registry, domain, user, prefix)  # type: ignore[no-untyped-call]
+        valkey._verify_cache_scope(acl.read_text(), credentials, socket, user, prefix)  # type: ignore[no-untyped-call]
+        active = valkey.get_user(credentials, socket, user)  # type: ignore[no-untyped-call]
+        if (not active or "on" not in active["flags"] or "nopass" in active["flags"] or active.get("selectors")
+                or active.get("keys") != f"~{prefix}*" or active.get("passwords") != [hashlib.sha256(password.encode()).hexdigest()]):
+            raise ValueError("Valkey login does not match the registered tenant and literal prefix")
+        with valkey._tenant_connection(socket, user, password) as (connection_socket, stream):
+            if not clear:
+                return
+            deadline = time.monotonic() + 20
+            for remove in (True, False):
+                valkey._sweep_tenant(connection_socket, stream, prefix.encode(), deadline, remove=remove)  # type: ignore[no-untyped-call]
 
     def import_selected(self, sql_file: BinaryIO, user: str) -> None:
         """Run a whole per-database dump with a schema-scoped MariaDB login.
@@ -498,8 +587,8 @@ def command(args: RestoreArguments, lock: MaintenanceLock | None) -> None:
             restore.apply(path, tables, sql_file, args.recover, args.keep_paused)
         except (Exception, KeyboardInterrupt):
             if restore.record and restore.record["phase"] != "complete":
-                recovery = restore.record.get("checkpoint") or restore.record["source"]
-                print(f"Recovery required. Keep this site paused. Run lsctl db:restore --site {shlex.quote(site['domain'])} "
+                recovery = restore.recovery_path(restore.record)
+                print(f"Recovery required. Run lsctl db:restore --site {shlex.quote(site['domain'])} "
                       f"--backup {shlex.quote(recovery)} --recover --apply. "
                       f"Record: {restore.directory / 'restore.json'}", file=sys.stderr)
                 if restore.record["phase"] == "importing":

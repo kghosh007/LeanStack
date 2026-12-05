@@ -979,8 +979,7 @@ print("ready", flush=True)
         stall = f'''touch {shlex.quote(str(marker))}
 echo ready
 read -r release'''
-        self.edit("lsctl", '        init_db\n\n        PROFILE=',
-                  '        echo ready\n        read -r release\n        init_db\n\n        PROFILE=')
+        self.edit("lsctl", 'init_db() {', 'init_db() {\n' + stall)
         self.edit("ls-watcher", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
         self.edit("ls-autoupdate", 'main "$@"', 'main() { ' + stall + '\n}\nmain "$@"')
         self.inject_python('ls-gatekeeper', 'def fixture_registry(root):\n    print("ready", flush=True)\n'

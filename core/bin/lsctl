@@ -958,6 +958,7 @@ Commands:
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
   bridge:backup     Save private, verified before-images of installed bridge copies
   bridge:retire     Retire one qualified site (--domain=example.com --origin-only)
+  site:tls        Report the named origin certificate, UTC expiry and system trust as JSON
   site:info       Display full credentials & configuration (--json supported)
   profile:list    List all available operational profiles (--json supported)
   profile:show    Display full details of a profile (--json supported)
@@ -996,6 +997,7 @@ Options for wp:create:
     --memory-limit=512M          (Overrides profile default)
     --max-children=2             (Starting PHP worker cap per site, subject to capacity)
     --placement=shared|dedicated (Dedicated reserves --max-children workers and their RAM budget)
+    --acme-staging               (Use Let's Encrypt staging for this site)
     --cf                         (Enables Cloudflare Proxy & SSL headers)
     --site-title="My Store"      (Default: Domain name)
 
@@ -1609,6 +1611,15 @@ for r in rows:
         exit 0
         ;;
 
+    site:tls)
+        [[ "$#" == 2 ]] || { echo "Usage: lsctl site:tls <registered-domain>" >&2; exit 1; }
+        validate_domain "$2" || exit 1
+        [[ -f "$DB_FILE" && "$(db_query 'SELECT 1 FROM sites WHERE domain=?' "$2")" == 1 ]] || {
+            echo "ERROR: Could not confirm site registration for $2." >&2
+            exit 1
+        }
+        exec python3 -I "${LIB_DIR}/angie_tls.py" status "$2"
+        ;;
     site:info)
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
@@ -2117,6 +2128,8 @@ EOF
         unset CLI_MEM_LIMIT
         CLI_MAX_CHILDREN=""
         PLACEMENT=shared
+        ACME_DIRECTORY=https://acme-v02.api.letsencrypt.org/directory
+        ACME_STAGING=0
         CLI_CF=""
         CLI_TITLE=""
 
@@ -2129,6 +2142,8 @@ EOF
                 --admin-email=*) CLI_ADMIN_EMAIL="${arg#*=}" ;;
                 --admin-pass=*) CLI_ADMIN_PASS="${arg#*=}" ;;
                 --php=*) CLI_PHP="${arg#*=}" ;;
+                --acme-staging) ACME_STAGING=1; ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory ;;
+                --acme-*) echo "ERROR: Unknown ACME option '$arg'." >&2; exit 1 ;;
                 --placement=*) PLACEMENT="${arg#--placement=}" ;;
                 --pool-mode=*) CLI_POOL_MODE="${arg#*=}" ;;
                 --memory-limit=*) CLI_MEM_LIMIT="${arg#*=}" ;;
@@ -2748,7 +2763,16 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         fi
         sed -i "s|{{PURGE_DIRECTIVE}}|${PURGE_DIRECTIVE}|g" "$VHOST_FILE"
 
-        if grep -Fxq "acme_client ls_${USER_NAME} https://acme-v02.api.letsencrypt.org/directory challenge=http;" "$VHOST_FILE"; then
+        if [[ "$ACME_STAGING" == 1 ]]; then
+            # Only switch the managed client. A custom template must never fall through to production issuance.
+            managed="acme_client ls_${USER_NAME} https://acme-v02.api.letsencrypt.org/directory challenge=http;"
+            if [[ "$(grep -E '^[[:space:]]*acme_client[[:space:]]' "$VHOST_FILE")" != "$managed" ]]; then
+                echo "ERROR: --acme-staging requires the stock ACME client directive in the site template." >&2
+                exit 1
+            fi
+            sed -i "/^acme_client ls_${USER_NAME} /c\acme_client ls_${USER_NAME} ${ACME_DIRECTORY} challenge=http;" "$VHOST_FILE"
+        fi
+        if grep -Fxq "acme_client ls_${USER_NAME} ${ACME_DIRECTORY} challenge=http;" "$VHOST_FILE"; then
             leanstack_maintenance_external python3 -I "${LIB_DIR}/angie_tls.py" claim /var/lib/angie/acme \
                 "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
             CREATE_ACME_STATE=1
@@ -2772,6 +2796,7 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         SSL_ACTIVE=0
         TLS_DEADLINE=$((SECONDS + 10))
         for ((i=0; i<10 && SECONDS<TLS_DEADLINE; i++)); do
+            if [[ "$ACME_STAGING" == 1 ]]; then break; fi
             if leanstack_maintenance_external timeout 1 openssl s_client -brief -connect 127.0.0.1:443 \
                     -servername "$DOMAIN" -verify_hostname "$DOMAIN" -verify_return_error </dev/null >/dev/null 2>&1; then
                 SSL_ACTIVE=1
@@ -2797,7 +2822,9 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         echo "🎉 WordPress Provisioned Successfully!"
         echo "=========================================================="
         echo "Domain:          https://${DOMAIN}"
-        if [ "$SSL_ACTIVE" -eq 1 ]; then
+        if [[ "$ACME_STAGING" == 1 ]]; then
+            echo "SSL Status:      Let's Encrypt staging selected (test certificates)"
+        elif [ "$SSL_ACTIVE" -eq 1 ]; then
             echo "SSL Status:      Trusted certificate active"
         else
             echo "SSL Status:      Certificate trust pending or unverified"

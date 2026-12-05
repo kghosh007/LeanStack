@@ -1,17 +1,56 @@
 """Manage the fallback TLS pair and proven site-owned Angie ACME state."""
+from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import pwd
 import re
 import shlex
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+from typing import TypedDict
 
 
 MANAGED_WORKER = "www-data"
+
+
+class CertificateStatus(TypedDict):
+    """The named loopback origin's leaf certificate and system trust result."""
+
+    domain: str
+    expires_at: str
+    sha256: str
+    trusted_for_domain: bool
+
+
+def origin_certificate(domain: str) -> CertificateStatus:
+    """Observe the certificate served for one origin name, including an untrusted fallback.
+    Why: A certificate on disk can differ from the leaf served after a failed reload or renewal.
+    Args: domain is a validated registered DNS name supplied by the local CLI.
+    How: Make one bounded TLS handshake with SNI and hostname verification. Read the leaf and final verification code from that connection.
+    Returns: The UTC expiry, SHA-256 fingerprint and trust result. Missing or incomplete observations raise an error.
+    """
+    result = subprocess.run(
+        ["openssl", "s_client", "-connect", "127.0.0.1:443", "-servername", domain,
+         "-verify_hostname", domain, "-verify", "10", "-no_ticket", "-showcerts"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
+    leaf = re.search(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", result.stdout, re.S)
+    verification = re.findall(rb"(?m)^\s*Verify return code: (\d+) \(", result.stdout)
+    if leaf is None or not verification or len(set(verification)) != 1:
+        raise ValueError("Incomplete certificate observation from the named TLS origin")
+    pem = leaf.group().decode("ascii")
+    validity = subprocess.run(["openssl", "x509", "-noout", "-enddate"], input=leaf.group(),
+                              capture_output=True, timeout=3, check=True).stdout.decode("ascii").strip()
+    if not validity.startswith("notAfter="):
+        raise ValueError("Missing certificate expiry from the named TLS origin")
+    expires = datetime.fromtimestamp(ssl.cert_time_to_seconds(validity.removeprefix("notAfter=")), timezone.utc)
+    return {"domain": domain, "expires_at": expires.isoformat(),
+            "sha256": hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest(),
+            "trusted_for_domain": verification[0] == b"0"}
 
 
 def worker_uid(directory: Path) -> int:
@@ -273,7 +312,9 @@ def manage_acme_state(action: str, root: Path, domain: str, user: str, token: st
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 6:
+        if len(sys.argv) == 3 and sys.argv[1] == "status":
+            print(json.dumps(origin_certificate(sys.argv[2])))
+        elif len(sys.argv) == 6:
             manage_acme_state(sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
         elif len(sys.argv) == 2:
             root = Path(sys.argv[1])

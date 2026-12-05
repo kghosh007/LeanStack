@@ -1,4 +1,5 @@
 """Real remapped lifecycle entry points; only disposable cache processes are live."""
+import hashlib
 import json
 import re
 import shlex
@@ -293,6 +294,41 @@ exit 0""")
             self.assertIn('fastcgi_cache CACHE_' + re.sub('[^a-z0-9]', '_', domain) + ';', vhost)
         self.unchanged_other()
 
+    def test_staging_creation_selects_only_the_staging_ca_and_owns_its_state(self):
+        account, user = self.interrupt_account_creation()
+        domain = 'interrupted.example.test'
+        result = self.fixture.control('lsctl', 'site:create', '--domain=' + domain, '--acme-staging',
+                                      '--admin-email=ops@example.test', '--memory-limit=256M')
+        self.fixture.assert_ok(result)
+        self.assertEqual(dict(self.rows())[domain], user)
+        vhost = self.host / 'etc/angie/http.d' / (domain + '.conf')
+        self.assertIn('https://acme-staging-v02.api.letsencrypt.org/directory challenge=http;', vhost.read_text())
+        self.assertNotIn('https://acme-v02.api.letsencrypt.org', vhost.read_text())
+        self.assertIn("Let's Encrypt staging", result.stdout)
+        client = self.host / 'var/lib/angie/acme' / ('ls_' + user)
+        self.assertEqual(len(list(client.glob('.leanstack-owner-*'))), 1)
+        with (self.fixture.stubs / 'userdel').open('a') as stub:
+            stub.write('rm -f -- ' + shlex.quote(str(account)) + '\n')
+        self.fixture.assert_ok(self.fixture.control('lsctl', 'site:delete', domain, '--force'))
+        self.assertFalse(client.exists())
+        self.unchanged_other()
+
+    def test_staging_refuses_a_custom_acme_client_before_activation(self):
+        templates = self.fixture.payload / 'core/templates'
+        original = templates.resolve()
+        templates.unlink()
+        shutil.copytree(original, templates)
+        vhost = templates / 'vhost.conf.tpl'
+        vhost.write_text(vhost.read_text().replace('challenge=http;', 'challenge=http key_type=rsa;'))
+        result = self.fixture.control('lsctl', 'site:create', '--domain=custom.example.test', '--acme-staging',
+                                      '--admin-email=ops@example.test', '--memory-limit=256M')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('requires the stock ACME client directive', result.stderr)
+        self.assertFalse((self.host / 'etc/angie/http.d/custom.example.test.conf').exists())
+        self.assertNotIn('reload angie', self.services.read_text())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def test_certificate_status_follows_the_named_tls_handshake(self):
         domain = 'issued.example.test'
         certificate, key = self.root / 'certificate.pem', self.root / 'test.key'
@@ -326,11 +362,22 @@ exit 0""")
                 valid = self.fixture.create(domain)
                 self.fixture.assert_ok(valid)
                 self.assertIn('SSL Status:      Trusted certificate active', valid.stdout)
+                status = self.fixture.control('lsctl', 'site:tls', domain)
+                self.fixture.assert_ok(status)
+                report = json.loads(status.stdout)
+                self.assertTrue(report['trusted_for_domain'])
+                self.assertEqual(report['domain'], domain)
+                self.assertTrue(report['expires_at'].endswith('+00:00'))
+                self.assertEqual(report['sha256'], hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest())
                 other = 'pending.example.test'
                 (self.host / 'var/lib/angie/acme' / (other + '-stale')).mkdir(parents=True)
                 invalid = self.fixture.create(other)
                 self.fixture.assert_ok(invalid)
                 self.assertIn('SSL Status:      Certificate trust pending or unverified', invalid.stdout)
+                status = self.fixture.control('lsctl', 'site:tls', other)
+                self.fixture.assert_ok(status)
+                self.assertFalse(json.loads(status.stdout)['trusted_for_domain'])
+                self.assertNotEqual(self.fixture.control('lsctl', 'site:tls', 'absent.example.test').returncode, 0)
                 self.unchanged_other()
             finally:
                 stop.set()

@@ -6,6 +6,8 @@ Thank you for your interest in contributing to LeanStack! We welcome pull reques
 
 ## Development & Testing Workflow
 
+Use the LeanStack Engineering plugin for every project change and review. Activate the pinned development environment before running its contract, lint, type and verification checks. [Developer setup and commands](devtools/README.md)
+
 ### 1. Prerequisites
 * **OS:** Ubuntu 22.04 or 24.04 LTS on amd64 or arm64. Track Ubuntu 26.04 separately as a candidate.
 * **Python:** 3.10+

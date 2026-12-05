@@ -4,7 +4,7 @@
 
 **Baseline at `f8e4443` on 4 December 2026.** 22 of 53 tracker tasks are complete in their stated scope. Of the 31 open tasks, 24 lead to the qualified local CLI release and seven belong to later milestones. The phase totals below are projections if all preceding rows close. Actual progress comes from dated evidence in the [delivery tracker](docs/implementation/DELIVERY-TRACKER.md).
 
-**Update on 5 December 2026.** Delivery is 25/53. Local worker reservations and named staging certificate issuance are qualified. The package and client combination determines hybrid TLS support. [Placement](docs/implementation/evidence/PL-01.md) · [Certificates](docs/implementation/evidence/SC-01.md) · [TLS groups](docs/implementation/evidence/SC-02.md)
+**Update on 5 December 2026.** Delivery is 26/53. Local worker reservations, named staging certificate issuance and origin TLS reporting on vendor packages are qualified. [Placement](docs/implementation/evidence/PL-01.md) · [Certificates](docs/implementation/evidence/SC-01.md) · [TLS groups](docs/implementation/evidence/SC-02.md)
 
 Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
@@ -48,7 +48,7 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 | SC-02 | `test(tls): verify negotiated hybrid key exchange` | Record client, Angie, TLS library and negotiated group. Exercise the conventional client policy and report an unavailable hybrid group accurately. |
 | SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
 
-SC-03 still depends on HO-02. SC-02 has handshake evidence for both runtimes. PL-02 and PL-03 retain their isolation and contention checks.
+SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 retain their isolation and contention checks.
 
 ### 5. Prove operations and recovery · 3 tasks · target 43/53
 

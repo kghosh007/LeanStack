@@ -144,7 +144,7 @@ The tuning engine (`installer/probe.py` and `lsctl sys:tune`) probes host hardwa
 | **Valkey Memory** | $\max(128\text{M}, \text{RAM} \times 0.10)$, policy: `allkeys-lru` | Zero TCP latency; volatile LRU object caching via Unix socket |
 | **PHP Workers** | `pm.max_children` calculated from available PHP RAM ($\sim 45\text{MB}$/worker) | Prevents memory thrashing / OOM crashes under load |
 | **OPcache & JIT** | 5% of RAM (128M - 512M); `opcache.jit = tracing` if AVX2/SSE4 | Native machine code compilation for hot PHP loops |
-| **Angie Web Server** | Worker affinity, AEAD ciphers and configurable key exchange | TLS 1.3 with X25519 on the stock Ubuntu 24.04 fixture. Hybrid X25519MLKEM768 negotiated with OpenSSL 3.5.5 in an isolated test. |
+| **Angie Web Server** | Worker affinity, AEAD ciphers and configurable key exchange | LeanStack uses vendor-maintained Angie and OpenSSL packages. Stock Ubuntu 24.04 negotiated X25519. An isolated OpenSSL 3.5.5 fixture negotiated hybrid X25519MLKEM768. Run `lsctl site:tls <registered-domain>` to inspect your named origin. [TLS qualification](docs/implementation/evidence/SC-02.md) |
 | **Kernel Sysctl** | BBR congestion control, TCP Fast Open = 3, ZRAM zstd swap | High-throughput networking & OOM panic prevention |
 
 ---

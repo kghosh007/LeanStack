@@ -891,6 +891,18 @@ exit 0""")
         self.assert_rollback(43, 'PHP-FPM reload', True)
         self.assertNotIn('restart php8.5-fpm', calls.read_text().splitlines())
 
+    def test_create_grants_only_the_registered_schema(self):
+        grant = self.root / "create-grant"
+        self.fixture.stub("mariadb", "sed -n '/^GRANT /p' >> " + shlex.quote(str(grant)))
+        self.fixture.assert_ok(self.fixture.create("grants.example.test"))
+        with closing(sqlite3.connect(self.fixture.env["LEANSTACK_DB"])) as db:
+            schema, user = db.execute("SELECT db_name, db_user FROM sites WHERE domain = ?",
+                                      ("grants.example.test",)).fetchone()
+        self.assertIn("_", schema)
+        literal = schema.replace("_", r"\_")
+        self.assertEqual(grant.read_text().strip(), f"GRANT ALL PRIVILEGES ON `{literal}`.* TO '{user}'@'localhost';")
+        self.unchanged_other()
+
     def test_create_keeps_tenant_resources_when_service_withdrawal_is_unconfirmed(self):
         calls = self.root / 'sql-calls'
         self.fixture.stub('mariadb', 'echo "$*" >> ' + shlex.quote(str(calls)) + '\ncat >/dev/null')

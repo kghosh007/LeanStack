@@ -1034,6 +1034,14 @@ case "$COMMAND" in
         MAINTENANCE_REQUIRED=1 ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
+    db:restore|db-restore)
+        # The Python handler owns a standalone apply. Forward a caller's lease for apply,
+        # including argparse's accepted prefixes, and release the inbound copy for preview.
+        if [[ -v LEANSTACK_MAINTENANCE_FD ]]; then
+            for arg in "$@"; do
+                if [[ "$arg" == --?* && --apply == "$arg"* ]]; then MAINTENANCE_REQUIRED=1; fi
+            done
+        fi ;;
     update|upgrade|migrate|sync-tenants|site:sync-plugins|stack-upgrade|stack:upgrade|sys:tune|sys-tune|tune)
         MAINTENANCE_REQUIRED=1
         for arg in "$@"; do

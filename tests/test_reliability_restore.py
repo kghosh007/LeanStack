@@ -65,7 +65,7 @@ class RestoreTests(unittest.TestCase):
         }))
         manifest.chmod(0o600)
 
-    def cli(self, *args):
+    def cli(self, *args, lease=None):
         copy = self.root / "control-bin/lsctl"
         copy.parent.mkdir(exist_ok=True)
         (copy.parent / "lib").mkdir(exist_ok=True)
@@ -79,7 +79,8 @@ class RestoreTests(unittest.TestCase):
         copy.write_text(source)
         return subprocess.run(["/bin/bash", str(copy), "db:restore", "--site", "a.example",
                                "--backup", str(self.backup), *args],
-                              env=self.env, capture_output=True, text=True, timeout=10)
+                              **(lease.child_options(self.env) if lease else {"env": self.env}),
+                              capture_output=True, text=True, timeout=10)
 
     def test_preview_uses_normal_cli_and_acquires_no_maintenance_lease(self):
         with mock.patch.dict(os.environ, self.env), MaintenanceLock():
@@ -96,6 +97,15 @@ class RestoreTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("checksum", result.stderr)
         self.assertFalse((self.root / "var/backups").exists())
+
+    def test_apply_adopts_the_callers_lease_before_verifying_backup(self):
+        with (self.backup / "tenant-0000.sql.gz").open("ab") as stream:
+            stream.write(b"corrupt")
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lease:
+            result = self.cli("--apply", lease=lease)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("checksum", result.stderr)
+            lease.require_held()
 
     def test_preview_refuses_malformed_tenant_table_names(self):
         path = self.backup / "manifest.json"

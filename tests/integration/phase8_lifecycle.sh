@@ -578,8 +578,10 @@ assert json.load(open(sys.argv[1])).get("result") == "success", "fixture checkou
 soak_checkout() {
     local shops=("${P8_CACHE_SHOP_A:-$A}" "${P8_CACHE_SHOP_B:-$B}") labels=(a b)
     local samples=1440 boot oom started deadline now elapsed i index label domain id status seconds workload
+    local -a pools=()
     [[ "$action" != soak-smoke ]] || samples=2
-    [[ "${shops[0]}" != "${shops[1]}" ]]
+    [[ "${shops[0]}" != "${shops[1]}" && "${shops[0]}" == *.test && "${shops[1]}" == *.test ]] ||
+        fail 'select two different synthetic .test shops'
     if (( samples == 1440 )); then
         check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
     fi
@@ -590,7 +592,7 @@ soak_checkout() {
     snapshot_ids() {
         wp eval '
         for ($page=1; ; $page++) {
-            $ids=wc_get_orders(["billing_email"=>"checkout@fixture-b.example.test","limit"=>100,
+            $ids=wc_get_orders(["type"=>"shop_order","limit"=>100,
                 "paged"=>$page,"return"=>"ids","orderby"=>"ID","order"=>"ASC"]);
             foreach ($ids as $id) { echo (int)$id, "\n"; }
             if (count($ids)<100) { break; }
@@ -605,6 +607,7 @@ soak_checkout() {
         for index in 0 1; do
             domain=${shops[index]}
             site "$domain"
+            pools+=("$account")
             wp eval '$p=wc_get_product((int)get_option("phase8_product_id"));
                 if (!$p || $p->get_name()!=="P8.1 fixture" || !$p->is_virtual() || (float)$p->get_price()!==10.0 ||
                     !has_filter("pre_wp_mail") || (get_option("woocommerce_bacs_settings")["enabled"]??"")!=="yes") exit(1);
@@ -618,6 +621,7 @@ soak_checkout() {
     workload=$(sha256sum "$run/workload" | cut -d' ' -f1)
     printf '{"revision":"%s","boot":"%s","oom_kill":%s,"workload":"%s","samples":%s}\n' \
         "$candidate" "$boot" "$oom" "$workload" "$samples" > "$run/soak.json"
+    check soak-resources "${pools[@]}" > "$run/resources.jsonl"
     read -r started _ < /proc/uptime
     started=${started%.*}
     for ((i=0;i<samples;i++)); do
@@ -631,6 +635,7 @@ soak_checkout() {
         id=$(check ack "$run/checkout-response.json" "$B")
         IFS=$'\t' read -r status seconds < "$run/checkout-timing.tsv"
         printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$elapsed" "$status" "$seconds" "$id" >> "$run/samples.tsv"
+        check soak-resources "${pools[@]}" >> "$run/resources.jsonl"
         read -r now _ < /proc/uptime
         deadline=$((started+60*(i+1)-${now%.*}))
         (( deadline >= 0 )) || fail 'checkout exceeded its assigned minute'

@@ -6,6 +6,7 @@ import gzip
 import hashlib
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -161,6 +162,67 @@ def acknowledged_order(response, domain):
     return int(ids[0])
 
 
+def sample_resources(pool_a, pool_b, proc=Path("/proc"), paths=("/", "/home", "/var/lib/mysql", "/var/cache/angie", "/var/log")):
+    """Observe the two fixture pools and host headroom outside the timed checkout request."""
+    require(pool_a != pool_b and all(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", name) for name in (pool_a, pool_b)),
+            "expected distinct fixture pool names")
+    titles = {f"php-fpm: pool {pool_a}".encode(): "a", f"php-fpm: pool {pool_b}".encode(): "b"}
+    pools = {label: {"workers": 0, "pss_kib": 0} for label in titles.values()}
+    require((proc / "self/smaps_rollup").is_file(), "kernel worker PSS unavailable")
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if not (process / "comm").read_bytes().startswith(b"php-fpm"):
+                continue
+            label = titles.get((process / "cmdline").read_bytes().rstrip(b"\0"))
+            if label is None:
+                continue
+            with (process / "smaps_rollup").open() as rollup:
+                pss = next((line.split() for line in rollup if line.startswith("Pss:")), [])
+            require(len(pss) == 3 and pss[1].isdecimal() and pss[2] == "kB", "missing FPM worker PSS")
+            pools[label]["workers"] += 1
+            pools[label]["pss_kib"] += int(pss[1])
+        except (FileNotFoundError, ProcessLookupError):
+            # An on-demand worker can exit between process enumeration and the kernel read.
+            continue
+    available = re.search(r"^MemAvailable:\s+(\d+) kB$", (proc / "meminfo").read_text(), re.M)
+    require(available is not None, "missing host memory observation")
+    volumes = {}
+    for path in paths:
+        stats = os.statvfs(path)
+        volumes[str(path)] = [stats.f_frsize * stats.f_bavail, stats.f_favail]
+    return {"pools": pools, "available_kib": int(available[1]), "free_bytes_inodes": volumes}
+
+
+def resource_totals(directory, count):
+    """Summarize one preflight and one post-checkout sample per slot, retaining signed filesystem growth."""
+    first = last = None
+    peak_pss = dict.fromkeys("ab", 0)
+    peak_workers = dict.fromkeys("ab", 0)
+    minimum = None
+    observations = 0
+    with (Path(directory) / "resources.jsonl").open() as stream:
+        for line in stream:
+            observations += 1
+            require(observations <= count + 1, "extra resource sample")
+            sample = json.loads(line)
+            for label in "ab":
+                pool = sample["pools"][label]
+                peak_pss[label] = max(peak_pss[label], pool["pss_kib"])
+                peak_workers[label] = max(peak_workers[label], pool["workers"])
+            memory = sample["available_kib"]
+            minimum = memory if minimum is None else min(minimum, memory)
+            last = sample["free_bytes_inodes"]
+            if first is None:
+                first = last
+            require(first.keys() == last.keys(), "filesystem observations changed")
+    require(first and observations == count + 1, "missing resource samples")
+    return {"peak_pool_pss_kib": peak_pss, "peak_pool_workers": peak_workers, "minimum_available_kib": minimum,
+            "filesystem_growth_bytes_inodes": {path: [a-b for a, b in zip(before, last[path], strict=True)]
+                                               for path, before in first.items()}}
+
+
 def soak_window(directory, count):
     """Validate a completed two-shop run and return its workload, revision and nearest-rank p95."""
     root = Path(directory)
@@ -210,7 +272,9 @@ def compare_soaks(baseline_dir, candidate_dir):
     require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"],
             "expected the same workload on distinct builds")
     print(json.dumps({"baseline": baseline["revision"], "candidate": candidate["revision"],
-                      "baseline_p95_us": before, "candidate_p95_us": after, "checkouts_per_build": 1440}))
+                      "baseline_p95_us": before, "candidate_p95_us": after, "checkouts_per_build": 1440,
+                      "baseline_resources": resource_totals(baseline_dir, 1440),
+                      "candidate_resources": resource_totals(candidate_dir, 1440)}))
     require(after * 10 <= before * 11, "candidate checkout p95 exceeded the 10% regression limit")
 
 
@@ -253,6 +317,7 @@ def main():
         "seed-order": ("path",),
         "orders": ("before", "after"),
         "ack": ("path", "domain"),
+        "soak-resources": ("pool_a", "pool_b"),
         "soak-smoke": ("directory",),
         "soak-window": ("directory",),
         "soak-compare": ("before", "after"),
@@ -293,8 +358,11 @@ def dispatch(args):
         checkout_orders(load(args.before), load(args.after))
     elif args.case == "ack":
         print(acknowledged_order(load(args.path), args.domain))
+    elif args.case == "soak-resources":
+        print(json.dumps(sample_resources(args.pool_a, args.pool_b)))
     elif args.case == "soak-smoke":
         soak_window(args.directory, 2)
+        print(json.dumps(resource_totals(args.directory, 2)))
     elif args.case == "soak-window":
         soak_window(args.directory, 1440)
     elif args.case == "soak-compare":

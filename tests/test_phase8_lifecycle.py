@@ -206,6 +206,21 @@ class TestPhase8Lifecycle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 phase8.acknowledged_order({'result': 'success', 'redirect': redirect}, domain)
 
+    @unittest.skipUnless(shutil.which("php"), "PHP CLI is required for the order snapshot query")
+    def test_soak_order_snapshot_includes_other_buyers_and_pages_the_whole_shop(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        query = driver.split("snapshot_ids() {", 1)[1].split("wp eval '", 1)[1].split("'\n", 1)[0]
+        store = '''
+function wc_get_orders($args) {
+    $orders = isset($args["billing_email"]) ? range(1, 100) : range(1, 101);
+    if ($args["return"] !== "ids" || $args["orderby"] !== "ID" || $args["order"] !== "ASC") exit(3);
+    return array_slice($orders, ($args["paged"]-1)*$args["limit"], $args["limit"]);
+}
+'''
+        result = subprocess.run(["php", "-n", "-r", store+query], capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(map(int, result.stdout.splitlines())), list(range(1, 102)))
+
     def test_matched_soaks_require_complete_windows_durable_orders_and_relative_p95(self):
         boot = '12345678-1234-1234-1234-123456789abc'
         with tempfile.TemporaryDirectory() as work:
@@ -215,6 +230,9 @@ class TestPhase8Lifecycle(unittest.TestCase):
                 manifest = dict(samples=1440, boot=boot, oom_kill=2, workload='a'*64, revision=revision*40)
                 (directory / 'soak.json').write_text(json.dumps(manifest))
                 (directory / 'soak-end.json').write_text(json.dumps(dict(boot=boot, elapsed=86400, oom_kill=2)))
+                observation = dict(pools={s: dict(workers=1, pss_kib=3072) for s in "ab"},
+                                   available_kib=4096, free_bytes_inodes={"/": [8192, 123]})
+                (directory / 'resources.jsonl').write_text((json.dumps(observation)+'\n')*1441)
                 rows = {'a': [], 'b': []}
                 with (directory / 'samples.tsv').open('w') as samples:
                     for n in range(1440):
@@ -244,6 +262,30 @@ class TestPhase8Lifecycle(unittest.TestCase):
             (candidate / 'soak-end.json').write_text(json.dumps(dict(boot=boot, elapsed=86400, oom_kill=3)))
             with self.assertRaisesRegex(ValueError, 'OOM'):
                 phase8.compare_soaks(base, candidate)
+
+    def test_resource_observations_select_only_the_two_pools_and_preserve_signed_growth(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "self").mkdir()
+            (root / "self/smaps_rollup").touch()
+            (root / "meminfo").write_text("MemAvailable:     2048 kB\n")
+            for pid, pool, kib in ((10, "shop_a", 20), (11, "shop_a", 12), (12, "shop_b", 24), (13, "other", 99)):
+                process = root / str(pid)
+                process.mkdir()
+                (process / "comm").write_text("php-fpm8.3\n")
+                (process / "cmdline").write_bytes(f"php-fpm: pool {pool}".encode()+b"\0"*5)
+                (process / "smaps_rollup").write_text(f"Pss:  {kib} kB\n")
+            before = phase8.sample_resources("shop_a", "shop_b", root, [root])
+            self.assertEqual(before["pools"], {"a": {"workers": 2, "pss_kib": 32}, "b": {"workers": 1, "pss_kib": 24}})
+            self.assertEqual(before["available_kib"], 2048)
+            after = deepcopy(before)
+            after["free_bytes_inodes"][str(root)][0] -= 8192
+            after["free_bytes_inodes"][str(root)][1] += 1
+            receipt = root / "resources.jsonl"
+            receipt.write_text(json.dumps(before)+"\n"+json.dumps(after)+"\n")
+            self.assertEqual(phase8.resource_totals(root, 1)["filesystem_growth_bytes_inodes"][str(root)], [8192, -1])
+            with self.assertRaisesRegex(ValueError, "missing resource"):
+                phase8.resource_totals(root, 2)
 
 
 if __name__ == "__main__":

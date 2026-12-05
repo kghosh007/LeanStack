@@ -637,6 +637,34 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             "env": env,
         }
 
+    def test_site_php_stops_before_routing_when_new_fpm_reload_is_refused(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        commands = os.path.join(sb["root"], "service-calls")
+        manager = os.path.join(sb["bin_dir"], "systemctl")
+        with open(manager, "w") as stream:
+            stream.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SERVICE_CALLS"\n'
+                         'if [ "$*" = "reload php8.3-fpm" ] && [ ! -f "$SERVICE_CALLS.once" ]; then\n'
+                         'touch "$SERVICE_CALLS.once"; exit 43; fi\n')
+        with open(os.path.join(sb["bin_dir"], "angie"), "w") as stream:
+            stream.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stream.name, 0o755)
+        result = subprocess.run(
+            [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"],
+            env={**sb["env"], "SERVICE_CALLS": commands}, capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        with open(commands) as stream:
+            calls = stream.read().splitlines()
+        self.assertNotIn("restart php8.3-fpm", calls)
+        self.assertNotIn("reload angie", calls)
+        self.assertFalse(os.path.exists(sb["new_pool"]))
+        self.assertTrue(os.path.exists(sb["old_pool"]))
+        with open(sb["vhost_file"]) as stream:
+            self.assertEqual(stream.read(), sb["vhost_original"])
+        with sqlite3.connect(sb["db_path"]) as db:
+            self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone()[0], "8.2")
+
     def test_site_php_rollback_on_angie_failure(self):
         """Verify site:php atomic rollback restores vhost bytes, removes new pool/socket, and preserves old pool/socket."""
         sb = self._setup_sandbox()

@@ -213,6 +213,52 @@ write_pool_file() {
     mv "$staged" "$dest"
 }
 
+# Validate the pool configuration with the requested PHP runtime.
+# Args: $1 is the admitted PHP major.minor version.
+# Stdout: native validator diagnostics. Missing or mismatched binaries are reported on stderr.
+# Returns: the validator status, or one if a matching executable is unavailable.
+validate_fpm_config() {
+    local version="$1" binary version_output
+    if binary=$(type -P "php-fpm${version}"); then
+        :
+    elif [[ -x "/usr/sbin/php-fpm${version}" ]]; then
+        binary="/usr/sbin/php-fpm${version}"
+    elif binary=$(type -P php-fpm) && version_output=$(leanstack_maintenance_external "$binary" -v) &&
+            [[ "$version_output" == "PHP ${version}."* ]]; then
+        :
+    else
+        echo "ERROR: Required PHP-FPM validator for ${version} unavailable." >&2
+        return 1
+    fi
+    leanstack_maintenance_external "$binary" -t
+}
+
+# Withdraw one PHP pool after a switch or on rollback while holding the host lease.
+# Args: $1 is the allocated pool file, $2 its socket and $3 the PHP major.minor service version.
+# Stdout: none. Unconfirmed withdrawal reports the retained configuration on stderr.
+# Returns: zero after graceful reload and socket withdrawal. Failure keeps the allocation for review.
+withdraw_fpm_pool() {
+    local pool="$1" socket="$2" version="$3" retired="${1}.retiring" attempt listener
+    if [[ -e "$retired" || -L "$retired" ]]; then
+        echo "ERROR: Review existing FPM withdrawal file $retired." >&2
+        return 1
+    fi
+    mv -T -- "$pool" "$retired" || return 1
+    if systemctl reload "php${version}-fpm"; then
+        for attempt in {1..8}; do
+            listener=$(site_fpm_listener "$socket") || break
+            if [[ -z "$listener" ]]; then
+                rm -f -- "$socket" "$retired"
+                return $?
+            fi
+            sleep 0.5
+        done
+    fi
+    mv -T -- "$retired" "$pool" || return 1
+    echo "ERROR: PHP-FPM withdrawal unconfirmed. Retained $pool for review." >&2
+    return 1
+}
+
 # Restore one PHP pool after failed validation, activation or registration.
 # Args: $1 is the admitted pool path, $2 its retained backup and $3 the FPM unit to reload, or empty before activation.
 # Stdout: none. Write the retained backup path to stderr if recovery fails.
@@ -1561,18 +1607,19 @@ else:
         fi
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
         write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
-        FPM_BIN="php-fpm${NEW_PHP}"
-        if ! type -P "$FPM_BIN" &>/dev/null; then
-            if [ -x "/usr/sbin/php-fpm${NEW_PHP}" ]; then
-                FPM_BIN="/usr/sbin/php-fpm${NEW_PHP}"
-            elif type -P php-fpm &>/dev/null; then
-                FPM_BIN="php-fpm"
-            fi
+        if ! validate_fpm_config "$NEW_PHP"; then
+            echo "ERROR: PHP syntax check failed." >&2
+            rm -f -- "$NEW_POOL"
+            exit 1
         fi
-        if type -P "$FPM_BIN" &>/dev/null || [ -x "$FPM_BIN" ]; then
-            leanstack_maintenance_external "$FPM_BIN" -t &>/dev/null || { echo "ERROR: PHP syntax check failed."; rm -f "$NEW_POOL"; exit 1; }
+        if systemctl reload "php${NEW_PHP}-fpm"; then
+            :
+        else
+            status=$?
+            echo "ERROR: PHP-FPM reload failed before switching $DOMAIN." >&2
+            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP" || exit 1
+            exit "$status"
         fi
-        systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
 
         READY=0
         for i in {1..8}; do
@@ -1581,9 +1628,7 @@ else:
         done
         if [ $READY -ne 1 ]; then
             echo "ERROR: PHP-FPM socket failed to initialize." >&2
-            rm -f "$NEW_POOL"
-            systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
-            rm -f "$NEW_SOCKET"
+            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
             exit 1
         fi
 
@@ -1599,9 +1644,8 @@ else:
 
             if ! grep -q "fastcgi_pass[[:space:]]\+unix:${NEW_SOCKET};" "$VHOST_STAGED"; then
                 echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
-                rm -f "$NEW_POOL"
-                systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
-                rm -f "$NEW_SOCKET" "$VHOST_STAGED" "$VHOST_BAK"
+                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+                rm -f "$VHOST_STAGED" "$VHOST_BAK"
                 exit 1
             fi
 
@@ -1612,40 +1656,22 @@ else:
                 # Restore previous vhost bytes
                 [ -f "$VHOST_BAK" ] && mv -f "$VHOST_BAK" "$VHOST_FILE"
                 systemctl reload angie 2>/dev/null || true
-                # Remove newly created PHP pool, reload new PHP-FPM, remove new socket
-                rm -f "$NEW_POOL"
-                systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
-                rm -f "$NEW_SOCKET"
+                # Withdraw the new allocation through its FPM service.
+                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
                 rm -f "$VHOST_STAGED"
                 exit 1
             fi
             rm -f "$VHOST_BAK"
         else
             echo "ERROR: Virtual host file '$VHOST_FILE' not found." >&2
-            rm -f "$NEW_POOL"
-            systemctl reload "php${NEW_PHP}-fpm" 2>/dev/null || systemctl restart "php${NEW_PHP}-fpm" 2>/dev/null || true
-            rm -f "$NEW_SOCKET"
+            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
             exit 1
         fi
 
         db_exec "UPDATE sites SET php_version='${NEW_PHP}' WHERE domain='${DOMAIN}';"
 
         # Retain the old allocation in the inventory if its release fails.
-        mv "$OLD_POOL" "$OLD_RETIRED"
-        OLD_RELEASED=0
-        if systemctl reload "php${OLD_PHP}-fpm" 2>/dev/null; then
-            for i in {1..8}; do
-                if [ ! -S "$OLD_SOCKET" ]; then OLD_RELEASED=1; break; fi
-                sleep 0.5
-            done
-        fi
-        if [ "$OLD_RELEASED" -eq 0 ]; then
-            mv "$OLD_RETIRED" "$OLD_POOL"
-            echo "ERROR: ${DOMAIN} serves PHP ${NEW_PHP}. Check old FPM service and retire '${OLD_POOL}' before growing capacity." >&2
-            exit 1
-        fi
-        rm -f "$OLD_RETIRED"
-        rm -f "${OLD_SOCKET}"
+        withdraw_fpm_pool "$OLD_POOL" "$OLD_SOCKET" "$OLD_PHP"
 
         # LS-02: Purge only per-site cache files without deleting directory structure
         SITE_CACHE="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"
@@ -1711,15 +1737,7 @@ else:
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
         FPM_UNIT=""
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
-            FPM_BIN="php-fpm${PHP_VER}"
-            if ! type -P "$FPM_BIN" &>/dev/null; then
-                if [ -x "/usr/sbin/php-fpm${PHP_VER}" ]; then
-                    FPM_BIN="/usr/sbin/php-fpm${PHP_VER}"
-                elif type -P php-fpm &>/dev/null; then
-                    FPM_BIN="php-fpm"
-                fi
-            fi
-            if ! leanstack_maintenance_external "$FPM_BIN" -t &>/dev/null; then
+            if ! validate_fpm_config "$PHP_VER"; then
                 restore_pool_revision "$POOL_FILE" "$BACKUP" ""
                 echo "ERROR: PHP syntax check failed." >&2
                 exit 1
@@ -2282,19 +2300,10 @@ EOF
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
 
         CREATE_STAGE="PHP-FPM validation for $USER_NAME"
-        if type -P "php-fpm${PHP_VER}" &>/dev/null; then
-            leanstack_maintenance_external "php-fpm${PHP_VER}" -t
-        elif [ -x "/usr/sbin/php-fpm${PHP_VER}" ]; then
-            leanstack_maintenance_external "/usr/sbin/php-fpm${PHP_VER}" -t
-        elif type -P php-fpm &>/dev/null; then
-            php-fpm -t
-        else
-            echo "ERROR: Required PHP-FPM validator for ${PHP_VER} unavailable." >&2
-            exit 1
-        fi
+        validate_fpm_config "$PHP_VER"
         CREATE_STAGE="PHP-FPM reload for $USER_NAME"
         CREATE_FPM_RELOADED=1
-        systemctl reload "php${PHP_VER}-fpm" 2>/dev/null || systemctl restart "php${PHP_VER}-fpm" 2>/dev/null
+        systemctl reload "php${PHP_VER}-fpm"
         TARGET_SOCKET="unix:${SOCKET_PATH}"
 
         # Cryptographic Salts

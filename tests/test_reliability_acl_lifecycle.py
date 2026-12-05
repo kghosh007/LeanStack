@@ -879,6 +879,17 @@ valkey.command = count_reload
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
+    def test_create_refused_fpm_reload_never_restarts_the_shared_service(self):
+        calls = self.root / "manager-calls"
+        self.fixture.stub("systemctl", f"""echo "$*" >> {shlex.quote(str(calls))}
+if [[ "$*" == 'reload php8.5-fpm' && ! -f {shlex.quote(str(calls))}.once ]]; then
+    touch {shlex.quote(str(calls))}.once
+    exit 43
+fi
+exit 0""")
+        self.assert_rollback(43, 'PHP-FPM reload', True)
+        self.assertNotIn('restart php8.5-fpm', calls.read_text().splitlines())
+
     def test_required_create_failures_keep_status_and_release_lock(self):
         self.fixture.stub('useradd', '[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99\nexit 9')
         self.assert_rollback(9, 'system account creation', False)

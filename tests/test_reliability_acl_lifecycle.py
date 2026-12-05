@@ -79,6 +79,79 @@ class SiteAclLifecycleTests(unittest.TestCase):
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             return connection.execute('SELECT domain,user FROM sites').fetchall()
 
+    def interrupt_account_creation(self) -> tuple[Path, str]:
+        """Kill the CLI after useradd publishes its passwd entry and before the shell records success."""
+        account = self.root / 'passwd-entry'
+        calls = self.root / 'useradd-calls'
+        self.fixture.stub('useradd', f'''user="${{@: -1}}"
+comment="" home=""
+while getopts 'Ms:UG:d:c:' opt; do
+    case "$opt" in d) home="$OPTARG";; c) comment="$OPTARG";; esac
+done
+echo "$user" >> {shlex.quote(str(calls))}
+echo "$user:x:1011:1012:$comment:$home:/bin/false" > {shlex.quote(str(account))}''')
+        self.fixture.stub('getent', f'''entry={shlex.quote(str(account))}
+if [[ -f "$entry" ]]; then
+    user=$(cut -d: -f1 "$entry")
+    if [[ "$2" == "$user" ]]; then
+        case "$1" in passwd) cat "$entry"; exit;; group) echo "$user:x:1012:"; exit;; esac
+    fi
+fi
+exec /usr/bin/getent "$@"''')
+        self.fixture.stub('id', '''if [[ "$1" == -Gn ]]; then echo "$2 tenants"; else exec /usr/bin/id "$@"; fi''')
+        anchor = 'CREATE_USER=1 CREATE_PENDING='
+        self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
+        result = self.fixture.create('interrupted.example.test')
+        self.assertEqual(result.returncode, -9, result.stderr)
+        self.fixture.edit('lsctl', 'kill -KILL "$BASHPID"\n        ' + anchor, anchor)
+        user = account.read_text().split(':')[0]
+        self.assertFalse((self.host / 'home' / user).exists())
+        self.assertEqual(self.rows(), [])
+        self.fixture.assert_ok(self.fixture.contender())
+        return account, user
+
+    def test_account_creation_retry_reuses_the_published_identity(self) -> None:
+        """Retry the other public spelling and register the original Unix account exactly once."""
+        _, user = self.interrupt_account_creation()
+        result = self.fixture.control('lsctl', 'site:create', '--domain=interrupted.example.test',
+                                      '--admin-email=fixture@example.test', '--memory-limit=256M')
+        self.fixture.assert_ok(result)
+        self.assertEqual(self.rows(), [('interrupted.example.test', user)])
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
+            self.assertEqual(connection.execute('SELECT * FROM pending_site_accounts').fetchall(), [])
+        self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        self.unchanged_other()
+
+    def test_account_creation_retry_refuses_a_replaced_identity(self) -> None:
+        """A conflicting passwd record survives recovery without a second allocation or cleanup."""
+        account, user = self.interrupt_account_creation()
+        fields = account.read_text().strip().split(':')
+        fields[4] = 'independently managed account'
+        account.write_text(':'.join(fields) + '\n')
+        result = self.fixture.create('interrupted.example.test')
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Unix identity conflict', result.stderr)
+        self.assertEqual(account.read_text(), ':'.join(fields) + '\n')
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_account_retry_preserves_an_unverified_home(self) -> None:
+        """A pending account alone cannot authorize adoption or removal of a populated home."""
+        _, user = self.interrupt_account_creation()
+        sentinel = self.host / 'home' / user / 'existing-data'
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_bytes(b'preserve')
+        result = self.fixture.create('interrupted.example.test')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Site create path already exists', result.stderr)
+        self.assertEqual(sentinel.read_bytes(), b'preserve')
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def test_failed_admin_readback_aborts_before_registration(self) -> None:
         """A failed WordPress credential check must reach the public create command."""
         captured = self.root / "verification-input"
@@ -605,9 +678,11 @@ cat >/dev/null''')
                                "WHEN NEW.domain='failed.example.test' BEGIN SELECT RAISE(ABORT,'injected failure'); END")
         self.assert_rollback(1, 'registration', True)
 
-    def assert_rollback(self, code, stage, owned_user):
+    def assert_rollback(self, code: int, stage: str, owned_user: bool) -> None:
+        """Model userdel -r and check rollback ownership, original exit status and neighbor data."""
         self.user_deleted.unlink(missing_ok=True)
-        self.fixture.stub('userdel', 'echo "$*" >> ' + shlex.quote(str(self.user_deleted)))
+        self.fixture.stub('userdel', 'echo "$*" >> ' + shlex.quote(str(self.user_deleted)) +
+                          '\nif [[ "$1" == -r ]]; then rm -rf -- ' + shlex.quote(str(self.host / 'home')) + '/"${@: -1}"; fi')
         result = self.fixture.create('failed.example.test')
         self.assertEqual(result.returncode, code, result.stderr + result.stdout)
         self.assertIn(f'failed during {stage}', result.stderr)

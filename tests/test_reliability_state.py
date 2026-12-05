@@ -61,7 +61,12 @@ class TestRegistrationState(unittest.TestCase):
         self.assertIsNotNone(match, name)
         return match.group() + "\n"
 
-    def registration(self):
+    def registration(self) -> str:
+        """Seed the account checkpoint for this domain and return the native registration command."""
+        self.env["CREATE_ACCOUNT_TOKEN"] = "a" * 32
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            conn.execute("INSERT INTO pending_site_accounts(domain,user,token) VALUES (?,?,?)",
+                         (self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"]))
         return self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
     def bash(self, script, env=None):
@@ -175,6 +180,29 @@ sudo() {
         with sqlite3.connect(path) as conn:
             self.assertEqual(conn.execute("SELECT value FROM first").fetchall(), [("literal;semicolons",)])
             self.assertEqual(conn.execute("SELECT count(*) FROM second").fetchone()[0], 0)
+
+    def test_registration_retains_checkpoint_on_mismatch_or_failed_insert(self) -> None:
+        """A stale token and a rejected registration both preserve the claim for the original caller."""
+        register = self.registration()
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            checkpoint = conn.execute("SELECT * FROM pending_site_accounts").fetchall()
+        stale = self.bash(register, dict(self.env, CREATE_ACCOUNT_TOKEN="b" * 32))
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("Pending Unix account changed", stale.stderr)
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM pending_site_accounts").fetchall(), checkpoint)
+            conn.execute("CREATE TRIGGER reject_create BEFORE INSERT ON sites BEGIN SELECT RAISE(ABORT,'pending'); END")
+        rejected = self.bash(register)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("Could not commit site creation: pending", rejected.stderr)
+        self.assertEqual(self.rows(), self.other)
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM pending_site_accounts").fetchall(), checkpoint)
+            conn.execute("DROP TRIGGER reject_create")
+        retry = self.bash(register)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        with sqlite3.connect(self.env["DB_FILE"]) as conn:
+            self.assertEqual(conn.execute("SELECT * FROM pending_site_accounts").fetchall(), [])
 
     def test_failed_registration_cleans_new_resources_and_preserves_other_site(self):
         host = self.work / "host"

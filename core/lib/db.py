@@ -194,6 +194,24 @@ def cron_sites(db_path: str, domain_filter: str | None = None) -> int:
     return 0
 
 
+def finish_site_creation(db_path: str, token: str, fields: Sequence[str]) -> None:
+    """Register the 18 site fields in schema order and release the pending account under the host lease.
+
+    A mismatched domain, account or operation token, or a failed insert, leaves the checkpoint intact.
+    """
+    if len(fields) != 18:
+        raise ValueError("Expected all 18 site registration fields")
+    with closing(get_connection(db_path)) as conn, conn:
+        claim = conn.execute("DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=?",
+                             (fields[0], fields[1], token))
+        if claim.rowcount != 1:
+            raise ValueError("Pending Unix account changed before registration")
+        conn.execute("""INSERT INTO sites
+            (domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
+             site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", fields)
+
+
 def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
     """Commit verified teardown under the host lease and retain the latest retired ID for the domain.
 
@@ -216,7 +234,7 @@ def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
 def main() -> None:
     """Dispatch the installed SQLite helper and return the selected operation's status to the CLI."""
     if len(sys.argv) < 3:
-        print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites|finish-site-deletion> <db_path> [args...]", file=sys.stderr)
+        print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites|finish-site-creation|finish-site-deletion> <db_path> [args...]", file=sys.stderr)
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -233,6 +251,17 @@ def main() -> None:
             sys.exit(1)
         print(result)
         sys.exit(0)
+
+    elif cmd == "finish-site-creation":
+        if len(sys.argv) != 4:
+            sys.exit("Usage: db.py finish-site-creation <db_path> <account_token> (NUL-terminated fields on stdin)")
+        try:
+            fields = sys.stdin.buffer.read().split(b'\0')
+            if fields.pop() != b'':
+                raise ValueError("Incomplete site registration input")
+            finish_site_creation(db_path, sys.argv[3], [field.decode() for field in fields])
+        except (sqlite3.Error, ValueError) as error:
+            sys.exit(f"ERROR: Could not commit site creation: {error}")
 
     elif cmd == "finish-site-deletion":
         if len(sys.argv) != 5:

@@ -237,17 +237,38 @@ create_claim_file() {
     CREATE_FILES+=("$1")
 }
 
-create_require_unused_account() {
-    local database status
-    for database in passwd group; do
-        if getent "$database" "$USER_NAME" >/dev/null; then
-            echo "ERROR: System $database entry for $USER_NAME already exists." >&2
-            return 1
-        else
-            status=$?
-            [[ "$status" == 2 ]] || return "$status"
+# Check the selected Unix account under the host lease before allocating any tenant resources.
+# Args: none. USER_NAME and CREATE_ACCOUNT_TOKEN come from the validated domain and its registry row.
+# Stdout: none. Sets CREATE_ACCOUNT_PRESENT only for the account published by this creation.
+# Returns: zero for an unused identity or a matching pending account; conflicts and NSS errors fail.
+create_check_account() {
+    local account group uid gid groups status
+    if account=$(getent passwd "$USER_NAME"); then
+        [[ -n "$account" ]] || return 1
+    else
+        status=$?
+        [[ "$status" == 2 && -z "$account" ]] || return "$status"
+    fi
+    if group=$(getent group "$USER_NAME"); then
+        [[ -n "$group" ]] || return 1
+    else
+        status=$?
+        [[ "$status" == 2 && -z "$group" ]] || return "$status"
+    fi
+    [[ -n "$account" || -n "$group" ]] || return 0
+    if [[ -n "$CREATE_ACCOUNT_TOKEN" && "$account" =~ ^[^:]+:x:([1-9][0-9]*):([1-9][0-9]*): ]]; then
+        uid=${BASH_REMATCH[1]} gid=${BASH_REMATCH[2]}
+        if [[ "$account" == "$USER_NAME:x:$uid:$gid:LeanStack-$CREATE_ACCOUNT_TOKEN:/home/$USER_NAME:/bin/false" &&
+              ( "$group" == "$USER_NAME:x:$gid:" || "$group" == "$USER_NAME:x:$gid:$USER_NAME" ) ]]; then
+            groups=$(id -Gn "$USER_NAME") || return $?
+            if [[ "$groups" == "$USER_NAME tenants" || "$groups" == "tenants $USER_NAME" ]]; then
+                CREATE_ACCOUNT_PRESENT=1
+                return 0
+            fi
         fi
-    done
+    fi
+    echo "ERROR: Unix identity conflict for $USER_NAME. Inspect the account and private group before retrying." >&2
+    return 1
 }
 
 create_cleanup_paths() {
@@ -583,6 +604,10 @@ withdraw_site_services() {
     done
 }
 
+# Initialize the private control registry and add the legacy cache-prefix column when needed.
+# Args: none. The caller resolves DB_DIR and DB_FILE before initialization.
+# Stdout: none.
+# Returns: nonzero if directory creation or required schema initialization fails.
 init_db() {
     mkdir -p "$DB_DIR"
     chmod 700 "$DB_DIR" 2>/dev/null || true
@@ -614,6 +639,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER UNIQUE NOT NULL,
     name TEXT NOT NULL,
     applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS pending_site_accounts (
+    domain TEXT PRIMARY KEY COLLATE NOCASE NOT NULL,
+    user TEXT UNIQUE NOT NULL,
+    token TEXT UNIQUE NOT NULL
 );
 "
     leanstack_maintenance_external python3 -c "
@@ -1946,9 +1976,21 @@ if theme:
         # System User slug (Domain derived + random 4 hex chars, safe from SIGPIPE)
         CLEAN_DOMAIN=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '_')
         SHORT_SLUG=$(echo "$CLEAN_DOMAIN" | cut -c 1-14 | sed 's/_$//')
-        RAND_SUFFIX=$(openssl rand -hex 2)
-        USER_NAME="${SHORT_SLUG}_${RAND_SUFFIX}"
-        [[ "$USER_NAME" =~ ^[0-9] ]] && USER_NAME="s_${USER_NAME}"
+        [[ "$SHORT_SLUG" =~ ^[0-9] ]] && SHORT_SLUG="s_${SHORT_SLUG}"
+        CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN=
+        ACCOUNT_BINDING=$(db_query 'SELECT domain,user,token FROM pending_site_accounts WHERE domain=?;' "$DOMAIN")
+        if [[ -n "$ACCOUNT_BINDING" ]]; then
+            IFS='|' read -r BOUND_DOMAIN USER_NAME CREATE_ACCOUNT_TOKEN <<< "$ACCOUNT_BINDING"
+            if [[ "${BOUND_DOMAIN,,}" != "${DOMAIN,,}" || ! "$USER_NAME" =~ ^${SHORT_SLUG}_[0-9a-f]{4}$ ||
+                  ! "$CREATE_ACCOUNT_TOKEN" =~ ^[0-9a-f]{32}$ || "$ACCOUNT_BINDING" != "$BOUND_DOMAIN|$USER_NAME|$CREATE_ACCOUNT_TOKEN" ]]; then
+                echo "ERROR: Invalid pending account record for $DOMAIN." >&2
+                exit 1
+            fi
+            DOMAIN=$BOUND_DOMAIN
+        else
+            RAND_SUFFIX=$(openssl rand -hex 2)
+            USER_NAME="${SHORT_SLUG}_${RAND_SUFFIX}"
+        fi
 
         # Subdomain detection (prevents invalid www. on subdomains)
         DOT_COUNT=$(awk -F. '{print NF-1}' <<< "$DOMAIN")
@@ -1976,6 +2018,7 @@ if theme:
         create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
         if [ -n "${LEANSTACK_ROOT:-}" ]; then
             CREATE_STAGE="PHP pool publication for $USER_NAME"
+            [[ -z "$ACCOUNT_BINDING" ]] || { echo "ERROR: Pending Unix account requires native site creation." >&2; exit 1; }
             mkdir -p "$(dirname "$POOL_FILE")"
             create_claim_file "$POOL_FILE"
             create_claim_file "${POOL_FILE}.staged"
@@ -2017,7 +2060,7 @@ except (OSError, ValueError) as error:
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
         create_require_unused_paths "/home/${USER_NAME}" "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
-        create_require_unused_account
+        create_check_account
         DB_COLLISION=$(tenant_database_resources "$DB_NAME" "$DB_USER")
         if [[ -n "$DB_COLLISION" ]]; then
             echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
@@ -2031,8 +2074,14 @@ except (OSError, ValueError) as error:
         CREATE_STAGE="system account creation for $USER_NAME"
         groupadd -f tenants
         groupadd -f valkey
-        CREATE_PENDING="system account and group for $USER_NAME"
-        useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" "$USER_NAME"
+        if [[ -z "$CREATE_ACCOUNT_TOKEN" ]]; then
+            CREATE_ACCOUNT_TOKEN=$(openssl rand -hex 16)
+            db_exec 'INSERT INTO pending_site_accounts(domain,user,token) VALUES(?,?,?);' "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
+        fi
+        if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
+            CREATE_PENDING="system account and group for $USER_NAME"
+            useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c "LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
+        fi
         CREATE_USER=1 CREATE_PENDING=
         CREATE_STAGE="home directory creation for $USER_NAME"
         mkdir -p /home/
@@ -2419,12 +2468,10 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 
         # Register in SQLite
         CREATE_STAGE="registration for $DOMAIN"
-        db_exec "
-INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-" "$DOMAIN" "$USER_NAME" "$PHP_VER" "dedicated" "$POOL_MODE" "$MEMORY_LIMIT" \
+        printf '%s\0' "$DOMAIN" "$USER_NAME" "$PHP_VER" "dedicated" "$POOL_MODE" "$MEMORY_LIMIT" \
             "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
-            "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT"
+            "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT" |
+            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN"
 
         trap leanstack_maintenance_release EXIT
 

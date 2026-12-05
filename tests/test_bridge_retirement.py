@@ -26,9 +26,10 @@ from maintenance import MaintenanceLock
 class BridgeInventoryTests(unittest.TestCase):
     """Use an isolated registry and tenant tree without starting WordPress."""
 
-    def test_page_cache_rollout_recognizes_both_shipped_generations(self):
+    def test_page_cache_rollout_recognizes_shipped_generations(self):
         name = "leanstack-page-cache.php"
         generations = {
+            "7aadc42d167ba5cd9536506b15ec16225f48bbdbf0c1b13a0d92ccf9d70f10e3",
             "135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc",
             "a2e760bffb1386760a19e489b238c577f9dd49dafa1a79a1c53c9fcdd782d8f0",
         }

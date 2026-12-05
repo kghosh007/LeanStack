@@ -40,7 +40,8 @@ class TestPhase8Lifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "run"
             for action in ("fresh", "baseline", "seed", "repeat-install", "upgrade", "legacy-upgrade",
-                           "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast"):
+                           "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast",
+                           "bridge-cache", "mixed-cache"):
                 with self.subTest(action=action):
                     result = subprocess.run(["bash", str(INTEGRATION / "phase8_lifecycle.sh"), action, str(evidence)],
                                             env=env, capture_output=True, timeout=5)

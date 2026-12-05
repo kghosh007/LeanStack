@@ -569,6 +569,139 @@ assert json.load(open(sys.argv[1])).get("result") == "success", "fixture checkou
 ' "$run/checkout-response.json"
 }
 
+# Observe warmed public pages and private carts throughout a selected-site cache change.
+# Args: two explicitly selected .test shops, supplied through the mixed-cache action environment.
+# Stdout: aggregate counts in the private evidence directory.
+# Returns: nonzero on unexpected origin status, checkout result, cache expiry or restoration.
+mixed_cache_case() (
+    phase=mixed-cache-preflight
+    A=${P8_CACHE_SHOP_A:-$A}
+    B=${P8_CACHE_SHOP_B:-$B}
+    [[ "$A" != "$B" ]]
+    source "$root/core/lib/maintenance.sh"
+    leanstack_maintenance_acquire 30
+    site "$A"
+    wp plugin is-active woocommerce
+    wp eval 'echo wp_json_encode(wc_get_orders(["limit"=>-1,"return"=>"ids","orderby"=>"ID","order"=>"ASC"]));' > "$run/neighbor-before"
+    site "$B"
+    # Submit exactly one offline order only on a seeded shop with its fixture mail sink.
+    wp eval '$p = wc_get_product((int)get_option("phase8_product_id")); if (!$p || $p->get_name() !== "P8.1 fixture" || !has_filter("pre_wp_mail") || (get_option("woocommerce_bacs_settings")["enabled"] ?? "") !== "yes") exit(1);'
+    order_snapshot "$run/orders-before"
+    local owner=$account draft="/home/$account/nginx/cache-config.conf" active="/etc/angie/tenant-custom/$B"
+    local article= changed=0 checkout_pid= jobs=() token="wp05-$BASHPID-$(date +%s)"
+    local uri='/?rest_route=/wc/store/v1/cart' response result i pid
+    [[ -f "$draft" && ! -L "$draft" ]]
+    runuser -u "$owner" -- cat "$draft" > "$run/original"
+    cmp "$run/original" "$active/cache-config.conf"
+    cp "$active/cache-ttl.conf" "$run/original-ttl"
+    # Leave a pending operator draft untouched. Exercise a fresh cache entry under a known policy.
+    grep -Eq '^set \$site_cache_enabled 1;$' "$run/original"
+    grep -Eq '^set \$site_cache_ttl 3600s;$' "$run/original"
+    grep -Fxq 'fastcgi_cache_valid 200 3600s;' "$run/original-ttl"
+    sed 's/^set \$site_cache_ttl 3600s;$/set $site_cache_ttl 3s;/' "$run/original" > "$run/short"
+
+    publish_ttl() {
+        # Use the existing checked tenant writer to preserve ownership and reject concurrent edits.
+        python3 -I - "$root/core/lib" "$owner" "$draft" "$1" "$2" <<'PYCODE' || return 1
+from pathlib import Path
+import pwd, sys
+sys.path.insert(0, sys.argv[1])
+from deployment import publish_cron_tenant_file
+owner = pwd.getpwnam(sys.argv[2])
+path, before, after = map(Path, sys.argv[3:])
+publish_cron_tenant_file(path, before.read_bytes(), after.read_bytes(), (owner.pw_uid, owner.pw_gid))
+PYCODE
+        "$root/core/bin/ls-gatekeeper" --process "$draft"
+    }
+    finish_mixed_cache() {
+        local status=$? child
+        trap - EXIT
+        touch "$run/stop"
+        for child in "${jobs[@]}"; do wait "$child" || status=1; done
+        if [[ -n "$checkout_pid" ]]; then wait "$checkout_pid" || status=1; fi
+        if (( changed )); then
+            if ! runuser -u "$owner" -- cat "$draft" | cmp -s - "$run/original"; then
+                publish_ttl "$run/short" "$run/original" || status=1
+            fi
+            cmp "$run/original" "$active/cache-config.conf" &&
+                cmp "$run/original-ttl" "$active/cache-ttl.conf" || status=1
+        fi
+        if [[ "$article" =~ ^[1-9][0-9]*$ ]]; then site "$B" && wp post delete "$article" --force || status=1; fi
+        exit "$status"
+    }
+    trap finish_mixed_cache EXIT
+    probe() {
+        # Ubuntu 22.04's curl predates the %header{} write-out variable.
+        http "$1" "$2" -o /dev/null -D - | awk '
+            /^HTTP\// { status = $2; count = 0 }
+            tolower($1) == "x-microcache:" { sub(/\r$/, "", $2); cache = $2; count++ }
+            END { if (count != 1) exit 1; print status, cache }
+        '
+    }
+    loop_reads() {
+        local count=0 deadline=$((SECONDS + 120))
+        while [[ ! -e "$run/stop" ]] && (( SECONDS < deadline )); do
+            [[ $(probe "$1" "$2") == "200 $3" ]] || return 1
+            (( ++count ))
+            printf '%d\n' "$count" > "$run/$4.count"
+            sleep 0.2
+        done
+        [[ -e "$run/stop" && "$count" -ge 2 ]]
+    }
+    http "$A" / -o /dev/null
+    [[ $(probe "$A" /) == '200 HIT' ]]
+    loop_reads "$A" / HIT neighbor & jobs+=($!)
+    loop_reads "$A" "$uri" BYPASS cart-a & jobs+=($!)
+    loop_reads "$B" "$uri" BYPASS cart-b & jobs+=($!)
+    for ((i=0; i<100; i++)); do
+        [[ -s "$run/neighbor.count" && -s "$run/cart-a.count" && -s "$run/cart-b.count" ]] && break
+        sleep 0.2
+    done
+    [[ -s "$run/neighbor.count" && -s "$run/cart-a.count" && -s "$run/cart-b.count" ]]
+    phase=mixed-cache-publication
+    changed=1
+    publish_ttl "$run/original" "$run/short"
+    cmp "$run/short" "$active/cache-config.conf"
+    grep -Fxq 'fastcgi_cache_valid 200 3s;' "$active/cache-ttl.conf"
+    site_wp "$B" "$A" <<'PHP'
+if (!LeanStack\PageCache\owns_site_cache($args[0]) || LeanStack\PageCache\owns_site_cache($args[1])) {
+    throw new RuntimeException('Cache ownership did not match the selected site');
+}
+PHP
+    # Saving a public post invalidates the home URL, including on plain-permalink sites.
+    phase=mixed-cache-fill
+    [[ "$webroot" == "/home/$owner/htdocs" && "$account" == "$owner" ]]
+    article=$(wp post create --post_type=post --post_status=publish --post_title="$token" --porcelain)
+    [[ "$article" =~ ^[1-9][0-9]*$ ]]
+    response=$(probe "$B" /)
+    result=$(probe "$B" /)
+    printf 'Selected fill %s then %s.\n' "$response" "$result"
+    [[ "$response" == '200 MISS' && "$result" == '200 HIT' ]]
+    phase=mixed-cache-checkout-expiry
+    checkout & checkout_pid=$!
+    sleep 4
+    response=$(probe "$B" /)
+    [[ "$response" == '200 EXPIRED' || "$response" == '200 STALE' ]]
+    for ((i=0; i<20; i++)); do
+        result=$(probe "$B" /)
+        [[ "$result" == '200 HIT' ]] && break
+        sleep 0.2
+    done
+    [[ "$result" == '200 HIT' ]]
+    wait "$checkout_pid"
+    checkout_pid=
+    phase=mixed-cache-order-readback
+    order_snapshot "$run/orders-after"
+    check orders "$run/orders-before" "$run/orders-after"
+    site "$A"
+    wp eval 'echo wp_json_encode(wc_get_orders(["limit"=>-1,"return"=>"ids","orderby"=>"ID","order"=>"ASC"]));' | cmp - "$run/neighbor-before"
+    touch "$run/stop"
+    for pid in "${jobs[@]}"; do wait "$pid"; done
+    jobs=()
+    printf 'Neighbor HIT %s, cart A BYPASS %s, cart B BYPASS %s, selected expiry %s, one persisted checkout.\n' \
+        "$(<"$run/neighbor.count")" "$(<"$run/cart-a.count")" "$(<"$run/cart-b.count")" "$response"
+)
+
 cron_case() {
     local domain label timeout before after trigger initial
     phase=scheduled-cron
@@ -785,8 +918,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache) ;;
-    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache) ;;
+    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -812,6 +945,7 @@ case "$action" in
     inspect) native_checks; snapshot "$run/installed.json" ;;
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
+    mixed-cache) mixed_cache_case ;;
     health) health_case ;;
     rotate|rotate-fast) rotation ;;
 esac

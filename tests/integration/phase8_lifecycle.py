@@ -67,7 +67,9 @@ def verify_payload(checkout: Path, revision: str, entry: Path, script: str, inst
 def site_info(path, domain):
     """Check the shipped CLI redaction and validate paths before use in fixtures."""
     site = load(path)
-    require(domain in DOMAINS and site.get("domain") == domain, "unexpected tenant")
+    # The mixed-cache case also accepts an explicitly selected pair of synthetic shops.
+    require(len(domain) <= 253 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+test", domain)
+            and site.get("domain") == domain, "unexpected tenant")
     require(all(site.get(key) == "[REDACTED]" for key in ("admin_pass", "db_pass")),
             "site info is missing credential redaction")
     require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", site.get("user", "")), "unsafe tenant user")

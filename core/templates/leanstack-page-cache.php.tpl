@@ -169,6 +169,37 @@ function purge_edge( array $urls ): bool {
     return true;
 }
 
+/**
+ * Bind cache invalidation to the current non-root tenant account.
+ *
+ * @param string $domain Primary hostname already validated by the caller.
+ * @return bool Whether the process owns the cache or its registered private group proves site identity.
+ */
+function owns_site_cache( string $domain ): bool {
+    $directory = '/var/cache/angie/sites/' . $domain;
+    $receipts  = '/etc/angie/tenant-custom/' . $domain . '/.leanstack-status';
+    if ( ! function_exists( 'posix_geteuid' ) || 0 === posix_geteuid() ||
+        realpath( $directory ) !== $directory || ! is_dir( $directory ) || ! is_executable( $directory ) ) {
+        return false;
+    }
+    if ( fileowner( $directory ) === posix_geteuid() ) {
+        return true;
+    }
+    // Angie can take cache ownership on reload. The host's receipt directory retains the private group.
+    if ( ! function_exists( 'posix_getegid' ) || ! function_exists( 'posix_getpwuid' ) ||
+        ! function_exists( 'posix_getgrgid' ) || realpath( $receipts ) !== $receipts || ! is_dir( $receipts ) ||
+        0 !== fileowner( $receipts ) || 0750 !== ( fileperms( $receipts ) & 07777 ) ) {
+        return false;
+    }
+    $gid = posix_getegid();
+    if ( 0 === $gid || filegroup( $receipts ) !== $gid ) {
+        return false;
+    }
+    $user  = posix_getpwuid( posix_geteuid() );
+    $group = posix_getgrgid( $gid );
+    return is_array( $user ) && is_array( $group ) && $user['gid'] === $gid && $user['name'] === $group['name'];
+}
+
 /** Flush one batch in tenant context. Emit a diagnostic without disclosing provider credentials. */
 function flush(): void {
     $urls = array_keys( Pending::$urls );
@@ -182,9 +213,7 @@ function flush(): void {
         return;
     }
     $directory = '/var/cache/angie/sites/' . $primary;
-    // WP-CLI can run as root. Only the tenant owner may unlink cache entries.
-    $owns_cache = function_exists( 'posix_geteuid' ) && 0 !== posix_geteuid() &&
-        realpath( $directory ) === $directory && fileowner( $directory ) === posix_geteuid();
+    $owns_cache = owns_site_cache( $primary );
     // Site creation publishes the www alias only for a two-label primary name.
     $hosts = 1 === substr_count( $primary, '.' ) ? array( $primary, 'www.' . $primary ) : array( $primary );
     $edge = array();

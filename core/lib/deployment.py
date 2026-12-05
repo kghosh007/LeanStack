@@ -61,6 +61,8 @@ SETTINGS_LEGACY_TEMPLATES = {
     'vhost.conf.tpl': 'b97b2d55f33405068bfd2afb8d829221e8752585c7bed8e61e92a0f54981671e',
     'pool.conf.tpl': 'fc6b7b85279e67690614bfb41710212033a9d0d14a6cf59fcef3337a734bcdcd',
 }
+# The privacy-aware page-cache generation predates the receipt-group identity fallback.
+PRIVATE_ORDER_CACHE_TEMPLATE = '7aadc42d167ba5cd9536506b15ec16225f48bbdbf0c1b13a0d92ccf9d70f10e3'
 # These shipped generations may be recognized even when the prior host has no receipt.
 LEGACY_BRIDGE_DIGESTS = frozenset((
     CRON_LEGACY_TEMPLATES[LEGACY_BRIDGE + '.tpl'],
@@ -68,6 +70,19 @@ LEGACY_BRIDGE_DIGESTS = frozenset((
     'c08fc0cc036db24e7455b0c8f8997e1ae1d8718d824cda369dbb011b6da2923c',
     'f898ce02cf87c471841ac029a3c8be593bb38fa6b829360adbe5a6afae1e1fad',
 ))
+
+
+def prior_template_digests(name: str) -> set[str]:
+    """Collect the reviewed predecessor hashes for a host template.
+    Why: Host template publication and tenant rollout must recognize the same shipped bytes.
+    Args: name is the installed template basename, including its .tpl suffix.
+    How: Collect only the known release hashes for this basename.
+    Returns: A new set of SHA-256 strings, empty for templates without a reviewed predecessor.
+    """
+    digests = {generation[name] for generation in (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES) if name in generation}
+    if name == 'leanstack-page-cache.php.tpl':
+        digests.add(PRIVATE_ORDER_CACHE_TEMPLATE)
+    return digests
 
 
 def managed_cron_vhost(content: str, domain: str, site_path: Path | str) -> str:
@@ -200,9 +215,7 @@ def cron_sources(templates: Path, root: Path | None = None
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
     for name in content:
-        for generation in (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES):
-            if previous_digest := generation.get(name + '.tpl'):
-                accepted[name].add(previous_digest)
+        accepted[name].update(prior_template_digests(name + '.tpl'))
     record = root / 'etc/lsctl/template-state.json' if root is not None else None
     if record is not None and os.path.lexists(record):
         info = record.lstat()

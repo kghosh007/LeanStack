@@ -183,8 +183,8 @@
                                     ▼
  <span class="text-[#F72B00]">┌────────────────────────────────────────────────────────────────────────┐</span>
  <span class="text-[#F72B00]">│</span>                        <span class="text-[#F7F3F2] font-bold">ANGIE HTTP/3 WEB SERVER ENGINE</span>                  <span class="text-[#F72B00]">│</span>
- <span class="text-[#F72B00]">│</span>  • HTTP/3 (QUIC 0-RTT Transport)       • Pure 256-Bit AEAD Ciphers     <span class="text-[#F72B00]">│</span>
- <span class="text-[#F72B00]">│</span>  • Post-Quantum Crypto (ML-KEM)        • Native C Let's Encrypt Client <span class="text-[#F72B00]">│</span>
+ <span class="text-[#F72B00]">│</span>  • HTTP/3 (QUIC 0-RTT Transport)       • TLS 1.3 AEAD ciphers          <span class="text-[#F72B00]">│</span>
+ <span class="text-[#F72B00]">│</span>  • Hybrid TLS on supported builds      • Native C Let's Encrypt Client <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">│</span>  • Server-Side Includes (SSI Engine)   • Per-Tenant FastCGI Microcache <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">│</span>  • Jeff Starr 8G Query Firewall        • Cloudflare Real-IP Auto-Sync  <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">└──────────────┬──────────────────────────────────────────┬──────────────┘</span>
@@ -276,17 +276,17 @@
 <div class="lg:col-span-5">
 <span class="badge-pill badge-vermilion mb-3">Edge &amp; Web Transport</span>
 <h2 class="text-2xl sm:text-3xl font-serif text-[#F7F3F2] tracking-tight mb-4">
-            Angie HTTP/3 Engine with Post-Quantum Cryptography
+            Angie HTTP/3 and TLS key exchange
           </h2>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
             LeanStack discards legacy Nginx builds in favor of <strong class="text-[#F7F3F2]">Angie</strong>, the mainline-derived high-performance server. Angie features native QUIC HTTP/3, eliminating TCP head-of-line blocking and reducing mobile handshake latency to 0-RTT.
           </p>
 <ul class="text-xs text-[#A9A6A5] space-y-2.5 font-mono mb-4">
 <li class="flex items-center gap-2">
-<span class="text-[#F72B00]">✔</span> X25519MLKEM768 Hybrid Post-Quantum Key Exchange
+<span class="text-[#F72B00]">✔</span> X25519MLKEM768 with a compatible server and client
             </li>
 <li class="flex items-center gap-2">
-<span class="text-[#F72B00]">✔</span> Pure 256-Bit AEAD Ciphers (SSL Labs A+ Rating)
+<span class="text-[#F72B00]">✔</span> TLS 1.3 with X25519 on the stock Ubuntu 24.04 test host
             </li>
 <li class="flex items-center gap-2">
 <span class="text-[#F72B00]">✔</span> Native C-Engine ACME Let's Encrypt Client
@@ -301,7 +301,7 @@
 <pre class="overflow-x-auto text-[#A9A6A5]">
 <span class="text-[#FF6900]">http</span> {
     <span class="text-[#F72B00]">ssl_protocols</span> TLSv1.3 TLSv1.2;
-    <span class="text-[#F72B00]">ssl_ecdh_curve</span> X25519MLKEM768:X25519:secp384r1;
+    <span class="text-[#F72B00]">ssl_ecdh_curve</span> X25519MLKEM768:x25519:prime256v1:secp384r1;
     <span class="text-[#F72B00]">ssl_ciphers</span> 'ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384';
     
     <span class="text-[#9E9A98]"># Native Multi-Worker Session Ticket Sharing</span>

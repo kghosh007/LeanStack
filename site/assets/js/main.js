@@ -3,6 +3,32 @@
  * Inspired by https://wp.cloud/ aesthetic and precision tooling
  */
 
+/**
+ * Read a published UI option by its HTML attribute value.
+ * @template T
+ * @param {Readonly<Record<string, T>>} options Values owned by the page.
+ * @param {string | null} key Attribute value from the selected control.
+ * @returns {T | undefined} The selected value when the key belongs to the table.
+ */
+function selectedOption(options, key) {
+  return key !== null && Object.hasOwn(options, key) ? options[key] : undefined;
+}
+
+/**
+ * Send a UI event when the page's optional tracker is available.
+ * @param {string} name Event name used by the analytics script.
+ * @param {Record<string, unknown>} fields Values supplied by the UI control.
+ * @param {string} category Reporting category for the action.
+ * @returns {void} Dispatches at event time.
+ */
+function trackPageEvent(name, fields, category) {
+  if (!('LeanStackAnalytics' in window)) return;
+  const tracker = window.LeanStackAnalytics;
+  if (tracker && typeof tracker === 'object' && 'track' in tracker && typeof tracker.track === 'function') {
+    tracker.track(name, fields, category);
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   initAmbientOrbitalLattice();
   initClipboard();
@@ -27,25 +53,32 @@ document.addEventListener('DOMContentLoaded', () => {
  * Refined, calm, high-precision architectural canvas inspired by wp.cloud.
  * Minimalist concentric orbital tracks, floating beacon nodes, and gentle particle telemetry.
  * Reacts smoothly to mouse movement with spring physics; click sends an expanding harmonic resonance wave.
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initAmbientOrbitalLattice() {
   const canvas = document.getElementById('hero-canvas');
-  if (!canvas) return;
+  if (!(canvas instanceof HTMLCanvasElement)) return;
 
   const ctx = canvas.getContext('2d');
-  let width, height;
+  if (!ctx) return;
+  let width = 0, height = 0;
 
   // Camera & Mouse tracking with smooth spring lerp
   let mouseX = 0, mouseY = 0;
   let targetMouseX = 0, targetMouseY = 0;
 
   // Expanding harmonic ripple waves from clicks
+  /** @type {Array<{x:number, y:number, radius:number, maxRadius:number, alpha:number, speed:number}>} */
   const ripples = [];
 
-  function resize() {
+  /**
+   * Size the canvas to its current viewport.
+   * @returns {void}
+   */
+  const resize = () => {
     width = canvas.width = window.innerWidth;
     height = canvas.height = canvas.parentElement ? canvas.parentElement.offsetHeight : window.innerHeight;
-  }
+  };
 
   window.addEventListener('resize', resize);
   resize();
@@ -57,7 +90,7 @@ function initAmbientOrbitalLattice() {
 
   // Clicking anywhere creates a calm harmonic ripple that illuminates beacon nodes
   window.addEventListener('click', (e) => {
-    if (e.target.closest('button, a, input, [data-copy], .pipeline-node, input[type=range]')) return;
+    if (e.target instanceof Element && e.target.closest('button, a, input, [data-copy], .pipeline-node, input[type=range]')) return;
     const rect = canvas.getBoundingClientRect();
     ripples.push({
       x: e.clientX - rect.left,
@@ -73,6 +106,7 @@ function initAmbientOrbitalLattice() {
   const ringRadii = [140, 260, 420, 600, 820];
 
   // Geodesic Beacon Nodes (~24 nodes placed on mathematical orbit intervals)
+  /** @type {Array<{ringIdx:number, radius:number, baseAngle:number, angularSpeed:number, currentAngle:number, pulseOffset:number, isHub:boolean, litAlpha:number}>} */
   const nodes = [];
   ringRadii.forEach((r, ringIdx) => {
     const count = 4 + ringIdx * 2;
@@ -92,6 +126,7 @@ function initAmbientOrbitalLattice() {
   });
 
   // Telemetry Packets gliding along orbital rails
+  /** @type {Array<{ringIdx:number, radius:number, angle:number, speed:number, size:number, hue:string}>} */
   const packets = [];
   for (let i = 0; i < 16; i++) {
     const ringIdx = i % ringRadii.length;
@@ -107,7 +142,11 @@ function initAmbientOrbitalLattice() {
 
   let time = 0;
 
-  function render() {
+  /**
+   * Draw one animation frame and schedule the next.
+   * @returns {void}
+   */
+  const render = () => {
     ctx.clearRect(0, 0, width, height);
 
     time += 0.016;
@@ -214,19 +253,25 @@ function initAmbientOrbitalLattice() {
     });
 
     requestAnimationFrame(render);
-  }
+  };
 
   requestAnimationFrame(render);
 }
 
 /**
  * 2. Clipboard Copy Helper with Toast Notification
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initClipboard() {
   const copyButtons = document.querySelectorAll('[data-copy]');
   const toast = document.getElementById('copy-toast');
   const toastMsg = document.getElementById('toast-message');
 
+  /**
+   * Display clipboard feedback for the current action.
+   * @param {string} text Clipboard action feedback.
+   * @returns {void}
+   */
   function showToast(text) {
     if (!toast) return;
     if (toastMsg) toastMsg.textContent = text || 'Copied to clipboard!';
@@ -262,6 +307,7 @@ function initClipboard() {
 
 /**
  * 3. Quick-Start Command Tabs (Install / Update / CLI Provision)
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initCommandTabs() {
   const tabButtons = document.querySelectorAll('[data-install-tab]');
@@ -290,7 +336,7 @@ function initCommandTabs() {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       const tabKey = btn.getAttribute('data-install-tab');
-      const data = tabCommands[tabKey];
+      const data = selectedOption(tabCommands, tabKey);
       if (!data) return;
 
       tabButtons.forEach(b => {
@@ -309,6 +355,7 @@ function initCommandTabs() {
 
 /**
  * 4. Terminal Interactive Tabs
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initTerminalTabs() {
   const termButtons = document.querySelectorAll('[data-term-tab]');
@@ -321,7 +368,7 @@ curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash
 # Output:
 [1/7] Host Probing: 8 vCPUs (x86_64), 16GB RAM, NVMe SSD
 [2/7] MariaDB Tuning: 8,192M Buffer Pool, 256KB sort/join buffers (L2 Cache Fitted)
-[3/7] Angie Engine: Native HTTP/3 QUIC, 8G WAF & Post-Quantum ML-KEM TLS
+[3/7] Angie Engine: Native HTTP/3 QUIC, 8G WAF & TLS group selection
 ✔ LeanStack Engine deployed in 48s. Active idle RAM: 14.8 MB.`,
 
     profile: `# Create high-performance agency profile
@@ -361,7 +408,7 @@ sudo lsctl update
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       const tabKey = btn.getAttribute('data-term-tab');
-      const snippet = snippets[tabKey];
+      const snippet = selectedOption(snippets, tabKey);
       if (!snippet) return;
 
       termButtons.forEach(b => {
@@ -378,6 +425,7 @@ sudo lsctl update
 
 /**
  * 5. Interactive Benchmark Matrix Switcher
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initBenchmarkToggle() {
   const buttons = document.querySelectorAll('[data-bench-metric]');
@@ -420,8 +468,13 @@ function initBenchmarkToggle() {
     }
   };
 
-  function renderBenchmark(metricKey) {
-    const data = benchmarkData[metricKey];
+  /**
+   * Render the selected comparison from the page data.
+   * @param {string | null} metricKey Selected benchmark.
+   * @returns {void}
+   */
+  const renderBenchmark = (metricKey) => {
+    const data = selectedOption(benchmarkData, metricKey);
     if (!data) return;
 
     let html = `
@@ -454,7 +507,7 @@ function initBenchmarkToggle() {
 
     html += `</div>`;
     container.innerHTML = html;
-  }
+  };
 
   buttons.forEach(btn => {
     btn.addEventListener('click', (e) => {
@@ -467,9 +520,7 @@ function initBenchmarkToggle() {
       btn.classList.add('bg-[#F72B00]/15', 'text-[#F7F3F2]', 'border-[#F72B00]');
       btn.classList.remove('text-[#A9A6A5]', 'border-[#332F2C]');
       renderBenchmark(metric);
-      if (window.LeanStackAnalytics) {
-        window.LeanStackAnalytics.track('switch_benchmark_metric', { metric: metric }, 'interaction');
-      }
+      trackPageEvent('switch_benchmark_metric', { metric: metric }, 'interaction');
     });
   });
 
@@ -478,21 +529,22 @@ function initBenchmarkToggle() {
 
 /**
  * 6. Interactive Documentation Instant Search
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initDocSearch() {
   const searchInput = document.getElementById('doc-search');
-  const docSections = document.querySelectorAll('.doc-section');
-  const sidebarLinks = document.querySelectorAll('.doc-sidebar-link');
-  if (!searchInput) return;
+  const docSections = Array.from(document.querySelectorAll('.doc-section')).filter(node => node instanceof HTMLElement);
+  const sidebarLinks = Array.from(document.querySelectorAll('.doc-sidebar-link')).filter(node => node instanceof HTMLElement);
+  if (!(searchInput instanceof HTMLInputElement)) return;
 
-  let searchTimer = null;
+  let searchTimer = 0;
   searchInput.addEventListener('input', () => {
     const query = searchInput.value.toLowerCase().trim();
 
     clearTimeout(searchTimer);
-    if (query.length >= 3 && window.LeanStackAnalytics) {
+    if (query.length >= 3 && 'LeanStackAnalytics' in window) {
       searchTimer = setTimeout(() => {
-        window.LeanStackAnalytics.track('search_docs', { query: query }, 'search');
+        trackPageEvent('search_docs', { query: query }, 'search');
       }, 600);
     }
 
@@ -531,6 +583,7 @@ function initMobileNav() {
 
 /**
  * 8. Collapsible FAQ & Transparency Accordion
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initCollapsibleFaq() {
   const accordions = document.querySelectorAll('.faq-accordion-header');
@@ -543,7 +596,7 @@ function initCollapsibleFaq() {
       const isHidden = content.classList.contains('hidden');
       content.classList.toggle('hidden');
 
-      if (icon) {
+      if (icon instanceof HTMLElement || icon instanceof SVGElement) {
         icon.style.transform = isHidden ? 'rotate(180deg)' : 'rotate(0deg)';
       }
     });
@@ -565,12 +618,13 @@ set_real_ip_from 103.21.244.0/22;
 real_ip_header CF-Connecting-IP;`
   },
   angie: {
-    title: 'Layer 2: Angie HTTP/3 Server with PQC TLS',
+    title: 'Layer 2: Angie HTTP/3 and TLS',
     badge: 'Wire-Speed Transport',
     latency: '1.2 ms',
-    desc: 'Mainline-derived Angie engine with native HTTP/3 QUIC 0-RTT over UDP 443, eliminating TCP head-of-line blocking. Armed with X25519MLKEM768 hybrid post-quantum key exchange and Jeff Starr 8G WAF.',
+    desc: 'Mainline-derived Angie engine with native HTTP/3 QUIC 0-RTT over UDP 443, eliminating TCP head-of-line blocking. Hybrid X25519MLKEM768 requires a compatible TLS library and client. The stock Ubuntu 24.04 test host negotiated X25519.',
     code: `ssl_protocols TLSv1.3 TLSv1.2;
-ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1;
+# With hybrid group support
+ssl_ecdh_curve X25519MLKEM768:x25519:prime256v1:secp384r1;
 include /etc/angie/waf/8g.conf;
 brotli on; brotli_comp_level 5;`
   },
@@ -637,6 +691,10 @@ AccuracySec=1s
   }
 };
 
+/**
+ * Connect pipeline controls to the selected layer details.
+ * @returns {void}
+ */
 function initPipelineInspector() {
   const nodes = document.querySelectorAll('.pipeline-node');
   const titleEl = document.getElementById('pipeline-detail-title');
@@ -651,7 +709,7 @@ function initPipelineInspector() {
     node.addEventListener('click', (e) => {
       e.preventDefault();
       const stageKey = node.getAttribute('data-stage');
-      const data = pipelineData[stageKey];
+      const data = selectedOption(pipelineData, stageKey);
       if (!data) return;
 
       nodes.forEach(n => n.classList.remove('active'));
@@ -669,6 +727,7 @@ function initPipelineInspector() {
 /**
  * 10. Intuitive Concurrency Traffic Flow & Thread Saturation Simulator
  * Shows side-by-side visual lanes: Standard Hosting choking with workers saturated vs LeanStack running wire-speed.
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initConcurrencySimulator() {
   const slider = document.getElementById('concurrency-slider');
@@ -691,10 +750,15 @@ function initConcurrencySimulator() {
   const leanLatency = document.getElementById('lean-latency-val');
   const leanQps = document.getElementById('lean-qps-val');
 
-  if (!slider) return;
+  if (!(slider instanceof HTMLInputElement)) return;
 
+  /**
+   * Update both simulated queues for the selected load.
+   * @param {number} threads Simulated concurrent requests.
+   * @returns {void}
+   */
   function updateLanes(threads) {
-    if (threadsVal) threadsVal.textContent = threads;
+    if (threadsVal) threadsVal.textContent = String(threads);
 
     // --- Traditional Stack Calculations ---
     const tradMaxWorkers = 16;
@@ -780,14 +844,14 @@ function initConcurrencySimulator() {
     if (leanQps) leanQps.textContent = '4,812 QPS';
   }
 
-  let sliderTrackTimer = null;
+  let sliderTrackTimer = 0;
   slider.addEventListener('input', () => {
     const val = parseInt(slider.value, 10);
     updateLanes(val);
     clearTimeout(sliderTrackTimer);
-    if (window.LeanStackAnalytics) {
+    if ('LeanStackAnalytics' in window) {
       sliderTrackTimer = setTimeout(() => {
-        window.LeanStackAnalytics.track('simulate_concurrency_slider', { threads: val }, 'interaction');
+        trackPageEvent('simulate_concurrency_slider', { threads: val }, 'interaction');
       }, 500);
     }
   });
@@ -795,8 +859,9 @@ function initConcurrencySimulator() {
   presetBtns.forEach(btn => {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
-      const val = parseInt(btn.getAttribute('data-concurrency-preset'), 10);
-      slider.value = val;
+      const val = Number.parseInt(btn.getAttribute('data-concurrency-preset') || '', 10);
+      if (!Number.isFinite(val)) return;
+      slider.value = String(val);
       presetBtns.forEach(b => {
         b.classList.remove('bg-[#F72B00]', 'text-[#F7F3F2]', 'font-semibold');
         b.classList.add('bg-[#282422]', 'text-[#A9A6A5]');
@@ -804,9 +869,7 @@ function initConcurrencySimulator() {
       btn.classList.add('bg-[#F72B00]', 'text-[#F7F3F2]', 'font-semibold');
       btn.classList.remove('bg-[#282422]', 'text-[#A9A6A5]');
       updateLanes(val);
-      if (window.LeanStackAnalytics) {
-        window.LeanStackAnalytics.track('select_concurrency_preset', { threads: val }, 'interaction');
-      }
+      trackPageEvent('select_concurrency_preset', { threads: val }, 'interaction');
     });
   });
 
@@ -816,6 +879,7 @@ function initConcurrencySimulator() {
 /**
  * 11. Intuitive Caching Architecture & Surgical Purge Simulator
  * Visually shows a 4-page website and contrasts standard blunt purge vs LeanStack single-URL invalidation.
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initCacheArchitectureSimulator() {
   const globalFlushBtn = document.getElementById('cache-sim-global-flush-btn');
@@ -863,9 +927,7 @@ function initCacheArchitectureSimulator() {
 4. Result: 100% PHP worker exhaustion, MySQL lock storm, and 504 Gateway Timeouts!
     `.trim();
 
-    if (window.LeanStackAnalytics) {
-      window.LeanStackAnalytics.track('simulate_cache_purge', { type: 'global_flush_stampede' }, 'interaction');
-    }
+    trackPageEvent('simulate_cache_purge', { type: 'global_flush_stampede' }, 'interaction');
   });
 
   // 2. LeanStack Surgical Invalidation (Zero-Worker Precision)
@@ -899,9 +961,7 @@ function initCacheArchitectureSimulator() {
       }
     }, 1200);
 
-    if (window.LeanStackAnalytics) {
-      window.LeanStackAnalytics.track('simulate_cache_purge', { type: 'surgical_invalidation_md5' }, 'interaction');
-    }
+    trackPageEvent('simulate_cache_purge', { type: 'surgical_invalidation_md5' }, 'interaction');
   });
 
   if (resetBtn) {
@@ -916,6 +976,7 @@ function initCacheArchitectureSimulator() {
 /**
  * 12. Intuitive Universal SSI Dynamic Hole-Punching Anatomy
  * Visually shows a webpage split into 98% cached shell vs 2% dynamic holes.
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initSsiAnatomySimulator() {
   const tradBtn = document.getElementById('ssi-mode-traditional-btn');
@@ -940,8 +1001,12 @@ function initSsiAnatomySimulator() {
 
   if (!tradBtn || !leanBtn || !shellFrame) return;
 
+  /**
+   * Refresh the simulated stock and cart counters.
+   * @returns {void}
+   */
   function updateInventoryDisplay() {
-    if (cartBadge) cartBadge.textContent = cartCount;
+    if (cartBadge) cartBadge.textContent = String(cartCount);
     if (stockBadge) {
       if (stockCount === 0) {
         stockBadge.innerHTML = `<span class="text-[#F72B00] font-bold">Out of Stock (0 remaining)</span>`;
@@ -951,11 +1016,14 @@ function initSsiAnatomySimulator() {
     }
   }
 
-  function setMode(mode) {
+  /**
+   * Switch the cache simulation and refresh its presentation.
+   * @param {string} mode Selected cache simulation.
+   * @returns {void}
+   */
+  const setMode = (mode) => {
     currentMode = mode;
-    if (window.LeanStackAnalytics) {
-      window.LeanStackAnalytics.track('toggle_ssi_mode', { mode: mode }, 'interaction');
-    }
+    trackPageEvent('toggle_ssi_mode', { mode: mode }, 'interaction');
     if (mode === 'traditional') {
       tradBtn.className = 'btn-vermilion text-xs py-2 px-3 font-semibold';
       leanBtn.className = 'btn-editorial-outline text-xs py-2 px-3 text-[#A9A6A5]';
@@ -1004,7 +1072,7 @@ function initSsiAnatomySimulator() {
         `;
       }
     }
-  }
+  };
 
   tradBtn.addEventListener('click', (e) => {
     e.preventDefault();
@@ -1069,14 +1137,12 @@ function initSsiAnatomySimulator() {
         }
       }
 
-      if (window.LeanStackAnalytics) {
-        window.LeanStackAnalytics.track('simulate_add_to_cart', {
-          mode: currentMode,
-          cartCount: cartCount,
-          stockRemaining: stockCount,
-          latencyMs: currentMode === 'traditional' ? 175 : 1.4
-        }, 'conversion');
-      }
+      trackPageEvent('simulate_add_to_cart', {
+        mode: currentMode,
+        cartCount: cartCount,
+        stockRemaining: stockCount,
+        latencyMs: currentMode === 'traditional' ? 175 : 1.4
+      }, 'conversion');
     });
   }
 
@@ -1093,6 +1159,7 @@ function initSsiAnatomySimulator() {
 
 /**
  * 13. Server Density Multiplier & Cloud Hosting ROI Calculator
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initRoiCalculator() {
   const ramButtons = document.querySelectorAll('[data-roi-ram]');
@@ -1114,7 +1181,8 @@ function initRoiCalculator() {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       const ramKey = btn.getAttribute('data-roi-ram');
-      const data = plans[ramKey];
+      if (ramKey === null) return;
+      const data = selectedOption(plans, ramKey);
       if (!data) return;
 
       ramButtons.forEach(b => {
@@ -1129,21 +1197,20 @@ function initRoiCalculator() {
       if (multiplierEl) multiplierEl.textContent = data.mult;
       if (savingsEl) savingsEl.textContent = `${data.savings} / yr`;
 
-      if (window.LeanStackAnalytics) {
-        window.LeanStackAnalytics.track('calculate_roi', {
-          ramGB: parseInt(ramKey, 10),
-          tradSites: data.trad,
-          leanSites: data.lean,
-          multiplier: data.mult,
-          savings: data.savings
-        }, 'conversion');
-      }
+      trackPageEvent('calculate_roi', {
+        ramGB: parseInt(ramKey, 10),
+        tradSites: data.trad,
+        leanSites: data.lean,
+        multiplier: data.mult,
+        savings: data.savings
+      }, 'conversion');
     });
   });
 }
 
 /**
  * 14. Modern Developer Experience & Production CLI Workflow Tabs
+ * @returns {void} Initializes controls when their elements are present.
  */
 function initCliWorkflowTabs() {
   const tabs = document.querySelectorAll('[data-workflow-tab]');
@@ -1203,7 +1270,7 @@ sudo lsctl update
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       const tabKey = btn.getAttribute('data-workflow-tab');
-      const text = workflows[tabKey];
+      const text = selectedOption(workflows, tabKey);
       if (!text) return;
 
       tabs.forEach(b => {
@@ -1214,9 +1281,7 @@ sudo lsctl update
       btn.classList.remove('bg-[#1E1B19]', 'text-[#A9A6A5]');
 
       terminalText.textContent = text;
-      if (window.LeanStackAnalytics) {
-        window.LeanStackAnalytics.track('select_cli_workflow', { workflow: tabKey }, 'interaction');
-      }
+      trackPageEvent('select_cli_workflow', { workflow: tabKey }, 'interaction');
     });
   });
 }
@@ -1255,6 +1320,10 @@ add_header Content-Security-Policy "worker-src 'self' blob:; default-src 'self' 
   }
 };
 
+/**
+ * Connect the configuration examples and reload simulation to their controls.
+ * @returns {void}
+ */
 function initDynamicNginxInspector() {
   const slotBtns = document.querySelectorAll('[data-nginx-slot]');
   const fileEl = document.getElementById('nginx-slot-file');
@@ -1269,7 +1338,7 @@ function initDynamicNginxInspector() {
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       const slotKey = btn.getAttribute('data-nginx-slot');
-      const data = nginxSlotData[slotKey];
+      const data = selectedOption(nginxSlotData, slotKey);
       if (!data) return;
 
       slotBtns.forEach(b => {

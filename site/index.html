@@ -1144,7 +1144,7 @@ sudo lsctl wp:create \
 </div>
 <div class="p-4 rounded-xl bg-[#1E1B19] border border-[#332F2C]">
 <div class="text-[#FF6900] font-bold mb-1">Post-Quantum TLS</div>
-<div class="text-[#A9A6A5]">X25519MLKEM768 key exchange for future-proof security.</div>
+<div class="text-[#A9A6A5]">Hybrid X25519MLKEM768 requires support from both Angie’s TLS library and the client.</div>
 </div>
 <div class="p-4 rounded-xl bg-[#1E1B19] border border-[#332F2C]">
 <div class="text-[#00D084] font-bold mb-1">C-Engine ACME SSL</div>
@@ -1243,7 +1243,7 @@ sudo lsctl wp:create \
 <li class="flex items-start gap-2.5">
 <span class="text-[#FF6900] font-bold text-sm">✔</span>
 <div>
-<strong class="text-[#F7F3F2]">Modern Web Transport:</strong> Angie HTTP/3 QUIC 0-RTT over UDP 443, Post-Quantum hybrid X25519MLKEM768 TLS, Brotli compression, Jeff Starr 8G WAF, and CrowdSec IPS with nftables bouncer.
+<strong class="text-[#F7F3F2]">Modern Web Transport:</strong> Angie HTTP/3 QUIC 0-RTT over UDP 443, hybrid X25519MLKEM768 on compatible TLS runtimes, Brotli compression, Jeff Starr 8G WAF, and CrowdSec IPS with nftables bouncer.
                 </div>
 </li>
 <li class="flex items-start gap-2.5">

@@ -687,8 +687,8 @@ fi''')
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
-    def test_site_log_directory_ready_at_policy_validation_under_private_umask(self) -> None:
-        """Run create with umask 077 and inspect application log access at the logrotate handoff."""
+    def test_private_tmp_and_application_log_access_during_creation(self) -> None:
+        """Check private PHP storage and logrotate access during creation with umask 077."""
         self.fixture.edit('lsctl', 'if [[ -z "${LEANSTACK_ROOT:-}" ]]; then\n            CREATE_STAGE="log rotation',
                           'if true; then\n            CREATE_STAGE="log rotation')
         assignments = self.root / 'owners'
@@ -701,7 +701,13 @@ fi''')
                                  '--memory-limit=256M', '--admin-email=owner@example.test'],
                                 env=self.fixture.env, umask=0o077, capture_output=True, text=True, timeout=15)
         self.fixture.assert_ok(result)
-        self.assertEqual([domain for domain, _ in self.rows()], ['private.example.test'])
+        [(domain, user)] = self.rows()
+        self.assertEqual(domain, 'private.example.test')
+        home = self.host / 'home' / user
+        self.assertEqual((home / 'tmp').stat().st_mode & 0o777, 0o700)
+        changes = assignments.read_text().splitlines()
+        self.assertIn(f'{user}:{user} {home}/tmp', changes)
+        self.assertLess(changes.index(f'{user}:{user} {home}/tmp'), changes.index(f'{user}:{user} {home}'))
         self.unchanged_other()
 
     def delete(self):

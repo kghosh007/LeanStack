@@ -2572,6 +2572,9 @@ except (OSError, ValueError) as error:
         rm -- "/home/${USER_NAME}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
         leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
         CREATE_USER=1
+        # PHP uploads, sessions and temporary files use this directory from the first request.
+        mkdir -m 700 -- "/home/${USER_NAME}/tmp"
+        chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}/tmp"
         chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
         if ! grep -Fqx "127.0.0.1 ${DOMAIN}" /etc/hosts; then
             CREATE_PENDING="hosts entry for $DOMAIN"
@@ -2579,7 +2582,6 @@ except (OSError, ValueError) as error:
             CREATE_HOSTS=1 CREATE_PENDING=
         fi
 
-        mkdir -- "/home/${USER_NAME}/tmp"
         # Logrotate validates application logs as the tenant before PHP starts.
         mkdir -m 750 -- "$LOG_DIR"
         chown "${USER_NAME}:www-data" "$LOG_DIR"
@@ -2664,7 +2666,6 @@ EOF
         chmod 750 "/home/${USER_NAME}"
         chown -R "${USER_NAME}:www-data" "$WEB_ROOT" "$LOG_DIR"
         chmod 750 "$WEB_ROOT"
-        chmod 700 "/home/${USER_NAME}/tmp"
         chown "${USER_NAME}:${USER_NAME}" "$WP_CONFIG" 2>/dev/null || chown "${USER_NAME}:www-data" "$WP_CONFIG" 2>/dev/null || true
         chmod 600 "$WP_CONFIG"
         chmod 600 "$WEB_ROOT/wp-config.php" 2>/dev/null || true

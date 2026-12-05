@@ -385,6 +385,8 @@ class SiteAdmissionTests(unittest.TestCase):
         denied = self.create("two.example", "--force")
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn("Largest safe cap: 0", denied.stderr)
+        self.assertIn("Free capacity before retrying", denied.stderr)
+        self.assertNotIn("Choose --max-children", denied.stderr)
         self.assertEqual((pool.read_bytes(), zone.read_bytes()), original)
         self.env["LEANSTACK_SIMULATE_RAM"] = "2048"
         self.success(self.invoke("site:pool", "one.example", "--mode=dynamic", "--max-children=1"))

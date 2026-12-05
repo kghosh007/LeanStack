@@ -885,10 +885,11 @@ def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, l
         worker = result["requested_worker_bytes"]
         available = cap * worker + result["surplus_bytes"]
         safe = max(0, available // worker)
+        advice = ("Lower the worker cap or free capacity before retrying." if safe
+                  else "Free capacity before retrying. Even one worker exceeds this budget.")
         raise ValueError(f"PHP memory budget for {action}: {cap * worker} worker bytes required, "
                          f"{max(0, available)} bytes available after reservations, "
-                         f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. "
-                         "Choose --max-children within that limit or free capacity before retrying.")
+                         f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. {advice}")
 
 
 def _requested_pool(action: str, domain: str, version: str, limit: int, requested: str,

@@ -277,26 +277,7 @@ Run the master 10-pillar automated verification suite at any time:
 ./tests/run_tests.sh
 ```
 
-### Test Suite Execution Output:
-```text
-==============================================================================
-       LEANSTACK MASTER AUTOMATED VERIFICATION SUITE (10 PILLARS)             
-==============================================================================
-  Pillar 1: Architecture & Decoupling... [10/10 PASS]
-  Pillar 2: Installation & TUI Experience... [10/10 PASS]
-  Pillar 3: Hardware-Aware Auto-Tuning... [10/10 PASS]
-  Pillar 4: Web & Caching Tier... [10/10 PASS]
-  Pillar 5: Database Tier High-QPS Tuning... [10/10 PASS]
-  Pillar 6: PHP Multi-Tenant Isolation... [10/10 PASS]
-  Pillar 7: Multi-Layer Security & Hardening... [10/10 PASS]
-  Pillar 8: CLI Engine & Profiles System... [10/10 PASS]
-  Pillar 9: Resilience & Automation... [10/10 PASS]
-  Pillar 10: Edge Case Guardrails & Verifications... [10/10 PASS]
-==============================================================================
-FINAL READINESS SCORE: 100 / 100 (100% READINESS)
-==============================================================================
-✔ 100% IMPLEMENTATION READINESS CONFIRMED. ALL PILLARS VERIFIED.
-```
+A score of 100/100 means all ten configured checks passed. They exercise repository fixtures and inspect shipped configuration. The release matrix records clean installation and populated upgrade results for each target platform. The checkout qualification records order persistence, HTTP failures, OOM kills and latency on the measured host. [Platform results](docs/implementation/evidence/P8.1.md#platform-results) · [Checkout qualification](docs/implementation/evidence/QA-03.md)
 
 ---
 

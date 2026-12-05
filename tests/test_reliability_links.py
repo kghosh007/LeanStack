@@ -71,6 +71,7 @@ class RecordedLinkTests(unittest.TestCase):
                 folder = self.folder / defect; folder.mkdir()
                 first, second, link = (folder / name for name in ('first', 'second', 'alias'))
                 first.write_bytes(b'first old'); second.write_bytes(b'second old')
+                first.chmod(0o640)
                 transaction = recovery.ConfigTransaction(self.root / ('operation-' + defect), self.lock)
                 transaction.stage(first, b'first new'); transaction.stage(second, b'second new')
                 transaction.stage_link(link, 'first', before=None)

@@ -668,6 +668,7 @@ esac
             wp_config = os.path.join(site_dir, "wp-config.php")
             with open(wp_config, "w") as f:
                 f.write("<?php define('WP_REDIS_PASSWORD', 'secret'); ?>")
+            os.chmod(wp_config, 0o644)
             conn.execute("INSERT INTO sites VALUES ('mysite.local', ?);", (site_dir,))
             conn.commit()
             conn.close()

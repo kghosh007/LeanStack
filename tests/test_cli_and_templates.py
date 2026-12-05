@@ -458,7 +458,7 @@ class TestProfilesAndTemplates(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"# previously synchronized\n")
 
     def test_tenant_home_traversal_permissions(self):
-        """Verify lsctl grants www-data traversal on tenant home (750) and polls ACME cert."""
+        """Verify lsctl grants www-data traversal on the tenant home and protects private tenant files."""
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_path, "r") as f:
             content = f.read()
@@ -468,7 +468,6 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn('chmod 750 "$WEB_ROOT"', content)
         self.assertIn('chmod 700 "/home/${USER_NAME}/tmp"', content)
         self.assertIn('chmod 600 "$WEB_ROOT/wp-config.php"', content)
-        self.assertIn('compgen -G "/var/lib/angie/acme/${DOMAIN}*"', content)
 
     def test_autonomous_health_watcher(self):
         """Verify ls-watcher self-healing engine has flocking, probes, quarantine, and healing."""

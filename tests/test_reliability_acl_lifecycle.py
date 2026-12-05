@@ -5,9 +5,11 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 import unittest
@@ -36,6 +38,11 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.fixture.stub('systemctl', 'printf "%s\\n" "$*" >> ' + shlex.quote(str(self.services)))
         for name in ('groupadd', 'php', 'php-fpm8.5', 'sudo', 'sleep'):
             self.fixture.stub(name, 'exit 0')
+        self.fixture.stub('openssl', '''if [[ "$1" == s_client ]]; then
+    [[ -n "${FIXTURE_TLS_ENDPOINT:-}" ]] || exit 1
+    set -- "${@/127.0.0.1:443/$FIXTURE_TLS_ENDPOINT}"
+fi
+exec /usr/bin/openssl "$@"''')
         self.fixture.stub('useradd', 'touch ' + shlex.quote(str(self.user_added)))
         self.fixture.stub('userdel', 'touch ' + shlex.quote(str(self.user_deleted)) +
                           '\nrm -rf -- ' + shlex.quote(str(self.host / 'home')) + '/"${@: -1}"')
@@ -282,6 +289,49 @@ exit 0""")
             self.assertIn('server_name ' + domain + ';', vhost)
             self.assertIn('fastcgi_cache CACHE_' + re.sub('[^a-z0-9]', '_', domain) + ';', vhost)
         self.unchanged_other()
+
+    def test_certificate_status_follows_the_named_tls_handshake(self):
+        domain = 'issued.example.test'
+        certificate, key = self.root / 'certificate.pem', self.root / 'test.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
+                        '-nodes', '-days', '1', '-subj', '/CN=' + domain, '-addext', 'subjectAltName=DNS:' + domain,
+                        '-out', str(certificate), '-keyout', str(key)], check=True, capture_output=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        with socket.create_server(('127.0.0.1', 0)) as listener:
+            listener.settimeout(0.1)
+            stop = threading.Event()
+
+            def serve():
+                while not stop.is_set():
+                    try:
+                        connection, _ = listener.accept()
+                    except TimeoutError:
+                        continue
+                    with connection:
+                        try:
+                            with context.wrap_socket(connection, server_side=True):
+                                pass
+                        except ssl.SSLError:
+                            pass
+
+            worker = threading.Thread(target=serve)
+            worker.start()
+            try:
+                self.fixture.env['SSL_CERT_FILE'] = str(certificate)
+                self.fixture.env['FIXTURE_TLS_ENDPOINT'] = '127.0.0.1:' + str(listener.getsockname()[1])
+                valid = self.fixture.create(domain)
+                self.fixture.assert_ok(valid)
+                self.assertIn('SSL Status:      Trusted certificate active', valid.stdout)
+                other = 'pending.example.test'
+                (self.host / 'var/lib/angie/acme' / (other + '-stale')).mkdir(parents=True)
+                invalid = self.fixture.create(other)
+                self.fixture.assert_ok(invalid)
+                self.assertIn('SSL Status:      Certificate trust pending or unverified', invalid.stdout)
+                self.unchanged_other()
+            finally:
+                stop.set()
+                worker.join()
 
     def test_inactive_shop_plugin_aborts_create_and_allows_retry(self) -> None:
         """Reject a successful installer whose WooCommerce activation did not persist."""

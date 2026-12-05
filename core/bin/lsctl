@@ -2534,22 +2534,18 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
             exit 1
         fi
 
-        # Verify ACME Let's Encrypt Certificate Provisioning
-        echo ">>> Checking Let's Encrypt SSL certificate status..."
+        # ACME creates its directory before issuance. Verify what this origin serves for the site's SNI.
+        echo ">>> Checking the site's TLS certificate..."
         SSL_ACTIVE=0
-        for i in {1..10}; do
-            if compgen -G "/var/lib/angie/acme/${DOMAIN}*" > /dev/null 2>&1; then
+        TLS_DEADLINE=$((SECONDS + 10))
+        for ((i=0; i<10 && SECONDS<TLS_DEADLINE; i++)); do
+            if leanstack_maintenance_external timeout 1 openssl s_client -brief -connect 127.0.0.1:443 \
+                    -servername "$DOMAIN" -verify_hostname "$DOMAIN" -verify_return_error </dev/null >/dev/null 2>&1; then
                 SSL_ACTIVE=1
                 break
             fi
-            sleep 1
+            (( SECONDS >= TLS_DEADLINE )) || sleep 1
         done
-
-        if [ "$SSL_ACTIVE" -eq 1 ]; then
-            echo "✔ Let's Encrypt SSL certificate is active."
-        else
-            echo "ℹ Let's Encrypt SSL certificate is finalizing in the background (self-signed fallback active)."
-        fi
 
         # Register in SQLite
         CREATE_STAGE="registration for $DOMAIN"
@@ -2569,9 +2565,9 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         echo "=========================================================="
         echo "Domain:          https://${DOMAIN}"
         if [ "$SSL_ACTIVE" -eq 1 ]; then
-            echo "SSL Status:      Active (Let's Encrypt)"
+            echo "SSL Status:      Trusted certificate active"
         else
-            echo "SSL Status:      Pending Let's Encrypt (Self-Signed Fallback Active)"
+            echo "SSL Status:      Certificate trust pending or unverified"
         fi
         echo "Profile:         ${PROFILE}"
         echo "Tenant User:     ${USER_NAME}"

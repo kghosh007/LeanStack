@@ -401,10 +401,9 @@ fi''')
         self.unchanged_other()
 
     def test_staging_creation_selects_only_the_staging_ca_and_owns_its_state(self):
-        account, user = self.interrupt_account_creation()
+        account, user = self.interrupt_account_creation('--acme-staging')
         domain = 'interrupted.example.test'
-        result = self.fixture.control('lsctl', 'site:create', '--domain=' + domain, '--acme-staging',
-                                      '--admin-email=ops@example.test', '--memory-limit=256M')
+        result = self.fixture.control('lsctl', 'site:create', '--domain=' + domain)
         self.fixture.assert_ok(result)
         self.assertEqual(dict(self.rows())[domain], user)
         vhost = self.host / 'etc/angie/http.d' / (domain + '.conf')

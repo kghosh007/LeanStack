@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -270,6 +271,82 @@ class SiteAdmissionTests(unittest.TestCase):
                 self.assertEqual(retained.read_bytes(), b"retained before the request")
                 self.assertEqual(pool.read_bytes(), original)
                 retained.unlink()
+
+    def interrupt_resize(self, anchor, mode="static"):
+        fixture = self.root / "control"
+        (fixture / "bin").mkdir(parents=True)
+        for name in ("lib", "config", "templates"):
+            (fixture / name).symlink_to(ROOT / "core" / name)
+        entry = fixture / "bin/lsctl"
+        shutil.copy2(self.cli, entry)
+        source = entry.read_text()
+        self.assertEqual(source.count(anchor), 1)
+        entry.write_text(source.replace(anchor, 'kill -KILL "$BASHPID"\n            ' + anchor))
+        request = ("site:pool", "one.example", "--mode=" + mode, "--max-children=2")
+        killed = subprocess.run([entry, *request], env=self.env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(killed.returncode, -9, killed.stderr)
+        return request
+
+    def test_resize_retries_after_publication_before_registry_commit(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        self.success(self.create("two.example", "--max-children=1"))
+        with sqlite3.connect(self.registry) as db:
+            owners = dict(db.execute("SELECT domain,user FROM sites"))
+        pools = self.root / "etc/php/8.5/fpm/pool.d"
+        selected = pools / (owners["one.example"] + ".conf")
+        neighbor = pools / (owners["two.example"] + ".conf")
+        original_neighbor = neighbor.read_bytes()
+        request = self.interrupt_resize('db_exec "UPDATE sites SET pool_mode=')
+        self.assertIn("pm = static", selected.read_text())
+        with sqlite3.connect(self.registry) as db:
+            self.assertEqual(db.execute("SELECT DISTINCT pool_mode FROM sites").fetchall(), [("ondemand",)])
+        # An administrator can edit the pool or replace the registration during an outage.
+        # Neither change authorizes this transaction to overwrite it.
+        self.assertIn("before retiring", self.invoke("site:delete", "one.example", "--force").stderr)
+        published = selected.read_bytes()
+        selected.write_bytes(published + b"; operator policy\n")
+        self.assertNotEqual(self.invoke(*request).returncode, 0)
+        self.assertTrue(selected.read_bytes().endswith(b"; operator policy\n"))
+        selected.write_bytes(published)
+        with sqlite3.connect(self.registry) as db:
+            db.execute("UPDATE sites SET id=100 WHERE domain='one.example'")
+        self.assertIn("conflicts with the registration", self.invoke(*request).stderr)
+        self.assertEqual(selected.read_bytes(), published)
+        with sqlite3.connect(self.registry) as db:
+            db.execute("UPDATE sites SET id=1 WHERE domain='one.example'")
+        retried = subprocess.run([self.cli.with_name("cpctl"), *request], env=self.env, text=True,
+                                 capture_output=True, timeout=15)
+        self.success(retried)
+        self.assertIn("pm.max_children = 2", selected.read_text())
+        self.assertEqual(neighbor.read_bytes(), original_neighbor)
+        with sqlite3.connect(self.registry) as db:
+            self.assertEqual(dict(db.execute("SELECT domain,pool_mode FROM sites")),
+                             {"one.example": "static", "two.example": "ondemand"})
+
+    def test_resize_retries_after_registry_commit(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        self.interrupt_resize('command python3 "${LIB_DIR}/php_pool.py" finish-new')
+        with sqlite3.connect(self.registry) as db:
+            self.assertEqual(db.execute("SELECT pool_mode FROM sites").fetchone(), ("static",))
+        journal = pool.with_suffix(".conf.bak")
+        self.assertTrue(journal.is_dir())
+        self.success(self.invoke("site:pool", "one.example"))
+        self.assertFalse(journal.exists())
+        self.assertIn("pm = static", pool.read_text())
+        self.assertIn("pm.max_children = 2", pool.read_text())
+
+    def test_worker_only_resize_recovers_the_admitted_cap(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        self.interrupt_resize('command python3 "${LIB_DIR}/php_pool.py" finish-new', mode="ondemand")
+        journal = pool.with_suffix(".conf.bak")
+        (journal / "operator-note").write_text("pending review")
+        self.assertIn("Unrecognized", self.invoke("site:pool", "one.example").stderr)
+        (journal / "operator-note").unlink()
+        self.success(self.invoke("site:pool", "one.example"))
+        self.assertFalse(journal.exists())
+        self.assertIn("pm.max_children = 2", pool.read_text())
 
     def test_resize_preserves_operator_php_settings_and_file_metadata(self):
         self.success(self.create("one.example", "--max-children=1"))

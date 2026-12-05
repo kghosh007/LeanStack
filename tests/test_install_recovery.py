@@ -38,6 +38,20 @@ class InstallRecoveryTests(unittest.TestCase):
     def receipt(self):
         return recovery.InstallReceipt.create(self.root, self.lock)
 
+    def test_standalone_runner_recognizes_managed_vhost_marker(self):
+        marker = self.file(recovery.REVISION_MARKER, render_angie_revision("2" * 32).decode())
+        for directory in (marker.parent, marker.parent.parent, marker.parent.parent.parent):
+            directory.chmod(0o755)
+        marker.chmod(0o644)
+        recovery.install_runner(self.root)
+        result = subprocess.run([sys.executable, "-I", "-S", "-c",
+                                 "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                                 "from install_recovery import known_revision_marker; "
+                                 "sys.exit(not known_revision_marker(Path(sys.argv[2]), Path(sys.argv[3])))",
+                                 str(self.root / recovery.RUNNER), str(self.root), str(marker)],
+                                cwd=self.root, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_missing_parents_of_streamed_paths_are_recorded(self):
         self.assertEqual(install_scope.paths_with_parents(iter(['etc/angie/snippets/site.conf']), self.root),
                          {'etc', 'etc/angie', 'etc/angie/snippets', 'etc/angie/snippets/site.conf'})

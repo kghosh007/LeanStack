@@ -1087,7 +1087,7 @@ def _disabled_functions(body: bytes) -> tuple[set[str], re.Match[bytes]]:
     return current, matches[0]
 
 
-def _fpm_syntax(root: Path, fpm: Path, version: str, candidates: Mapping[str, str], operation: Path) -> bool:
+def validate_fpm_candidates(root: Path, fpm: Path, version: str, candidates: Mapping[str, str], operation: Path) -> bool:
     """Check the staged PHP pool configuration with its native parser.
     Why: Activation needs the PHP version and INI tree used by the target service.
     Args: root selects the host, fpm names its configuration directory, version selects the binary, candidates maps staged files and operation owns the validation workspace.
@@ -1096,7 +1096,12 @@ def _fpm_syntax(root: Path, fpm: Path, version: str, candidates: Mapping[str, st
     """
     binary = shutil.which("php-fpm" + version)
     if not binary:
-        return False
+        binary = shutil.which("php-fpm")
+        if not binary:
+            return False
+        probe = subprocess.run([binary, "-v"], capture_output=True, text=True, timeout=10)
+        if probe.returncode or not probe.stdout.startswith(f"PHP {version}."):
+            return False
     command = ["/usr/bin/env", "PHP_INI_SCAN_DIR=" + str(fpm / "conf.d"), binary,
                "-t", "-y", str(fpm / "php-fpm.conf"), "-c", str(fpm / "php.ini")]
     result = validate_native_candidates(root / "etc/php", candidates, operation, command)
@@ -1160,9 +1165,9 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: Maintenance
                         and _await_probe(lambda: _fpm_revision(socket_path, probe, nonce, target)))
 
             transaction.stage(pool, candidate)
-            transaction.validate(lambda paths: _fpm_syntax(root, fpm, site.php, paths, transaction.directory))
+            transaction.validate(lambda paths: validate_fpm_candidates(root, fpm, site.php, paths, transaction.directory))
             try:
-                transaction.publish_checked(lambda: _fpm_syntax(root, fpm, site.php, {}, transaction.directory), reload,
+                transaction.publish_checked(lambda: validate_fpm_candidates(root, fpm, site.php, {}, transaction.directory), reload,
                                             rollback_on_activation_failure=not expiring)
             except (OSError, RuntimeError, ValueError) as error:
                 if transaction.record['phase'] == 'configuration_restored':

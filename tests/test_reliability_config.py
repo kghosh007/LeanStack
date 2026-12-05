@@ -350,7 +350,7 @@ class GatekeeperTests(unittest.TestCase):
         (self.inbox / artifact).write_text('{"mode":"benchmark","revert_at":1200}')
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as worker:
             worker.bind(str(address))
-            with mock.patch.object(config, '_fpm_revision', return_value=True), mock.patch.object(config, '_fpm_syntax', return_value=True):
+            with mock.patch.object(config, '_fpm_revision', return_value=True), mock.patch.object(config, 'validate_fpm_candidates', return_value=True):
                 with mock.patch.object(config.time, 'time', return_value=1000):
                     self.assertEqual(self.apply(artifact)['effective_mode'], 'benchmark')
                 self.assertNotIn('parse_ini_file', pool.read_text())

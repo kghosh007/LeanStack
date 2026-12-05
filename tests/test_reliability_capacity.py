@@ -436,6 +436,10 @@ class SiteAdmissionTests(unittest.TestCase):
         original = pool.read_bytes()
         target = self.root / "etc/php/8.4/fpm/pool.d"
         target.mkdir(parents=True)
+        # The capacity fixture publishes the pool and cache zone only. Supply its matching Angie route.
+        vhost = self.root / "etc/angie/http.d/shop.example.conf"
+        vhost.parent.mkdir()
+        vhost.write_text(f"server {{ location / {{ fastcgi_pass unix:{self.root}/run/php/php8.5-{pool.stem}.sock; }} }}\n")
         self.success(self.invoke("site:php", "shop.example", "8.5"))
         self.env["LEANSTACK_SIMULATE_RAM"] = "4096"
         denied = self.invoke("site:php", "shop.example", "8.4")

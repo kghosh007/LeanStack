@@ -818,6 +818,30 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         with closing(sqlite3.connect(sb["db_path"])) as db:
             self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.3",))
 
+    def test_failed_withdrawal_reloads_the_restored_pool_after_a_possible_signal(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        old_pool = Path(sb["old_pool"])
+        original = old_pool.read_bytes()
+        systemctl = Path(sb["bin_dir"]) / "systemctl"
+        systemctl.write_text('''#!/bin/sh
+if [ "$*" = "reload php8.2-fpm" ]; then
+    if [ -f "$ORIGINAL_POOL" ]; then
+        echo restored > "$LEANSTACK_ROOT/active-pool"
+    else
+        echo withdrawn > "$LEANSTACK_ROOT/active-pool"
+        exit 43
+    fi
+fi
+''')
+        result = subprocess.run([os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"],
+                                env=sb["env"] | {"ORIGINAL_POOL": str(old_pool)}, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(old_pool.read_bytes(), original)
+        self.assertEqual((Path(sb["root"]) / "active-pool").read_text(), "restored\n")
+        with closing(sqlite3.connect(sb["db_path"])) as db:
+            self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.3",))
+
     def test_same_version_retry_reports_retained_switch_resources(self):
         sb = self._setup_sandbox()
         self.addCleanup(shutil.rmtree, sb["root"])

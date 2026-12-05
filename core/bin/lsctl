@@ -288,8 +288,8 @@ recover_pool_resize() {
 
 # Withdraw one PHP pool after a switch or on rollback while holding the host lease.
 # Args: $1 is the allocated pool file, $2 its socket and $3 the PHP major.minor service version.
-# Stdout: native validation and reload diagnostics. A rejected withdrawal reports the retained pool on stderr.
-# Returns: zero after the remaining configuration validates, reload succeeds and the listener closes.
+# Stdout: native validation and reload diagnostics. Report retained files and recovery failures on stderr.
+# Returns: zero after verified withdrawal. On failure, restore the pool and reload it if activation was attempted.
 withdraw_fpm_pool() {
     local pool="$1" socket="$2" version="$3" retired="${1}.retiring" attempt listener
     local FPM_RELOAD_UNIT
@@ -309,6 +309,11 @@ withdraw_fpm_pool() {
         done
     fi
     mv -T -- "$retired" "$pool" || return 1
+    # A nonzero reload can follow delivery of the signal to a running master.
+    if [[ -n "$FPM_RELOAD_UNIT" ]] && ! activate_fpm_pool "$version"; then
+        echo "ERROR: Restored $pool on disk. Could not reload the restored PHP $version configuration." >&2
+        return 1
+    fi
     echo "ERROR: PHP-FPM withdrawal unconfirmed. Retained $pool for review." >&2
     return 1
 }

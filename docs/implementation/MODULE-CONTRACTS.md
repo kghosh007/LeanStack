@@ -47,6 +47,8 @@ On 6 December 2026 the project owner selected the following recovery behavior fo
 
 New reservations retain their effective settings. Core acquisition uses the account's private staging directory. A retry reuses a completed core tree after checking its inode bindings and digest. Changed public contents remain available for review. The guarded VPS confirmed domain-only replay after core publication. Replay after database creation, grants and service publication remains open. [Lifecycle evidence](evidence/HO-01.md)
 
+A legacy reservation can identify the Unix account without recording the original settings. Either create alias reports the missing settings and preserves the reservation and tenant for operator review. Supplying fresh flags cannot establish the historical settings.
+
 ### Writer migration
 
 1. Keep each public caller intact. Start with the registry identity used by a real operation. Bind each new contract to a stable site generation and validate it before acquiring or mutating site-owned resources.

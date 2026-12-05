@@ -281,16 +281,18 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
 
 
 def original_creation(db_path: str, domain: str, options: list[str]) -> list[str]:
-    """Select the original settings or request normal resolution of a fresh or legacy reservation.
+    """Read the original site settings or authorize profile resolution for a new site.
     Why: A changed profile or explicit override must not silently change a pending installation.
     Args: db_path is the private registry, domain is the validated name, options are the retry's raw CLI arguments.
     How: Check the stored version and fields, then compare supplied settings with the saved values. Report only the conflicting option name.
-    Returns: Saved values in CREATE_FIELDS order, or an empty list for fresh and pre-snapshot rows. Invalid snapshots and conflicts raise ValueError.
+    Returns: Saved values in CREATE_FIELDS order, or an empty list when no reservation exists. Missing snapshots, invalid settings and conflicts raise ValueError.
     """
     rows = query(db_path, "SELECT settings FROM pending_site_accounts WHERE domain=?", [domain])
-    if not rows or rows[0][0] is None:
+    if not rows:
         return []
     data: object = rows[0][0]
+    if data is None:
+        raise ValueError(f"Legacy site {domain}: original settings are unavailable. Pending site preserved for operator review.")
     if not isinstance(data, bytes) or not data.startswith(b"v1\0") or len(data) > CREATE_INPUT_LIMIT + 3:
         raise ValueError("Invalid pending site settings")
     fields = data[3:].decode().split("\0")

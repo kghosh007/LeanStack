@@ -155,6 +155,28 @@ exec /usr/bin/getent "$@"''')
         self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
         self.unchanged_other()
 
+    def test_legacy_reservation_without_settings_is_preserved_on_every_retry(self):
+        account, user = self.interrupt_account_creation()
+        shutil.copy2(locking.LIB.parent / 'bin/cpctl', self.fixture.bin / 'cpctl')
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db, db:
+            db.execute('UPDATE pending_site_accounts SET settings=NULL WHERE user=?', (user,))
+            reservation = db.execute('SELECT * FROM pending_site_accounts').fetchall()
+        identity = account.read_bytes()
+        # A current profile exists. Neither CLI may resolve it for this historical reservation.
+        for alias, command, options in [('lsctl', 'wp:create', ()), ('cpctl', 'site:create', ('--admin-pass=private-fixture',))]:
+            result = self.fixture.control(alias, command, '--domain=interrupted.example.test', *options)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('original settings are unavailable', result.stderr)
+            self.assertNotIn('private-fixture', result.stderr + result.stdout)
+        self.assertFalse((self.host / 'home' / user).exists())
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual(account.read_bytes(), identity)
+        self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
+            self.assertEqual(db.execute('SELECT * FROM pending_site_accounts').fetchall(), reservation)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
     def interrupt_home(self, anchor):
         _, user = self.interrupt_account_creation()
         script = self.fixture.bin / 'lsctl'

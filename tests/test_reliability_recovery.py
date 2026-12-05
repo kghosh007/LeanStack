@@ -174,6 +174,16 @@ class ConfigTransactionTests(unittest.TestCase):
         self.assertFalse(self.transaction.rollback(lambda paths: True, lambda paths: True))
         self.assertEqual(self.phase(), 'recovery_required')
 
+    def test_load_requires_integer_file_index(self):
+        self.transaction.stage(self.config, 'replacement\n')
+        path = self.transaction.directory / 'operation.json'
+        record = json.loads(path.read_bytes())
+        record['files'][0]['index'] = False
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'index'):
+            ConfigTransaction.load(self.transaction.directory, self.lock)
+        self.assertEqual(self.config.read_text(), 'original\n')
+
     def test_closed_lock_refuses_mutation_and_staged_secret_is_not_in_record(self):
         self.transaction.stage(self.config, 'secret-fixture-value')
         self.assertNotIn('secret-fixture-value', (self.root / 'operation/operation.json').read_text())
@@ -381,6 +391,15 @@ class UpgradeOperationTests(unittest.TestCase):
                                                         self.backup, ROOT, [])
         self.assertIsNone(operation.record['context']['code_before'])
         self.assertEqual(recovery.classify_recovery(operation.record['context']), 'code_recovery_required')
+
+    def test_load_requires_integer_upgrade_version(self):
+        operation = self.start()
+        path = operation.directory / 'upgrade.json'
+        record = json.loads(path.read_bytes())
+        record['schema_version'] = True
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, 'upgrade record'):
+            recovery.UpgradeOperation.load(operation.directory, self.lock)
 
     def test_busy_or_failed_record_write_prevents_following_work(self):
         operation = self.start()

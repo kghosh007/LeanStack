@@ -520,6 +520,74 @@ class ControlMutationTests(LockProcessFixture):
         self.assertEqual(json.loads(result.stdout), [])
         self.assertFalse(Path(self.env["LEANSTACK_DB"]).exists())
 
+    def test_installed_aliases_report_offline_lifecycle_outcomes(self):
+        shutil.copy2(LIB.parent / 'bin/cpctl', self.bin / 'cpctl')
+        domain = 'offline.example.test'
+        self.assert_ok(self.create(domain))
+        alternate = self.root / "agency's host"
+        alternate.symlink_to(self.host, target_is_directory=True)
+        self.env['LEANSTACK_ROOT'] = str(alternate)
+
+        def both(*args):
+            primary, legacy = (self.control(alias, *args) for alias in ('lsctl', 'cpctl'))
+            self.assertEqual((primary.returncode, primary.stdout, primary.stderr),
+                             (legacy.returncode, legacy.stdout, legacy.stderr))
+            return primary
+
+        listed = both('site:list', '--json')
+        self.assert_ok(listed)
+        registration, = json.loads(listed.stdout)
+        self.assertEqual(registration['domain'], domain)
+        info = json.loads(both('site:info', domain, '--json').stdout)
+        self.assertEqual((info['admin_pass'], info['db_pass']), ('[REDACTED]', '[REDACTED]'))
+        conflict = both('site:delete', domain, '--force', f'--expected-site-id={info["id"] + 1}')
+        self.assertEqual(conflict.returncode, 1)
+        self.assertIn('Registration for', conflict.stderr)
+        with closing(sqlite3.connect(self.env['LEANSTACK_DB'])) as db, db:
+            db.execute('CREATE TABLE pending_site_deletions(site_id INTEGER PRIMARY KEY, domain, dump_name)')
+            db.execute('INSERT INTO pending_site_deletions VALUES(?,?,?)', (info['id'], domain, 'fixture.sql.gz'))
+        partial = both('site:info', domain, '--json')
+        self.assert_ok(partial)
+        self.assertEqual(json.loads(partial.stdout)['retirement'], {'state': 'pending', 'backup': 'fixture.sql.gz'})
+        (self.bin / 'ls-upgrade').unlink()
+        unavailable = both('sys:tune', '--dry-run')
+        self.assertEqual(unavailable.returncode, 1)
+        self.assertIn('not found', unavailable.stderr)
+        self.hold_maintenance()
+        busy = both('site:delete', domain, '--force')
+        self.assertEqual(busy.returncode, 75)
+        self.assertEqual(json.loads(busy.stderr)['status'], 'busy')
+        self.assertEqual(both('site:info', domain, '--json').stdout, partial.stdout)
+
+    def test_legacy_registry_readers_bind_paths_and_domain(self):
+        domain = 'legacy.example.test'
+        self.assert_ok(self.create(domain))
+        alternate = self.root / "operator's host"
+        alternate.symlink_to(self.host, target_is_directory=True)
+        self.env['LEANSTACK_ROOT'] = str(alternate)
+        library = self.payload / 'core/lib'
+        library.unlink()
+        library.mkdir()
+        for name in ('maintenance.sh', 'maintenance.py'):
+            (library / name).symlink_to(LIB / name)
+        # The older SQLite executable cannot bind a domain argument. Use the Python reader.
+        self.stub('sqlite3', 'exit 43')
+        info = self.control('lsctl', 'site:info', domain, '--json')
+        self.assert_ok(info)
+        row = json.loads(info.stdout)
+        self.assertEqual(row['domain'], domain)
+        self.assertNotIn('db_pass', row)
+        self.assertNotIn('admin_pass', row)
+        observed = self.control('lsctl', 'qm', domain, 'status')
+        self.assert_ok(observed)
+        self.assertIn(domain, observed.stdout)
+
+    def test_site_info_json_for_missing_registry_does_not_create_one(self):
+        result = self.control('lsctl', 'site:info', 'missing.example.test', '--json')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {'error': 'Database not initialized'})
+        self.assertFalse(Path(self.env['LEANSTACK_DB']).exists())
+
     def test_direct_upgrade_busy_and_read_only_dry_run(self):
         self.hold_maintenance()
         result = self.control("ls-upgrade", "--migrate-only", "--json")

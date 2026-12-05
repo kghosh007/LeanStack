@@ -916,7 +916,10 @@ else
 fi
 WP_MASTER_TEMPLATE="/opt/templates/wordpress"
 
-# SQLite wrapper: uses core/lib/db.py or sqlite3 CLI / python3 fallback (LS-20)
+# Execute registry writes through the packaged helper or the legacy local SQLite tools.
+# Args: $1 is the SQL statement or batch. Remaining arguments are data bindings for the packaged helper.
+# Stdout: SQLite diagnostics or statement output, according to the selected backend.
+# Returns: The backend exit status. A bound write without the packaged helper fails before any mutation.
 db_exec() {
     if [ -f "${LIB_DIR}/db.py" ]; then
         leanstack_maintenance_external python3 "${LIB_DIR}/db.py" exec "$DB_FILE" "$@" || return $?
@@ -926,17 +929,27 @@ db_exec() {
     elif type -P sqlite3 &>/dev/null; then
         sqlite3 "$DB_FILE" "$1" || return $?
     else
-        leanstack_maintenance_external python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); [cur.execute(s) for s in sys.argv[1].strip().split(';') if s.strip()]; conn.commit(); conn.close()" "$1" || return $?
+        leanstack_maintenance_external python3 -c "import sqlite3, sys; conn = sqlite3.connect(sys.argv[2]); cur = conn.cursor(); [cur.execute(s) for s in sys.argv[1].strip().split(';') if s.strip()]; conn.commit(); conn.close()" "$1" "$DB_FILE" || return $?
     fi
 }
 
+# Read registry rows through the current helper or a local legacy reader.
+# Args: $1 is a SELECT statement. Remaining arguments bind its placeholders in order.
+# Stdout: One pipe-delimited row per result, with NULL represented by an empty field.
+# Returns: The selected reader's exit status, including open and query failures.
 db_query() {
     if [ -f "${LIB_DIR}/db.py" ]; then
         leanstack_maintenance_external python3 "${LIB_DIR}/db.py" query "$DB_FILE" "$@"
-    elif type -P sqlite3 &>/dev/null; then
+    elif [[ "$#" == 1 ]] && type -P sqlite3 &>/dev/null; then
         sqlite3 -separator '|' "$DB_FILE" "$1"
     else
-        leanstack_maintenance_external python3 -c "import sqlite3, sys; conn = sqlite3.connect('$DB_FILE'); cur = conn.cursor(); cur.execute(sys.argv[1]); [print('|'.join(str(x) if x is not None else '' for x in r)) for r in cur.fetchall()]; conn.close()" "$1"
+        leanstack_maintenance_external python3 -c '
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as connection:
+    for row in connection.execute(sys.argv[2], sys.argv[3:]):
+        print("|".join("" if value is None else str(value) for value in row))
+' "$DB_FILE" "$@"
     fi
 }
 
@@ -1588,19 +1601,10 @@ PY
             exit 1
         fi
         validate_domain "$DOMAIN" || exit 1
-        SITE_ROW=$(leanstack_maintenance_external python3 -c "
-import sqlite3, sys
-try:
-    conn = sqlite3.connect('$DB_FILE')
-    cur = conn.cursor()
-    cur.execute('SELECT user, site_path, php_version FROM sites WHERE domain = ?', ('$DOMAIN',))
-    row = cur.fetchone()
-    if row:
-        print(f'{row[0]}|{row[1]}|{row[2]}')
-    conn.close()
-except Exception:
-    pass
-" 2>/dev/null || true)
+        SITE_ROW=""
+        if [[ -f "$DB_FILE" ]]; then
+            SITE_ROW=$(db_query 'SELECT user, site_path, php_version FROM sites WHERE domain=?' "$DOMAIN")
+        fi
         if [ -z "$SITE_ROW" ]; then
             echo "❌ Error: Domain '$DOMAIN' not found in LeanStack database."
             exit 1
@@ -1813,21 +1817,21 @@ except Exception:
 
         if [ "$JSON_MODE" -eq 1 ]; then
             leanstack_maintenance_external python3 -c "
-import sqlite3, json
-conn = sqlite3.connect('$DB_FILE')
+import sqlite3, json, sys
+conn = sqlite3.connect(sys.argv[1])
 conn.row_factory = sqlite3.Row
 cur = conn.cursor()
 cur.execute('SELECT id, domain, user, php_version, pool_mode, memory_limit, profile_used, created_at FROM sites ORDER BY id ASC')
 rows = [dict(r) for r in cur.fetchall()]
 print(json.dumps(rows, indent=2))
-"
+" "$DB_FILE"
         else
             if type -P sqlite3 &>/dev/null; then
                 sqlite3 -header -column "$DB_FILE" "SELECT id, domain, user AS tenant_user, php_version, pool_mode, memory_limit, profile_used, created_at FROM sites;"
             else
                 leanstack_maintenance_external python3 -c "
-import sqlite3
-conn = sqlite3.connect('$DB_FILE')
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
 cur = conn.cursor()
 cur.execute('SELECT id, domain, user, php_version, pool_mode, memory_limit, profile_used, created_at FROM sites')
 rows = cur.fetchall()
@@ -1835,7 +1839,7 @@ print(f'{\"ID\":<4} {\"DOMAIN\":<26} {\"TENANT USER\":<16} {\"PHP\":<6} {\"POOL\
 print('-' * 100)
 for r in rows:
     print(f'{r[0]:<4} {r[1]:<26} {r[2]:<16} {r[3]:<6} {r[4]:<8} {r[5]:<6} {r[6]:<18} {r[7]}')
-"
+" "$DB_FILE"
             fi
         fi
         exit 0
@@ -1854,7 +1858,6 @@ for r in rows:
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        [ -f "$DB_FILE" ] || { echo 'ERROR: No registered sites database.' >&2; exit 1; }
         TARGET_DOMAIN="${2:-}"
         [ -z "$TARGET_DOMAIN" ] && { echo "Usage: lsctl site:info <domain> [--json] [--show-credentials]"; exit 1; }
         validate_domain "$TARGET_DOMAIN" || exit 1
@@ -1865,13 +1868,21 @@ for r in rows:
             [ "$arg" == "--json" ] && JSON_MODE=1
             [ "$arg" == "--show-credentials" ] || [ "$arg" == "--show-passwords" ] || [ "$arg" == "--reveal" ] && SHOW_SECRETS=1
         done
+        if [[ ! -f "$DB_FILE" ]]; then
+            if [[ "$JSON_MODE" == 1 ]]; then
+                echo '{"error":"Database not initialized"}'
+            else
+                echo 'ERROR: No registered sites database.' >&2
+            fi
+            exit 1
+        fi
 
         if [ -f "${LIB_DIR}/db.py" ]; then
             leanstack_maintenance_external python3 "${LIB_DIR}/db.py" site-info "$DB_FILE" "$TARGET_DOMAIN" "$JSON_MODE" "$SHOW_SECRETS"
         else
             leanstack_maintenance_external python3 -c "
 import sqlite3, json, sys
-conn = sqlite3.connect('$DB_FILE')
+conn = sqlite3.connect(sys.argv[3])
 conn.row_factory = sqlite3.Row
 cur = conn.cursor()
 cur.execute('SELECT id, domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, admin_user, admin_email, wp_version, created_at FROM sites WHERE domain=?', (sys.argv[1],))
@@ -1899,7 +1910,7 @@ else:
     print(f'Cloudflare:      {\"Enabled\" if row[\"is_cf\"] else \"Disabled\"}')
     print(f'Created At:      {row[\"created_at\"]}')
     print('==========================================================')
-" "$TARGET_DOMAIN" "$JSON_MODE"
+" "$TARGET_DOMAIN" "$JSON_MODE" "$DB_FILE"
         fi
         exit 0
         ;;

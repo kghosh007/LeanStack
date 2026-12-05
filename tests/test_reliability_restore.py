@@ -298,11 +298,11 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
                cache.tenant_acl_line("site_a", a["password"], "site_a:") + "\n" +
                cache.tenant_acl_line("site_b", b["password"], "site_b:") + "\n")
         with closing(sqlite3.connect(self.database)) as db, db:
-            for name in ("id", "user", "site_path", "cache_prefix"):
+            for name in ("id", "user", "site_path", "cache_prefix", "php_version"):
                 db.execute(f"ALTER TABLE sites ADD COLUMN {name}")
             for number, label in enumerate(("a", "b"), 1):
                 user = f"site_{label}"
-                db.execute("UPDATE sites SET id=?,user=?,site_path=?,cache_prefix=? WHERE domain=?",
+                db.execute("UPDATE sites SET id=?,user=?,site_path=?,cache_prefix=?,php_version='8.3' WHERE domain=?",
                            (number, user, f"/home/{user}/htdocs", user + ":", label + ".example"))
         config = self.root / "home/site_a/htdocs/wp-config.php"
         config.parent.mkdir(parents=True)
@@ -376,3 +376,35 @@ print('-- MariaDB dump fixture\\nUSE `shop_a`;\\n-- Dump completed on fixture')
             self.assertFalse((selected / hashed).exists())
             self.assertEqual((neighbor / hashed).read_text(), "cached response")
             self.assertEqual((selected / "operator-file").read_text(), "retain")
+
+    def test_apcu_retry_observes_same_generation_in_selected_pool(self):
+        site = restore.tenant_config.Site(1, "a.example", "site_a", "/home/site_a/htdocs", "8.3")
+        script = self.root / "home/site_a/htdocs/wp-content/mu-plugins/leanstack-apcu.php"
+        script.parent.mkdir(parents=True)
+        script.write_bytes((ROOT / "core/templates/leanstack-apcu.php.tpl").read_bytes())
+        status = self.root / "etc/angie/tenant-custom/a.example/.leanstack-status"
+        status.mkdir(parents=True)
+        for path in (status, *status.parents):
+            if path == self.root:
+                break
+            path.chmod(0o750)
+        marker = status / "apcu-generation"
+        sock = self.root / "run/php/php8.3-site_a.sock"
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock:
+            operation = restore.Restore(self.site, self.database, lock, "mariadb")
+            operation.directory.mkdir(parents=True, mode=0o700)
+            operation.save(phase="cache_pending", source=str(self.backup), checkpoint=str(self.root / "before"), keep_paused=True)
+            with mock.patch.object(restore.tenant_config, "_pool_identity", return_value=(None, None, None, sock)), \
+                    mock.patch.object(restore.tenant_config, "read_fpm_response", return_value=b"apcu:") as probe:
+                operation.check_apcu(site, clear=False)
+                self.assertFalse(marker.exists())
+                with self.assertRaisesRegex(RuntimeError, "APCu generation"):
+                    operation.check_apcu(site, clear=True)
+                generation = marker.read_bytes()
+                self.assertRegex(generation, rb"^[0-9a-f]{32}$")
+                inode = marker.stat().st_ino
+                probe.return_value = b"apcu:" + generation
+                operation.check_apcu(site, clear=True)
+                self.assertEqual(marker.stat().st_ino, inode)
+                probe.assert_called_with(sock, script, timeout=4, parameters={
+                    "LEANSTACK_APCU_PROBE": "1", "LEANSTACK_EXPECTED_DOMAIN": site.domain})

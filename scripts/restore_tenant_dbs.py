@@ -34,6 +34,7 @@ from capacity import site_cache  # noqa: E402
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock  # noqa: E402
 from recovery import write_operation  # noqa: E402
 import valkey  # noqa: E402
+import tenant_config  # noqa: E402
 
 
 class Site(TypedDict):
@@ -432,8 +433,8 @@ class Restore:
                 if self.account_locked():
                     raise RuntimeError("Could not verify the restored account reopened")
         self.save(phase="complete")
-        print(f"Database restored and managed Valkey and FastCGI caches cleared for {self.site['domain']}.")
-        print("Check APCu and any external caches separately before resuming traffic.")
+        print(f"Database restored and managed origin cache checks passed for {self.site['domain']}.")
+        print("Check custom caches and any CDN separately.")
 
     def check_origin_caches(self, *, clear: bool) -> None:
         """Check registered cache ownership and reconcile the managed origin after SQL verification.
@@ -442,8 +443,61 @@ class Restore:
         How: Verify the live object-cache identity and the tenant's FastCGI zone before each requested eviction.
         Returns: None when checks pass. Any failure leaves the restore at its current durable phase.
         """
-        self.check_object_cache(clear=clear)
+        site, prefix = self.cache_site()
+        self.check_object_cache(site, prefix, clear=clear)
+        self.check_apcu(site, clear=clear)
         self.check_page_cache(clear=clear)
+
+    def check_apcu(self, site: tenant_config.Site, *, clear: bool) -> None:
+        """Make pre-restore APCu values unreachable in this site's PHP workers.
+        Why: A PHP CLI process cannot observe the shared memory used by a serving FPM pool.
+        Args: site identifies the registered tenant and pool. The clear flag selects a new generation after a verified SQL import.
+        How: Publish a checkpoint-specific marker in the private status directory and read it through the registered pool.
+        Returns: None after the FPM readback or when the managed plugin is absent. An inaccessible or legacy reader raises an error.
+        """
+        web = self.root / site.site_path.lstrip("/")
+        script = web / "wp-content/mu-plugins/leanstack-apcu.php"
+        if script.resolve() != script:
+            raise ValueError("Registered APCu plugin path was redirected")
+        if not script.exists():
+            print("Managed APCu plugin absent. Check any custom PHP cache separately.")
+            return
+        if not script.is_file():
+            raise ValueError("Invalid managed APCu plugin")
+        _, _, _, socket = tenant_config._pool_identity(self.root, site)
+        parent = self.root / "etc/angie/tenant-custom" / site.domain / tenant_config.RECEIPT_DIR
+        tenant_config._trusted(self.root, parent)
+        marker = parent / "apcu-generation"
+        generation = b""
+        if os.path.lexists(marker):
+            tenant_config._trusted(self.root, marker)
+            if not marker.is_file():
+                raise ValueError("Invalid APCu restore generation")
+            with marker.open("rb") as stream:
+                generation = stream.read(33)
+            if not re.fullmatch(rb"[0-9a-f]{32}", generation):
+                raise ValueError("Invalid APCu restore generation")
+        if clear:
+            if self.record is None or self.record["phase"] != "cache_pending":
+                raise ValueError("APCu rotation requires a verified restore checkpoint")
+            expected = hashlib.sha256(os.fsencode(self.record["checkpoint"])).hexdigest()[:32].encode("ascii")
+            if expected != generation:
+                with tempfile.NamedTemporaryFile(dir=parent, prefix=".apcu-", delete=False) as stream:
+                    pending = Path(stream.name)
+                    try:
+                        stream.write(expected)
+                        stream.flush()
+                        os.fchmod(stream.fileno(), 0o644)
+                        os.fsync(stream.fileno())
+                        os.replace(pending, marker)
+                        sync_directory(parent)
+                    finally:
+                        pending.unlink(missing_ok=True)
+                generation = expected
+        response = tenant_config.read_fpm_response(socket, script, timeout=4, parameters={
+            "LEANSTACK_APCU_PROBE": "1", "LEANSTACK_EXPECTED_DOMAIN": site.domain})
+        if response != b"apcu:" + generation:
+            raise RuntimeError("Cannot verify the APCu generation in this PHP pool. Check the managed plugin and pool configuration.")
 
     def check_page_cache(self, *, clear: bool) -> None:
         """Clear only cached responses in the registered site's Angie zone.
@@ -485,27 +539,40 @@ class Restore:
             if result.returncode or result.stdout:
                 raise RuntimeError("Could not verify or empty the registered FastCGI cache directory")
 
-    def check_object_cache(self, *, clear: bool) -> None:
-        """Check the site's Valkey access and optionally evict and verify its keys.
-        Why: A SQL restore leaves persistent WordPress options from the later database in Valkey.
-        Args: clear selects eviction during the verified write pause. False checks access before a fresh import.
-        How: Bind the registered identity to its literal prefix, check live ACL ownership, then sweep using the tenant login.
-        Returns: None after an empty verification scan. Missing identity, conflicting ACLs and incomplete sweeps stop reopening.
+    def cache_site(self) -> tuple[tenant_config.Site, str]:
+        """Resolve the registered owner of the managed origin caches.
+        Why: Cache operations must target the same registration as the selected database.
+        Args: None.
+        How: Read the current registration under the lease and verify its account, home and PHP version.
+        Returns: The bound site and registered prefix. Incomplete legacy registrations require an upgrade before apply.
         """
         self.lock.require_held()
         domain = self.site["domain"]
         with closing(sqlite3.connect(self.registry.as_uri() + "?mode=ro", uri=True)) as connection:
             columns = {entry[1] for entry in connection.execute("PRAGMA table_info(sites)")}
-            if not {"id", "user", "site_path", "cache_prefix"} <= columns:
+            if not {"id", "user", "site_path", "cache_prefix", "php_version"} <= columns:
                 raise ValueError("Upgrade the site registry before restoring a database with managed cache state")
-            row = connection.execute("SELECT user,site_path,cache_prefix FROM sites WHERE domain=?", (domain,)).fetchone()
+            row = connection.execute("SELECT id,user,site_path,cache_prefix,php_version FROM sites "
+                                     "WHERE domain=? AND db_name=? AND db_user=?", (domain, self.database, self.account)).fetchone()
         if row is None:
             raise ValueError("Restore needs a registered WordPress cache identity")
-        user, site_path, registered_prefix = row
-        if (not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)
+        site_id, user, site_path, registered_prefix, php = row
+        if (not tenant_config._valid_domain(domain) or type(site_id) is not int or site_id < 1
+                or not isinstance(php, str) or not re.fullmatch(r"8\.[1-5]", php)
+                or not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user)
                 or site_path != f"/home/{user}/htdocs" or not isinstance(registered_prefix, str)):
             raise ValueError("Restore needs a registered WordPress cache identity and its managed home")
-        web = self.root / site_path.lstrip("/")
+        return tenant_config.Site(site_id, domain, user, site_path, php), registered_prefix
+
+    def check_object_cache(self, site: tenant_config.Site, registered_prefix: str, *, clear: bool) -> None:
+        """Check the site's Valkey access and optionally evict and verify its keys.
+        Why: A SQL restore leaves persistent WordPress options from the later database in Valkey.
+        Args: site identifies the tenant, registered_prefix is its recorded scope and clear selects eviction during the write pause.
+        How: Bind the registered identity to its literal prefix, check live ACL ownership, then sweep using the tenant login.
+        Returns: None after a successful probe or empty verification scan. Conflicting ACLs and incomplete sweeps stop reopening.
+        """
+        user, domain = site.user, site.domain
+        web = self.root / site.site_path.lstrip("/")
         config = web / "wp-config.php"
         if not os.path.lexists(config):
             config = web.parent / "wp-config.php"

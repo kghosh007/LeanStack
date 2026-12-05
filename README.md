@@ -22,7 +22,7 @@ LeanStack delivers:
 * **Single-Command Interactive TUI Installation:** Bootstraps from `curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash` into an interactive Terminal User Interface (TUI) styled like modern CLI engines, featuring real-time hardware probing, animated telemetry, and custom profile selection.
 * **Hardware-Aware Auto-Tuning Engine:** Automatically inspects CPU architecture, microarchitectural flags (`aes`, `avx2`, `avx512`), core count, RAM capacity, and disk storage class (NVMe vs SATA SSD). Dynamically derives optimal configuration parameters for MariaDB, Valkey, PHP-FPM, Angie, and the Linux kernel.
 * **Perfectionist High-QPS Database Architecture:** Resolves the critical MariaDB bottleneck identified in real-world benchmarks (where simple queries stalled at 237 QPS due to oversized per-query buffers overflowing CPU L2 cache, gap lock serialization, and table cache mutex contention).
-* **Perfectionist Web & Transport Tier:** Angie (Nginx mainline fork) with native HTTP/3 (QUIC), TLS 1.3 with hybrid `X25519MLKEM768` when the Angie runtime and client support it, AEAD ciphers, shared multi-worker TLS session ticket caching, native C-based ACME Let's Encrypt issuance, SIMD Brotli compression, and 8G WAF + CrowdSec IPS.
+* **Perfectionist Web & Transport Tier:** Angie (Nginx mainline fork) with native HTTP/3 (QUIC), TLS 1.3 with hybrid `X25519MLKEM768` when the Angie runtime and client support it, AEAD ciphers, shared multi-worker TLS session ticket caching, native C-based ACME Let's Encrypt issuance, SIMD Brotli compression, and 8G WAF. Optional CrowdSec setup is described below.
 * **Multi-Tenant POSIX Isolation:** Dedicated PHP-FPM pools running under isolated Linux users with strict `open_basedir`, zero PHP execution in `/uploads/`, and jailed SFTP.
 * **Centralized Anti-Thundering Scheduled Task Queue:** Replaces standard WordPress HTTP-based `wp-cron.php` with a centralized SQLite-backed systemd timer queue running via WP-CLI with strict concurrency bounds.
 * **Future-Proof Decoupled Architecture:** CLI-first (`lsctl` / `cpctl`), designed with structured JSON output, a SQLite database using DELETE journaling by default, and Unix domain socket RPC pathways ready for lightweight administration. Consistent snapshot backups also support databases already configured for WAL.
@@ -44,13 +44,13 @@ LeanStack delivers:
  │  • Brotli SIMD Compression         • FastCGI Microcache (1s bypass)   │
  │  • 8G WAF & Query Inspector        • Cloudflare Real-IP Auto-Restore  │
  └──────────────┬──────────────────────────────────────────┬──────────────┘
-                │ Unix Domain Sockets                      │ Blocks / Alerts
+                │ Unix Domain Sockets                      │ Optional integration
                 ▼                                          ▼
  ┌───────────────────────────────┐        ┌───────────────────────────────┐
- │       PHP-FPM MULTI-TIER      │        │      CROWDSEC IPS ENGINE      │
- │  • PHP 8.1, 8.2, 8.3, 8.4, 8.5│        │  • Log Stream Scanners        │
- │  • Isolated Linux Users       │        │  • Firewall Bouncer (nftables)│
- │  • open_basedir & Jail tmp    │        │  • Auto SSH & CF Whitelists   │
+ │       PHP-FPM MULTI-TIER      │        │       OPTIONAL CROWDSEC       │
+ │  • PHP 8.1, 8.2, 8.3, 8.4, 8.5│        │  • Local network allowlist    │
+ │  • Isolated Linux Users       │        │  • Operator-installed engine  │
+ │  • open_basedir & Jail tmp    │        │  • Bouncer setup pending      │
  │  • OPcache + JIT Buffer       │        └───────────────────────────────┘
  └──────┬─────────────────┬──────┘
         │                 │
@@ -236,7 +236,7 @@ LeanStack comes with declarative profiles:
 | Security Layer | Implementation Detail |
 | :--- | :--- |
 | **Web Application Firewall** | Jeff Starr's 8G WAF natively parsed in Angie's C-engine (queries, URIs, agents, methods). |
-| **CrowdSec IPS & Bouncer** | Intrusion prevention analyzing access logs with nftables/iptables bouncer. Automatically whitelists the administrator's SSH IP and Cloudflare ranges to eliminate lockout loops. |
+| **CrowdSec IPS & Bouncer** | Provisioning writes a loopback and private IPv4 allowlist. Nightly maintenance updates an existing CrowdSec installation. Engine installation, WordPress log acquisition and firewall enforcement are pending. [Qualification](docs/implementation/evidence/SC-03.md) |
 | **Uploads Execution Lockout** | Hard regex block returning `403 Forbidden` for any `.php`, `.phtml`, or `.phar` file requested inside `/wp-content/uploads/`, `/wp-content/cache/`, or `/wp-includes/`. |
 | **TLS & Cryptography** | Hybrid `X25519MLKEM768` on compatible runtimes, conventional X25519 and AEAD ciphers, shared multi-worker session ticket keys, and modular HSTS headers. |
 | **Tenant Sandboxing** | Dedicated Linux user per domain, locked permissions (`wp-config.php` mode 600), `open_basedir` jailed to tenant root, and strict `disable_functions`. |

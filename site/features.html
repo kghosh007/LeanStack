@@ -188,13 +188,13 @@
  <span class="text-[#F72B00]">│</span>  • Server-Side Includes (SSI Engine)   • Per-Tenant FastCGI Microcache <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">│</span>  • Jeff Starr 8G Query Firewall        • Cloudflare Real-IP Auto-Sync  <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">└──────────────┬──────────────────────────────────────────┬──────────────┘</span>
-                <span class="text-[#F72B00]">│</span> <span class="text-[#A9A6A5]">Unix Domain Sockets</span>                      <span class="text-[#F72B00]">│</span> <span class="text-[#A9A6A5]">Threat Blocks</span>
+                <span class="text-[#F72B00]">│</span> <span class="text-[#A9A6A5]">Unix Domain Sockets</span>                      <span class="text-[#F72B00]">│</span> <span class="text-[#A9A6A5]">Optional integration</span>
                 ▼                                          ▼
  <span class="text-[#00D084]">┌───────────────────────────────┐</span>        <span class="text-[#FF6900]">┌───────────────────────────────┐</span>
- <span class="text-[#00D084]">│</span>      <span class="text-[#F7F3F2] font-bold">PHP-FPM MULTI-TIER</span>       <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>      <span class="text-[#F7F3F2] font-bold">CROWDSEC IPS ENGINE</span>      <span class="text-[#FF6900]">│</span>
- <span class="text-[#00D084]">│</span>  • PHP 8.1, 8.2, 8.3, 8.4, 8.5<span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Real-time Stream Scanners  <span class="text-[#FF6900]">│</span>
- <span class="text-[#00D084]">│</span>  • Isolated Linux POSIX Users <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Kernel nftables Bouncer    <span class="text-[#FF6900]">│</span>
- <span class="text-[#00D084]">│</span>  • Sandboxed open_basedir     <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Auto SSH &amp; CF Whitelists   <span class="text-[#FF6900]">│</span>
+ <span class="text-[#00D084]">│</span>      <span class="text-[#F7F3F2] font-bold">PHP-FPM MULTI-TIER</span>       <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>       <span class="text-[#F7F3F2] font-bold">OPTIONAL CROWDSEC</span>       <span class="text-[#FF6900]">│</span>
+ <span class="text-[#00D084]">│</span>  • PHP 8.1, 8.2, 8.3, 8.4, 8.5<span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Local network allowlist    <span class="text-[#FF6900]">│</span>
+ <span class="text-[#00D084]">│</span>  • Isolated Linux POSIX Users <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Operator-installed engine  <span class="text-[#FF6900]">│</span>
+ <span class="text-[#00D084]">│</span>  • Sandboxed open_basedir     <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Bouncer setup pending      <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • Per-Site FastCGI Caches  <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">└───────────────────────────────┘</span>
  <span class="text-[#00D084]">│</span>  • Safe APCu Object Memory    <span class="text-[#00D084]">│</span>
  <span class="text-[#00D084]">└──────┬─────────────────┬──────┘</span>
@@ -313,9 +313,8 @@
     <span class="text-[#F72B00]">brotli_comp_level</span> 5;
     <span class="text-[#F72B00]">brotli_types</span> text/plain text/css application/javascript application/json image/svg+xml;
 
-    <span class="text-[#9E9A98]"># Jeff Starr 8G WAF &amp; CrowdSec IPS</span>
+    <span class="text-[#9E9A98]"># Jeff Starr 8G WAF</span>
     <span class="text-[#F72B00]">include</span> /etc/angie/waf/8g.conf;
-    <span class="text-[#F72B00]">include</span> /etc/angie/conf.d/crowdsec.conf;
 }</pre>
 </div>
 </div>

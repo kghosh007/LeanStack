@@ -1,6 +1,7 @@
 """Check private observations from the guarded P8.1 guest driver."""
 
 import argparse
+import ast
 from collections import Counter
 import gzip
 import hashlib
@@ -16,16 +17,13 @@ from urllib.parse import parse_qs, urlsplit
 
 DOMAINS = ("fixture-a.example.test", "fixture-b.example.test")
 BASELINE = "bb4e9b408804d13161a8087014b637c1b667fd00"
+REQUIRED_PAYLOAD = {
+    "core/bin/lsctl", "core/bin/ls-upgrade", "core/templates/vhost.conf.tpl", "core/templates/pool.conf.tpl",
+    "core/templates/leanstack-cron.php.tpl", "core/templates/leanstack-holepunch.php.tpl",
+    "core/lib/deployment.py", "core/lib/db.py", "core/lib/tenant_config.py", "core/lib/cron.py", "core/lib/valkey.py",
+}
 IDENTITY = ("user", "db_name", "db_user", "table_prefix", "cache_prefix", "site_path")
 SITE_STATE = (*IDENTITY, "php_version", "pool_mode", "upload", "database", "cache")
-PAYLOAD = {
-    **{f"core/bin/{name}": f"usr/local/bin/{name}" for name in ("lsctl", "ls-upgrade")},
-    **{f"core/lib/{name}.py": f"etc/lsctl/lib/{name}.py" for name in
-       ("deployment", "db", "tenant_config", "cron", "valkey", "log_rotation")},
-    **{f"core/templates/{name}": f"etc/lsctl/templates/{name}" for name in
-       ("vhost.conf.tpl", "pool.conf.tpl", "leanstack-page-cache.php.tpl",
-        "leanstack-cron.php.tpl", "leanstack-holepunch.php.tpl")},
-}
 MARKER = re.compile(rb' "(?:GET|HEAD) /\?phase8_marker=([a-z0-9-]+) HTTP/[0-9.]+" 200 ')
 
 
@@ -54,14 +52,34 @@ def verify_payload(checkout: Path, revision: str, entry: Path, script: str, inst
             "installed checkout has tracked modifications")
     require(entry.read_bytes() == git(checkout, "show", script),
             "entry script differs from its recorded Git object")
-    for source, dest in PAYLOAD.items():
-        if revision == BASELINE and source == "core/lib/log_rotation.py":
+    # Use the selected build's helper manifest without importing code from the candidate as root.
+    module = ast.parse(git(checkout, "show", revision + ":core/lib/deployment.py"))
+    declarations = [node.value for node in module.body if isinstance(node, ast.Assign)
+                    and any(isinstance(name, ast.Name) and name.id == "HELPERS" for name in node.targets)]
+    require(len(declarations) == 1, "missing or ambiguous deployment helper manifest")
+    helpers = ast.literal_eval(declarations[0])
+    require(isinstance(helpers, tuple) and "deployment.py" in helpers
+            and all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+\.(?:py|sh)", name) for name in helpers),
+            "invalid deployment helper manifest")
+    pairs = {f"core/lib/{name}": f"etc/lsctl/lib/{name}" for name in helpers}
+    files = git(checkout, "ls-tree", "-rz", revision, "--", "core/bin", "core/templates")
+    for record in files.decode().split("\0"):
+        if not record:
             continue
-        if source.endswith("/leanstack-page-cache.php.tpl") and not (checkout / source).exists():
-            # Historical package checks still verify the MU template shipped in that revision.
-            source = "core/templates/leanstack-bridge.php.tpl"
-            dest = "etc/lsctl/templates/leanstack-bridge.php.tpl"
-        require((installed_root / dest).read_bytes() == git(checkout, "show", f"{revision}:{source}"),
+        metadata, source = record.split("\t", 1)
+        if metadata.split()[0] not in ("100644", "100755"):
+            continue
+        location, name = source.rsplit("/", 1)
+        if location == "core/templates":
+            pairs[source] = f"etc/lsctl/templates/{name}"
+        elif location == "core/bin" and name != "cpctl" and not name.startswith((".", "cp-")):
+            pairs[source] = f"usr/local/bin/{name}"
+    require(REQUIRED_PAYLOAD <= pairs.keys() and (revision == BASELINE or "core/lib/log_rotation.py" in pairs)
+            and ("core/templates/leanstack-page-cache.php.tpl" in pairs or "core/templates/leanstack-bridge.php.tpl" in pairs),
+            "incomplete release payload")
+    for source, dest in pairs.items():
+        path = installed_root / dest
+        require(path.is_file() and not path.is_symlink() and path.read_bytes() == git(checkout, "show", f"{revision}:{source}"),
                 f"deployed payload differs at {dest}")
     return hashlib.sha256(entry.read_bytes()).hexdigest()
 

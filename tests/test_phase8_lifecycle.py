@@ -61,15 +61,24 @@ class TestPhase8Lifecycle(unittest.TestCase):
             entry = Path(directory) / "install.sh"
             entry.write_text("entry bytes")
             (checkout / "install.sh").write_bytes(entry.read_bytes())
-            for source, dest in phase8.PAYLOAD.items():
-                for path in (checkout / source, installed / dest):
+            files = phase8.REQUIRED_PAYLOAD | {"core/lib/log_rotation.py", "core/lib/tenant_grants.py",
+                                               "core/templates/leanstack-page-cache.php.tpl"}
+            manifest = tuple(sorted(Path(path).name for path in files if path.startswith("core/lib/")))
+            targets = {"bin": "usr/local/bin", "lib": "etc/lsctl/lib", "templates": "etc/lsctl/templates"}
+            for source in files:
+                relative = Path(source)
+                for path in (checkout / relative, installed / targets[relative.parent.name] / relative.name):
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(source)
+                    path.write_text(f"HELPERS = {manifest!r}" if path.name == "deployment.py" else source)
+            (installed / "etc/lsctl/lib/tenant_grants.py").write_text("stale grant verifier")
             git("add", ".")
             git("-c", "user.email=test@example.test", "-c", "user.name=Test",
                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
             revision = git("rev-parse", "HEAD")
             check = phase8.verify_payload
+            with self.assertRaisesRegex(ValueError, "tenant_grants.py"):
+                check(checkout, revision, entry, "HEAD:install.sh", installed)
+            (installed / "etc/lsctl/lib/tenant_grants.py").write_text("core/lib/tenant_grants.py")
             self.assertEqual(len(check(checkout, revision, entry, "HEAD:install.sh", installed)), 64)
             with self.assertRaisesRegex(ValueError, "wrong revision"):
                 check(checkout, "0" * 40, entry, "HEAD:install.sh", installed)

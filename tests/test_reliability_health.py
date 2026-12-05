@@ -16,6 +16,42 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class HealthTests(unittest.TestCase):
+    def test_permission_checks_visit_only_named_tenant_objects(self):
+        sys.path.insert(0, str(ROOT / "core/lib"))
+        self.addCleanup(sys.path.pop, 0)
+        from tenant_permissions import repair_site
+
+        home = self.root / "selected"
+        web = home / "public_html"
+        uploads = web / "wp-content/uploads"
+        uploads.mkdir(parents=True)
+        image = uploads / "fixture.jpg"
+        image.touch(mode=0o600)
+        settings = web / "wp-config.php"
+        settings.touch(mode=0o644)
+        settings.chmod(0o644)
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        fd = os.open(self.root, os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        args = (fd, "selected", "public_html", os.getuid(), os.getgid(), os.getgid())
+        self.assertGreater(repair_site(*args), 0)
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(home.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(image.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(other.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(repair_site(*args), 0)
+        linked = web / ".htaccess"
+        os.link(image, linked)
+        with self.assertRaisesRegex(ValueError, "Review tenant ownership or type"):
+            repair_site(*args)
+        self.assertEqual(image.stat().st_mode & 0o777, 0o600)
+        linked.unlink()
+        linked.symlink_to("missing")
+        with self.assertRaisesRegex(ValueError, "Review tenant ownership or type"):
+            repair_site(*args)
+        self.assertTrue(linked.is_symlink())
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="ls-health-")
         self.addCleanup(temporary.cleanup)

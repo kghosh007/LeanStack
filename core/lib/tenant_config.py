@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import socket
-import sqlite3
 import stat
 import struct
 import subprocess
@@ -16,13 +15,14 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeGuard, TypedDict
 
 from backup import sync_directory
+from db import Site as Site, _valid_domain as _valid_domain, read_registry as read_registry, registry_path as registry_path
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction, RecoveryRequired, signature, validate_angie_candidates, validate_native_candidates
 
@@ -113,17 +113,6 @@ def render_cache_ttl(policy: CachePolicy | int) -> str:
     return f"fastcgi_cache_valid 200 {seconds}s;\n"
 
 
-@dataclass(frozen=True)
-class Site:
-    """An immutable registration snapshot used to determine both inbox and destination."""
-
-    id: int
-    domain: str
-    user: str
-    site_path: str
-    php: str
-
-
 class TenantReceipt(TypedDict, total=False):
     """Validated revision evidence. An empty mapping represents a missing receipt."""
 
@@ -142,55 +131,6 @@ class TenantReceipt(TypedDict, total=False):
     pool_revision: str
     php_version: str
     expired_revision: str | None
-
-
-def registry_path(root: Path) -> Path:
-    """Select the existing current or legacy registry, confined to the chosen host root.
-    Why: Current and legacy installations may store registrations in different directories.
-    Args: root is the absolute host or fixture root.
-    How: Choose the configured or existing control database and check fixture confinement.
-    Returns: The SQLite path. A redirected fixture raises ValueError.
-    """
-    configured = os.environ.get("LEANSTACK_DB")
-    candidates = [root / "var/lib/lsctl/sites.db", root / "var/lib/cpctl/sites.db"]
-    path = Path(configured) if configured else next((path for path in candidates if path.exists()), candidates[0])
-    if root != Path("/") and not path.resolve().is_relative_to(root):
-        raise ValueError("Registry escaped the selected host root")
-    return path
-
-
-def read_registry(root: Path) -> list[Site]:
-    """Read the registered sites once, in stable ID order, without creating a database.
-    Why: A gatekeeper pass must process a stable set of tenant identities.
-    Args: root is the absolute host or fixture root.
-    How: Open the registry read-only, validate each row and refuse duplicate domains or users.
-    Returns: Sites in ID order, or an empty list for an absent database. Invalid rows raise ValueError.
-    """
-    path = registry_path(root)
-    if not path.exists():
-        return []
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
-        rows = connection.execute("SELECT id, domain, user, site_path, php_version FROM sites ORDER BY id").fetchall()
-    result = [Site(*row) for row in rows]
-    for site in result:
-        if (type(site.id) is not int or site.id <= 0 or not _valid_domain(site.domain)
-                or not isinstance(site.user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", site.user)
-                or not isinstance(site.site_path, str)):
-            raise ValueError("Invalid tenant configuration identity in the site registry")
-    if len({site.domain.lower() for site in result}) != len(result) or len({site.user for site in result}) != len(result):
-        raise ValueError("Duplicate tenant configuration identity in the site registry")
-    return result
-
-
-def _valid_domain(value: object) -> bool:
-    """Check the registered DNS name.
-    Why: Tenant paths and Angie names depend on a valid domain.
-    Args: value is the candidate registry field.
-    How: Require bounded DNS labels and an alphabetic top-level domain.
-    Returns: True for a supported domain.
-    """
-    return isinstance(value, str) and len(value) < 254 and bool(re.fullmatch(
-        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", value))
 
 
 def site_inboxes(root: Path, site: Site) -> tuple[Path, Path]:

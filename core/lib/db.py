@@ -8,12 +8,14 @@ Eliminates bash SQL concatenation and SQL injection vectors (LS-20).
 from __future__ import annotations
 import sys
 import os
+import re
 import sqlite3
 import json
 import math
 import tempfile
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from contextlib import closing
 from pathlib import Path
 
@@ -215,6 +217,62 @@ def registered_cron_sites(db_path: str, domain_filter: str | None = None) -> lis
         query += " WHERE domain = ?"
     with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         return conn.execute(query + " ORDER BY id", (domain_filter,) if domain_filter else ()).fetchall()
+
+
+@dataclass(frozen=True)
+class Site:
+    """An immutable registration snapshot used to determine both inbox and destination."""
+
+    id: int
+    domain: str
+    user: str
+    site_path: str
+    php: str
+
+
+def registry_path(root: Path) -> Path:
+    """Select the existing current or legacy registry, confined to the chosen host root.
+    Why: Current and legacy installations may store registrations in different directories.
+    Args: root is the absolute host or fixture root.
+    How: Choose the configured or existing control database and check fixture confinement.
+    Returns: The SQLite path. A redirected fixture raises ValueError.
+    """
+    configured = os.environ.get("LEANSTACK_DB")
+    candidates = [root / "var/lib/lsctl/sites.db", root / "var/lib/cpctl/sites.db"]
+    path = Path(configured) if configured else next((path for path in candidates if path.exists()), candidates[0])
+    if root != Path("/") and not path.resolve().is_relative_to(root):
+        raise ValueError("Registry escaped the selected host root")
+    return path
+
+
+def read_registry(root: Path) -> list[Site]:
+    """Read the registered sites once, in stable ID order, without creating a database.
+    Why: A gatekeeper pass must process a stable set of tenant identities.
+    Args: root is the absolute host or fixture root.
+    How: Open the registry read-only, validate each row and refuse duplicate domains or users.
+    Returns: Sites in ID order, or an empty list for an absent database. Invalid rows raise ValueError.
+    """
+    result: list[Site] = []
+    for site_id, domain, user, directory, php in registered_cron_sites(str(registry_path(root))):
+        if (type(site_id) is not int or site_id <= 0 or not isinstance(domain, str) or not _valid_domain(domain)
+                or not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user)
+                or not isinstance(directory, str) or not isinstance(php, str)):
+            raise ValueError("Invalid tenant configuration identity in the site registry")
+        result.append(Site(site_id, domain, user, directory, php))
+    if len({site.domain.lower() for site in result}) != len(result) or len({site.user for site in result}) != len(result):
+        raise ValueError("Duplicate tenant configuration identity in the site registry")
+    return result
+
+
+def _valid_domain(value: object) -> bool:
+    """Check the registered DNS name.
+    Why: Tenant paths and Angie names depend on a valid domain.
+    Args: value is the candidate registry field.
+    How: Require bounded DNS labels and an alphabetic top-level domain.
+    Returns: True for a supported domain.
+    """
+    return isinstance(value, str) and len(value) < 254 and bool(re.fullmatch(
+        r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", value))
 
 
 def cron_sites(db_path: str, domain_filter: str | None = None) -> int:

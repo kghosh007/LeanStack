@@ -33,6 +33,16 @@ def temporary_host_lock(test):
     return root
 
 
+class InstallerConfirmationTests(unittest.TestCase):
+    def test_decoded_keys_respect_the_displayed_default(self):
+        import telemetry
+        for key, default, expected in (("SPACE", True, True), ("SPACE", False, False),
+                                       ("ENTER", True, True), ("n", True, False), ("Y", False, True)):
+            with self.subTest(key=key, default=default), redirect_stdout(io.StringIO()), \
+                    mock.patch.object(telemetry.KeyReader, "get_key", return_value=key):
+                self.assertIs(telemetry.interactive_confirm("Continue?", default), expected)
+
+
 class InstallerFailureTests(unittest.TestCase):
     def setUp(self):
         self.lock_root = temporary_host_lock(self)

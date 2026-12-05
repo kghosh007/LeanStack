@@ -236,6 +236,21 @@ find() { :; }
             with self.assertRaises((RuntimeError, EOFError, OSError)):
                 backup.verify_backup(folder)
 
+    def test_manifest_rejects_coerced_types_and_accepts_historical_optional_fields(self):
+        folder = Path(self.create("typed"))
+        path = folder / "manifest.json"
+        original = json.loads(path.read_bytes())
+        for field, value in (("schema_version", True), ("mariadb_required", "yes"), ("full_server_logical", 1)):
+            with self.subTest(field=field):
+                path.write_text(json.dumps({**original, field: value}))
+                with self.assertRaises(RuntimeError):
+                    backup.verify_backup(folder)
+        del original["control_databases"]
+        del original["backup_id"]
+        original["historical_annotation"] = "retained"
+        path.write_text(json.dumps(original))
+        self.assertEqual(backup.verify_backup(folder), original)
+
     def test_truncated_archive_during_creation_cannot_publish_manifest(self):
         original = backup.dump_sql
         def corrupt(*args, **kwargs):

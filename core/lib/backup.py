@@ -1,5 +1,6 @@
 """Private, structurally verified upgrade backups. Restore drills remain mandatory."""
 import argparse
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 import gzip
@@ -15,17 +16,154 @@ import time
 import subprocess
 import sys
 import tempfile
+from typing import TypeGuard, TypedDict
 
 from db import backup as sqlite_backup
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 
 
-def utc_now():
+class ArtifactRecord(TypedDict):
+    """Relative name, role, byte length and SHA-256 of a closed backup artifact."""
+
+    path: str
+    type: str
+    size: int
+    sha256: str
+
+
+class TenantRecord(TypedDict):
+    """Registration and database represented by one tenant SQL artifact."""
+
+    domain: str
+    database: str
+    artifact: str
+
+
+class CapturedTenant(TenantRecord):
+    """A current tenant dump also records its MariaDB table inventory."""
+
+    tables: list[dict[str, str | None]]
+
+
+class ConfigurationRecord(TypedDict):
+    """Relative name and file type recorded in the configuration inventory."""
+
+    path: str
+    type: str
+
+
+class ConfigurationEntry(ConfigurationRecord, total=False):
+    """Metadata written by current captures and the target of a saved symlink."""
+
+    mode: int
+    uid: int
+    gid: int
+    target: str
+
+
+class ManifestInventory(TypedDict):
+    """Fields shared by supported structurally verified v1 manifests."""
+
+    schema_version: int
+    verification: str
+    mariadb_required: bool
+    full_server_logical: bool
+    artifacts: list[ArtifactRecord]
+    tenants: list[TenantRecord]
+    configuration: list[ConfigurationEntry]
+
+
+class BackupManifest(ManifestInventory, total=False):
+    """Optional source binding and restore targets added by later v1 writers."""
+
+    backup_id: str
+    control_databases: dict[str, str]
+    selected_tenant: str
+    source_revision: str
+
+
+def _has_manifest_inventory(data: object) -> TypeGuard[BackupManifest]:
+    """Check the JSON types consumed by verification, retention and restore.
+    Why: Python compares booleans equal to integers and accepts nonempty strings as true.
+    Args: data is a decoded JSON value from a v1 manifest or retention archive.
+    How: Check required scalars and each inventory before interpreting paths or opening artifacts.
+    Returns: True for supported field types. Additional metadata stays in the original document.
+    """
+    if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
+            or data["schema_version"] != 1 or data.get("verification") != "structurally_verified"
+            or type(data.get("mariadb_required")) is not bool or type(data.get("full_server_logical")) is not bool):
+        return False
+    for field, names in (("artifacts", ("path", "type", "sha256")), ("tenants", ("domain", "database", "artifact")),
+                         ("configuration", ("path", "type"))):
+        rows = data.get(field)
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or any(not isinstance(row.get(name), str) or not row[name] for name in names):
+                return False
+            if field == "artifacts" and (type(row.get("size")) is not int or row["size"] < 0):
+                return False
+            if field == "configuration":
+                if any(type(row[key]) is not int or row[key] < 0 for key in ("mode", "uid", "gid") if key in row):
+                    return False
+                if ("target" in row or row["type"] == "symlink") and not isinstance(row.get("target"), str):
+                    return False
+    if any(not isinstance(data[key], str) for key in ("backup_id", "source_revision", "selected_tenant") if key in data):
+        return False
+    controls = data.get("control_databases", {})
+    return isinstance(controls, dict) and all(isinstance(target, str) for target in controls.values())
+
+
+def _read_manifest(path: Path) -> BackupManifest:
+    """Read the inventory shared by full verification and interrupted retention.
+    Why: Resuming retention can require the archived manifest after artifacts have been removed.
+    Args: path names the selected manifest or its protected hard link.
+    How: Decode JSON and validate the v1 inventory while retaining unknown metadata.
+    Returns: The original typed document. Read, JSON and unsupported-format errors propagate.
+    """
+    value: object = json.loads(path.read_bytes())
+    if not _has_manifest_inventory(value):
+        raise RuntimeError("Unsupported or incomplete backup manifest")
+    return value
+
+
+def _table_inventory(output: str) -> list[dict[str, str | None]]:
+    """Read the database table metadata used to choose a dump consistency policy.
+    Why: A transactional dump must establish the storage engine for each listed table.
+    Args: output contains one MariaDB JSON object per row, or an empty string for an empty schema.
+    How: Decode each row and check its name, table type and nullable engine before storing it.
+    Returns: Ordered table records. Malformed SQL tool output aborts capture.
+    """
+    tables: list[dict[str, str | None]] = []
+    for line in output.splitlines():
+        row: object = json.loads(line)
+        if not isinstance(row, dict):
+            raise RuntimeError('Invalid MariaDB table inventory')
+        name, kind, engine = row.get('name'), row.get('type'), row.get('engine')
+        if (not isinstance(name, str) or not name or not isinstance(kind, str) or not kind
+                or 'engine' not in row or not (engine is None or isinstance(engine, str))):
+            raise RuntimeError('Invalid MariaDB table inventory')
+        tables.append({'name': name, 'type': kind, 'engine': engine})
+    return tables
+
+
+def utc_now() -> str:
+    """Timestamp a backup event using UTC.
+    Why: Manifests from different hosts need comparable event times.
+    Args: None.
+    How: Read the timezone-aware system clock and format ISO 8601.
+    Returns: The current timestamp with its UTC offset.
+    """
     return datetime.now(timezone.utc).isoformat()
 
 
 def sync_directory(path: Path | str) -> None:
-    """Persist directory entry changes or propagate the filesystem error to the writer."""
+    """Persist directory entry changes.
+    Why: A successful rename alone does not acknowledge durable directory metadata.
+    Args: path names the directory whose entries changed.
+    How: Open the directory, fsync its descriptor and close it even on failure.
+    Returns: None. Filesystem errors propagate to the writer.
+    """
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -33,7 +171,13 @@ def sync_directory(path: Path | str) -> None:
         os.close(descriptor)
 
 
-def artifact_record(folder, path, kind):
+def artifact_record(folder: Path | str, path: Path | str, kind: str) -> ArtifactRecord:
+    """Describe the exact bytes of one artifact.
+    Why: Publication and later verification must agree on its identity.
+    Args: folder is the backup root, path is its artifact and kind names its manifest role.
+    How: Hash one MiB per read, record the byte size and express the path relative to the root.
+    Returns: The v1 checksum record. An unreadable artifact or invalid relative path raises an error.
+    """
     digest = hashlib.sha256()
     with open(path, 'rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
@@ -42,8 +186,13 @@ def artifact_record(folder, path, kind):
             'size': Path(path).stat().st_size, 'sha256': digest.hexdigest()}
 
 
-def verify_sql(path, databases):
-    """Check gzip CRC/EOF and standard dump framing, never split arbitrary SQL."""
+def verify_sql(path: Path | str, databases: Sequence[str]) -> None:
+    """Verify a compressed logical dump without executing SQL.
+    Why: An empty, truncated or mislabelled dump cannot serve as a recovery point.
+    Args: path names the gzip artifact and databases lists the selected databases, empty for all.
+    How: Stream to EOF, check the dump framing and verify the USE statement for a single schema.
+    Returns: None on valid framing. Compression, identity and filesystem errors abort verification.
+    """
     head, tail, size = b'', b'', 0
     with gzip.open(path, 'rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
@@ -52,7 +201,8 @@ def verify_sql(path, databases):
             size += len(chunk)
     if not size or not any(header in head for header in (b'-- MariaDB dump', b'-- MySQL dump')):
         raise RuntimeError('SQL dump header is missing')
-    if not tail.rstrip().splitlines()[-1].startswith(b'-- Dump completed on '):
+    last_lines = tail.rstrip().splitlines()
+    if not last_lines or not last_lines[-1].startswith(b'-- Dump completed on '):
         raise RuntimeError('SQL dump completion footer is missing')
     # Per-database dumps always carry USE from --databases. Full dumps are labelled
     # separately and are never candidates for direct selected-tenant restore.
@@ -62,20 +212,24 @@ def verify_sql(path, databases):
             raise RuntimeError('SQL dump database identity is missing')
 
 
-def verify_backup(folder):
-    folder = Path(folder)
-    manifest = json.loads((folder / 'manifest.json').read_text())
-    if manifest.get('schema_version') != 1 or manifest.get('verification') != 'structurally_verified':
-        raise RuntimeError('Unsupported or incomplete backup manifest')
-    artifacts = {}
+def verify_backup(folder: Path | str) -> BackupManifest:
+    """Verify one published or staged backup against its v1 manifest.
+    Why: Recovery and retention depend on a complete, correctly mapped set of artifacts.
+    Args: folder contains the selected manifest and its referenced files.
+    How: Check confined artifact paths, stream hashes and SQL framing, and reconcile the control and tenant inventories.
+    Returns: The original verified manifest including compatible optional fields. Invalid input raises an error.
+    """
+    directory = Path(folder)
+    manifest = _read_manifest(directory / 'manifest.json')
+    artifacts: dict[str, ArtifactRecord] = {}
     for record in manifest['artifacts']:
         relative = Path(record['path'])
         if relative.is_absolute() or '..' in relative.parts or record['path'] in artifacts:
             raise RuntimeError('Invalid backup artifact path')
-        path = folder / relative
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(folder.resolve()):
+        path = directory / relative
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(directory.resolve()):
             raise RuntimeError('Missing or invalid backup artifact')
-        if artifact_record(folder, path, record['type']) != record:
+        if artifact_record(directory, path, record['type']) != record:
             raise RuntimeError('Backup artifact size/checksum mismatch')
         artifacts[record['path']] = record
     seen = set()
@@ -83,17 +237,17 @@ def verify_backup(folder):
         if tenant['database'] in seen:
             raise RuntimeError('Duplicate tenant database')
         seen.add(tenant['database'])
-        record = artifacts.get(tenant['artifact'])
-        if not record or record['type'] != 'tenant_sql':
+        sql_record = artifacts.get(tenant['artifact'])
+        if not sql_record or sql_record['type'] != 'tenant_sql':
             raise RuntimeError('Missing tenant SQL artifact')
-        verify_sql(folder / record['path'], [tenant['database']])
+        verify_sql(directory / sql_record['path'], [tenant['database']])
     if manifest['mariadb_required'] and not seen:
         raise RuntimeError('Required tenant database inventory is empty')
     if manifest['mariadb_required']:
         expected = set()
         for record in artifacts.values():
             if record['type'] == 'control_sqlite':
-                with closing(sqlite3.connect((folder / record['path']).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+                with closing(sqlite3.connect((directory / record['path']).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
                     expected.update(connection.execute('SELECT domain, db_name FROM sites').fetchall())
         if 'selected_tenant' in manifest:
             domain = manifest['selected_tenant']
@@ -110,7 +264,7 @@ def verify_backup(folder):
         raise RuntimeError('Missing full-server SQL artifact')
     for record in artifacts.values():
         if record['type'] == 'full_server_sql':
-            verify_sql(folder / record['path'], [])
+            verify_sql(directory / record['path'], [])
     if 'control_databases' in manifest:
         controls = {row['path'] for row in artifacts.values() if row['type'] == 'control_sqlite'}
         if set(manifest['control_databases']) != controls or any(
@@ -121,7 +275,7 @@ def verify_backup(folder):
         relative = Path(item['path'])
         if relative.is_absolute() or '..' in relative.parts:
             raise RuntimeError('Invalid configuration inventory path')
-        path = folder / relative
+        path = directory / relative
         if item['type'] == 'symlink':
             if not path.is_symlink() or os.readlink(path) != item['target']:
                 raise RuntimeError('Configuration symlink mismatch')
@@ -133,8 +287,13 @@ def verify_backup(folder):
     return manifest
 
 
-def run_query(client, sql, *, local=False):
-    """Return root query output using the local socket when requested."""
+def run_query(client: str, sql: str, *, local: bool = False) -> str:
+    """Read a MariaDB inventory result for the backup owner.
+    Why: A selected tenant backup must query the local database that owns the tenant.
+    Args: client is the selected executable, sql is the inventory query and local selects socket transport.
+    How: Run the client in batch mode with a 60-second timeout and withhold diagnostics on failure.
+    Returns: Trimmed query text. A failed command or timeout aborts capture.
+    """
     options = ['--protocol=socket'] if local else []
     result = subprocess.run([client, *options, '--user=root', '--batch', '--skip-column-names', '--raw',
                              '--execute', sql], capture_output=True, text=True, timeout=60)
@@ -143,8 +302,13 @@ def run_query(client, sql, *, local=False):
     return result.stdout.strip()
 
 
-def dump_sql(dump_tool, path, databases, global_lock=False, *, local=False):
-    """Write and verify a complete SQL artifact for the requested databases."""
+def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: bool = False, *, local: bool = False) -> None:
+    """Write and verify a compressed logical database artifact.
+    Why: Recovery needs a complete dump before a backup can be published.
+    Args: dump_tool is the executable, path is the gzip target, databases selects schemas, global_lock selects consistency and local requires socket transport.
+    How: Dump to private scratch, stream gzip compression and verify the framing before returning.
+    Returns: None after verification. A timeout, dump error or failed verification aborts the backup.
+    """
     options = ['--user=root', '--opt', '--skip-force', '--quick', '--routines', '--events', '--triggers', '--hex-blob',
                '--comments', '--dump-date', '--lock-all-tables' if global_lock else '--single-transaction']
     options += ['--databases', *databases] if databases else ['--all-databases']
@@ -166,12 +330,14 @@ def dump_sql(dump_tool, path, databases, global_lock=False, *, local=False):
         raw_path.unlink(missing_ok=True)
 
 
-def create_backup(destination, control_databases, config_roots, source_dir,
-                  require_mariadb=False, full_server=False, consistency='transactional', *, selected_tenant=None):
-    """Publish a new backup directory only after every required artifact verifies.
-
-    Caller holds maintenance ownership. Incomplete directories survive failures for
-    diagnosis. Filesystem sync requests do not establish power-loss recoverability.
+def create_backup(destination: Path | str, control_databases: Mapping[str, Path | str],
+                  config_roots: Mapping[str, Path | str], source_dir: Path | str, require_mariadb: bool = False,
+                  full_server: bool = False, consistency: str = 'transactional', *, selected_tenant: str | None = None) -> str:
+    """Publish a private backup directory under the caller's maintenance lease.
+    Why: Upgrade and restore operations must retain the state required for rollback.
+    Args: destination is new, control_databases and config_roots map artifact names to sources, source_dir identifies the checkout, require_mariadb and full_server select SQL coverage, consistency selects locking and selected_tenant restricts a local tenant dump.
+    How: Snapshot control databases, check capacity, capture configuration and SQL, verify the manifest and sync the rename.
+    Returns: The published directory path. Failures retain diagnostic input and withhold the completion marker.
     """
     if consistency not in ('transactional', 'global-lock'):
         raise ValueError('Unknown backup consistency mode')
@@ -186,12 +352,16 @@ def create_backup(destination, control_databases, config_roots, source_dir,
         raise FileExistsError(destination)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=f'.{destination.name}.incomplete-', dir=destination.parent))
-    manifest = {'schema_version': 1, 'backup_id': destination.name, 'started_at': utc_now(),
-                'finished_at': None, 'source_revision': 'unknown', 'package_versions': {},
-                'database_version': None, 'artifacts': [], 'tenants': [], 'configuration': [],
-                'control_databases': {},
-                'mariadb_required': require_mariadb, 'consistency': consistency,
-                'verification': 'incomplete'}
+    artifacts: list[ArtifactRecord] = []
+    tenants: list[TenantRecord] = []
+    configuration: list[ConfigurationEntry] = []
+    controls: dict[str, str] = {}
+    manifest: dict[str, object] = {
+        'schema_version': 1, 'backup_id': destination.name, 'started_at': utc_now(), 'finished_at': None,
+        'source_revision': 'unknown', 'package_versions': {}, 'database_version': None,
+        'artifacts': artifacts, 'tenants': tenants, 'configuration': configuration, 'control_databases': controls,
+        'mariadb_required': require_mariadb, 'consistency': consistency, 'verification': 'incomplete',
+    }
     if selected_tenant is not None:
         manifest['selected_tenant'] = selected_tenant
     published = False
@@ -208,8 +378,8 @@ def create_backup(destination, control_databases, config_roots, source_dir,
 
         estimated, inode_count = 16 * 1024 * 1024, 16
         config_entries = []
-        for name, root in config_roots.items():
-            root = Path(root)
+        for name, config_root in config_roots.items():
+            root = Path(config_root)
             if not root.is_dir() or root.is_symlink():
                 raise RuntimeError('Required configuration directory unavailable')
             for entry in [root, *sorted(root.rglob('*'))]:
@@ -225,16 +395,23 @@ def create_backup(destination, control_databases, config_roots, source_dir,
                 raise ValueError('Invalid control database artifact name')
             source_path = Path(source).resolve(strict=True)
             sqlite_backup(str(source_path), str(folder / name))
-            manifest['control_databases'][name] = str(source_path)
+            controls[name] = str(source_path)
             estimated += (folder / name).stat().st_size
-            manifest['artifacts'].append(artifact_record(folder, folder / name, 'control_sqlite'))
+            artifacts.append(artifact_record(folder, folder / name, 'control_sqlite'))
         if require_mariadb:
-            dump_tool = shutil.which('mariadb-dump') or shutil.which('mysqldump')
+            available_dump = shutil.which('mariadb-dump') or shutil.which('mysqldump')
             client = shutil.which('mariadb') or shutil.which('mysql')
-            if not dump_tool or not client:
+            if not available_dump or not client:
                 raise RuntimeError('Required MariaDB backup tool unavailable')
+            dump_tool = available_dump
             local = selected_tenant is not None
-            def query(sql):
+            def query(sql: str) -> str:
+                """Query the database chosen for this capture.
+                Why: Metadata and dumps must use the same transport for a selected tenant.
+                Args: sql is one inventory statement.
+                How: Call the selected client with local socket transport when requested.
+                Returns: Trimmed query output. Client failures propagate.
+                """
                 if local:
                     return run_query(client, sql, local=True)
                 return run_query(client, sql)
@@ -252,28 +429,33 @@ def create_backup(destination, control_databases, config_roots, source_dir,
                 with closing(sqlite3.connect((folder / name).as_uri() + '?mode=ro', uri=True)) as connection:
                     rows = connection.execute('SELECT domain, db_name FROM sites').fetchall()
                 for domain, database in rows:
-                    if not domain or not database or database.startswith('-') or domain in seen_domains or database in seen_databases:
+                    if (not isinstance(domain, str) or not domain or not isinstance(database, str) or not database
+                            or database.startswith('-') or domain in seen_domains or database in seen_databases):
                         raise RuntimeError('Empty or duplicate tenant database inventory')
                     seen_domains.add(domain)
                     seen_databases.add(database)
                     if local and domain != selected_tenant:
                         continue
                     expression = 'CONVERT(0x' + database.encode().hex() + ' USING utf8mb4)'
-                    tables = [json.loads(line) for line in query(
+                    inventory = query(
                         "SELECT JSON_OBJECT('name', TABLE_NAME, 'engine', ENGINE, 'type', TABLE_TYPE) "
-                        'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression + ' ORDER BY TABLE_NAME').splitlines()]
+                        'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression + ' ORDER BY TABLE_NAME')
+                    tables = _table_inventory(inventory)
                     if consistency == 'transactional' and any(table['engine'] not in (None, 'InnoDB') for table in tables):
                         raise RuntimeError('Nontransactional tables require explicit global-lock backup mode')
-                    manifest['tenants'].append({'domain': domain, 'database': database, 'tables': tables,
-                                                'artifact': f'tenant-{len(manifest["tenants"]):04d}.sql.gz'})
+                    captured: CapturedTenant = {
+                        'domain': domain, 'database': database, 'tables': tables,
+                        'artifact': f'tenant-{len(tenants):04d}.sql.gz',
+                    }
+                    tenants.append(captured)
                     if local:
                         selected_bytes = int(query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) '
                                                    'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression))
-            if not manifest['tenants']:
+            if not tenants:
                 raise RuntimeError('Required tenant database inventory is empty')
             size = selected_bytes if local else query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES')
             estimated += 4 * int(size)
-            inode_count += len(manifest['tenants']) + 3
+            inode_count += len(tenants) + 3
 
         space = os.statvfs(folder)
         if space.f_bavail * space.f_frsize < estimated or (space.f_favail >= 0 and space.f_favail < inode_count):
@@ -290,28 +472,30 @@ def create_backup(destination, control_databases, config_roots, source_dir,
             elif entry.is_file():
                 shutil.copyfile(entry, target)
                 target.chmod(0o600)
-                manifest['artifacts'].append(artifact_record(folder, target, 'configuration'))
+                artifacts.append(artifact_record(folder, target, 'configuration'))
                 kind = 'file'
             else:
                 raise RuntimeError('Unsupported configuration file type')
-            item = {'path': relative.as_posix(), 'type': kind, 'mode': metadata.st_mode & 0o7777,
-                    'uid': metadata.st_uid, 'gid': metadata.st_gid}
+            item: ConfigurationEntry = {
+                'path': relative.as_posix(), 'type': kind, 'mode': metadata.st_mode & 0o7777,
+                'uid': metadata.st_uid, 'gid': metadata.st_gid,
+            }
             if kind == 'symlink':
                 item['target'] = os.readlink(entry)
-            manifest['configuration'].append(item)
-        for tenant in manifest['tenants']:
+            configuration.append(item)
+        for tenant in tenants:
             options = {'local': True} if selected_tenant is not None else {}
             dump_sql(dump_tool, folder / tenant['artifact'], [tenant['database']], consistency == 'global-lock', **options)
-            manifest['artifacts'].append(artifact_record(folder, folder / tenant['artifact'], 'tenant_sql'))
+            artifacts.append(artifact_record(folder, folder / tenant['artifact'], 'tenant_sql'))
         if require_mariadb and full_server:
             path = folder / 'full-server.sql.gz'
             dump_sql(dump_tool, path, [], global_lock=True)
-            manifest['artifacts'].append(artifact_record(folder, path, 'full_server_sql'))
+            artifacts.append(artifact_record(folder, path, 'full_server_sql'))
         manifest['full_server_logical'] = bool(require_mariadb and full_server)
         manifest['finished_at'] = utc_now()
         manifest['verification'] = 'structurally_verified'
         # Sync closed artifact bytes before publishing the manifest or directory.
-        for record in manifest['artifacts']:
+        for record in artifacts:
             with open(folder / record['path'], 'rb') as stream:
                 os.fsync(stream.fileno())
         candidate = folder / 'manifest.pending'
@@ -337,7 +521,12 @@ def create_backup(destination, control_databases, config_roots, source_dir,
 
 
 def retention_record(path: Path) -> dict[str, object]:
-    """Read a bounded private recovery receipt. Unreadable dependencies stop collection."""
+    """Read a private retention dependency receipt.
+    Why: Collection must preserve sets referenced by incomplete operations.
+    Args: path identifies the recovery record under review.
+    How: Check file type, owner, permissions and a one MiB limit before decoding the phase.
+    Returns: A record with a string phase. Unsafe metadata or invalid JSON stops collection.
+    """
     metadata = path.lstat()
     if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
             or metadata.st_mode & 0o077 or metadata.st_size > 1024 * 1024):
@@ -349,9 +538,13 @@ def retention_record(path: Path) -> dict[str, object]:
 
 
 def expire_nightly_set(folder: Path, sidecar: Path, lock: MaintenanceLock) -> None:
-    """Retire one verified set, retaining its original manifest to identify and resume cleanup."""
-    from recovery import require_lock
-    require_lock(lock)
+    """Retire a verified set under its existing private operation sidecar.
+    Why: An interrupted removal must resume using the original list of owned artifacts.
+    Args: folder is the eligible set, sidecar holds its receipt and lock owns the host maintenance lease.
+    How: Bind the manifest with a hard link, move the set, verify ownership and remove only listed entries.
+    Returns: None after cleanup. Ambiguous state or I/O errors leave evidence for review or retry.
+    """
+    lock.require_held()
     trash = sidecar / "expired-backup"
     archive = sidecar / "expired-manifest.json"
     source = trash if os.path.lexists(trash) else folder
@@ -378,8 +571,8 @@ def expire_nightly_set(folder: Path, sidecar: Path, lock: MaintenanceLock) -> No
         raise ValueError(f"Review unrecognized retention directory at {trash}")
     if manifest_path.is_symlink() or not stat.S_ISREG(manifest_path.lstat().st_mode):
         raise ValueError(f"Review nightly manifest at {source}")
-    manifest = verify_backup(source) if source == folder else json.loads(archive.read_bytes())
-    if manifest["backup_id"] != folder.name:
+    manifest = verify_backup(source) if source == folder else _read_manifest(archive)
+    if manifest.get("backup_id") != folder.name:
         raise ValueError(f"Review backup identity at {source}")
     owned = {Path("manifest.json"), *(Path(row["path"]) for row in manifest["artifacts"]),
              *(Path(row["path"]) for row in manifest["configuration"])}
@@ -407,14 +600,13 @@ def expire_nightly_set(folder: Path, sidecar: Path, lock: MaintenanceLock) -> No
 
 
 def prune_nightly(root: Path, lock: MaintenanceLock, now: float) -> Path | None:
-    """Under pressure remove at most one expired completed nightly set while holding the host lease.
-
-    Retain the newest verified set, open upgrade/restore inputs and all operation sidecars.
-    Rename the selected set into its private sidecar before deletion. An interrupted removal
-    resumes there. Legacy or unrecognized backup directories are outside this policy.
+    """Collect at most one eligible expired nightly set.
+    Why: Retention must protect the newest verified set and every active recovery dependency.
+    Args: root is the private backup directory, lock owns the host lease and now is Unix time in seconds.
+    How: Inspect operation receipts, exclude pinned and recent sets and resume only verified owned removals.
+    Returns: The collected path or None. Unknown or unsafe inputs stop collection.
     """
-    from recovery import require_lock
-    require_lock(lock)
+    lock.require_held()
     if not os.path.lexists(root):
         return None
     root_info = root.lstat()
@@ -478,7 +670,7 @@ def prune_nightly(root: Path, lock: MaintenanceLock, now: float) -> Path | None:
         last_manifest = (latest / "manifest.json").lstat()
         if (not stat.S_ISREG(last_manifest.st_mode) or last_manifest.st_uid != os.geteuid()
                 or latest.stat().st_uid != os.geteuid() or latest.stat().st_mode & 0o077
-                or last_manifest.st_mode & 0o077 or verify_backup(latest)["backup_id"] != latest.name):
+                or last_manifest.st_mode & 0o077 or verify_backup(latest).get("backup_id") != latest.name):
             raise ValueError("Newest verified backup does not match its directory")
         expire_nightly_set(folder, receipt.parent, lock)
         return folder
@@ -486,7 +678,12 @@ def prune_nightly(root: Path, lock: MaintenanceLock, now: float) -> Path | None:
 
 
 def main() -> int:
-    """Capture a verified upgrade backup or collect an eligible expired nightly set under lease."""
+    """Dispatch backup capture or nightly retention from the command line.
+    Why: Upgrade jobs need a verified directory and the watcher needs bounded retention.
+    Args: None. Read command arguments and scoping variables from the process.
+    How: Discover the configured sources for capture or acquire the host lease for retention.
+    Returns: Zero on success, the busy exit code on retention contention or one on operational failure.
+    """
     if sys.argv[1:] == ["--prune-nightly"]:
         test_root = os.environ.get("LEANSTACK_ROOT") or None
         try:

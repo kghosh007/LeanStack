@@ -18,6 +18,65 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_invalid_profiles_survive_create(self):
+        from pathlib import Path
+        command = Path(BASE_DIR) / "core/lib/profiles.py"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            for interpreter_args in ([], ["-S"]):
+                for original in (b"studio:\n  description: [unterminated\n", b"null\n"):
+                    with self.subTest(interpreter_args=interpreter_args, original=original):
+                        path.write_bytes(original)
+                        result = subprocess.run(
+                            [sys.executable, *interpreter_args, command, "create", path, "other", "--batch"],
+                            capture_output=True, text=True,
+                        )
+                        self.assertEqual(result.returncode, 1)
+                        self.assertEqual(path.read_bytes(), original)
+
+    def test_custom_yaml_metadata_survives_profile_changes(self):
+        from pathlib import Path
+        command = Path(BASE_DIR) / "core/lib/profiles.py"
+        metadata = {"alias": ["alpha", "beta"], "workers": 2}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            path.write_text(yaml.safe_dump({"studio": {"metadata": metadata}}))
+            original = path.read_bytes()
+            refused = subprocess.run(
+                [sys.executable, "-S", command, "create", path, "other", "--batch"], capture_output=True,
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertEqual(path.read_bytes(), original)
+            for args in (["create", path, "other", "--batch"], ["delete", path, "other"]):
+                result = subprocess.run([sys.executable, command, *args], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(yaml.safe_load(path.read_text())["studio"]["metadata"], metadata)
+
+    def test_profile_publication_preserves_alias_and_failed_write(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        import profiles
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            alias = path.with_suffix(".alias")
+            alias.symlink_to(path)
+            original = b"studio:\n  theme: storefront\n"
+            path.write_bytes(original)
+            path.chmod(0o640)
+            os.setxattr(path, "user.leanstack-test", b"profile")
+            settings = {"studio": {"theme": "astra"}}
+            with patch.object(os, "replace", side_effect=OSError("publication refused")):
+                with self.assertRaisesRegex(OSError, "publication refused"):
+                    profiles.save_profiles(str(alias), settings)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(set(path.parent.iterdir()), {alias, path})
+            profiles.save_profiles(str(alias), settings)
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(os.getxattr(path, "user.leanstack-test"), b"profile")
+            self.assertEqual(profiles.load_profiles(str(alias)), settings)
+
     def test_minimal_host_profiles_preserve_quoted_values(self) -> None:
         """The dependency-free reader must deliver the same stock values and preserve profile strings."""
         from pathlib import Path

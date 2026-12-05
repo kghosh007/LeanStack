@@ -11,80 +11,134 @@ import sys
 import os
 import re
 import json
-from typing import Dict, Any, Optional, List, Tuple, Callable
+from collections.abc import Callable
+from importlib import import_module
+from importlib.util import find_spec
+from pathlib import Path
+import stat
+import tempfile
+from types import ModuleType
+from typing import NoReturn, TypeGuard
 
 from capacity import parse_memory_limit
 
+Profiles = dict[str, dict[str, object]]
+yaml: ModuleType | None
 try:
-    import yaml
-except ImportError:
+    yaml = import_module("yaml")
+except ModuleNotFoundError as error:
+    if error.name != "yaml":
+        raise
     yaml = None
 
 
 def profile_string(value: str) -> str:
-    """Decode strings in the generated profile format, retaining empty strings and quote escapes."""
+    """Decode a scalar in the dependency-free profile format.
+    Why: The minimal host must retain literal quotes, escapes and empty profile strings.
+    Args: value is a quoted string or a plain scalar in the supported flat format.
+    How: Decode JSON strings and YAML single quotes, and reject unsupported plain syntax.
+    Returns: The decoded text, or ValueError on unsupported input.
+    """
     if value.startswith('"'):
         parsed = json.loads(value)
         if not isinstance(parsed, str):
             raise ValueError("Expected a quoted profile string")
         return parsed
     if value.startswith("'"):
-        if len(value) < 2 or not value.endswith("'"):
-            raise ValueError("Unterminated profile string")
+        if not re.fullmatch(r"'(?:[^']|'')*'", value):
+            raise ValueError("Invalid single-quoted profile string")
         return value[1:-1].replace("''", "'")
+    # A minimal reader cannot safely reserialize YAML's implicit dates, numbers or booleans as text.
+    if (not re.fullmatch(r"(?:[A-Za-z_/][\w./@+ -]*|[0-9]+[KMGkmg])", value)
+            or value.lower() in {"yes", "no", "true", "false", "on", "off", "null"}):
+        raise ValueError("Complex YAML scalars require PyYAML")
     return value
 
 
-def load_yaml(text: str) -> Dict[str, Any]:
-    """Read a profile mapping using PyYAML or the subset emitted by the dependency-free writer."""
+def _profile_mapping(value: object) -> TypeGuard[Profiles]:
+    """Check the structure of a loaded profile document.
+    Why: Custom settings belong to the operator, while profile and field names belong to the CLI.
+    Args: value is the object returned by the optional YAML parser.
+    How: Check both mapping levels and their keys without copying or coercing field values.
+    Returns: True when the document contains named profiles with named fields.
+    """
+    return isinstance(value, dict) and all(
+        isinstance(name, str) and isinstance(fields, dict)
+        and all(isinstance(key, str) for key in fields)
+        for name, fields in value.items()
+    )
+
+
+def load_yaml(text: str) -> Profiles:
+    """Read a profile document for the CLI.
+    Why: Both minimal hosts and hosts with PyYAML must be able to use stock profiles.
+    Args: text is the complete YAML document from the selected profile file.
+    How: Use the installed safe loader or read the supported flat scalar and list format.
+    Returns: The named profiles, or ValueError for an unsupported document.
+    """
     if yaml is not None:
         try:
-            return yaml.safe_load(text) or {}
-        except Exception:
-            pass
+            document: object = yaml.safe_load(text)
+        except yaml.YAMLError as error:
+            raise ValueError("Invalid profile YAML") from error
+        if document is None and all(not line.split("#", 1)[0].strip() for line in text.splitlines()):
+            return {}
+        if not _profile_mapping(document):
+            raise ValueError("Expected named profiles with named settings")
+        return document
 
-    profiles: Dict[str, Any] = {}
-    current: Optional[str] = None
-    curr_key: Optional[str] = None
-
-    for line in text.splitlines():
+    profiles: Profiles = {}
+    current: dict[str, object] | None = None
+    list_key: str | None = None
+    items: list[str] | None = None
+    for number, line in enumerate(text.splitlines(), 1):
         line = line.rstrip()
-        if not line or line.startswith("#"):
+        if not line or line.lstrip().startswith("#"):
             continue
-        if not line.startswith(" "):
-            if ":" in line:
-                current = line.split(":", 1)[0].strip()
-                profiles[current] = {}
-                curr_key = None
-        elif current is not None:
-            s = line.strip()
-            if s.startswith("- ") and curr_key:
-                val = profile_string(s[2:].strip())
-                if not isinstance(profiles[current].get(curr_key), list):
-                    profiles[current][curr_key] = []
-                profiles[current][curr_key].append(val)
-            elif ":" in s:
-                k, v = s.split(":", 1)
-                k = k.strip()
-                v = v.strip()
-                curr_key = k
-                if v == "true":
-                    val_conv = True
-                elif v == "false":
-                    val_conv = False
-                elif v in ("", "[]"):
-                    val_conv = []
-                else:
-                    val_conv = profile_string(v)
-                profiles[current][k] = val_conv
-
+        entry = line.lstrip(" ")
+        indent = len(line) - len(entry)
+        key, separator, raw = entry.partition(":")
+        if entry.startswith("- ") and indent in (2, 4) and current is not None and list_key is not None:
+            if items is None:
+                items = []
+                current[list_key] = items
+            items.append(profile_string(entry[2:].strip()))
+            continue
+        list_key = None
+        items = None
+        if not separator or not re.fullmatch(r"[\w.-]+", key):
+            raise ValueError(f"Unsupported profile YAML at line {number}")
+        raw = raw.strip()
+        if indent == 0 and not raw and key not in profiles:
+            current = {}
+            profiles[key] = current
+        elif indent == 2 and current is not None and key not in current:
+            if not raw:
+                list_key = key
+                current[key] = None
+            elif raw == "[]":
+                current[key] = []
+            elif raw in ("true", "false"):
+                current[key] = raw == "true"
+            else:
+                current[key] = profile_string(raw)
+        else:
+            raise ValueError(f"Unsupported profile YAML at line {number}")
     return profiles
 
 
-def dump_yaml(profiles: Dict[str, Any]) -> str:
-    """Serialize the profile mapping, preserving scalar types and empty component lists."""
+def dump_yaml(profiles: Profiles) -> str:
+    """Render the complete profile document.
+    Why: A failed serialization must leave the original settings available.
+    Args: profiles contains the current named settings, including custom fields.
+    How: Use the safe YAML writer when available, otherwise check the flat representation by reading it back.
+    Returns: YAML text, or an exception when the available writer cannot preserve the data.
+    """
     if yaml is not None:
-        return yaml.dump(profiles, default_flow_style=False, sort_keys=False)
+        rendered: object = yaml.safe_dump(profiles, default_flow_style=False, sort_keys=False)
+        if not isinstance(rendered, str):
+            raise ValueError("Expected serialized YAML text")
+        return rendered
 
     lines = [
         "# ==============================================================================",
@@ -101,28 +155,82 @@ def dump_yaml(profiles: Dict[str, Any]) -> str:
                 lines.append(f"  {k}: {'true' if v else 'false'}")
             elif isinstance(v, list):
                 lines.append(f"  {k}:" if v else f"  {k}: []")
-                for item in v:
-                    lines.append(f'    - {json.dumps(str(item), ensure_ascii=False)}')
+                lines.extend(f'    - {json.dumps(item, ensure_ascii=False)}' for item in v)
             else:
                 lines.append(f'  {k}: {json.dumps(str(v), ensure_ascii=False)}')
         lines.append("")
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    if load_yaml(rendered) != profiles:
+        raise ValueError("These custom profile settings require PyYAML")
+    return rendered
 
 
-def load_profiles(profiles_path: str) -> Dict[str, Any]:
+def load_profiles(profiles_path: str) -> Profiles:
+    """Read the selected profile file.
+    Why: The CLI uses the same loader for provisioning, display and editing.
+    Args: profiles_path is the path selected by the caller.
+    How: Open the UTF-8 document and parse its profile mapping.
+    Returns: The parsed profiles. Missing files, I/O and parsing errors propagate.
+    """
     if not os.path.exists(profiles_path):
         raise FileNotFoundError(f"Profiles configuration file '{profiles_path}' not found.")
     with open(profiles_path, "r", encoding="utf-8") as f:
         return load_yaml(f.read())
 
 
-def save_profiles(profiles_path: str, profiles: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(profiles_path)), exist_ok=True)
-    with open(profiles_path, "w", encoding="utf-8") as f:
-        f.write(dump_yaml(profiles))
+def save_profiles(profiles_path: str, profiles: Profiles) -> None:
+    """Publish a profile document under the caller's maintenance lease.
+    Why: Readers need a complete document across writer failures and compatible alias paths.
+    Args: profiles_path selects the file and profiles contains the updated settings.
+    How: Stage UTF-8 bytes beside the resolved target, retain existing access metadata, sync and rename.
+    Returns: None on durable publication. I/O errors propagate, including a directory sync failure after rename.
+    """
+    content = dump_yaml(profiles)
+    # Installed compatibility aliases may point at the active profile file.
+    target = Path(profiles_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        previous = target.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and (not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1):
+        raise ValueError("Cannot replace a nonregular or multiply linked profile file")
+    fd, pending = tempfile.mkstemp(prefix=".profiles-", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            if previous is not None:
+                staged = os.fstat(fd)
+                if (staged.st_uid, staged.st_gid) != (previous.st_uid, previous.st_gid):
+                    os.fchown(fd, previous.st_uid, previous.st_gid)
+                os.fchmod(fd, stat.S_IMODE(previous.st_mode))
+                names = set(os.listxattr(target))
+                staged_names = set(os.listxattr(fd))
+                for name in staged_names - names:
+                    os.removexattr(fd, name)
+                for name in names:
+                    value = os.getxattr(target, name)
+                    if name not in staged_names or os.getxattr(fd, name) != value:
+                        os.setxattr(fd, name, value)
+            os.fsync(fd)
+        os.replace(pending, target)
+        directory = os.open(target.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(pending).unlink(missing_ok=True)
 
 
 def list_profiles(profiles_path: str, json_mode: bool = False) -> int:
+    """List the configured operational profiles.
+    Why: Operators and automation need a view of the same profile data.
+    Args: profiles_path selects the document and json_mode chooses structured output.
+    How: Load once and print either the profile mapping or the summary table.
+    Returns: Exit status 0 on success or 1 on a read failure.
+    """
     try:
         profiles = load_profiles(profiles_path)
     except Exception as e:
@@ -150,7 +258,12 @@ def list_profiles(profiles_path: str, json_mode: bool = False) -> int:
 
 
 def show_profile(profiles_path: str, name: str, json_mode: bool = False) -> int:
-    """Print one profile, including activation requirements, or return nonzero on lookup failure."""
+    """Show one operational profile and its component requirements.
+    Why: Operators need to see which settings and WordPress components provisioning will use.
+    Args: profiles_path selects the document, name selects the profile and json_mode requests JSON.
+    How: Look up the profile and print its complete mapping or its human-readable fields.
+    Returns: Exit status 0 on success or 1 on a read, lookup or display validation failure.
+    """
     try:
         profiles = load_profiles(profiles_path)
     except Exception as e:
@@ -179,20 +292,26 @@ def show_profile(profiles_path: str, name: str, json_mode: bool = False) -> int:
         print(f"Cloudflare:      {'Enabled' if p.get('cf', False) else 'Disabled'}")
         print(f"Timezone:        {p.get('timezone', 'UTC')}")
         print(f"Theme:           {p.get('theme', 'none') or 'none'}")
-        plugins = p.get("plugins", [])
-        if plugins:
-            print("Plugins:         " + ", ".join(plugins))
-        else:
-            print("Plugins:         none")
-        if p.get("required_plugins"):
-            print("Required plugins: " + ", ".join(p["required_plugins"]))
+        for key, label in (("plugins", "Plugins:         "), ("required_plugins", "Required plugins: ")):
+            plugins = p.get(key, [])
+            if not isinstance(plugins, list) or any(not isinstance(item, str) for item in plugins):
+                print(f"ERROR: {key} must contain a list of plugin slugs.", file=sys.stderr)
+                return 1
+            if plugins or key == "plugins":
+                print(label + (", ".join(plugins) or "none"))
         if p.get("require_theme"):
-            print("Required theme: " + p["theme"])
+            print(f"Required theme: {p.get('theme', '')}")
         print("==========================================================")
     return 0
 
 
-def get_profile(profiles_path: str, name: str, key: Optional[str] = None, default: Optional[str] = None) -> int:
+def get_profile(profiles_path: str, name: str, key: str | None = None, default: str | None = None) -> int:
+    """Read one profile or setting for the provisioning CLI.
+    Why: Shell callers need to distinguish an absent profile from an optional setting.
+    Args: profiles_path selects the document, name selects the profile, key selects a field and default supplies its fallback.
+    How: Print a full mapping or structured field as JSON, and scalar fields as text.
+    Returns: Exit status 0 on success, 1 on a read failure or 2 for a missing profile.
+    """
     try:
         profiles = load_profiles(profiles_path)
     except Exception as e:
@@ -224,7 +343,12 @@ def get_profile(profiles_path: str, name: str, key: Optional[str] = None, defaul
 # ==============================================================================
 
 def _get_key_raw() -> str:
-    """Reads raw keypresses using termios/tty if available."""
+    """Read one terminal navigation key.
+    Why: Interactive profile creation uses arrow keys without waiting for a line.
+    Args: None.
+    How: Enter raw mode, decode supported key sequences and restore the terminal settings in a finally block.
+    Returns: The key token or ordinary character. Terminal errors propagate to the menu fallback.
+    """
     import termios
     import tty
     fd = sys.stdin.fileno()
@@ -250,24 +374,18 @@ def _get_key_raw() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
 
 
-def interactive_select(title: str, options: List[Tuple[str, str, str]], default_idx: int = 0) -> str:
-    """
-    Renders an interactive selection menu.
-    options is a list of tuples: (Value, Label, Description)
-    Falls back gracefully to standard numbered input if raw mode is unavailable.
+def interactive_select(title: str, options: list[tuple[str, str, str]], default_idx: int = 0) -> str:
+    """Select an operational setting from a menu.
+    Why: Interactive and batch callers share the same predefined setting values.
+    Args: title labels the menu, options supplies nonempty value, label and description triples, and default_idx selects a valid initial index.
+    How: Return the batch default or prompt with terminal navigation and a numbered fallback.
+    Returns: The selected value. Aborted input exits with status 1.
     """
     if not sys.stdin.isatty():
         return options[default_idx][0]
 
     # Try raw mode navigation
-    can_raw = False
-    try:
-        import termios
-        can_raw = True
-    except ImportError:
-        pass
-
-    if can_raw:
+    if find_spec("termios") is not None:
         try:
             selected = default_idx
             sys.stdout.write("\033[?25l")  # Hide cursor
@@ -275,7 +393,7 @@ def interactive_select(title: str, options: List[Tuple[str, str, str]], default_
                 out_lines = [
                     f"\033[1;36m? {title}:\033[0m \033[2m(Use ↑/↓ arrow keys, Enter to confirm)\033[0m"
                 ]
-                for idx, (val, label, desc) in enumerate(options):
+                for idx, (_, label, desc) in enumerate(options):
                     if idx == selected:
                         pointer = "\033[1;32m❯\033[0m"
                         item = f"\033[1;32m{label:<20}\033[0m"
@@ -314,7 +432,7 @@ def interactive_select(title: str, options: List[Tuple[str, str, str]], default_
 
     # Numbered fallback prompt
     print(f"\n? {title}:")
-    for idx, (val, label, desc) in enumerate(options, 1):
+    for idx, (_, label, desc) in enumerate(options, 1):
         def_tag = " [Default]" if (idx - 1) == default_idx else ""
         print(f"  [{idx}] {label:<16} - {desc}{def_tag}")
     while True:
@@ -330,8 +448,13 @@ def interactive_select(title: str, options: List[Tuple[str, str, str]], default_
         print(f"Invalid option. Please enter a number between 1 and {len(options)}.")
 
 
-def interactive_text(prompt: str, default: str = "", validator: Optional[Callable[[str], bool]] = None, err_msg: str = "") -> str:
-    """Prompts for text input with an optional default and validator."""
+def interactive_text(prompt: str, default: str = "", validator: Callable[[str], bool] | None = None, err_msg: str = "") -> str:
+    """Read and validate one text setting.
+    Why: Profile creation supports defaults on both interactive and unattended terminals.
+    Args: prompt labels the setting, default supplies the empty-input value, validator optionally checks it and err_msg explains rejection.
+    How: Return the batch default or repeat the prompt until a value passes validation.
+    Returns: The selected text. Aborted input exits with status 1.
+    """
     if not sys.stdin.isatty():
         return default
 
@@ -351,6 +474,12 @@ def interactive_text(prompt: str, default: str = "", validator: Optional[Callabl
 
 
 def _valid_memory_limit(value: str) -> bool:
+    """Check a memory limit entered during profile creation.
+    Why: The interactive editor must apply the same limits as capacity admission.
+    Args: value is the entered memory setting, including any unit suffix.
+    How: Call the shared parser and translate its validation error into a prompt result.
+    Returns: True if the value is an accepted positive memory limit.
+    """
     try:
         parse_memory_limit(value, "profile memory_limit")
     except ValueError:
@@ -358,16 +487,19 @@ def _valid_memory_limit(value: str) -> bool:
     return True
 
 
-def create_profile(profiles_path: str, args: List[str]) -> int:
-    """
-    Creates an operational profile either via interactive TUI menu or via CLI flags.
+def create_profile(profiles_path: str, args: list[str]) -> int:
+    """Create one operational profile from flags and optional prompts.
+    Why: Operators configure reusable site defaults and explicit plugin or theme requirements.
+    Args: profiles_path selects the document and args contains the CLI operands and flags.
+    How: Load existing profiles, collect and validate settings, then publish the new entry.
+    Returns: Exit status 0 on creation or 1 on invalid input, duplicate name or persistence failure.
     """
     p_name = ""
     desc = ""
     php = ""
     mem = ""
     pool = ""
-    cf: Optional[bool] = None
+    cf: bool | None = None
     cache = ""
     theme = ""
     admin_u = ""
@@ -618,7 +750,12 @@ def create_profile(profiles_path: str, args: List[str]) -> int:
 
 
 def delete_profile(profiles_path: str, name: str) -> int:
-    """Deletes a custom operational profile."""
+    """Delete a named custom profile.
+    Why: Operators can retire unused profiles while retaining the core default.
+    Args: profiles_path selects the document and name identifies the custom profile.
+    How: Check the name, remove the entry from the loaded mapping and publish the remaining profiles.
+    Returns: Exit status 0 on deletion or 1 on an invalid name, missing profile or storage error.
+    """
     if not name:
         print("ERROR: Profile name is required. Usage: lsctl profile:delete <name>", file=sys.stderr)
         return 1
@@ -648,7 +785,13 @@ def delete_profile(profiles_path: str, name: str) -> int:
         return 1
 
 
-def main():
+def main() -> NoReturn:
+    """Dispatch the profile helper command.
+    Why: The installed CLI delegates profile operations to this entry point.
+    Args: None. Read the operation, profile path and remaining operands from sys.argv.
+    How: Dispatch list, show, get, create or delete and propagate the handler status.
+    Returns: Does not return. Exit with the handler status or 1 on invalid usage.
+    """
     if len(sys.argv) < 3:
         print("Usage: profiles.py <list|show|get|create|delete> <profiles_file> [args...]", file=sys.stderr)
         sys.exit(1)

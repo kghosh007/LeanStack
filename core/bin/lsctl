@@ -2349,7 +2349,6 @@ EOF
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        init_db
 
         PROFILE="default"
         DOMAIN=""
@@ -2366,7 +2365,7 @@ EOF
         CLI_CF=""
         CLI_TITLE=""
 
-        for arg in "$@"; do
+        for arg in "${@:2}"; do
             case $arg in
                 --force) ;;
                 --domain=*) DOMAIN="${arg#*=}" ;;
@@ -2376,7 +2375,7 @@ EOF
                 --admin-pass=*) CLI_ADMIN_PASS="${arg#*=}" ;;
                 --php=*) CLI_PHP="${arg#*=}" ;;
                 --acme-staging) ACME_STAGING=1; ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory ;;
-                --acme-*) echo "ERROR: Unknown ACME option '$arg'." >&2; exit 1 ;;
+                --acme-*) echo "ERROR: Unknown ACME option '${arg%%=*}'." >&2; exit 1 ;;
                 --placement=*) PLACEMENT="${arg#--placement=}" ;;
                 --pool-mode=*) CLI_POOL_MODE="${arg#*=}" ;;
                 --memory-limit=*) CLI_MEM_LIMIT="${arg#*=}" ;;
@@ -2384,6 +2383,8 @@ EOF
                 --cf) CLI_CF=1 ;;
                 --cf=*) [ "${arg#*=}" == "on" ] && CLI_CF=1 || CLI_CF=0 ;;
                 --site-title=*) CLI_TITLE="${arg#*=}" ;;
+                -*) printf "ERROR: Unknown site creation option '%s'.\n" "${arg%%=*}" >&2; exit 1 ;;
+                *) echo "ERROR: Unexpected positional argument for site creation. Use --domain=NAME." >&2; exit 1 ;;
             esac
         done
 
@@ -2404,6 +2405,7 @@ EOF
             exit 1
         fi
 
+        init_db
         # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
         create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
                        IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS)

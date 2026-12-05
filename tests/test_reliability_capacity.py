@@ -150,6 +150,16 @@ class SiteAdmissionTests(unittest.TestCase):
     def create(self, domain, *args):
         return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
 
+    def test_unknown_create_arguments_stop_before_registry_initialization(self):
+        for command in ("wp:create", "site:create"):
+            for argument in ("--dry-run", "--admin-password=private-value", "private-value"):
+                with self.subTest(command=command, argument=argument):
+                    result = self.invoke(command, "--domain=preview.example", "--admin-email=ops@example.net", argument)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("site creation", result.stderr)
+                    self.assertNotIn("private-value", result.stderr)
+                    self.assertFalse(self.registry.exists())
+
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

@@ -483,11 +483,6 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         with open(watcher_file, "r") as f:
             watcher_c = f.read()
 
-        # LS-01: Staging vhost suffixes .conf.staged and .conf.bak
-        self.assertIn(".conf.staged", lsctl_c)
-        self.assertIn(".conf.bak", lsctl_c)
-        self.assertIn("Rolling back PHP migration", lsctl_c)
-
         # LS-02: Global FastCGI cache wipe is eliminated from lsctl
         self.assertNotIn("rm -rf /var/cache/angie/fastcgi/*", lsctl_c)
         self.assertIn('find "$SITE_CACHE" -type f -delete', lsctl_c)
@@ -742,6 +737,47 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         finally:
             shutil.rmtree(sb["root"], ignore_errors=True)
 
+    def test_site_php_restores_serving_route_when_registration_is_refused(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        cli = [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"]
+        for refusal in ("ABORT, 'fixture refused version'", "IGNORE"):
+            with self.subTest(refusal=refusal):
+                with sqlite3.connect(sb["db_path"]) as db:
+                    db.execute(f"CREATE TRIGGER refuse_version BEFORE UPDATE OF php_version ON sites "
+                               f"BEGIN SELECT RAISE({refusal}); END")
+                failed = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                with open(sb["vhost_file"]) as stream:
+                    self.assertEqual(stream.read(), sb["vhost_original"])
+                self.assertTrue(os.path.exists(sb["old_pool"]))
+                self.assertFalse(os.path.exists(sb["new_pool"]))
+                self.assertTrue(os.path.exists(sb["site_cache_file"]))
+                with sqlite3.connect(sb["db_path"]) as db:
+                    self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
+                    db.execute("DROP TRIGGER refuse_version")
+        retry = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(os.path.exists(sb["sibling_file"]))
+
+    def test_site_php_preserves_existing_publication_files(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        for name, suffix in (("vhost_file", ".bak"), ("vhost_file", ".staged"),
+                             ("new_pool", ".staged"), ("new_pool", ".retiring")):
+            with self.subTest(name=name, suffix=suffix):
+                retained = sb[name] + suffix
+                with open(retained, "wb") as stream:
+                    stream.write(b"operator recovery file")
+                result = subprocess.run(
+                    [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"],
+                    env=sb["env"], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                with open(retained, "rb") as stream:
+                    self.assertEqual(stream.read(), b"operator recovery file")
+                self.assertFalse(os.path.exists(sb["new_pool"]))
+                os.unlink(retained)
+
     def test_site_php_success_and_cache_isolation(self):
         """Verify site:php updates vhost, cleans old pool/socket, purges per-site cache files without deleting directories, and preserves global/sibling caches."""
         sb = self._setup_sandbox()
@@ -835,7 +871,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             shutil.rmtree(sb["root"], ignore_errors=True)
 
     def test_site_php_rollback_on_systemctl_reload_failure(self):
-        """Verify site:php rollback occurs when angie -t succeeds but systemctl reload angie fails."""
+        """Two refused reloads keep both runtimes until the serving Angie route can be confirmed."""
         sb = self._setup_sandbox()
         try:
             # Mock angie success
@@ -872,10 +908,11 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
                 current_vhost = f.read()
             self.assertEqual(current_vhost, sb["vhost_original"])
             self.assertFalse(os.path.exists(sb["vhost_file"] + ".staged"))
-            self.assertFalse(os.path.exists(sb["vhost_file"] + ".bak"))
+            with open(sb["vhost_file"] + ".bak") as stream:
+                self.assertEqual(stream.read(), sb["vhost_original"])
 
-            # New pool/socket purged, old preserved
-            self.assertFalse(os.path.exists(sb["new_pool"]))
+            # Either FPM pool may still receive traffic from Angie.
+            self.assertTrue(os.path.exists(sb["new_pool"]))
             self.assertFalse(os.path.exists(sb["new_sock"]))
             self.assertTrue(os.path.exists(sb["old_pool"]))
             self.assertTrue(os.path.exists(sb["old_sock"]))

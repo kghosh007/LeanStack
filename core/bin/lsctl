@@ -259,18 +259,18 @@ withdraw_fpm_pool() {
     return 1
 }
 
-# Restore one PHP pool after failed validation, activation or registration.
-# Args: $1 is the admitted pool path, $2 its retained backup and $3 the FPM unit to reload, or empty before activation.
+# Restore a managed configuration after failed validation, activation or registration.
+# Args: $1 is the active file, $2 its retained backup and $3 the service to reload, or empty before activation.
 # Stdout: none. Write the retained backup path to stderr if recovery fails.
 # Returns: zero after restoring the previous bytes and requested reload, or nonzero with the backup retained.
-restore_pool_revision() {
-    local pool="$1" backup="$2" unit="$3"
-    if ! cp -aT -- "$backup" "${pool}.staged" || ! mv -fT -- "${pool}.staged" "$pool"; then
-        echo "ERROR: Could not restore the PHP pool. Previous configuration retained at $backup." >&2
+restore_config_revision() {
+    local active="$1" backup="$2" unit="$3"
+    if ! cp -aT -- "$backup" "${active}.staged" || ! mv -fT -- "${active}.staged" "$active"; then
+        echo "ERROR: Could not restore $active. Previous configuration retained at $backup." >&2
         return 1
     fi
     if [[ -n "$unit" ]] && ! systemctl reload "$unit"; then
-        echo "ERROR: Previous pool bytes restored but $unit reload failed. Retained $backup." >&2
+        echo "ERROR: Previous configuration restored but $unit reload failed. Retained $backup." >&2
         return 1
     fi
     rm -- "$backup"
@@ -1581,15 +1581,10 @@ else:
         PHP_ROOT="$(php_pool_root)"
         [ ! -d "${PHP_ROOT}/${NEW_PHP}" ] && { echo "ERROR: PHP ${NEW_PHP} is not installed on this system."; exit 1; }
 
-        SITE_ROW=$(db_query "SELECT user, php_version, pool_type, pool_mode, memory_limit, site_path FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query 'SELECT id,user,php_version,pool_mode,memory_limit,site_path FROM sites WHERE domain=?;' "$DOMAIN")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found."; exit 1; }
-
-        USER_NAME=$(echo "$SITE_ROW" | cut -d '|' -f 1)
-        OLD_PHP=$(echo "$SITE_ROW" | cut -d '|' -f 2)
-        POOL_TYPE=$(echo "$SITE_ROW" | cut -d '|' -f 3)
-        POOL_MODE=$(echo "$SITE_ROW" | cut -d '|' -f 4)
-        MEMORY_LIMIT=$(echo "$SITE_ROW" | cut -d '|' -f 5)
-        WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
+        IFS='|' read -r SITE_ID USER_NAME OLD_PHP POOL_MODE MEMORY_LIMIT WEB_ROOT <<< "$SITE_ROW"
+        [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
 
         [ "$OLD_PHP" == "$NEW_PHP" ] && { echo "Notice: Site is already executing on PHP ${NEW_PHP}."; exit 0; }
 
@@ -1612,10 +1607,19 @@ else:
                 fi
             done
         fi
-        if [[ -e "$OLD_RETIRED" || -L "$OLD_RETIRED" ]]; then
-            echo "ERROR: Existing FPM recovery file '$OLD_RETIRED'; reconcile the previous switch first." >&2
+        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
+        VHOST_STAGED="${VHOST_FILE}.staged"
+        VHOST_BAK="${VHOST_FILE}.bak"
+        if [[ ! -f "$VHOST_FILE" || -L "$VHOST_FILE" ]]; then
+            echo "ERROR: Virtual host file '$VHOST_FILE' is missing or is not a regular file." >&2
             exit 1
         fi
+        for retained in "$OLD_RETIRED" "${NEW_POOL}.retiring" "${NEW_POOL}.staged" "$VHOST_BAK" "$VHOST_STAGED"; do
+            if [[ -e "$retained" || -L "$retained" ]]; then
+                echo "ERROR: Review retained PHP switch file $retained before retrying." >&2
+                exit 1
+            fi
+        done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
         write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
         if ! validate_fpm_config "$NEW_PHP"; then
@@ -1646,43 +1650,46 @@ else:
             exit 1
         fi
 
-        # Update Angie Vhost atomically with staging
-        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
-        VHOST_STAGED="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf.staged"
-        VHOST_BAK="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf.bak"
-
-        if [ -f "$VHOST_FILE" ]; then
-            cp -p "$VHOST_FILE" "$VHOST_BAK"
-            cp -p "$VHOST_FILE" "$VHOST_STAGED"
-            sed -i -E "s|fastcgi_pass[[:space:]]+unix:[^;]*${USER_NAME}\.sock[[:space:]]*;|fastcgi_pass unix:${NEW_SOCKET};|g" "$VHOST_STAGED"
-
-            if ! grep -q "fastcgi_pass[[:space:]]\+unix:${NEW_SOCKET};" "$VHOST_STAGED"; then
-                echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
-                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
-                rm -f "$VHOST_STAGED" "$VHOST_BAK"
-                exit 1
-            fi
-
-            mv -f "$VHOST_STAGED" "$VHOST_FILE"
-
-            if ! (angie -t &>/dev/null && systemctl reload angie 2>/dev/null); then
-                echo "ERROR: Angie configuration test or reload failed. Rolling back PHP migration for ${DOMAIN}..." >&2
-                # Restore previous vhost bytes
-                [ -f "$VHOST_BAK" ] && mv -f "$VHOST_BAK" "$VHOST_FILE"
-                systemctl reload angie 2>/dev/null || true
-                # Withdraw the new allocation through its FPM service.
-                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
-                rm -f "$VHOST_STAGED"
-                exit 1
-            fi
-            rm -f "$VHOST_BAK"
-        else
-            echo "ERROR: Virtual host file '$VHOST_FILE' not found." >&2
+        cp -aT -- "$VHOST_FILE" "$VHOST_BAK"
+        cp -aT -- "$VHOST_FILE" "$VHOST_STAGED"
+        sed -i -E "s|fastcgi_pass[[:space:]]+unix:[^;]*${USER_NAME}\.sock[[:space:]]*;|fastcgi_pass unix:${NEW_SOCKET};|g" "$VHOST_STAGED"
+        if ! grep -Fq "fastcgi_pass unix:${NEW_SOCKET};" "$VHOST_STAGED"; then
+            echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
             withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            rm -- "$VHOST_STAGED" "$VHOST_BAK"
             exit 1
         fi
-
-        db_exec "UPDATE sites SET php_version='${NEW_PHP}' WHERE domain='${DOMAIN}';"
+        mv -fT -- "$VHOST_STAGED" "$VHOST_FILE"
+        SWITCH_STATUS=0
+        RESTORE_UNIT=""
+        angie -t || SWITCH_STATUS=$?
+        if (( SWITCH_STATUS == 0 )); then
+            # A failed reload can still have signalled the master.
+            RESTORE_UNIT=angie
+            systemctl reload angie || SWITCH_STATUS=$?
+        fi
+        if (( SWITCH_STATUS == 0 )); then
+            db_exec 'UPDATE sites SET php_version=? WHERE id=? AND domain=? AND php_version=?;' \
+                "$NEW_PHP" "$SITE_ID" "$DOMAIN" "$OLD_PHP" || SWITCH_STATUS=$?
+            if ! OBSERVED_PHP=$(db_query 'SELECT php_version FROM sites WHERE id=? AND domain=?;' "$SITE_ID" "$DOMAIN") ||
+                    [[ "$OBSERVED_PHP" != "$NEW_PHP" && "$OBSERVED_PHP" != "$OLD_PHP" ]]; then
+                echo "ERROR: Cannot confirm the registration for $DOMAIN. Retained both pools and $VHOST_BAK for recovery." >&2
+                exit 1
+            fi
+            if [[ "$OBSERVED_PHP" == "$NEW_PHP" ]]; then
+                SWITCH_STATUS=0
+            else
+                echo "ERROR: SQLite did not commit the new PHP version for $DOMAIN." >&2
+                (( SWITCH_STATUS != 0 )) || SWITCH_STATUS=1
+            fi
+        fi
+        if (( SWITCH_STATUS != 0 )); then
+            echo "ERROR: Rolling back PHP migration for $DOMAIN." >&2
+            restore_config_revision "$VHOST_FILE" "$VHOST_BAK" "$RESTORE_UNIT"
+            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            exit "$SWITCH_STATUS"
+        fi
+        rm -- "$VHOST_BAK"
 
         # Retain the old allocation in the inventory if its release fails.
         withdraw_fpm_pool "$OLD_POOL" "$OLD_SOCKET" "$OLD_PHP"
@@ -1752,13 +1759,13 @@ else:
         FPM_UNIT=""
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             if ! validate_fpm_config "$PHP_VER"; then
-                restore_pool_revision "$POOL_FILE" "$BACKUP" ""
+                restore_config_revision "$POOL_FILE" "$BACKUP" ""
                 echo "ERROR: PHP syntax check failed." >&2
                 exit 1
             fi
             FPM_UNIT="php${PHP_VER}-fpm"
             if ! systemctl reload "$FPM_UNIT"; then
-                restore_pool_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
+                restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
                 echo "ERROR: PHP-FPM reload failed. Restored and reloaded previous pool '$POOL_FILE'." >&2
                 exit 1
             fi
@@ -1774,7 +1781,7 @@ else:
             exit 1
         fi
         if [[ "$OBSERVED_MODE" != "$POOL_MODE" ]]; then
-            restore_pool_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
+            restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
             echo "ERROR: SQLite did not commit the new pool mode for $DOMAIN. Previous configuration restored." >&2
             (( DB_STATUS != 0 )) || DB_STATUS=1
             exit "$DB_STATUS"

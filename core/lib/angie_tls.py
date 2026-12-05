@@ -1,7 +1,9 @@
-"""Own the fallback pair used by Angie's variable-based TLS certificate directives."""
+"""Manage the fallback TLS pair and proven site-owned Angie ACME state."""
+import hashlib
 import os
 from pathlib import Path
 import pwd
+import re
 import shlex
 import stat
 import subprocess
@@ -13,7 +15,12 @@ MANAGED_WORKER = "www-data"
 
 
 def worker_uid(directory: Path) -> int:
-    """Resolve the named Angie worker from the host's main configuration before changing key access."""
+    """Resolve the unprivileged worker before changing key access.
+    Why: A variable-backed certificate is opened by the configured worker.
+    Args: directory is the absolute Angie configuration directory.
+    How: Parse one main-context user directive and resolve the account through NSS.
+    Returns: The worker UID. Missing native configuration or an ambiguous directive raises ValueError.
+    """
     config = directory / "angie.conf"
     if config.is_file():
         # Only an explicit main-context directive can authorize access to a private key.
@@ -40,7 +47,12 @@ def worker_uid(directory: Path) -> int:
 
 
 def worker_key_access(key: Path, uid: int, *, apply: bool = False) -> bool:
-    """Check or set a POSIX ACL granting only the owner and one unprivileged worker access."""
+    """Check the fallback key ACL and optionally install it.
+    Why: Only the key owner and the selected worker need access.
+    Args: key is the private key path, uid is the positive worker UID, and apply enables mutation.
+    How: Optionally apply the exact POSIX ACL and compare all entries returned by getfacl.
+    Returns: True on an exact match. Invalid UIDs and native tool errors propagate.
+    """
     if uid <= 0:
         raise ValueError("Angie fallback keys require an unprivileged worker")
     rules = ["user::rw-", f"user:{uid}:r--", "group::---", "mask::r--", "other::---"]
@@ -54,8 +66,10 @@ def worker_key_access(key: Path, uid: int, *, apply: bool = False) -> bool:
 def prepare_fallback(directory: Path, uid: int, *, defer_existing_acl: bool = False) -> None:
     """Keep the host-owned key, issue its missing certificate and verify least-privilege read access.
 
-    The caller holds the host maintenance lease. Upgrade defers the existing ACL to
-    its recorded configuration transaction. An orphan certificate needs operator review.
+    Why: Angie needs a usable fallback while ACME issuance is pending.
+    Args: directory is the Angie configuration root, uid is the worker UID, and defer_existing_acl leaves ACL publication to upgrade.
+    How: Under the caller's lease, publish missing assets without replacement and verify the matching public keys.
+    Returns: None on success. Conflicts, ACL failures and OpenSSL errors propagate.
     """
     ssl = directory / "ssl"
     if ssl.is_symlink() or directory.is_symlink():
@@ -98,9 +112,173 @@ def prepare_fallback(directory: Path, uid: int, *, defer_existing_acl: bool = Fa
         raise RuntimeError("Fallback key ACL verification failed")
 
 
+def private_directory(directory: Path) -> bool:
+    """Check a private ACME directory before inspecting its children.
+    Why: Aliases and other writers invalidate ownership evidence.
+    Args: directory is the absolute state root or client directory.
+    How: Compare the canonical path, file type, effective owner and mode with the native private layout.
+    Returns: True for a real administrator-owned 0700 directory. Filesystem inspection errors propagate.
+    """
+    info = directory.lstat()
+    return (directory.resolve() == directory and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+
+
+def acme_marker(directory: Path, domain: str, user: str, token: str) -> Path:
+    """Name the ownership marker for one native client directory.
+    Why: A client name can survive retirement and Unix names can be reused.
+    Args: directory is the private client directory, domain and user identify the site, and token is its 32-digit operation nonce.
+    How: Hash the site identity, nonce and directory device and inode into a bounded filename.
+    Returns: The expected path of the empty marker. Invalid nonces or inaccessible directories raise an error.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("Invalid ACME ownership token")
+    info = directory.lstat()
+    identity = f"{domain}\n{user}\n{token}\n{info.st_dev}:{info.st_ino}\n".encode("ascii")
+    return directory / (".leanstack-owner-" + hashlib.sha256(identity).hexdigest())
+
+
+def owns_acme_state(marker: Path) -> bool:
+    """Verify the root-issued marker without opening its target.
+    Why: Historical directories and copied or edited markers must survive retirement.
+    Args: marker is the expected operation-bound path below a verified private directory.
+    How: Inspect the entry itself and require a single-link, empty, private regular file.
+    Returns: True only for an exact private regular file. A missing or substituted marker returns False.
+    """
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0)
+
+
+def publish_acme_directory(directory: Path, domain: str, user: str, token: str) -> None:
+    """Publish a marked client directory without replacing an existing filesystem entry.
+    Why: A process may die between mkdir and issuing proof. The public directory must already carry proof when it appears.
+    Args: directory is the unused client path under the private root, domain and user select the site, and token binds its creation.
+    How: Complete the deterministic private stage, then rename without clobbering and verify the published marker.
+    Returns: None on verified publication. Conflicts and filesystem errors preserve the stage for inspection.
+    """
+    stage = directory.parent / (".leanstack-stage-" + token)
+    stage.mkdir(mode=0o700, exist_ok=True)
+    if not private_directory(stage):
+        raise ValueError(f"Unverified ACME stage: {stage}")
+    marker = acme_marker(stage, domain, user, token)
+    if any(entry != marker for entry in stage.iterdir()):
+        raise ValueError(f"Unexpected files in ACME stage: {stage}")
+    if not os.path.lexists(marker):
+        marker.touch(mode=0o600, exist_ok=False)
+    if not owns_acme_state(marker):
+        raise ValueError(f"Invalid ACME ownership marker in {stage}")
+    subprocess.run(["mv", "-nT", "--", stage, directory], check=True, timeout=10)
+    if os.path.lexists(stage) or not owns_acme_state(acme_marker(directory, domain, user, token)):
+        raise ValueError(f"ACME client publication conflict: {directory}")
+
+
+def acme_client_referenced(directory: Path) -> bool:
+    """Inspect the effective configuration after the selected vhost has been withdrawn.
+    Why: Another server block may still select this client or its files.
+    Args: directory is the validated, canonical native ACME client directory.
+    How: Stream validated configuration, checking client names and absolute path aliases. Oversized or ambiguous path lines retain the state.
+    Returns: True on a reference. Native validation and timeout errors propagate before any key is removed.
+    """
+    needle = directory.name.encode("ascii").lower()
+    found = False
+    with subprocess.Popen(["timeout", "15", "angie", "-T"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as check:
+        assert check.stdout is not None  # stdout is the pipe requested above.
+        while line := check.stdout.readline(65537):
+            if len(line) > 65536 or needle in line.lower():
+                found = True
+            if found or b"/" not in line:
+                continue
+            try:
+                fields = shlex.split(os.fsdecode(line), comments=True)
+            except ValueError:
+                found = True
+                continue
+            for field in fields:
+                path = Path(field.rstrip(";"))
+                if path.is_absolute():
+                    resolved = path.resolve()
+                    if (resolved.is_relative_to(directory) or resolved == directory.parent
+                            or ("$" in field and resolved.is_relative_to(directory.parent))):
+                        found = True
+                        break
+        if check.wait() != 0:
+            raise RuntimeError("Cannot verify remaining Angie references; ACME state retained")
+    return found
+
+
+def manage_acme_state(action: str, root: Path, domain: str, user: str, token: str) -> None:
+    """Claim or retire native state for one registered ACME client under the caller's lease.
+    Why: Domain-shaped paths and live certificate files alone do not establish exclusive ownership.
+    Args: action is claim or retire, root is Angie's state root, domain and user select the site, and token binds its operation.
+    How: Claim exclusively, then require matching proof, known files and no remaining config reference before retirement.
+    Returns: None on success or reported preservation. Conflicting claims, inspection errors and failed removals propagate.
+    """
+    if (action not in {"claim", "retire"} or not root.is_absolute()
+            or len(domain) > 253 or not all(re.fullmatch(r"[A-Za-z0-9-]{1,63}", label) for label in domain.split("."))
+            or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user)):
+        raise ValueError("Invalid ACME site identity")
+    if action == "claim" and (not re.fullmatch(r"[0-9a-f]{32}", token) or root.resolve() != root):
+        raise ValueError("Invalid ACME creation token or aliased state root")
+    if action == "retire" and not os.path.lexists(root):
+        return
+    parent = root.parent.stat()
+    protected_parent = root.parent.resolve() == root.parent and parent.st_uid == os.geteuid() and not parent.st_mode & 0o022
+    if action == "claim" and protected_parent and not os.path.lexists(root):
+        root.mkdir(mode=0o700)
+    if not protected_parent or not private_directory(root):
+        if action == "claim":
+            raise ValueError(f"Unsafe ACME state root: {root}")
+        print(f"Preserved ACME storage at {root}: state root ownership is unverified.", file=sys.stderr)
+        return
+    client = "ls_" + user
+    directory = root / client
+    if action == "retire":
+        for legacy in (root / domain, root / ("acme_" + re.sub("[^a-z0-9]", "_", domain.lower()))):
+            if os.path.lexists(legacy):
+                print(f"Preserved historical ACME state at {legacy}: exclusive ownership is unverified.", file=sys.stderr)
+        if not os.path.lexists(directory):
+            return
+    elif not os.path.lexists(directory):
+        publish_acme_directory(directory, domain, user, token)
+        return
+    marker = acme_marker(directory, domain, user, token) if token and private_directory(directory) else None
+    if marker is None or not owns_acme_state(marker):
+        if action == "claim":
+            raise ValueError(f"ACME client already exists without matching ownership: {directory}")
+        print(f"Preserved ACME state at {directory}: ownership proof is missing or changed.", file=sys.stderr)
+        return
+    filenames = ("certificate.pem", "private.key", "account.key")
+    for entry in directory.iterdir():
+        info = entry.lstat()
+        if (entry.name not in (*filenames, marker.name) or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid != os.geteuid()):
+            if action == "claim":
+                raise ValueError(f"Unexpected directory entry in ACME client {directory}")
+            print(f"Preserved ACME state at {directory}: unexpected directory entry.", file=sys.stderr)
+            return
+    if action == "claim":
+        return
+    if acme_client_referenced(directory):
+        print(f"Preserved ACME state at {directory}: another configuration still references the client.", file=sys.stderr)
+        return
+    for name in filenames:
+        (directory / name).unlink(missing_ok=True)
+    marker.unlink()
+    directory.rmdir()
+
+
 if __name__ == "__main__":
     try:
-        root = Path(sys.argv[1])
-        prepare_fallback(root, worker_uid(root))
+        if len(sys.argv) == 6:
+            manage_acme_state(sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
+        elif len(sys.argv) == 2:
+            root = Path(sys.argv[1])
+            prepare_fallback(root, worker_uid(root))
+        else:
+            raise ValueError("Expected the fallback directory or a site ACME operation")
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        sys.exit(f"Angie fallback TLS preparation failed: {error}")
+        sys.exit(f"Angie TLS operation failed: {error}")

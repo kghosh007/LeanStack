@@ -17,6 +17,7 @@ from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'core/lib'))
 import valkey
+import angie_tls
 from test_redis_acl import acl_server
 import test_reliability_locking as locking
 
@@ -32,6 +33,7 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.fixture.env['LEANSTACK_SIMULATE_CORES'] = '8'
         self.root, self.host = self.fixture.root, self.fixture.host
         (self.host / 'home').mkdir(mode=0o755)
+        (self.host / 'var/lib/angie').mkdir(mode=0o755, parents=True)
         self.user_deleted = self.root / 'user-deleted'
         self.user_added = self.root / 'user-added'
         self.services = self.root / 'services'
@@ -332,6 +334,86 @@ exit 0""")
             finally:
                 stop.set()
                 worker.join()
+
+    def test_retirement_removes_owned_acme_state_and_reports_legacy_directories(self):
+        domain = 'interrupted.example.test'
+        account, user = self.interrupt_account_creation()
+        self.fixture.assert_ok(self.fixture.create(domain))
+        store = self.host / 'var/lib/angie/acme'
+        client = store / ('ls_' + user)
+        marker, = client.glob('.leanstack-owner-*')
+        self.assertTrue(marker.is_file())
+        for filename in ('certificate.pem', 'private.key', 'account.key'):
+            (client / filename).write_bytes(b'synthetic native state')
+        legacy = [store / domain, store / 'acme_interrupted_example_test']
+        for directory in legacy:
+            directory.mkdir()
+            (directory / 'account.key').write_bytes(b'preserve')
+        delete = self.fixture.stubs / 'userdel'
+        with delete.open('a') as stub:
+            stub.write('rm -f -- ' + shlex.quote(str(account)) + '\n')
+        result = self.fixture.control('lsctl', 'site:delete', domain, '--force')
+        self.fixture.assert_ok(result)
+        self.assertFalse(client.exists())
+        for directory in legacy:
+            self.assertIn(str(directory), result.stderr)
+            self.assertEqual((directory / 'account.key').read_bytes(), b'preserve')
+        self.unchanged_other()
+
+    def test_acme_owner_refuses_foreign_entries_changed_proof_and_remaining_references(self):
+        store = self.root / 'acme'
+        user, domain, token = 'tenant_abcd', 'site.example.test', 'a' * 32
+        client = store / ('ls_' + user)
+        angie_tls.manage_acme_state('claim', store, domain, user, token)
+        target = client / 'account.key'
+        target.write_bytes(b'preserve')
+        args = ['python3', '-I', str(self.fixture.payload / 'core/lib/angie_tls.py')]
+
+        def run(action, nonce=token):
+            return subprocess.run([*args, action, str(store), domain, user, nonce],
+                                  env=self.fixture.env, text=True, capture_output=True, timeout=5)
+
+        result = run('claim', 'b' * 32)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('without matching ownership', result.stderr)
+        self.assertIn('ownership proof', run('retire', 'b' * 32).stderr)
+        self.assertEqual(target.read_bytes(), b'preserve')
+        alias = client / 'operator-link'
+        alias.symlink_to(target)
+        self.assertIn('unexpected directory entry', run('retire').stderr)
+        self.assertTrue(alias.is_symlink())
+        alias.unlink()
+        self.fixture.stub('angie', 'echo "ssl_certificate /var/lib/angie/acme/ls_tenant_abcd/certificate.pem;"')
+        self.assertIn('another configuration', run('retire').stderr)
+        self.assertEqual(target.read_bytes(), b'preserve')
+        alternate = self.root / 'other-certificate.key'
+        alternate.symlink_to(target)
+        self.fixture.stub('angie', 'echo ' + shlex.quote(f'ssl_certificate_key "{alternate}";'))
+        self.assertIn('another configuration', run('retire').stderr)
+        self.assertEqual(target.read_bytes(), b'preserve')
+        self.fixture.stub('angie', 'exit 43')
+        self.assertNotEqual(run('retire').returncode, 0)
+        self.assertEqual(target.read_bytes(), b'preserve')
+        self.fixture.stub('angie', 'exit 0')
+        self.fixture.assert_ok(run('retire'))
+        self.assertFalse(client.exists())
+
+    def test_acme_claim_reuses_its_private_stage_after_failed_publication(self):
+        store = self.root / 'acme'
+        token = 'c' * 32
+        args = ['python3', '-I', str(self.fixture.payload / 'core/lib/angie_tls.py'), 'claim',
+                str(store), 'retry.example.test', 'tenant_cafe', token]
+        self.fixture.stub('mv', 'exit 43')
+        failed = subprocess.run(args, env=self.fixture.env, text=True, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        client = store / 'ls_tenant_cafe'
+        self.assertFalse(client.exists())
+        stage = store / ('.leanstack-stage-' + token)
+        inode = stage.stat().st_ino
+        self.fixture.stub('mv', 'exec /usr/bin/mv "$@"')
+        self.fixture.assert_ok(subprocess.run(args, env=self.fixture.env, text=True, capture_output=True))
+        self.assertEqual(client.stat().st_ino, inode)
+        self.assertFalse(stage.exists())
 
     def test_inactive_shop_plugin_aborts_create_and_allows_retry(self) -> None:
         """Reject a successful installer whose WooCommerce activation did not persist."""

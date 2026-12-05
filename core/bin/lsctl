@@ -213,12 +213,13 @@ write_pool_file() {
     mv "$staged" "$dest"
 }
 
-# Validate the pool configuration with the requested PHP runtime.
-# Args: $1 is the admitted PHP major.minor version.
-# Stdout: native validator diagnostics. Missing or mismatched binaries are reported on stderr.
-# Returns: the validator status, or one if a matching executable is unavailable.
-validate_fpm_config() {
+# Validate the admitted PHP configuration and activate it gracefully under the host lease.
+# Args: $1 is the admitted PHP major.minor version whose pool was just written.
+# Stdout: native diagnostics. FPM_RELOAD_UNIT identifies the service that may have received a signal.
+# Returns: zero after accepted reload, otherwise the failed validation or service status.
+activate_fpm_pool() {
     local version="$1" binary version_output
+    FPM_RELOAD_UNIT=""
     if binary=$(type -P "php-fpm${version}"); then
         :
     elif [[ -x "/usr/sbin/php-fpm${version}" ]]; then
@@ -230,7 +231,9 @@ validate_fpm_config() {
         echo "ERROR: Required PHP-FPM validator for ${version} unavailable." >&2
         return 1
     fi
-    leanstack_maintenance_external "$binary" -t
+    leanstack_maintenance_external "$binary" -t || return $?
+    FPM_RELOAD_UNIT="php${version}-fpm"
+    systemctl reload "$FPM_RELOAD_UNIT"
 }
 
 # Withdraw one PHP pool after a switch or on rollback while holding the host lease.
@@ -455,7 +458,7 @@ create_withdraw_services() {
         done
         angie -t && systemctl reload angie || return $?
     fi
-    [[ "$CREATE_FPM_RELOADED" == 1 ]] || return 0
+    [[ -n "$FPM_RELOAD_UNIT" ]] || return 0
     withdraw_fpm_pool "$POOL_FILE" "$SOCKET_PATH" "$PHP_VER" || return $?
     # A graceful reload may close its listener while an older child finishes a request.
     for attempt in {0..8}; do
@@ -1645,23 +1648,22 @@ else:
         done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
         write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
-        if ! validate_fpm_config "$NEW_PHP"; then
-            echo "ERROR: PHP syntax check failed." >&2
-            rm -f -- "$NEW_POOL"
-            exit 1
-        fi
-        if systemctl reload "php${NEW_PHP}-fpm"; then
-            :
-        else
+        activate_fpm_pool "$NEW_PHP" || {
             status=$?
-            echo "ERROR: PHP-FPM reload failed before switching $DOMAIN." >&2
-            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP" || exit 1
+            if [[ -n "$FPM_RELOAD_UNIT" ]]; then
+                echo "ERROR: PHP-FPM reload failed before switching $DOMAIN." >&2
+                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP" || exit 1
+            else
+                echo "ERROR: PHP syntax check failed." >&2
+                rm -- "$NEW_POOL"
+            fi
             exit "$status"
-        fi
+        }
 
         READY=0
         for i in {1..8}; do
-            if [[ -S "$NEW_SOCKET" || ( -n "${LEANSTACK_ROOT:-}" && -n "${LEANSTACK_SKIP_SOCKET_WAIT:-}" ) ]]; then
+            if [[ -n "${LEANSTACK_ROOT:-}" && -n "${LEANSTACK_SKIP_SOCKET_WAIT:-}" ]] ||
+                    { [[ -S "$NEW_SOCKET" ]] && [[ "$(site_fpm_listener "$NEW_SOCKET")" == 1 ]]; }; then
                 READY=1
                 break
             fi
@@ -1779,19 +1781,18 @@ else:
         done
         cp -aT -- "$POOL_FILE" "$BACKUP"
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
-        FPM_UNIT=""
-        if [ -z "${LEANSTACK_ROOT:-}" ]; then
-            if ! validate_fpm_config "$PHP_VER"; then
-                restore_config_revision "$POOL_FILE" "$BACKUP" ""
-                echo "ERROR: PHP syntax check failed." >&2
-                exit 1
-            fi
-            FPM_UNIT="php${PHP_VER}-fpm"
-            if ! systemctl reload "$FPM_UNIT"; then
-                restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
-                echo "ERROR: PHP-FPM reload failed. Restored and reloaded previous pool '$POOL_FILE'." >&2
-                exit 1
-            fi
+        FPM_RELOAD_UNIT=""
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+            activate_fpm_pool "$PHP_VER" || {
+                status=$?
+                restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_RELOAD_UNIT" || exit 1
+                if [[ -n "$FPM_RELOAD_UNIT" ]]; then
+                    echo "ERROR: PHP-FPM reload failed. Restored and reloaded previous pool '$POOL_FILE'." >&2
+                else
+                    echo "ERROR: PHP syntax check failed. Previous configuration restored." >&2
+                fi
+                exit "$status"
+            }
         fi
         # A lost write acknowledgement and an ignored SQLite UPDATE need independent readback.
         DB_STATUS=0
@@ -1804,7 +1805,7 @@ else:
             exit 1
         fi
         if [[ "$OBSERVED_MODE" != "$POOL_MODE" ]]; then
-            restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_UNIT"
+            restore_config_revision "$POOL_FILE" "$BACKUP" "$FPM_RELOAD_UNIT"
             echo "ERROR: SQLite did not commit the new pool mode for $DOMAIN. Previous configuration restored." >&2
             (( DB_STATUS != 0 )) || DB_STATUS=1
             exit "$DB_STATUS"
@@ -2195,7 +2196,7 @@ if theme:
         SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
         CREATE_OWNER="$BASHPID"
         CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL= CREATE_HOSTS=0
-        CREATE_USER=0 CREATE_ACME_STATE=0 CREATE_DB=0 CREATE_DB_USER=0 CREATE_FPM_RELOADED=0 CREATE_ANGIE_RELOADED=0
+        CREATE_USER=0 CREATE_ACME_STATE=0 CREATE_DB=0 CREATE_DB_USER=0 FPM_RELOAD_UNIT="" CREATE_ANGIE_RELOADED=0
         CREATE_STAGE="identity preflight for $DOMAIN"
         trap 'create_finish "$?"' EXIT
 
@@ -2344,10 +2345,11 @@ EOF
         write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
 
         CREATE_STAGE="PHP-FPM validation for $USER_NAME"
-        validate_fpm_config "$PHP_VER"
-        CREATE_STAGE="PHP-FPM reload for $USER_NAME"
-        CREATE_FPM_RELOADED=1
-        systemctl reload "php${PHP_VER}-fpm"
+        activate_fpm_pool "$PHP_VER" || {
+            status=$?
+            [[ -z "$FPM_RELOAD_UNIT" ]] || CREATE_STAGE="PHP-FPM reload for $USER_NAME"
+            exit "$status"
+        }
         TARGET_SOCKET="unix:${SOCKET_PATH}"
 
         # Cryptographic Salts

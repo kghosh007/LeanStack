@@ -21,6 +21,7 @@ import re
 import json
 import sqlite3
 import subprocess
+from contextlib import closing
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LINTER_BIN = os.path.join(BASE_DIR, "core", "bin", "cp-nginx-linter")
@@ -655,7 +656,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
                     self.assertFalse(os.path.exists(sb["new_pool"]))
                     with open(sb["vhost_file"]) as stream:
                         self.assertEqual(stream.read(), sb["vhost_original"])
-                    with sqlite3.connect(sb["db_path"]) as db:
+                    with closing(sqlite3.connect(sb["db_path"])) as db:
                         self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
                     os.unlink(fixture)
                     os.rename(ambient, fixture)
@@ -685,7 +686,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         self.assertTrue(os.path.exists(sb["old_pool"]))
         with open(sb["vhost_file"]) as stream:
             self.assertEqual(stream.read(), sb["vhost_original"])
-        with sqlite3.connect(sb["db_path"]) as db:
+        with closing(sqlite3.connect(sb["db_path"])) as db:
             self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone()[0], "8.2")
 
     def test_site_php_rollback_on_angie_failure(self):
@@ -743,7 +744,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         cli = [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"]
         for refusal in ("ABORT, 'fixture refused version'", "IGNORE"):
             with self.subTest(refusal=refusal):
-                with sqlite3.connect(sb["db_path"]) as db:
+                with closing(sqlite3.connect(sb["db_path"])) as db, db:
                     db.execute(f"CREATE TRIGGER refuse_version BEFORE UPDATE OF php_version ON sites "
                                f"BEGIN SELECT RAISE({refusal}); END")
                 failed = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
@@ -753,7 +754,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
                 self.assertTrue(os.path.exists(sb["old_pool"]))
                 self.assertFalse(os.path.exists(sb["new_pool"]))
                 self.assertTrue(os.path.exists(sb["site_cache_file"]))
-                with sqlite3.connect(sb["db_path"]) as db:
+                with closing(sqlite3.connect(sb["db_path"])) as db, db:
                     self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
                     db.execute("DROP TRIGGER refuse_version")
         retry = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
@@ -987,6 +988,14 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
             # Unset LEANSTACK_SKIP_SOCKET_WAIT so it tests the socket waiting loop
             env = sb["env"].copy()
             env.pop("LEANSTACK_SKIP_SOCKET_WAIT", None)
+            # A closed listener leaves a socket inode that still satisfies Bash's -S test.
+            env["FIXTURE_SOCKET"] = sb["new_sock"]
+            with open(os.path.join(sb["bin_dir"], "systemctl"), "w") as manager:
+                manager.write("""#!/bin/sh
+if [ "$*" = "reload php8.3-fpm" ] && [ ! -e "$FIXTURE_SOCKET" ]; then
+    python3 -c 'import os,socket; s=socket.socket(socket.AF_UNIX); s.bind(os.environ["FIXTURE_SOCKET"]); s.close()'
+fi
+""")
 
             lsctl_bin = os.path.join(BASE_DIR, "core", "bin", "lsctl")
             res = subprocess.run(

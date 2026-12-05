@@ -19,18 +19,23 @@ from pathlib import Path
 
 
 def get_connection(db_path: str) -> sqlite3.Connection:
-    """Open the registry with named columns. The caller owns the connection."""
+    """Open the SQLite registry with named result columns.
+    Why: Callers use the column names across supported registry generations.
+    Args: db_path selects the SQLite file, creating it when SQLite permits.
+    How: Connect and select sqlite3.Row as the row factory.
+    Returns: An open connection owned by the caller. SQLite connection errors propagate.
+    """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str:
-    """Publish an immutable, standalone SQLite snapshot; never replace a backup.
-
-    The deadline bounds SQLite work/retries, not an uninterruptible filesystem
-    operation. A directory-sync error after publication leaves an unconfirmed
-    new artifact and raises; no existing destination is ever overwritten.
+    """Publish a consistent standalone SQLite snapshot.
+    Why: Recovery needs an integrity-checked backup without displacing an existing artifact.
+    Args: db_path is the existing source, destination is a new file, and timeout_seconds is a finite positive SQLite deadline.
+    How: Copy in pages, finalize the snapshot journal, check integrity, sync, then publish with a no-replace link.
+    Returns: Absolute backup path. A directory sync failure after publication leaves the new file unconfirmed. Filesystem calls may outlast the deadline.
     """
     timeout_seconds = float(timeout_seconds)
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -43,7 +48,12 @@ def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def check_deadline(*_: int) -> None:
-        """Stop an expired operation, ignoring the optional SQLite backup progress counters."""
+        """Stop a snapshot that exceeds its SQLite deadline.
+        Why: Contention during a backup must eventually return control to the operator.
+        Args: _ receives SQLite progress counters when called as a callback and is empty for explicit checks.
+        How: Compare the monotonic clock with the deadline captured by backup.
+        Returns: None within budget. Raise TimeoutError at or beyond the deadline.
+        """
         if time.monotonic() >= deadline:
             raise TimeoutError("SQLite backup timed out")
 
@@ -82,7 +92,12 @@ def backup(db_path: str, destination: str, timeout_seconds: float = 30.0) -> str
 
 
 def execute(db_path: str, sql: str, params: Sequence[object] | None = None) -> int:
-    """Commit one bound statement, or a batch of unbound statements, and return the last row count."""
+    """Run a registry mutation and report its last row count.
+    Why: The CLI accepts either bound parameters or a batch of simple unbound statements.
+    Args: db_path selects the registry, sql contains statements and params optionally provides bindings for one statement.
+    How: Run the bound statement or split an unbound batch on semicolons, commit, then close the connection.
+    Returns: SQLite rowcount for the last statement. Execution or commit errors propagate.
+    """
     conn = get_connection(db_path)
     cur = conn.cursor()
     try:
@@ -99,7 +114,12 @@ def execute(db_path: str, sql: str, params: Sequence[object] | None = None) -> i
 
 
 def query(db_path: str, sql: str, params: Sequence[object] | None = None) -> list[sqlite3.Row]:
-    """Return named result rows from one query. SQLite reports invalid bindings to the caller."""
+    """Read the rows for one registry query.
+    Why: CLI consumers need named columns after the connection closes.
+    Args: db_path selects the registry, sql is the query and params optionally supplies its positional bindings.
+    How: Execute the query, fetch all results and close the connection.
+    Returns: Named rows in SQLite result order. Query and binding errors propagate.
+    """
     conn = get_connection(db_path)
     cur = conn.cursor()
     try:
@@ -113,7 +133,12 @@ def query(db_path: str, sql: str, params: Sequence[object] | None = None) -> lis
 
 
 def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentials: bool = False) -> int:
-    """Print a registered site and its pending retirement backup, redacting credentials unless requested."""
+    """Print one registration and any matching pending retirement.
+    Why: An operator needs site status while credentials stay redacted by default.
+    Args: db_path selects the registry, domain selects the site, json_mode requests JSON and show_credentials opts into disclosure.
+    How: Read the registration and optional matching checkpoint, apply redaction, then render the selected format.
+    Returns: Status 0 on success or 1 when the database or site is absent. SQLite errors propagate.
+    """
     if not os.path.exists(db_path):
         if json_mode:
             print(json.dumps({"error": "Database not initialized"}, indent=2))
@@ -176,7 +201,12 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
 
 
 def registered_cron_sites(db_path: str, domain_filter: str | None = None) -> list[tuple[object, object, object, object, object]]:
-    """Read raw ID, domain, user, path and PHP version in ID order for validation by the cron dispatcher."""
+    """Read candidate site registrations for cron dispatch.
+    Why: The scheduler validates raw registry fields before launching a tenant job.
+    Args: db_path selects the registry and domain_filter optionally selects one exact domain.
+    How: Open the database read-only with a two-second lock timeout, select five columns and order by registration ID.
+    Returns: Rows of ID, domain, Unix user, site path and PHP version. A missing database yields an empty list.
+    """
     path = Path(db_path)
     if not path.exists():
         return []
@@ -188,16 +218,23 @@ def registered_cron_sites(db_path: str, domain_filter: str | None = None) -> lis
 
 
 def cron_sites(db_path: str, domain_filter: str | None = None) -> int:
-    """Print the four legacy pipe-delimited cron fields for each selected registration."""
+    """Print the legacy cron site list.
+    Why: Existing shell callers read four pipe-delimited fields per registration.
+    Args: db_path selects the registry and domain_filter optionally selects one domain.
+    How: Reuse the scheduler query and print the legacy fields in registration order.
+    Returns: Status 0 after writing all rows. Registry read errors propagate.
+    """
     for _, domain, user, site_path, version in registered_cron_sites(db_path, domain_filter):
         print(f"{domain}|{user}|{site_path}|{version}")
     return 0
 
 
 def finish_site_creation(db_path: str, token: str, fields: Sequence[str]) -> None:
-    """Register the 18 site fields in schema order and release the pending account under the host lease.
-
-    A mismatched domain, account or operation token, or a failed insert, leaves the checkpoint intact.
+    """Commit a new site registration under the caller's maintenance lease.
+    Why: A failed insert or changed account reservation must leave the pending checkpoint available.
+    Args: db_path selects the registry, token binds the pending account and fields contains 18 values in registration order.
+    How: Delete the matching pending claim and insert the new site in one SQLite transaction.
+    Returns: None on commit. Invalid fields, a stale claim or a database error abort registration.
     """
     if len(fields) != 18:
         raise ValueError("Expected all 18 site registration fields")
@@ -213,9 +250,11 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str]) -> Non
 
 
 def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
-    """Commit verified teardown under the host lease and retain the latest retired ID for the domain.
-
-    A changed binding or failed SQLite write rolls back the receipt, registration and dump checkpoint together.
+    """Commit verified teardown under the caller's maintenance lease.
+    Why: Domain reuse must never retire a newer registration or consume its dump checkpoint.
+    Args: db_path selects the registry, domain names the site and site_id is the positive signed 64-bit registration ID.
+    How: Use one immediate transaction to remove the bound row, record its retired ID and clear its matching checkpoint.
+    Returns: None on commit. Invalid IDs, a changed registration and database errors abort the transaction.
     """
     if isinstance(site_id, bool) or not 1 <= site_id <= 2**63 - 1:
         raise ValueError("Expected a positive SQLite registration ID")
@@ -232,7 +271,12 @@ def finish_site_deletion(db_path: str, domain: str, site_id: int) -> None:
 
 
 def main() -> None:
-    """Dispatch the installed SQLite helper and return the selected operation's status to the CLI."""
+    """Dispatch commands for the installed SQLite helper.
+    Why: The host CLI shares registry reads, snapshot publication and lifecycle commits through this entry point.
+    Args: None. Read command operands from argv and NUL-terminated registration fields from stdin when requested.
+    How: Select the operation and render its rows, snapshot path, status or diagnostic in the requested CLI format.
+    Returns: None after a successful lifecycle commit, otherwise exit with the selected command status or propagate its database error.
+    """
     if len(sys.argv) < 3:
         print("Usage: db.py <backup|exec|query|query-json|site-info|cron-sites|finish-site-creation|finish-site-deletion> <db_path> [args...]", file=sys.stderr)
         sys.exit(1)

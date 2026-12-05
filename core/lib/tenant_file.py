@@ -12,7 +12,12 @@ import tempfile
 
 
 def replace_tenant_file(path: Path, before: bytes | None, after: bytes | None) -> None:
-    """Compare the tenant-owned file with its before-image. Atomically publish the replacement or remove it on rollback."""
+    """Publish or remove a tenant cron file using its expected before-image.
+    Why: Rollout and rollback must detect a changed file before replacing the tenant's bytes.
+    Args: path is the resolved absolute destination, before is the expected content or absence and after supplies the replacement or requests removal.
+    How: Check owner, link count and bytes, then replace or unlink relative to the parent descriptor and sync the directory.
+    Returns: None on publication. A conflict or I/O failure propagates. Directory sync can fail after the change is visible.
+    """
     if path.resolve() != path:
         raise ValueError('Tenant cron file path changed')
     path.parent.mkdir(exist_ok=True)
@@ -53,10 +58,11 @@ def replace_tenant_file(path: Path, before: bytes | None, after: bytes | None) -
 
 
 def install_object_cache(webroot: Path, user: str) -> None:
-    """Install the redis-cache drop-in only when absent. Leave every existing directory entry untouched.
-
-    The short-lived helper drops root privileges before opening any tenant path.
-    A concurrent installer or operator wins the final link without losing their file.
+    """Seed the Redis Object Cache drop-in from the installed tenant plugin.
+    Why: An existing drop-in belongs to the site and must survive provisioning and racing installers.
+    Args: webroot is the site's WordPress directory and user is its unprivileged Unix account.
+    How: Drop root privileges in the helper, stage a regular plugin file, then hard-link it into the vacant destination.
+    Returns: None on installation, an existing entry or a missing source. Invalid account, file type and I/O failures propagate.
     """
     if os.geteuid() == 0:
         account = pwd.getpwnam(user)

@@ -3,17 +3,17 @@
 # Angie Web Server • HTTP/3 (QUIC) • Native ACME • 8G WAF • Hardened Tenant
 # ==============================================================================
 
-# Native C-based Angie ACME Client
-acme_client acme_{{ZONE_KEY}} https://acme-v02.api.letsencrypt.org/directory challenge=http;
+# The reserved Unix name keeps native ACME variables unique and short enough for Angie's variable hash.
+acme_client ls_{{USER_NAME}} https://acme-v02.api.letsencrypt.org/directory challenge=http;
 
 # Fallback to default self-signed SSL cert while ACME certificate is pending
-map $acme_cert_acme_{{ZONE_KEY}} $ssl_cert_{{ZONE_KEY}} {
+map $acme_cert_ls_{{USER_NAME}} $ls_cert_{{USER_NAME}} {
     "" /etc/angie/ssl/default.crt;
-    default $acme_cert_acme_{{ZONE_KEY}};
+    default $acme_cert_ls_{{USER_NAME}};
 }
-map $acme_cert_key_acme_{{ZONE_KEY}} $ssl_key_{{ZONE_KEY}} {
+map $acme_cert_key_ls_{{USER_NAME}} $ls_key_{{USER_NAME}} {
     "" /etc/angie/ssl/default.key;
-    default $acme_cert_key_acme_{{ZONE_KEY}};
+    default $acme_cert_key_ls_{{USER_NAME}};
 }
 
 # HTTP Port 80 -> HTTPS Port 443 Permanent Redirect
@@ -25,7 +25,7 @@ server {
 
     location = /wp-cron.php { return 403; }
 
-    acme acme_{{ZONE_KEY}};
+    acme ls_{{USER_NAME}};
 
     # Internal Loopback Surgical Cache Purge Endpoint (Port 80 Loopback)
     location ~ /leanstack-purge(/.*) {
@@ -58,9 +58,9 @@ server {
     error_log {{LOG_DIR}}/error.log warn;
 
     # Native Angie ACME Let's Encrypt Client with Seamless Fallback
-    acme acme_{{ZONE_KEY}};
-    ssl_certificate     $ssl_cert_{{ZONE_KEY}};
-    ssl_certificate_key $ssl_key_{{ZONE_KEY}};
+    acme ls_{{USER_NAME}};
+    ssl_certificate     $ls_cert_{{USER_NAME}};
+    ssl_certificate_key $ls_key_{{USER_NAME}};
 
     # Tenant Security Headers & Policies
     include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/security-headers.conf;

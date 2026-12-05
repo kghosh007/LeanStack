@@ -268,6 +268,21 @@ exit 0""")
         self.assertEqual(policy.read_bytes(), b"# synchronized proxy policy\n")
         self.assertEqual((snippets / "ssl-headers.conf").read_bytes(), (source / "ssl-headers.conf").read_bytes())
 
+    def test_long_hostnames_use_bounded_independent_acme_clients(self):
+        domains = ('fixture-cutover.example.test', '1' + 'a' * 62 + '.example.test')
+        for domain in domains:
+            self.fixture.assert_ok(self.fixture.create(domain))
+        sites = dict(self.rows())
+        for domain in domains:
+            vhost = (self.host / 'etc/angie/http.d' / (domain + '.conf')).read_text()
+            client = 'ls_' + sites[domain]
+            self.assertIn('acme_client ' + client + ' ', vhost)
+            self.assertEqual(vhost.count('acme ' + client + ';'), 2)
+            self.assertIn('map $acme_cert_key_' + client + ' $ls_key_' + sites[domain], vhost)
+            self.assertIn('server_name ' + domain + ';', vhost)
+            self.assertIn('fastcgi_cache CACHE_' + re.sub('[^a-z0-9]', '_', domain) + ';', vhost)
+        self.unchanged_other()
+
     def test_inactive_shop_plugin_aborts_create_and_allows_retry(self) -> None:
         """Reject a successful installer whose WooCommerce activation did not persist."""
         create = ('lsctl', 'site:create', '--domain=shop.example.test', '--profile=agency_woocommerce',

@@ -820,9 +820,7 @@ def _cache_location_owns_ttl(config: bytes, root: Path, angie: Path, site: Site)
     zone = "CACHE_" + re.sub(r"[^a-z0-9]", "_", site.domain.lower())
     socket_path = root / "run/php" / f"php{site.php}-{site.user}.sock"
     try:
-        # The deployment renderer predates source types. Check its output at this boundary.
-        rendered: object = managed_cache_vhost(source, site.domain, zone, socket_path)  # type: ignore[no-untyped-call]
-        return isinstance(rendered, str) and rendered == source
+        return managed_cache_vhost(source, site.domain, zone, socket_path) == source
     except ValueError:
         return False
 
@@ -862,11 +860,7 @@ def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes
     _check_outstanding(root, 'angie')
     live_path = _trusted(root, angie / "tenant-custom" / site.domain / artifact, missing=True)
     try:
-        # Accept only a path from the legacy deployment resolver before checking its ownership.
-        selected: object = resolve_managed_vhost(angie, site.domain)  # type: ignore[no-untyped-call]
-        if not isinstance(selected, Path):
-            raise ValueError("Invalid registered vhost path")
-        virtual_host = _trusted(root, selected)
+        virtual_host = _trusted(root, resolve_managed_vhost(angie, site.domain))
     except (OSError, ValueError) as error:
         raise GateError("include_unconfirmed") from error
     marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)

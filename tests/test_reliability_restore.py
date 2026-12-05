@@ -97,6 +97,16 @@ class RestoreTests(unittest.TestCase):
         self.assertIn("checksum", result.stderr)
         self.assertFalse((self.root / "var/backups").exists())
 
+    def test_preview_refuses_malformed_tenant_table_names(self):
+        path = self.backup / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["tenants"][0]["tables"].append({"name": 17, "type": "BASE TABLE", "engine": "InnoDB"})
+        path.write_text(json.dumps(manifest))
+        result = self.cli()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("manifest", result.stderr)
+        self.assertFalse((self.root / "var/backups").exists())
+
     def test_selected_checkpoint_only_dumps_one_database(self):
         self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
         responses = '''#!/usr/bin/env python3

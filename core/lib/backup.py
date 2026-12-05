@@ -31,7 +31,15 @@ class ArtifactRecord(TypedDict):
     sha256: str
 
 
-class TenantRecord(TypedDict):
+class TableRecord(TypedDict):
+    """MariaDB table identity, object kind and nullable storage engine."""
+
+    name: str
+    type: str
+    engine: str | None
+
+
+class TenantIdentity(TypedDict):
     """Registration and database represented by one tenant SQL artifact."""
 
     domain: str
@@ -39,10 +47,10 @@ class TenantRecord(TypedDict):
     artifact: str
 
 
-class CapturedTenant(TenantRecord):
-    """A current tenant dump also records its MariaDB table inventory."""
+class TenantRecord(TenantIdentity, total=False):
+    """Older backups can omit the table inventory required for a tenant restore."""
 
-    tables: list[dict[str, str | None]]
+    tables: list[TableRecord]
 
 
 class ConfigurationRecord(TypedDict):
@@ -82,6 +90,18 @@ class BackupManifest(ManifestInventory, total=False):
     source_revision: str
 
 
+def _is_table_record(row: object) -> TypeGuard[TableRecord]:
+    """Recognize a MariaDB table entry from either SQL output or persisted JSON.
+    Why: Restore compares the captured table names with the imported schema.
+    Args: row is one decoded inventory item.
+    How: Check both nonempty identifiers and the explicit, nullable engine field.
+    Returns: True when the row contains the fields used by capture and recovery.
+    """
+    return (isinstance(row, dict) and isinstance(row.get("name"), str) and bool(row["name"])
+            and isinstance(row.get("type"), str) and bool(row["type"])
+            and "engine" in row and (row["engine"] is None or isinstance(row["engine"], str)))
+
+
 def _has_manifest_inventory(data: object) -> TypeGuard[BackupManifest]:
     """Check the JSON types consumed by verification, retention and restore.
     Why: Python compares booleans equal to integers and accepts nonempty strings as true.
@@ -103,6 +123,9 @@ def _has_manifest_inventory(data: object) -> TypeGuard[BackupManifest]:
                 return False
             if field == "artifacts" and (type(row.get("size")) is not int or row["size"] < 0):
                 return False
+            if field == "tenants" and "tables" in row:
+                if not isinstance(row["tables"], list) or not all(_is_table_record(table) for table in row["tables"]):
+                    return False
             if field == "configuration":
                 if any(type(row[key]) is not int or row[key] < 0 for key in ("mode", "uid", "gid") if key in row):
                     return False
@@ -127,23 +150,19 @@ def _read_manifest(path: Path) -> BackupManifest:
     return value
 
 
-def _table_inventory(output: str) -> list[dict[str, str | None]]:
+def _table_inventory(output: str) -> list[TableRecord]:
     """Read the database table metadata used to choose a dump consistency policy.
     Why: A transactional dump must establish the storage engine for each listed table.
     Args: output contains one MariaDB JSON object per row, or an empty string for an empty schema.
     How: Decode each row and check its name, table type and nullable engine before storing it.
     Returns: Ordered table records. Malformed SQL tool output aborts capture.
     """
-    tables: list[dict[str, str | None]] = []
+    tables: list[TableRecord] = []
     for line in output.splitlines():
         row: object = json.loads(line)
-        if not isinstance(row, dict):
+        if not _is_table_record(row):
             raise RuntimeError('Invalid MariaDB table inventory')
-        name, kind, engine = row.get('name'), row.get('type'), row.get('engine')
-        if (not isinstance(name, str) or not name or not isinstance(kind, str) or not kind
-                or 'engine' not in row or not (engine is None or isinstance(engine, str))):
-            raise RuntimeError('Invalid MariaDB table inventory')
-        tables.append({'name': name, 'type': kind, 'engine': engine})
+        tables.append({'name': row['name'], 'type': row['type'], 'engine': row['engine']})
     return tables
 
 
@@ -439,7 +458,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
                     tables = _table_inventory(inventory)
                     if consistency == 'transactional' and any(table['engine'] not in (None, 'InnoDB') for table in tables):
                         raise RuntimeError('Nontransactional tables require explicit global-lock backup mode')
-                    captured: CapturedTenant = {
+                    captured: TenantRecord = {
                         'domain': domain, 'database': database, 'tables': tables,
                         'artifact': f'tenant-{len(tenants):04d}.sql.gz',
                     }

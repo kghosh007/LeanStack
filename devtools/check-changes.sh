@@ -5,6 +5,8 @@ base=$(git rev-parse --verify --end-of-options "${1:?supply a base commit}^{comm
 plugin=devtools/plugins/leanstack-engineering
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+export MYPYPATH="$PWD/core/lib"
+export MYPY_CACHE_DIR="$scratch/mypy"
 
 # Keep NUL delimiters through selection. A renamed source is checked as a new file.
 git diff --no-renames --diff-filter=ACMT --name-only -z "$base" -- \

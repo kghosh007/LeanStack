@@ -34,3 +34,10 @@ def outer() -> int:
     return inner(3)
 PY
 bash "$root/devtools/check-changes.sh" HEAD | grep -F '2 changed callable contracts checked, 0 incomplete'
+
+# Extensionless host commands import their shipped libraries by flat module name.
+mkdir -p core/bin core/lib
+printf 'SLOTS = 3\n' >core/lib/host_limits.py
+printf '#!/usr/bin/env python3\nfrom host_limits import SLOTS\nprint(SLOTS)\n' >core/bin/show-slots
+git add -- core/bin/show-slots core/lib/host_limits.py
+bash "$root/devtools/check-changes.sh" HEAD

@@ -505,7 +505,12 @@ try:
     deployment.validate_source(root / "core")
     if not stat.S_ISREG((root / "core/lib/install_recovery.py").lstat().st_mode):
         raise ValueError("installer recovery helper is not a regular file")
-    for name in ("tui.py", "provision.py", "probe.py", "telemetry.py", "install_scope.py"):
+    names = ("tui.py", "provision.py", "probe.py", "telemetry.py", "install_scope.py")
+    # Older installer payloads used a namespace package. Check the entry file whenever supplied.
+    marker = root / "installer/__init__.py"
+    if marker.exists() or marker.is_symlink():
+        names += ("__init__.py",)
+    for name in names:
         relative = Path("installer") / name
         if not stat.S_ISREG((root / relative).lstat().st_mode):
             raise ValueError("installer source is not a regular file")

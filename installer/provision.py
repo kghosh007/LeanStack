@@ -17,7 +17,8 @@ from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/lib"))
 from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning
 from angie_tls import MANAGED_WORKER, prepare_fallback
 from deployment import ANGIE_READINESS_CONF, install_angie_snippets
@@ -26,21 +27,15 @@ from maintenance import MaintenanceLock, MaintenanceBusy
 from install_recovery import installation
 from php_extensions import missing_extensions, require_extensions
 import valkey
-from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
+from valkey import TENANT_ACL_COMMANDS as TENANT_ACL_COMMANDS, tenant_acl_line as tenant_acl_line
+from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
+from installer import install_scope as scope
 
 CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
 BROTLI_MODULE_DIR = Path('/usr/lib/angie/modules')
 BROTLI_MODULES = ('ngx_http_brotli_filter_module.so', 'ngx_http_brotli_static_module.so')
 BROTLI_LOADER = 'etc/angie/modules.d/leanstack-brotli.conf'
-
-try:
-    from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
-    from installer import install_scope as scope
-except ImportError:
-    from probe import HardwareProbe, TuningCalculator, update_php_capacity
-    import install_scope as scope
-
 
 def _load_profile(args):
     if args.profile:
@@ -506,7 +501,7 @@ def write_files(root, files):
         if rel.endswith("users.acl") or rel.endswith("valkey.conf"):
             os.chmod(dest, 0o640)
             try:
-                import pwd, grp
+                import grp
                 v_u = pwd.getpwnam("valkey")
                 v_g = grp.getgrnam("valkey")
                 os.chown(dest, v_u.pw_uid, v_g.gr_gid)

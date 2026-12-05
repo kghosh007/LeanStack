@@ -15,16 +15,20 @@ import json
 import glob
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
-from typing import Dict, Any, List, Optional
+from functools import partial
+from typing import Dict, Any
 
-from telemetry import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/lib"))
+
+from installer.telemetry import (
     Style, render_banner, render_card, interactive_select,
-    interactive_confirm, ProgressSpinner, clear_screen, hide_cursor, show_cursor
+    interactive_confirm, ProgressSpinner, clear_screen
 )
-from probe import HardwareProbe, TuningCalculator, format_summary_card
-from provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError, MaintenanceBusy
-import install_scope as scope
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core", "lib"))
+from installer.probe import HardwareProbe, TuningCalculator, format_summary_card
+from installer.provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError
+from installer import install_scope as scope
+from maintenance import MaintenanceBusy
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
                         verify_payload, preflight_cron_install)
 from install_recovery import JOIN_ENV, installation, unit_details
@@ -419,7 +423,7 @@ class LeanStackInstaller:
         if self.dry_run:
             time.sleep(0.3)
             return
-        run = lambda command: _run(command, phase="background service deployment")
+        run = partial(_run, phase="background service deployment")
         timer = "cp-cron.timer"
         properties = ("LoadState", "ActiveState", "UnitFileState")
         prior = unit_details(timer, *properties)

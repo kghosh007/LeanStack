@@ -25,6 +25,19 @@ class InstallerMaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.root = temporary_host_lock(self)
 
+    def test_both_installer_entry_points_resolve_checkout_dependencies(self):
+        package = self.root / 'installer'
+        package.mkdir()
+        (package / '__init__.py').write_text('raise ImportError("unrelated installed package")\n')
+        for name in ('tui', 'provision'):
+            for args, cwd in ((['-I', str(ROOT / 'installer' / f'{name}.py')], self.root),
+                              (['-m', f'installer.{name}'], ROOT)):
+                with self.subTest(args=args):
+                    result = subprocess.run([sys.executable, *args, '--help'], cwd=cwd, capture_output=True, text=True,
+                                            env=os.environ | {'PYTHONPATH': str(self.root)})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('--dry-run', result.stdout)
+
     def test_busy_host_provisioning_executes_no_package_or_publication(self):
         with maintenance.MaintenanceLock() as owner, mock.patch.object(provision.os, 'geteuid', return_value=0), \
              mock.patch.object(provision, 'render_files', return_value={}), \

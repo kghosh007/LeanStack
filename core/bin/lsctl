@@ -288,16 +288,17 @@ recover_pool_resize() {
 
 # Withdraw one PHP pool after a switch or on rollback while holding the host lease.
 # Args: $1 is the allocated pool file, $2 its socket and $3 the PHP major.minor service version.
-# Stdout: none. Unconfirmed withdrawal reports the retained configuration on stderr.
-# Returns: zero after graceful reload and socket withdrawal. Failure keeps the allocation for review.
+# Stdout: native validation and reload diagnostics. A rejected withdrawal reports the retained pool on stderr.
+# Returns: zero after the remaining configuration validates, reload succeeds and the listener closes.
 withdraw_fpm_pool() {
     local pool="$1" socket="$2" version="$3" retired="${1}.retiring" attempt listener
+    local FPM_RELOAD_UNIT
     if [[ -e "$retired" || -L "$retired" ]]; then
         echo "ERROR: Review existing FPM withdrawal file $retired." >&2
         return 1
     fi
     mv -T -- "$pool" "$retired" || return 1
-    if systemctl reload "php${version}-fpm"; then
+    if activate_fpm_pool "$version"; then
         for attempt in {1..8}; do
             listener=$(site_fpm_listener "$socket") || break
             if [[ -z "$listener" ]]; then
@@ -1954,7 +1955,7 @@ else:
         if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
             # A remapped switch must never validate or reload the development host.
             fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
-            for service_command in "php-fpm${NEW_PHP}" angie systemctl; do
+            for service_command in "php-fpm${OLD_PHP}" "php-fpm${NEW_PHP}" angie systemctl; do
                 if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
                         [[ "$executable" != "$fixture_root/"* ]]; then
                     echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2

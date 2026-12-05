@@ -639,7 +639,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         sb = self._setup_sandbox()
         self.addCleanup(shutil.rmtree, sb["root"])
         with tempfile.TemporaryDirectory() as outside:
-            for name in ("php-fpm8.3", "angie", "systemctl"):
+            for name in ("php-fpm8.3", "php-fpm8.2", "angie", "systemctl"):
                 with self.subTest(command=name):
                     fixture = os.path.join(sb["bin_dir"], name)
                     ambient = os.path.join(outside, name)
@@ -780,6 +780,43 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
                     self.assertEqual(stream.read(), b"operator recovery file")
                 self.assertFalse(os.path.exists(sb["new_pool"]))
                 os.unlink(retained)
+
+    def test_php_switch_waits_for_an_interrupted_resize(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        journal = Path(sb["old_pool"] + ".bak")
+        journal.mkdir()
+        record = journal / "resize.json"
+        record.write_bytes(b'{"state":"pending"}')
+        cli = [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"]
+        result = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(journal), result.stderr)
+        self.assertEqual(record.read_bytes(), b'{"state":"pending"}')
+        self.assertFalse(os.path.exists(sb["new_pool"]))
+        self.assertEqual(Path(sb["vhost_file"]).read_text(), sb["vhost_original"])
+        with closing(sqlite3.connect(sb["db_path"])) as db:
+            self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.2",))
+
+    def test_php_withdrawal_preserves_old_pool_on_invalid_remaining_configuration(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        binary = Path(sb["bin_dir"])
+        (binary / "php-fpm8.2").write_text("#!/bin/sh\nexit 1\n")
+        (binary / "systemctl").write_text('#!/bin/sh\necho "$*" >> "$LEANSTACK_ROOT/reloads"\n')
+        original = Path(sb["old_pool"]).read_bytes()
+        cli = [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.3"]
+        result = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        reloads = (Path(sb["root"]) / "reloads").read_text().splitlines()
+        self.assertIn("reload php8.3-fpm", reloads)
+        self.assertNotIn("reload php8.2-fpm", reloads)
+        self.assertEqual(Path(sb["old_pool"]).read_bytes(), original)
+        self.assertTrue(Path(sb["old_sock"]).exists())
+        self.assertTrue(Path(sb["new_pool"]).is_file())
+        self.assertTrue(Path(sb["sibling_file"]).is_file())
+        with closing(sqlite3.connect(sb["db_path"])) as db:
+            self.assertEqual(db.execute("SELECT php_version FROM sites").fetchone(), ("8.3",))
 
     def test_same_version_retry_reports_retained_switch_resources(self):
         sb = self._setup_sandbox()

@@ -63,6 +63,7 @@ class TestRegistrationState(unittest.TestCase):
 
     def registration(self) -> str:
         """Seed the account checkpoint for this domain and return the native registration command."""
+        self.env["RESERVED_WORKERS"] = "2"
         self.env["CREATE_ACCOUNT_TOKEN"] = "a" * 32
         with sqlite3.connect(self.env["DB_FILE"]) as conn:
             conn.execute("INSERT INTO pending_site_accounts(domain,user,token) VALUES (?,?,?)",
@@ -101,6 +102,7 @@ sudo() {
                 with sqlite3.connect(self.env["DB_FILE"]) as conn:
                     conn.row_factory = sqlite3.Row
                     row = dict(conn.execute("SELECT * FROM sites WHERE domain=?", (self.env["DOMAIN"],)).fetchone())
+                self.assertEqual(row["reserved_workers"], 2)
                 self.assertEqual(row["admin_pass"], password)
                 self.assertEqual(row["db_pass"], password)
                 self.assertEqual(row["is_cf"], 1)

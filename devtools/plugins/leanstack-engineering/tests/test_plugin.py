@@ -32,7 +32,7 @@ class PluginTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(SCRIPTS / tool), *args], cwd=self.root,
                               capture_output=True, text=True, timeout=30, check=False)
 
-    def test_discovery_imports_the_candidate_checkout(self):
+    def test_discovery_imports_the_candidate_checkout(self) -> None:
         (self.root / "tests").mkdir()
         self.write("candidate_settings.py", "VALUE = 23\n")
         self.write("tests/test_candidate.py",

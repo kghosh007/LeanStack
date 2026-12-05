@@ -60,8 +60,8 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("http2 on;", content)
         # Check ACME native client
         self.assertIn("acme_client", content)
-        self.assertIn("acme ls_{{USER_NAME}};", content)
-        self.assertIn("$acme_cert_ls_{{USER_NAME}}", content)
+        self.assertIn("acme acme_{{ZONE_KEY}};", content)
+        self.assertIn("$acme_cert_acme_{{ZONE_KEY}}", content)
         # Check tenant security headers and ensure ssl-headers.conf is deduplicated
         self.assertIn("include /etc/angie/tenant-custom/{{PRIMARY_DOMAIN}}/security-headers.conf;", content)
         self.assertNotIn("ssl-headers.conf", content)

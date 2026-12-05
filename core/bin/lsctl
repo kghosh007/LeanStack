@@ -2511,7 +2511,12 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         sed -i "s|{{LOG_DIR}}|${DAEMON_LOG_DIR}|g" "$VHOST_FILE"
         sed -i "s|{{TARGET_SOCKET}}|${TARGET_SOCKET}|g" "$VHOST_FILE"
         sed -i "s|{{USER_NAME}}|${USER_NAME}|g" "$VHOST_FILE"
-        sed -i "s|{{ZONE_KEY}}|${ZONE_KEY}|g" "$VHOST_FILE"
+        # Older installed templates share ZONE_KEY between cache zones and ACME variables.
+        # Bind the ACME names to the reserved account while retaining each existing FastCGI zone name.
+        sed -i -e "s|acme_{{ZONE_KEY}}|ls_${USER_NAME}|g" \
+            -e "s|ssl_cert_{{ZONE_KEY}}|ls_cert_${USER_NAME}|g" \
+            -e "s|ssl_key_{{ZONE_KEY}}|ls_key_${USER_NAME}|g" \
+            -e "s|{{ZONE_KEY}}|${ZONE_KEY}|g" "$VHOST_FILE"
 
         if [ -f /etc/angie/modules.d/cache-purge.conf ] && { [ -f /usr/lib/angie/modules/ngx_http_cache_purge_module.so ] || [ -f /etc/angie/modules/ngx_http_cache_purge_module.so ]; }; then
             PURGE_DIRECTIVE="fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\$host\$1\";"

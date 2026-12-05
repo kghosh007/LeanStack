@@ -113,6 +113,22 @@ class MaintenanceLockTests(LockProcessFixture):
         (self.root / "run").symlink_to(LIB, target_is_directory=True)
         self.assertEqual(self.contender().returncode, 1)
 
+    def test_child_handoff_rejects_a_descriptor_after_another_owner_takes_the_lease(self):
+        result = self.python("""
+import fcntl
+with MaintenanceLock() as original:
+    fcntl.flock(original.fd, fcntl.LOCK_UN)
+    with MaintenanceLock() as replacement:
+        try:
+            original.child_options()
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("exported a descriptor owned by a different lease")
+        assert replacement.child_options()["pass_fds"] == (replacement.fd,)
+""")
+        self.assert_ok(result)
+
     def test_default_path_without_opening_host_lock(self):
         for value in (None, ""):
             env = dict(self.env)

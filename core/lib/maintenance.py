@@ -157,6 +157,19 @@ class MaintenanceLock:
         return {"status": "acquired" if self.fd is not None else "released",
                 "path": str(self.path), "fd": self.fd, "inherited": self.inherited}
 
+    def require_held(self) -> int:
+        """Confirm exclusive ownership before mutation or descriptor transfer.
+        Why: A matching inode can remain open after its exclusive lease is lost.
+        Args: None.
+        How: Check the descriptor against the canonical path and request a nonblocking exclusive flock.
+        Returns: The owned descriptor. A closed lease, changed file or competing owner raises an error.
+        """
+        if self.fd is None:
+            raise ValueError("Maintenance lock is closed")
+        _validate(self.fd, self.path)
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return self.fd
+
     def child_options(self, env: Mapping[str, str] | None = None) -> ChildOptions:
         """Pass the lease to a cooperating child process.
         Why: Only designated child commands should inherit the open file description.
@@ -164,16 +177,14 @@ class MaintenanceLock:
         How: Revalidate the live descriptor, add its number and select the host or fixture root.
         Returns: Subprocess environment and pass_fds for one descriptor. A closed or changed lease raises an error.
         """
-        if self.fd is None:
-            raise ValueError("Maintenance lock is closed")
-        _validate(self.fd, self.path)
+        descriptor = self.require_held()
         environment = dict(os.environ if env is None else env)
-        environment[FD_ENV] = str(self.fd)
+        environment[FD_ENV] = str(descriptor)
         if self.path == LOCK_PATH:
             environment.pop("LEANSTACK_ROOT", None)
         else:
             environment["LEANSTACK_ROOT"] = str(self.path.parent.parent)
-        return {"env": environment, "pass_fds": (self.fd,)}
+        return {"env": environment, "pass_fds": (descriptor,)}
 
     def close(self) -> None:
         """Release this object's maintenance descriptor.

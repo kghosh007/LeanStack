@@ -39,7 +39,7 @@ Under the maintenance lease, `lsctl site:create` and `wp:create` reserve a domai
 
 Final registration consumes the matching reservation and inserts the site in one SQLite transaction. The registration helper receives NUL-terminated fields through standard input. A failed insert retains the reservation. A failed creation can leave one row for retry or inspection. Existing registered sites need no migration. An interrupted development build that put the marker in the editable full-name field requires operator review of the account before retry. [Native and fixture evidence](evidence/HO-01.md#interrupted-account-creation)
 
-A pending home can be recovered before WordPress files are populated. The CLI stages it under a private directory on the home filesystem. A root-held hard link binds the directory entry to its device, inode and account reservation. Recovery requires that link and checks for unexpected contents before continuing. The first successful creation of `htdocs` hands the home to file provisioning. [Interruption checks](evidence/HO-01.md#interrupted-home-publication)
+A pending home and its initial document root can be recovered while their ownership evidence is present. The CLI prepares each directory in a private staging area on the home filesystem. A root-held hard link binds the home to its device, inode and account reservation. Before publishing `htdocs`, the CLI records the document root's device and inode in that witness and links it inside the staged directory. Replay verifies both identities and checks for unexpected contents. The handoff to file provisioning removes the markers and transfers the home to the tenant. [Interruption checks](evidence/HO-01.md#interrupted-document-root-publication)
 
 ### Writer migration
 

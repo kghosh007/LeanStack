@@ -2,13 +2,13 @@
 
 ## Remaining implementation plan
 
-**Baseline at `f8e4443` on 4 December 2026.** 22 of 53 tracker tasks are complete in their stated scope. Of the 31 open tasks, 24 lead to the qualified local CLI release and seven belong to later milestones. The phase totals below are projections if all preceding rows close. Actual progress comes from dated evidence in the [delivery tracker](docs/implementation/DELIVERY-TRACKER.md).
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 27 open tasks, 20 lead to the local CLI release and seven belong to later milestones. Each phase target assumes that all earlier open tasks have passed.
 
 **Update on 5 December 2026.** Delivery is 26/53. Local worker reservations, named staging certificate issuance and origin TLS reporting on vendor packages are qualified. [Placement](docs/implementation/evidence/PL-01.md) · [Certificates](docs/implementation/evidence/SC-01.md) · [TLS groups](docs/implementation/evidence/SC-02.md)
 
 Start with the installed CLI. Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. MariaDB remains host-wide with per-site grants. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
-### 1. Make tenant retirement and runtime changes recoverable · 4 tasks · target 26/53
+### 1. Make tenant retirement and runtime changes recoverable · 4 remaining · target 30/53
 
 **First change, issue #0220.** In `lsctl site:delete`, failure of Angie validation, Angie reload or PHP-FPM reload can be discarded. Removal of the pool file also erases the clue the retry uses to decide which FPM service to reload. Returning a nonzero status alone would leave that retry unsafe. [Retirement entry point](core/bin/lsctl) · [Existing CLI failure fixtures](tests/test_reliability_acl_lifecycle.py)
 
@@ -19,7 +19,7 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 | HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
 | AR-05 | Repair cumulative Ruff, mypy and callable findings against the adoption base. Run all three local jobs on the same candidate before recording hosted CI. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |
 
-### 2. Route host entry points through their owners · 4 tasks · target 30/53
+### 2. Route host entry points through their owners · 4 remaining · target 34/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 | HO-04 | `refactor(deploy): reuse resource owners on install and upgrade`. Migrate bootstrap/reinstall, manual/nightly upgrade, and rollback/uninstall in reviewable commits. Include #0203, where recovery after a failed WP-CLI download encounters package-owned PHP module links. | Observe package failure, retry, artifact identity, repeat install, supported transitions and a tenant-preserving uninstall. Existing sites and package-owned links must survive recovery. |
 | QA-01 | `test(release): qualify fresh and populated Ubuntu 24.04 amd64 journeys` | Run the shipped entry points on two independent fixtures. Verify named HTTPS checkout, durable orders, reboot, scheduled cron and timer-driven log rotation. If the historical image cannot be seeded, record its exact blocker and keep the fresh result. [Pilot procedure](docs/implementation/phase-8-validation.md) |
 
-### 3. Deliver site-scoped WordPress changes and caching · 4 tasks · target 34/53
+### 3. Deliver site-scoped WordPress changes and caching · 4 remaining · target 38/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -37,28 +37,24 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 | WP-03 | `feat(audit): record and reconcile site configuration changes` | Correlate actor, site, operation, requested and observed revisions. Interrupt publication, reload and receipt writing separately. Reject conflicting replay and confirm a neighbor can complete checkout during activation. |
 | WP-05 | `test(cache): qualify FastCGI and SSI under mixed shop traffic` | Exercise HIT, MISS, TTL change, targeted edit/purge and fresh dynamic fragments. Check action-specific nonces, private cart and checkout, and a warm neighbor. Run on origins. Each public CDN/custom cutover retains its individual gate. |
 
-### 4. Qualify placement, isolation and edge protection · 6 tasks · target 40/53
+### 4. Qualify placement, isolation and edge protection · 3 remaining · target 41/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| PL-01 | Completed in `4988dce` and `cc82b41`. | The CLI previews and persists a per-site worker floor and credited RAM allocation under shared CPU scheduling. The marked host passed conversion, refusal, retry, retirement and domain reuse. [Qualification](docs/implementation/evidence/PL-01.md) |
 | PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants, Valkey scope and any offered SFTP boundary. |
 | PL-03 | `test(placement): exercise reservations on a mixed host` | Exercise concurrent admission, exhausted capacity and single-site changes under contention. Verify refusal precedes allocation, reservations reconcile once and the neighboring tenant continues serving. Publish only the capacity demonstrated. |
-| SC-01 | Completed for the staging CA in `b9441a9`. | Named issuance, expiry, failed renewal, recovery, site-owned state retirement and neighboring shops passed on the marked VPS. [Qualification](docs/implementation/evidence/SC-01.md) |
-| SC-02 | `test(tls): verify negotiated hybrid key exchange` | Record client, Angie, TLS library and negotiated group. Exercise the conventional client policy and report an unavailable hybrid group accurately. |
 | SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
 
 SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 retain their isolation and contention checks.
 
-### 5. Prove operations and recovery · 3 tasks · target 43/53
+### 5. Prove operations and recovery · 2 remaining · target 43/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | OP-01 | `feat(health): report observed tenant and host health` | Report named HTTPS, PHP, DB/cache, oldest queued work, scheduler, backups, disk/inodes and logs with observation times. Fail one layer at a time. Check repair bounds, operator-disabled state and scheduled rotation under traffic. |
-| OP-02 | `fix(restore): resume an interrupted single-site database restore` | Preview, drain target writers and retain a verified recovery copy. Interrupt import and recover. Compare orders at the restore point, record the loss window and payment reconciliation, and verify continuing writes on the neighbor. |
 | OP-03 | `test(recovery): rebuild a compatible host from independent artifacts` | On a separate clean host, retrieve the backup without depending on the failed host. Restore files, uploads, grants, secrets and configuration. Verify orders and time both tenant and full-host recovery against the configured objectives. [Recovery policy](docs/implementation/CONFIGURABLE_BACKUP_POLICY.md) |
 
-### 6. Qualify and publish the local CLI release · 3 tasks · target 46/53
+### 6. Qualify and publish the local CLI release · 3 remaining · target 46/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -66,7 +62,7 @@ SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package po
 | QA-03 | `test(perf): measure two-shop and density workloads` | Agree workload, soak duration and thresholds before measurement. Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
 | QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
 
-### 7. Deliver later extensions · 7 tasks · target 53/53
+### 7. Deliver later extensions · 7 remaining · target 53/53
 
 The two recovery options can proceed independently once selected and OP-02 passes. The management clients follow the qualified local CLI. Each row below has its own release scope.
 

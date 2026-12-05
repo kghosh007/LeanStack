@@ -185,24 +185,26 @@ class TestPhase8Lifecycle(unittest.TestCase):
             phase8.checkout_nonce(nonce + nonce)
         order = {"id": 42, "currency": "USD", "total": "10.00", "status": "on-hold",
                  "items": [["P8.1 fixture", 1]]}
-        phase8.checkout_orders([order], [order, order | {"id": 43}])
+        phase8.checkout_orders([order], [order, order | {"id": 43}], 43)
+        with self.assertRaisesRegex(ValueError, "acknowledged"):
+            phase8.checkout_orders([order], [order, order | {"id": 43}], 42)
         with self.assertRaisesRegex(ValueError, "reused"):
-            phase8.checkout_orders([order], [order, order])
+            phase8.checkout_orders([order], [order, order], 42)
         with self.assertRaisesRegex(ValueError, "differs"):
-            phase8.checkout_orders([order], [order, order | {"id": 43, "currency": "EUR"}])
+            phase8.checkout_orders([order], [order, order | {"id": 43, "currency": "EUR"}], 43)
         with self.assertRaisesRegex(ValueError, "additional order"):
-            phase8.checkout_orders([], [order])
+            phase8.checkout_orders([], [order], 42)
 
     def test_seed_requires_exactly_one_persisted_order(self):
         order = {"id": 42, "currency": "USD", "total": "10.00", "status": "on-hold",
                  "items": [["P8.1 fixture", 1]]}
         with tempfile.TemporaryDirectory() as directory:
             orders = Path(directory) / "orders.json"
-            for observation, expected in ([], 1), ([order, order], 1), ([order | {"total": "1.00"}], 1), ([order], 0):
+            for observation, expected in ([], 1), ([order, order], 1), ([order | {"total": "1.00"}], 1), ([order | {"id": 43}], 1), ([order], 0):
                 with self.subTest(observation=observation):
                     orders.write_text(json.dumps(observation))
                     result = subprocess.run(["python3", str(INTEGRATION / "phase8_lifecycle.py"), "seed-order",
-                                             str(orders)], capture_output=True, timeout=5)
+                                             str(orders), "42"], capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_checkout_acknowledgment_uses_only_the_named_origin_and_one_order_id(self):

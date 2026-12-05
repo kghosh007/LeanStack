@@ -149,22 +149,23 @@ def checkout_nonce(page):
     return form.values[0]
 
 
-def verify_orders(orders):
-    """Require the expected fixture order fields and distinct persisted IDs."""
+def verify_orders(orders, acknowledged):
+    """Match the newly persisted order to the checkout acknowledgment and verify all fixture fields."""
     for order in orders:
         require(isinstance(order, dict) and type(order.get("id")) is int and order["id"] > 0
                 and order["currency"] == "USD" and order["total"] == "10.00"
                 and order["status"] == "on-hold" and order["items"] == [["P8.1 fixture", 1]],
                 "WooCommerce order differs from the submitted fixture")
     require(len({order["id"] for order in orders}) == len(orders), "checkout reused a prior order")
+    require(orders[-1]["id"] == acknowledged, "the new persisted order differs from the acknowledged order")
 
 
-def checkout_orders(before, after):
+def checkout_orders(before, after, acknowledged):
     """Require the existing orders and exactly one additional fixture order."""
     require(isinstance(before, list) and isinstance(after, list), "missing checkout observations")
     require(before and len(after) == len(before) + 1, "expected one additional order")
     require(after[:-1] == before, "previous WooCommerce order changed")
-    verify_orders(after)
+    verify_orders(after, acknowledged)
 
 
 def acknowledged_order(response, domain):
@@ -332,8 +333,8 @@ def main():
         "pair": ("path",),
         "compare": ("before", "after", "scope"),
         "nonce": ("page",),
-        "seed-order": ("path",),
-        "orders": ("before", "after"),
+        "seed-order": ("path", "acknowledged"),
+        "orders": ("before", "after", "acknowledged"),
         "ack": ("path", "domain"),
         "soak-resources": ("pool_a", "pool_b"),
         "soak-smoke": ("directory",),
@@ -371,9 +372,9 @@ def dispatch(args):
     elif args.case == "seed-order":
         orders = load(args.path)
         require(isinstance(orders, list) and len(orders) == 1, "expected one persisted seed order")
-        verify_orders(orders)
+        verify_orders(orders, int(args.acknowledged))
     elif args.case == "orders":
-        checkout_orders(load(args.before), load(args.after))
+        checkout_orders(load(args.before), load(args.after), int(args.acknowledged))
     elif args.case == "ack":
         print(acknowledged_order(load(args.path), args.domain))
     elif args.case == "soak-resources":

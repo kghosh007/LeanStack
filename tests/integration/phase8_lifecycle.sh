@@ -137,7 +137,7 @@ upgrade() {
     phase=upgrade-checkout
     checkout
     order_snapshot "$run/after-orders.json"
-    check orders "$run/before-orders.json" "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json" "$(< "$run/checkout-id")"
 }
 
 native_checks() {
@@ -544,7 +544,7 @@ PHP
     order_snapshot "$run/before-orders.json"
     checkout
     order_snapshot "$run/after-orders.json"
-    check orders "$run/before-orders.json" "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json" "$(< "$run/checkout-id")"
 }
 
 checkout() {
@@ -565,9 +565,7 @@ checkout() {
         --data 'billing_postcode=95814' --data 'billing_phone=2025550100' \
         --data 'billing_email=checkout@fixture-b.example.test' --data 'payment_method=bacs' \
         --data 'terms=on' --data 'terms-field=1' > "$run/checkout-timing.tsv"
-    python3 -c 'import json,sys
-assert json.load(open(sys.argv[1])).get("result") == "success", "fixture checkout failed"
-' "$run/checkout-response.json"
+    check ack "$run/checkout-response.json" "$B" > "$run/checkout-id"
     rm -- "$cookies"
 }
 
@@ -632,7 +630,7 @@ soak_checkout() {
         http "${shops[1-index]}" / -o /dev/null
         http "${shops[1-index]}" '/?rest_route=/wc/store/v1/cart' | python3 -c 'import json,sys; assert "totals" in json.load(sys.stdin)'
         checkout
-        id=$(check ack "$run/checkout-response.json" "$B")
+        id=$(< "$run/checkout-id")
         IFS=$'\t' read -r status seconds < "$run/checkout-timing.tsv"
         printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$elapsed" "$status" "$seconds" "$id" >> "$run/samples.tsv"
         check soak-resources "${pools[@]}" >> "$run/resources.jsonl"
@@ -779,7 +777,7 @@ PHP
     checkout_pid=
     phase=mixed-cache-order-readback
     order_snapshot "$run/orders-after"
-    check orders "$run/orders-before" "$run/orders-after"
+    check orders "$run/orders-before" "$run/orders-after" "$(< "$run/checkout-id")"
     site "$A"
     wp eval 'echo wp_json_encode(wc_get_orders(["limit"=>-1,"return"=>"ids","orderby"=>"ID","order"=>"ASC"]));' | cmp - "$run/neighbor-before"
     touch "$run/stop"
@@ -834,7 +832,7 @@ seed() {
     phase=seed-checkout
     checkout
     order_snapshot "$run/orders.json"
-    check seed-order "$run/orders.json"
+    check seed-order "$run/orders.json" "$(< "$run/checkout-id")"
     snapshot "$run/seed.json"
 }
 
@@ -874,7 +872,7 @@ lifecycle() {
     phase=lifecycle-checkout
     checkout
     order_snapshot "$run/after-orders.json"
-    check orders "$run/before-orders.json" "$run/after-orders.json"
+    check orders "$run/before-orders.json" "$run/after-orders.json" "$(< "$run/checkout-id")"
 }
 
 marker() {

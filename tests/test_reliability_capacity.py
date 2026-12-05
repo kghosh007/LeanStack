@@ -189,6 +189,31 @@ class SiteAdmissionTests(unittest.TestCase):
                 self.assertEqual(pool.read_bytes(), original)
                 retained.unlink()
 
+    def test_resize_preserves_operator_php_settings_and_file_metadata(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        policy = b"; operator setting\r\nphp_admin_value[max_input_vars] = 6051 ; reviewed\r\n"
+        pool.write_bytes(pool.read_bytes().replace(b"php_admin_value[max_input_vars] = 5000\n", policy))
+        pool.chmod(0o640)
+        os.setxattr(pool, "user.fixture", b"pool metadata")
+        self.success(self.invoke("site:pool", "one.example", "--mode=dynamic", "--max-children=2"))
+        self.assertIn(policy, pool.read_bytes())
+        self.assertIn(b"pm.max_children = 2", pool.read_bytes())
+        self.assertIn(b"pm.start_servers = 1", pool.read_bytes())
+        self.assertEqual(pool.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(os.getxattr(pool, "user.fixture"), b"pool metadata")
+        self.success(self.invoke("site:pool", "one.example", "--mode=static"))
+        self.assertNotIn(b"pm.start_servers =", pool.read_bytes())
+        self.assertIn(policy, pool.read_bytes())
+        current = pool.read_bytes()
+        pool.chmod(0o660)
+        denied = self.invoke("site:pool", "one.example", "--mode=ondemand")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("permits writes outside its owner", denied.stderr)
+        self.assertEqual(pool.read_bytes(), current)
+        self.assertFalse(pool.with_name(pool.name + ".bak").exists())
+        self.assertFalse(pool.with_name(pool.name + ".staged").exists())
+
     def test_real_site_create_refusal_reduction_delete_and_recreate(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
         self.success(self.create("one.example", "--memory-limit=262144k"))

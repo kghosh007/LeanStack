@@ -557,6 +557,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         with open(old_pool, "w") as f:
             f.write(f"[tenant_t1]\nuser = tenant_t1\nlisten = {run_php}/php8.2-tenant_t1.sock\n"
                     "pm = ondemand\npm.max_children = 2\nphp_admin_value[memory_limit] = 256M\n")
+        os.chmod(old_pool, 0o644)
 
         old_sock = os.path.join(run_php, "php8.2-tenant_t1.sock")
         with open(old_sock, "w") as f:
@@ -783,6 +784,8 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         """Verify site:php updates vhost, cleans old pool/socket, purges per-site cache files without deleting directories, and preserves global/sibling caches."""
         sb = self._setup_sandbox()
         try:
+            with open(sb["old_pool"], "ab") as stream:
+                stream.write(b"; operator policy\r\nphp_admin_value[max_input_vars] = 6111 ; preserve this\r\n")
             # Mock angie success
             angie_bin = os.path.join(sb["bin_dir"], "angie")
             with open(angie_bin, "w") as f:
@@ -809,6 +812,9 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
 
             # New pool exists, old pool and socket purged
             self.assertTrue(os.path.exists(sb["new_pool"]))
+            with open(sb["new_pool"], "rb") as stream:
+                self.assertIn(b"; operator policy\r\nphp_admin_value[max_input_vars] = 6111 ; preserve this\r\n",
+                              stream.read())
             self.assertFalse(os.path.exists(sb["old_pool"]))
             self.assertFalse(os.path.exists(sb["old_sock"]))
 

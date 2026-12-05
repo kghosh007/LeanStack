@@ -188,6 +188,7 @@ write_pool_file() {
     local staged="${dest}.staged"
     mkdir -p "$(dirname "$dest")"
     cp "${TEMPLATE_DIR}/pool.conf.tpl" "$staged"
+    chmod go-w -- "$staged"
     sed -i "s|{{USER_NAME}}|${user}|g" "$staged"
     sed -i "s|{{DOMAIN}}|${domain}|g" "$staged"
     sed -i "s|{{SOCKET_PATH}}|${socket}|g" "$staged"
@@ -211,6 +212,69 @@ write_pool_file() {
     fi
     leanstack_maintenance_external python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("{{PM_DYNAMIC_SETTINGS}}", sys.argv[2]))' "$staged" "$spare"
     mv "$staged" "$dest"
+}
+
+# Stage a revision of the admitted pool while preserving directives owned by the operator or Gatekeeper.
+# Args: $1 original file, $2 unused staging path, $3 target socket or empty for resize. Resize also takes $4 mode and $5 worker cap.
+# Stdout: none. Resizing owns the worker counts. Switching owns only the listen directive.
+# Returns: zero for a staged file with original metadata, nonzero for unsafe input or a write failure.
+stage_pool_revision() {
+    local source="$1" staged="$2" socket="$3" permissions status
+    local -a settings
+    [[ -f "$source" && ! -L "$source" && -O "$source" ]] || {
+        echo "ERROR: Expected administrator-owned regular PHP pool at $source." >&2
+        return 1
+    }
+    permissions=$(stat -c %a -- "$source") || return $?
+    if (( (8#$permissions & 022) != 0 )); then
+        echo "ERROR: PHP pool $source permits writes outside its owner." >&2
+        return 1
+    fi
+    if [[ -n "$socket" ]]; then
+        settings=("listen=$socket")
+    else
+        local mode="$4" cap="$5"
+        settings=("pm=$mode" "pm.max_children=$cap")
+        if [[ "$mode" == dynamic ]]; then
+            fill_spare_servers "$cap"
+            settings+=("pm.start_servers=$SITE_START" "pm.min_spare_servers=$SITE_MIN_SPARE" "pm.max_spare_servers=$SITE_MAX_SPARE")
+        else
+            settings+=("pm.start_servers=" "pm.min_spare_servers=" "pm.max_spare_servers=")
+        fi
+    fi
+    cp -aT -- "$source" "$staged" || return $?
+    leanstack_maintenance_external python3 - "$staged" "${settings[@]}" <<'PYPOOL' || { status=$?; rm -- "$staged"; return "$status"; }
+import os
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+updates = dict(os.fsencode(arg).split(b"=", 1) for arg in sys.argv[2:])
+# Rewrite only the value span. Keep indentation, separators, comments and line endings.
+assignment = re.compile(rb"([ \t]*)([a-zA-Z_.]+)([ \t]*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#][^\r\n]*)?)(\r?\n)?")
+body = path.read_bytes()
+lines = []
+for line in body.splitlines(keepends=True):
+    match = assignment.fullmatch(line)
+    if match is None or match[2].lower() not in updates:
+        lines.append(line)
+        continue
+    value = updates.pop(match[2].lower())
+    if value:
+        lines.append(line[:match.start(4)] + value + line[match.end(4):])
+    elif match[5].strip():
+        lines.append(match[1] + match[5].lstrip() + (match[6] or b""))
+if updates.keys() & {b"listen", b"pm", b"pm.max_children"}:
+    sys.exit("ERROR: Required directive missing from the admitted PHP pool.")
+ending = b"\r\n" if b"\r\n" in body else b"\n"
+for key, value in updates.items():
+    if value:
+        if lines and not lines[-1].endswith(b"\n"):
+            lines.append(ending)
+        lines.append(key + b" = " + value + ending)
+path.write_bytes(b"".join(lines))
+PYPOOL
 }
 
 # Validate the admitted PHP configuration and activate it gracefully under the host lease.
@@ -1607,9 +1671,9 @@ else:
         PHP_ROOT="$(php_pool_root)"
         [ ! -d "${PHP_ROOT}/${NEW_PHP}" ] && { echo "ERROR: PHP ${NEW_PHP} is not installed on this system."; exit 1; }
 
-        SITE_ROW=$(db_query 'SELECT id,user,php_version,pool_mode,memory_limit,site_path FROM sites WHERE domain=?;' "$DOMAIN")
+        SITE_ROW=$(db_query 'SELECT id,user,php_version,memory_limit FROM sites WHERE domain=?;' "$DOMAIN")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found."; exit 1; }
-        IFS='|' read -r SITE_ID USER_NAME OLD_PHP POOL_MODE MEMORY_LIMIT WEB_ROOT <<< "$SITE_ROW"
+        IFS='|' read -r SITE_ID USER_NAME OLD_PHP MEMORY_LIMIT <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
 
         [ "$OLD_PHP" == "$NEW_PHP" ] && { echo "Notice: Site is already executing on PHP ${NEW_PHP}."; exit 0; }
@@ -1621,7 +1685,7 @@ else:
         OLD_SOCKET="${RUN_PHP_DIR}/php${OLD_PHP}-${USER_NAME}.sock"
         OLD_RETIRED="${OLD_POOL}.retiring"
 
-        SITE_MAX_CHILDREN=$(admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET") || exit 1
+        admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET" >/dev/null || exit 1
         if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
             # A remapped switch must never validate or reload the development host.
             fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
@@ -1647,7 +1711,8 @@ else:
             fi
         done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
-        write_pool_file "$NEW_POOL" "$USER_NAME" "$NEW_SOCKET" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+        stage_pool_revision "$OLD_POOL" "${NEW_POOL}.staged" "$NEW_SOCKET"
+        mv -T -- "${NEW_POOL}.staged" "$NEW_POOL"
         activate_fpm_pool "$NEW_PHP" || {
             status=$?
             if [[ -n "$FPM_RELOAD_UNIT" ]]; then
@@ -1762,9 +1827,9 @@ else:
                 *) echo "ERROR: invalid pool mode '$NEW_MODE'." >&2; exit 1 ;;
             esac
         fi
-        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, site_path, id FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, id FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
-        IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT WEB_ROOT SITE_ID <<< "$SITE_ROW"
+        IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
         POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
@@ -1779,8 +1844,9 @@ else:
                 exit 1
             fi
         done
+        stage_pool_revision "$POOL_FILE" "${POOL_FILE}.staged" "" "$POOL_MODE" "$SITE_MAX_CHILDREN"
         cp -aT -- "$POOL_FILE" "$BACKUP"
-        write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+        mv -fT -- "${POOL_FILE}.staged" "$POOL_FILE"
         FPM_RELOAD_UNIT=""
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
             activate_fpm_pool "$PHP_VER" || {

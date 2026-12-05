@@ -18,7 +18,7 @@ from typing import Literal, TypedDict
 
 from backup import sync_directory
 import cron
-from deployment import LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, SETTINGS_LEGACY_TEMPLATES
+from deployment import CRON_LEGACY_TEMPLATES, LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, SETTINGS_LEGACY_TEMPLATES
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 from recovery import write_operation
 from tenant_config import (GateError, Site, _open_directory, _trusted, read_candidate,
@@ -28,7 +28,7 @@ TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
-    "leanstack-page-cache.php": "135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc",
+    "leanstack-page-cache.php": "7aadc42d167ba5cd9536506b15ec16225f48bbdbf0c1b13a0d92ccf9d70f10e3",
     "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
     "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",
     "leanstack-shield.php": "39a64f3ea22abbdd171ffe9ca1588d5a26a8aee1a67b3604cb9d20b1aecceb97",
@@ -224,6 +224,7 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
                     sibling = read_candidate(root, path, limit=LIMIT)
                     accepted = {SIBLINGS[entry.name]}
                     if entry.name == "leanstack-page-cache.php":
+                        accepted.add(CRON_LEGACY_TEMPLATES["leanstack-page-cache.php.tpl"])
                         accepted.add(SETTINGS_LEGACY_TEMPLATES["leanstack-page-cache.php.tpl"])
                     if sibling is None or hashlib.sha256(sibling).hexdigest() not in accepted:
                         raise ValueError("unreviewed MU entry point")
@@ -505,7 +506,8 @@ def retire_site(root: Path, domain: str, lock: MaintenanceLock, *,
         raise CutoverError(f"{row.path}: {row.reason}")
     path = Path(row.path)
     replacement = read_candidate(root, path.with_name("leanstack-page-cache.php"), limit=LIMIT)
-    if replacement is None or hashlib.sha256(replacement).hexdigest() != SIBLINGS["leanstack-page-cache.php"]:
+    qualified = (SIBLINGS["leanstack-page-cache.php"], CRON_LEGACY_TEMPLATES["leanstack-page-cache.php.tpl"])
+    if replacement is None or hashlib.sha256(replacement).hexdigest() not in qualified:
         raise CutoverError("Deploy the qualified page-cache module before retirement")
     directory = archive_directory(root)
     identity = {"site_id": site.id, "domain": site.domain, "user": site.user, "path": str(path)}

@@ -19,11 +19,32 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "core/lib"))
 import bridge_retirement as retirement
+import deployment
 from maintenance import MaintenanceLock
 
 
 class BridgeInventoryTests(unittest.TestCase):
     """Use an isolated registry and tenant tree without starting WordPress."""
+
+    def test_page_cache_rollout_recognizes_both_shipped_generations(self):
+        name = "leanstack-page-cache.php"
+        generations = {
+            "135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc",
+            "a2e760bffb1386760a19e489b238c577f9dd49dafa1a79a1c53c9fcdd782d8f0",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            content, accepted = deployment.cron_sources(REPO / "core/templates", root)
+            current = hashlib.sha256(content[name]).hexdigest()
+            self.assertEqual(retirement.SIBLINGS[name], current)
+            self.assertEqual(accepted[name], generations | {current})
+            receipt = root / "etc/lsctl/template-state.json"
+            receipt.parent.mkdir(parents=True)
+            for invalid in ([], {"schema_version": True, "templates": {}}, {"schema_version": 1, "templates": []}):
+                receipt.write_text(json.dumps(invalid))
+                receipt.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "provenance"):
+                    deployment.cron_sources(REPO / "core/templates", root)
 
     @unittest.skipUnless(shutil.which("php"), "PHP CLI required for page-cache fixture")
     def test_independent_content_hooks_and_scoped_cache_purge(self) -> None:

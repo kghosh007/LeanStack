@@ -14,8 +14,8 @@ function register(): void {
     if ( class_exists( 'LeanStackBridge', false ) ) {
         return;
     }
-    // Capture both permalinks when the slug changes or a post is deleted.
-    foreach ( array( 'pre_post_update', 'before_delete_post', 'save_post', 'deleted_post',
+    // Capture the old public URL before unpublishing, renaming or deleting the row.
+    foreach ( array( 'pre_post_update', 'before_delete_post', 'delete_attachment', 'save_post',
                      'woocommerce_update_product', 'woocommerce_update_product_variation' ) as $hook ) {
         add_action( $hook, __NAMESPACE__ . '\\queue_post', 10, 1 );
     }
@@ -31,9 +31,21 @@ function queue_stock( \WC_Product $product ): void {
     queue_post( $product->get_id() );
 }
 
-/** Collect the public post, listing pages and product parent affected by one edit. */
+/**
+ * Queue URLs served to visitors before or after a content change.
+ *
+ * @param int $post_id WordPress post ID supplied by the content or stock hook.
+ * @return void Private writes do no cache work. Bounded batches flush during bulk edits.
+ */
 function queue_post( int $post_id ): void {
-    if ( wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) {
+    $post = $post_id > 0 ? get_post( $post_id ) : null;
+    if ( ! $post ) {
+        return;
+    }
+    // WooCommerce variations can change the public parent without having a public post type.
+    $variation = 'product_variation' === $post->post_type;
+    $public = $variation && $post->post_parent > 0 ? get_post( $post->post_parent ) : $post;
+    if ( ! $public || ! is_post_publicly_viewable( $public ) ) {
         return;
     }
     $urls = array( get_permalink( $post_id ), home_url( '/' ) );
@@ -41,8 +53,7 @@ function queue_post( int $post_id ): void {
     if ( $posts_page ) {
         $urls[] = get_permalink( $posts_page );
     }
-    $type = get_post_type( $post_id );
-    if ( 'product' === $type || 'product_variation' === $type ) {
+    if ( 'product' === $post->post_type || $variation ) {
         $urls[] = get_post_type_archive_link( 'product' );
         $parent = wp_get_post_parent_id( $post_id );
         if ( $parent ) {

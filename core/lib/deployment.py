@@ -48,8 +48,9 @@ _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
 LEGACY_BRIDGE = 'leanstack-bridge.php'
 MANAGED_SITE_PLUGINS = ('leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php')
-# Exact generated assets shipped before the shared cron runner (c4c10cc).
+# Reviewed host templates accepted by the cron and site-settings rollout.
 CRON_LEGACY_TEMPLATES = {
+    'leanstack-page-cache.php.tpl': '135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc',
     'leanstack-bridge.php.tpl': '0a14ac5045636fdb17c3e9f4c1c319059c64478af6d4d61c32f5175d6533a5e1',
     'vhost.conf.tpl': '93faf6e0663096a553c664b2890917f111b6b32a76c8fbdd72025a245294fc16',
 }
@@ -199,9 +200,9 @@ def cron_sources(templates: Path, root: Path | None = None
         raise ValueError('Managed SSI revision helper is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
     for name in content:
-        previous_digest = SETTINGS_LEGACY_TEMPLATES.get(name + '.tpl')
-        if previous_digest:
-            accepted[name].add(previous_digest)
+        for generation in (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES):
+            if previous_digest := generation.get(name + '.tpl'):
+                accepted[name].add(previous_digest)
     record = root / 'etc/lsctl/template-state.json' if root is not None else None
     if record is not None and os.path.lexists(record):
         info = record.lstat()

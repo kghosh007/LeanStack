@@ -10,6 +10,7 @@ $calls = array();
 $ack = false;
 $origin_calls = array();
 $origin_status = 200;
+$posts = array();
 
 /** Capture hook registration without loading a WordPress installation. */
 function add_action( string $name, callable $handler, int $priority = 10, int $args = 1 ): void {
@@ -20,7 +21,23 @@ function add_action( string $name, callable $handler, int $priority = 10, int $a
 /** Return the synthetic site option requested by the plugin. */
 function get_option( string $name, string $default = '' ): string {
     global $zone, $token;
-    return array( 'leanstack_cf_zone_id' => $zone, 'leanstack_cf_api_token' => $token )[ $name ] ?? $default;
+    return array( 'leanstack_cf_zone_id' => $zone, 'leanstack_cf_api_token' => $token, 'page_for_posts' => '9' )[ $name ] ?? $default;
+}
+
+function get_post( int $id ): ?object {
+    global $posts;
+    return $posts[ $id ] ?? null;
+}
+function is_post_publicly_viewable( object $post ): bool {
+    return 'publish' === $post->post_status && in_array( $post->post_type, array( 'post', 'product', 'page' ), true );
+}
+function home_url( string $path ): string { return 'https://one.example.test' . $path; }
+function get_permalink( int $id ): string { return home_url( '/' . $id . '/' ); }
+function wp_get_post_parent_id( int $id ): int { return get_post( $id )->post_parent ?? 0; }
+function get_post_type_archive_link( string $type ): string { return home_url( '/' . $type . '/' ); }
+class WC_Product {
+    public function __construct( private int $id ) {}
+    public function get_id(): int { return $this->id; }
 }
 
 /** Encode the outgoing payload using the WordPress return contract. */
@@ -74,6 +91,41 @@ function expect( bool $condition, string $reason ): void {
 require $argv[1];
 $hooks['plugins_loaded']();
 expect( isset( $hooks['save_post'], $hooks['before_delete_post'], $hooks['woocommerce_product_set_stock'] ), 'missing edit hooks' );
+
+foreach ( array( 'shop_order_placehold' => 'draft', 'shop_order' => 'wc-pending', 'shop_order_refund' => 'publish',
+                 'revision' => 'inherit', 'post' => 'draft' ) as $type => $status ) {
+    $posts[3] = (object) array( 'post_type' => $type, 'post_status' => $status, 'post_parent' => 0 );
+    foreach ( array( 'pre_post_update', 'save_post', 'before_delete_post' ) as $hook ) {
+        $hooks[ $hook ]( 3 );
+    }
+    unset( $posts[3] );
+    if ( isset( $hooks['deleted_post'] ) ) {
+        $hooks['deleted_post']( 3 );
+    }
+    expect( array() === LeanStack\PageCache\Pending::$urls, "$type queued public pages" );
+}
+$posts[3] = (object) array( 'post_type' => 'post', 'post_status' => 'publish', 'post_parent' => 0 );
+foreach ( array( 'pre_post_update', 'save_post', 'before_delete_post' ) as $hook ) {
+    $hooks[ $hook ]( 3 );
+    expect( isset( LeanStack\PageCache\Pending::$urls[ get_permalink( 3 ) ],
+        LeanStack\PageCache\Pending::$urls[ home_url( '/' ) ], LeanStack\PageCache\Pending::$urls[ get_permalink( 9 ) ] ),
+        "$hook missed public content" );
+    // pre_post_update sees the published version before WordPress makes it private.
+    $posts[3]->post_status = 'private';
+    $hooks['save_post']( 3 );
+    expect( 3 === count( LeanStack\PageCache\Pending::$urls ), 'transition lost public URLs' );
+    $posts[3]->post_status = 'publish';
+    LeanStack\PageCache\Pending::$urls = array();
+}
+$posts[4] = (object) array( 'post_type' => 'product', 'post_status' => 'publish', 'post_parent' => 0 );
+$posts[5] = (object) array( 'post_type' => 'product_variation', 'post_status' => 'publish', 'post_parent' => 4 );
+foreach ( array( 'woocommerce_update_product' => 4, 'woocommerce_update_product_variation' => 5,
+                 'woocommerce_product_set_stock' => new WC_Product( 4 ), 'woocommerce_variation_set_stock' => new WC_Product( 5 ) ) as $hook => $argument ) {
+    $hooks[ $hook ]( $argument );
+    expect( isset( LeanStack\PageCache\Pending::$urls[ get_permalink( 4 ) ],
+        LeanStack\PageCache\Pending::$urls[ get_post_type_archive_link( 'product' ) ] ), "$hook missed product or shop" );
+    LeanStack\PageCache\Pending::$urls = array();
+}
 
 $host = 'one.example.test';
 $cache = $argv[2];

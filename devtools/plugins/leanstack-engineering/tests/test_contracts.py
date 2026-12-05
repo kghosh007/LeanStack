@@ -27,11 +27,20 @@ class ContractTests(unittest.TestCase):
         """Recognize async methods, parameter kinds and a nested function."""
         result = check("""
 class Writer:
+    # Why: Preserve message order.
+    # Args: number is the sequence number and key selects the queue.
+    # How: Delegate queue accounting to the nested counter.
+    # Returns: None.
     @classmethod
     async def send(cls, number: int, /, *, key: str = 'example-default') -> None:
         '''Send one numbered message.'''
         def update(*items: int, **labels: str) -> int:
-            '''Return the item count.'''
+            '''Return the item count.
+            Why: The queue needs the batch size.
+            Args: items contains the batch and labels contains routing tags.
+            How: Read the tuple length.
+            Returns: Number of items in the batch.
+            '''
             return len(items)
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -45,6 +54,23 @@ class Writer:
         result = check("class C:\n @staticmethod\n def f(self): pass\n")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["missing"], ["parameter:self", "return", "doc"])
+
+    def test_doc_fields_and_parameter_names(self):
+        source = """# Report a tenant's limit.
+# Why: Admission needs an upper bound.
+# Args: count is the current allocation.
+# How: Subtract the allocation from capacity.
+# Returns: Remaining slots.
+def slots(count: int, capacity: int) -> int:
+    return capacity - count
+"""
+        row = json.loads(check(source).stdout)
+        self.assertEqual(row["missing"], ["doc:arg:capacity"])
+        self.assertEqual(row["start"], 1)
+        self.assertEqual(check(source.replace("the current allocation", "allocated slots and capacity is the cap")).returncode, 0)
+        for key in ("Why", "Args", "How", "Returns"):
+            bad = check(source.replace(key + ":", key + " missing"))
+            self.assertIn("doc:" + key, json.loads(bad.stdout)["missing"])
 
     def test_empty_and_invalid(self) -> None:
         """Distinguish an empty selection from invalid Python syntax."""

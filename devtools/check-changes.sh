@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check tracked changes against a reviewed Git commit from the checkout root.
+# Check changed and new sources against a reviewed Git commit from the checkout root.
 set -euo pipefail
 base=$(git rev-parse --verify --end-of-options "${1:?supply a base commit}^{commit}")
 plugin=devtools/plugins/leanstack-engineering
@@ -9,9 +9,11 @@ export MYPYPATH="$PWD/core/lib"
 export MYPY_CACHE_DIR="$scratch/mypy"
 
 # Keep NUL delimiters through selection. A renamed source is checked as a new file.
-git diff --no-renames --diff-filter=ACMT --name-only -z "$base" -- \
-    core installer scripts tests site devtools install.sh update.sh >"$scratch/paths"
-files=()
+scope=(core installer scripts tests site devtools install.sh update.sh ':(top,glob)*.py')
+git diff --no-renames --diff-filter=ACMT --name-only -z "$base" -- "${scope[@]}" >"$scratch/paths"
+git ls-files -z --others --exclude-standard -- "${scope[@]}" >>"$scratch/paths"
+python_files=()
+other_files=()
 while IFS= read -r -d '' path; do
     [[ -f "$path" && ! -L "$path" ]] || continue
     case "$path" in
@@ -28,29 +30,45 @@ while IFS= read -r -d '' path; do
             esac ;;
         *) continue ;;
     esac
-    files+=("$path")
+    case "$path" in
+        tests/*|*/tests/*|*/test_*.py|test_*.py|*_test.py|*/conftest.py|conftest.py|devtools/test-*.sh)
+            if [[ "$path" != *.tpl ]]; then
+                python "$plugin/scripts/verify.py" syntax "$language" "$path"
+            fi
+            continue ;;
+    esac
+    if [[ "$language" == python ]]; then
+        python_files+=("$path")
+        continue
+    fi
+    other_files+=("$path")
     if [[ "$path" != *.tpl ]]; then
         python "$plugin/scripts/verify.py" syntax "$language" "$path"
     fi
-    # Existing host modules adopt whole-file strict typing individually. New product modules start strict.
     case "$path" in
-        core/*|installer/*|scripts/*)
-            if [[ "$language" == python ]] && { [[ "$path" == core/lib/bridge_retirement.py || "$path" == core/lib/tenant_file.py || "$path" == core/lib/db.py ]] ||
-                    ! git cat-file -e "$base:$path" 2>/dev/null; }; then
-                python -m mypy --config-file "$plugin/mypy.ini" --follow-imports=silent "$path"
-            fi ;;
         site/*.js|site/*.mjs|site/*.cjs)
             npm exec --yes --package=typescript@5.9.3 -- tsc --noEmit --allowJs --checkJs --strict --target es2022 "$path" ;;
     esac
 done <"$scratch/paths"
 
-if (( ${#files[@]} == 0 )); then
-    echo 'No changed Python, Bash, PHP or JavaScript source in the selected paths.'
+if (( ${#other_files[@]} + ${#python_files[@]} == 0 )); then
+    echo 'No changed production source in the selected paths.'
     exit 0
 fi
 
 # Report symbol names and missing declarations. Keep source comments out of the CI log.
-python "$plugin/scripts/catalog.py" --base "$base" -- "${files[@]}" >"$scratch/contracts"
+: >"$scratch/contracts"
+if (( ${#python_files[@]} )); then
+    python -m ruff check --config "$plugin/ruff.toml" -- "${python_files[@]}"
+    # Separate entry points can have the same module basename in this flat project.
+    for path in "${python_files[@]}"; do
+        python -m mypy --config-file "$plugin/mypy.ini" --follow-imports=silent -- "$path"
+    done
+    python "$plugin/scripts/catalog.py" -- "${python_files[@]}" >>"$scratch/contracts"
+fi
+if (( ${#other_files[@]} )); then
+    python "$plugin/scripts/catalog.py" --base "$base" -- "${other_files[@]}" >>"$scratch/contracts"
+fi
 python - "$scratch/contracts" <<'PY'
 import json
 import sys
@@ -64,7 +82,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
             failures += 1
             print(f'{row["file"]}:{row["line"]} {row["symbol"]} needs {", ".join(row["missing"])}')
 if checked:
-    print(f"{checked} changed callable contracts checked, {failures} incomplete")
+    print(f"{checked} production callable contracts checked, {failures} incomplete")
 else:
     print("Changed source contains no affected named callable. Check top-level behavior through its caller.")
 sys.exit(bool(failures))

@@ -108,7 +108,9 @@ emit() { echo "$1"; }
 
     def test_changed_scope(self) -> None:
         """Gate changed and untracked symbols without charging unrelated historical gaps."""
-        original = 'def legacy(x): return x\n\ndef ok() -> int:\n    """Return one."""\n    return 1\n'
+        original = ('def legacy(x): return x\n\n# Why: Exercise changed scope.\n# Args: None.\n'
+                    '# How: Use the fixture constant.\n# Returns: The selected value.\n'
+                    'def ok() -> int:\n    """Return one."""\n    return 1\n')
         self.write("input.py", original)
         for args in (["init", "-q"], ["add", "input.py"], ["-c", "user.name=Test", "-c",
                      "user.email=test@example.invalid", "commit", "-qm", "fixture"]):
@@ -151,3 +153,23 @@ emit() { echo "$1"; }
         self.assertEqual(self.run_tool("verify.py", "syntax", "python", "bad.py").returncode, 1)
         self.write("a.php.tpl", "<?php")
         self.assertEqual(self.run_tool("verify.py", "syntax", "php", "a.php.tpl").returncode, 2)
+
+    def test_budget(self):
+        def run(ms, rss, *workload, runs="1"):
+            return self.run_tool("verify.py", "budget", "--max-ms", ms, "--max-rss-kib", rss,
+                                 "--runs", runs, "--", *workload)
+
+        command = (sys.executable, "-c", "print(1)")
+        good = run("5000", "131072", *command, runs="2")
+        self.assertEqual(good.returncode, 0, good.stderr + good.stdout)
+        self.assertEqual([json.loads(row)["sample"] for row in good.stdout.splitlines()], [1, 2])
+        rss = run("5000", "1", *command)
+        self.assertEqual(rss.returncode, 1)
+        self.assertGreater(json.loads(rss.stdout)["peak_rss_kib"], 1)
+        slow = run("5", "131072", sys.executable, "-c", "import time; time.sleep(0.1)")
+        self.assertGreater(json.loads(slow.stdout)["wall_ms"], 5)
+        self.assertEqual(slow.returncode, 1)
+        failed = run("5000", "131072", sys.executable, "-c", "raise SystemExit(43)")
+        self.assertEqual(json.loads(failed.stdout)["exit"], 43)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(run("0", "1", *command).returncode, 2)

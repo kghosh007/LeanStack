@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -14,11 +13,11 @@ import tempfile
 from pathlib import Path
 from typing import Sequence, cast
 
-from contracts import Contract, callables, contract
+from contracts import Contract, python_contracts
 from languages import bash_contracts, language_contracts
 
 
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
 LANGUAGES = ("python", "bash", "php", "js")
 
 
@@ -34,6 +33,10 @@ class Options(argparse.Namespace):
     summary: bool
 
 
+# Why: The parser must work for installed commands without an extension.
+# Args: path names the file and raw supplies its bytes for shebang detection.
+# How: Match supported suffixes first, then inspect the bounded first line.
+# Returns: The parser name, or ValueError for an unknown format.
 def language_for(path: Path, raw: bytes) -> str:
     """Identify supported files by their name or extensionless interpreter declaration."""
     if path.name.endswith((".php", ".php.tpl")):
@@ -50,12 +53,20 @@ def language_for(path: Path, raw: bytes) -> str:
     raise ValueError(f"{path}: unknown language; select an explicit --language")
 
 
+# Why: Repeated lookups should avoid reading unchanged source.
+# Args: path identifies a local source file.
+# How: Read file identity, size and nanosecond timestamps in one stat call.
+# Returns: The generation fields used to compare snapshots.
 def identity(path: Path) -> list[int]:
     """Identify a local file generation without reading its source bytes."""
     stat = path.stat()
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
+# Why: An incomplete cache entry must trigger a fresh parse.
+# Args: row is one decoded JSON cache value.
+# How: Check record members, span types and the list of missing declarations.
+# Returns: True when the record has the catalog schema.
 def valid_row(row: object) -> bool:
     """Validate cached field types before trusting them as callable records."""
     if not isinstance(row, dict):
@@ -66,6 +77,10 @@ def valid_row(row: object) -> bool:
             and all(isinstance(item, str) for item in row["missing"]))
 
 
+# Why: Repeated symbol queries should reuse validated work.
+# Args: path identifies the source, cache selects private storage and force overrides detection.
+# How: Compare generations, parse on miss, then atomically publish the stable result.
+# Returns: Callable records and a flag indicating a cache hit.
 def records(path: Path, cache: Path | None, force: str | None) -> tuple[list[Contract], bool]:
     """Reuse current records or parse once; publish a cache entry only after a stable read."""
     generation = identity(path)
@@ -86,8 +101,7 @@ def records(path: Path, cache: Path | None, force: str | None) -> tuple[list[Con
     source = path.read_bytes()
     language = force or language_for(path, source)
     if language == "python":
-        tree = ast.parse(source, filename=str(path))
-        rows = [contract(path, name, node, cls) for name, node, cls in callables(tree)]
+        rows = list(python_contracts(path, source))
     elif language == "bash":
         rows = bash_contracts(path, source)
     else:
@@ -106,6 +120,10 @@ def records(path: Path, cache: Path | None, force: str | None) -> tuple[list[Con
     return rows, False
 
 
+# Why: A failed comparison must never look like an empty change.
+# Args: args supplies Git arguments as separate values.
+# How: Run Git with literal pathspecs and a bounded wait. Raise on failure.
+# Returns: Raw stdout bytes for the caller to decode.
 def git(*args: str) -> bytes:
     """Read Git output, preserving command failures as diagnostic errors."""
     run = subprocess.run(["git", "--literal-pathspecs", *args], capture_output=True, check=False, timeout=30)
@@ -114,6 +132,10 @@ def git(*args: str) -> bytes:
     return run.stdout
 
 
+# Why: Historical gaps outside the reviewed change need a distinguishable scope.
+# Args: path names the source, base identifies the commit and root is the checkout.
+# How: Check tree membership and extract new-side ranges from zero-context hunks.
+# Returns: Inclusive line ranges, or None for a newly added file.
 def change_ranges(path: Path, base: str, root: Path) -> list[tuple[int, int]] | None:
     """Return new-side hunk ranges; None selects every definition in a newly added file."""
     rel = str(path.resolve().relative_to(root))
@@ -125,6 +147,10 @@ def change_ranges(path: Path, base: str, root: Path) -> list[tuple[int, int]] | 
     return [(int(start), int(start) + max(1, int(count or b"1")) - 1) for start, count in hunks]
 
 
+# Why: Callers need compact coverage counts and reliable exit status.
+# Args: argv supplies file, scope and output options.
+# How: Resolve the revision, select intersecting records and emit JSON.
+# Returns: Zero on success, one for failed coverage, two for tool errors.
 def main(argv: Sequence[str]) -> int:
     """Emit selected records or counts. Return 1 for missing evidence, 2 for tool errors."""
     parser = argparse.ArgumentParser(description=__doc__)

@@ -14,12 +14,20 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 
+# Why: Parsers use optional fields for names and types.
+# Args: node is the declaration and field is its grammar field name.
+# How: Fetch the named child and decode its source bytes when present.
+# Returns: UTF-8 field text or an empty string.
 def field_text(node: Node, field: str) -> str:
     """Return text of a named syntax field or an empty string for an absent field."""
     child = node.child_by_field_name(field)
     return (child.text or b"").decode() if child else ""
 
 
+# Why: Declaration wrappers can separate documentation from the callable node.
+# Args: anchor is the syntax node associated with the declaration.
+# How: Walk supported wrappers and accept only an adjacent documentation comment.
+# Returns: Cleaned comment text and its one-based starting line.
 def preceding_doc(anchor: Node) -> tuple[str, int]:
     """Find the adjacent PHPDoc or JSDoc, allowing declaration and export wrappers."""
     while True:
@@ -38,6 +46,10 @@ def preceding_doc(anchor: Node) -> tuple[str, int]:
         anchor = parent
 
 
+# Why: Callbacks can declare types in their documentation.
+# Args: doc holds the comment, name selects the parameter or return and language selects the grammar.
+# How: Match the appropriate JSDoc or PHPDoc tag against the named binding.
+# Returns: The declared type or an empty string when absent.
 def annotation(doc: str, name: str, language: str) -> str:
     """Find a documented type for a simple parameter name or the result."""
     if name == "return":
@@ -51,6 +63,10 @@ def annotation(doc: str, name: str, language: str) -> str:
     return match.group(1) if match else ""
 
 
+# Why: Assigned functions require their binding names for repeatable lookup.
+# Args: root is the syntax tree and language selects supported binding forms.
+# How: Walk with an explicit stack and carry the lexical prefix to descendants.
+# Returns: An iterator of declaration nodes, doc anchors and qualified names.
 def declarations(root: Node, language: str) -> Iterator[tuple[Node, Node, str]]:
     """Yield declaration, documentation anchor and lexical name, including assigned JS functions."""
     classes = {"class_declaration", "trait_declaration", "interface_declaration", "enum_declaration"}
@@ -77,6 +93,10 @@ def declarations(root: Node, language: str) -> Iterator[tuple[Node, Node, str]]:
         stack.extend((child, prefix) for child in reversed(node.named_children))
 
 
+# Why: Checking source must not execute a PHP or JavaScript entry point.
+# Args: path identifies the source, raw contains its bytes and language selects the grammar.
+# How: Parse, reject error nodes, then combine native declarations with comment tags.
+# Returns: Named callable records, or ValueError for a rejected parse.
 def language_contracts(path: Path, raw: bytes, language: str) -> list[Contract]:
     """Parse PHP or JS and extract declared types; raise ValueError on incomplete parses."""
     from tree_sitter import Language, Parser
@@ -127,6 +147,10 @@ def language_contracts(path: Path, raw: bytes, language: str) -> list[Contract]:
     return result
 
 
+# Why: Shell function syntax must match the deployed Bash dialect.
+# Args: path identifies diagnostics and raw supplies the complete script bytes.
+# How: Parse with shfmt and read adjacent interface comments for each function declaration.
+# Returns: Named Bash contracts, or ValueError when shfmt rejects the source.
 def bash_contracts(path: Path, raw: bytes) -> list[Contract]:
     """Extract Bash function records from shfmt's AST and adjacent comment contracts."""
     run = subprocess.run(["shfmt", "-ln=bash", "--to-json"], input=raw, capture_output=True,

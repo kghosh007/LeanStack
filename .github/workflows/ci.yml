@@ -30,7 +30,9 @@ jobs:
           python -m pip install -r "$plugin/requirements-dev.txt"
           python "$plugin/scripts/verify.py" doctor
           python "$plugin/scripts/verify.py" unittest "$plugin/tests" --strict-skips
-          python -m mypy --config-file "$plugin/mypy.ini" "$plugin/scripts" "$plugin/tests"
+          python -m mypy --config-file "$plugin/mypy.ini" "$plugin/scripts"
+          python -m ruff check --config "$plugin/ruff.toml" "$plugin/scripts"
+          python "$plugin/scripts/catalog.py" --check --summary "$plugin"/scripts/*.py
           bash devtools/test-check-changes.sh
           # The gate begins with the reviewed tooling introduction. Earlier contracts have separate audit records.
           adoption=45bf5e44b83ae97c3f14941fa334ffbb4610f690

@@ -1,6 +1,6 @@
 {
   "name": "leanstack-engineering",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Develop LeanStack with typed callable contracts, scoped verification, recovery checks and measured resource use.",
   "license": "MIT",
   "skills": "./skills/",

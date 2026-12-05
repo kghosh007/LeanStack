@@ -10,13 +10,21 @@ Use the [engineering standards](../engineering/references/standards.md). Resolve
 ```sh
 python3 "$PLUGIN_DIR/scripts/catalog.py" --cache-dir "$CACHE_DIR" --symbol parse_memory_limit core/lib/capacity.py
 python3 "$PLUGIN_DIR/scripts/catalog.py" --cache-dir "$CACHE_DIR" --base HEAD --check --summary core/lib/capacity.py
-python3 -m mypy --config-file "$PLUGIN_DIR/mypy.ini" path/to/adopted_module.py
+bash devtools/check-changes.sh HEAD
 python3 "$PLUGIN_DIR/scripts/verify.py" unittest tests --pattern 'test_*.py'
 bash tests/run_tests.sh
 git diff --check
 ```
 
-Select the actual changed files, including extensionless scripts. For committed work replace HEAD with the reviewed merge base. Deleted lines use a conservative hunk boundary. A zero-match changed-symbol check requires a recorded reason, such as a constant-only change. Collecting declarations, checking static types and executing tests produce different evidence.
+Activate the project development environment first. For committed work, replace HEAD with the reviewed base. The review gate includes new files before staging. It checks all named declarations, strict mypy and Ruff in every touched production Python file, including extensionless host commands. Other supported languages use changed declarations. Test files receive syntax checks and run in their suites. Keep test code free of mandatory contract comments, typing and lint work.
+
+For a repeatable Linux CLI workload, run the following with limits taken from the host budget. Supply a command that reads a fixed fixture and exits nonzero on incorrect output.
+
+```sh
+python "$PLUGIN_DIR/scripts/verify.py" budget --runs 5 --max-ms "$MAX_MS" --max-rss-kib "$MAX_RSS_KIB" -- "$WORKLOAD" "$FIXTURE"
+```
+
+Each JSON line records end-to-end wall time including the launchers and GNU time's peak RSS in KiB. The first failed command, missing measurement or exceeded limit fails the run. The probe discards workload stdout, closes stdin and bounds hangs with GNU timeout. Use it for a single foreground process. A service or pool needs whole-cgroup measurements and repeated requests. Apply identical correctness checks and limits to the baseline and candidate. Record versions, machine, input size and cache state.
 
 Use `verify.py syntax python|bash|php|js FILE...` with actual files. Render PHP templates through the existing deployment path first. Validate Angie, PHP-FPM, MariaDB and systemd configuration with their matching binaries and targeted fixtures. Unavailable services stay pending. Use `verify.py doctor` for CLI presence. Probe MCP separately.
 

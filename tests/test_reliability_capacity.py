@@ -321,6 +321,38 @@ class SiteAdmissionTests(unittest.TestCase):
         self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
         self.success(self.create("one.example", "--max-children=1"))
 
+    def test_concurrent_creates_cannot_spend_the_last_worker_twice(self):
+        """Race the public aliases on a mixed host and retry the refused request."""
+        self.env["LEANSTACK_SIMULATE_RAM"] = "5632"
+        options = ("--max-children=1", "--memory-limit=256M", "--admin-email=ops@example.test")
+        self.success(self.create("neighbor.example", *options[:2]))
+        zone = self.root / "etc/angie/cache-zones/neighbor.example.conf"
+        original_zone = zone.read_bytes()
+        domains = ("first.example", "second.example")
+        commands = [[exe, action, "--domain=" + domain, "--placement=dedicated", *options]
+                    for exe, action, domain in zip((self.cli, self.cli.with_name("cpctl")),
+                                                   ("wp:create", "site:create"), domains)]
+        with subprocess.Popen(commands[0], env=self.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            second = subprocess.run(commands[1], env=self.env, text=True, capture_output=True, timeout=15)
+            stdout, stderr = first.communicate(timeout=15)
+        results = [subprocess.CompletedProcess(commands[0], first.returncode, stdout, stderr), second]
+        self.assertEqual(sum(result.returncode == 0 for result in results), 1, [r.stderr for r in results])
+        loser = next(i for i, result in enumerate(results) if result.returncode)
+        if results[loser].returncode == 75:
+            self.assertEqual(json.loads(results[loser].stderr)["status"], "busy")
+        else:
+            self.assertIn("PHP memory budget", results[loser].stderr)
+        retry = subprocess.run(commands[loser], env=self.env, text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertIn("PHP memory budget", retry.stderr)
+        with closing(sqlite3.connect(self.registry)) as db:
+            self.assertEqual(dict(db.execute("SELECT domain,reserved_workers FROM sites")),
+                             {"neighbor.example": 0, domains[1 - loser]: 1})
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pending_site_accounts").fetchone(), (0,))
+        self.assertEqual(zone.read_bytes(), original_zone)
+        self.assertFalse(zone.with_name(domains[loser] + ".conf").exists())
+        self.assertEqual(len(list((self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf"))), 2)
+
     def test_php_overlap_and_registry_drift_leave_current_site_serving(self):
         self.success(self.create("shop.example", "--max-children=2", "--memory-limit=512m"))
         pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")

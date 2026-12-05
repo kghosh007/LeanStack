@@ -45,7 +45,7 @@ Start with the installed CLI. Keep one lifecycle operation in charge of sequenci
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants, Valkey scope and any offered SFTP boundary. |
+| PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants and Valkey scope across PHP-FPM, site-scoped WP-CLI and cron. Managed SFTP is deferred. |
 | PL-03 | `test(placement): exercise reservations on a mixed host` | Exercise concurrent admission, exhausted capacity and single-site changes under contention. Verify refusal precedes allocation, reservations reconcile once and the neighboring tenant continues serving. Publish only the capacity demonstrated. |
 | SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
 

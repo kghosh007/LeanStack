@@ -284,6 +284,28 @@ class StackUpgradeTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())['status'], 'planned')
 
 
+class RolloutInventoryTests(unittest.TestCase):
+    def test_unmatched_vhost_prevents_log_rule_publication(self):
+        UPGRADE.deployment_helper()
+        import log_rotation
+        upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(log_rotation, "publish") as publish:
+            with self.assertRaises(ValueError):
+                upgrader._plan_log_rotation(Path(root), [], {Path(root) / "site.conf": ("", "")}, [])
+            publish.assert_not_called()
+
+    def test_rollback_reports_each_file_that_needs_repair(self):
+        deployment = UPGRADE.deployment_helper()
+        upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(
+                deployment, "publish_cron_tenant_file", side_effect=OSError("disk full")) as publish:
+            entries = [(Path(root) / name, b"before", b"after", (0, 0), domain)
+                       for name, domain in (("first.php", "a.test"), ("second.php", "b.test"))]
+            with self.assertRaisesRegex(RuntimeError, r"b.test second.php, a.test first.php"):
+                upgrader._restore_tenant_cron_files(entries)
+            self.assertEqual(publish.call_count, 2)
+
+
 class CoreUpgradeTests(unittest.TestCase):
     def setUp(self):
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)

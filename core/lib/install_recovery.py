@@ -638,9 +638,8 @@ def tenant_blockers(root):
             if table and database.execute('SELECT 1 FROM sites LIMIT 1').fetchone():
                 problems.append(f'Tenant records in {name}. Migrate or retire sites before uninstall.')
     for directory in ('etc/angie/http.d', 'etc/angie/site.d', 'etc/angie/sites-enabled'):
-        for path in (root / directory).glob('*.conf'):
-            if path.is_file() and 'LeanStack Virtual Host Configuration for:' in path.read_text(errors='replace'):
-                problems.append(f'Tenant configuration: {path}')
+        problems.extend(f'Tenant configuration: {path}' for path in (root / directory).glob('*.conf')
+                        if path.is_file() and 'LeanStack Virtual Host Configuration for:' in path.read_text(errors='replace'))
     return problems
 
 
@@ -723,7 +722,7 @@ def uninstall_plan(root, lock):
     for key, entry in changes.items():
         try:
             check_change(root, key, entry)
-        except (OSError, RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:  # noqa: PERF203 -- preview must list every conflicted resource.
             problems.append(str(error))
     return sources, changes, retained, problems
 

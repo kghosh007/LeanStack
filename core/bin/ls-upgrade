@@ -23,10 +23,10 @@ import time
 import argparse
 import json
 import importlib.util
-from contextlib import closing, nullcontext, contextmanager
+from contextlib import closing, nullcontext, contextmanager, suppress
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Any, List, Tuple, Optional
+from typing import TYPE_CHECKING, Any, List, Tuple, Optional
 
 if TYPE_CHECKING:
     from deployment import SiteSettings
@@ -355,14 +355,14 @@ class LeanStackUpgrader:
             # Fetch origin with a timeout so it never hangs or crashes
             res_fetch = subprocess.run(git_cmd + ["fetch", "--tags", "--force", "origin"], cwd=self.base_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
             if res_fetch.returncode != 0:
-                err_lines = [l.strip() for l in res_fetch.stderr.strip().splitlines() if l.strip()]
-                fatal_errs = [l for l in err_lines if l.startswith("fatal:") or l.startswith("error:")]
+                err_lines = [line.strip() for line in res_fetch.stderr.strip().splitlines() if line.strip()]
+                fatal_errs = [line for line in err_lines if line.startswith("fatal:") or line.startswith("error:")]
                 if fatal_errs:
                     first_err = fatal_errs[0]
                 else:
                     filtered_errs = [
-                        l for l in err_lines
-                        if not (l.startswith("From ") or l.startswith("* ") or l.startswith("+ ") or l.startswith("=") or l.startswith("remote:") or "POST git-upload-pack" in l or "Counting objects" in l or "Compressing objects" in l or "Total " in l or "Unpacking objects" in l)
+                        line for line in err_lines
+                        if not (line.startswith("From ") or line.startswith("* ") or line.startswith("+ ") or line.startswith("=") or line.startswith("remote:") or "POST git-upload-pack" in line or "Counting objects" in line or "Compressing objects" in line or "Total " in line or "Unpacking objects" in line)
                     ]
                     first_err = filtered_errs[0] if filtered_errs else (err_lines[-1] if err_lines else "network or remote unreachable")
                 self.log(f"Remote fetch skipped ({first_err}); proceeding with installed repository files.", Colors.DIM, prefix="  ℹ")
@@ -661,14 +661,16 @@ class LeanStackUpgrader:
             if path.is_symlink():
                 raise RuntimeError('Template destination symlink requires operator review')
             original = signature(path)
-            content = source.read_bytes(); digest = hashlib.sha256(content).hexdigest()
+            content = source.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
             accepted = (digest, previous.get(source.name), deployment.CRON_LEGACY_TEMPLATES.get(source.name),
                         deployment.SETTINGS_LEGACY_TEMPLATES.get(source.name))
             if original is not None and original['sha256'] not in accepted:
                 raise RuntimeError('Template provenance is unknown or changed; preserve operator edits and review before updating')
             sources[str(source)] = digest
             next_state[source.name] = digest
-            path = path.resolve(); before[path] = original
+            path = path.resolve()
+            before[path] = original
             modes[path] = original['mode'] if original is not None else stat.S_IMODE(source.stat().st_mode)
             if original is None or original['sha256'] != digest:
                 planned[path] = content
@@ -682,13 +684,17 @@ class LeanStackUpgrader:
                 raise RuntimeError('Required baseline profile source is unavailable')
             content = source.read_bytes()
             sources[str(source)] = hashlib.sha256(content).hexdigest()
-            path = profile.resolve(); before[path] = old; planned[path] = content
+            path = profile.resolve()
+            before[path] = old
+            planned[path] = content
             modes[path] = old["mode"] if old else stat.S_IMODE(source.stat().st_mode)
             profile_action = "updated-stock" if old else "installed-baseline"
         content = (json.dumps({'schema_version':1, 'templates':next_state}, sort_keys=True, indent=2) + '\n').encode()
         if len(content) > 1024**2:
             raise RuntimeError('Generated template provenance exceeds the supported size bound')
-        path = state.resolve(); before[path] = state_before; modes[path] = 0o600
+        path = state.resolve()
+        before[path] = state_before
+        modes[path] = 0o600
         if state_before is None or state.read_bytes() != content:
             planned[path] = content
         unchanged = {path:value for path,value in before.items() if path not in planned}
@@ -833,7 +839,7 @@ class LeanStackUpgrader:
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
             import glob
             for ini_path in glob.glob("/etc/php/*/fpm/php.ini") + glob.glob("/etc/php/*/cli/php.ini"):
-                try:
+                with suppress(OSError, UnicodeError):
                     with open(ini_path, "r") as f_ini:
                         ini_c = f_ini.read()
                     if "max_input_vars" not in ini_c:
@@ -844,8 +850,6 @@ class LeanStackUpgrader:
                         if ini_c_new != ini_c:
                             with open(ini_path, "w") as f_ini:
                                 f_ini.write(ini_c_new)
-                except Exception:
-                    pass
 
         # Synchronize Angie Snippets (/etc/angie/snippets)
         snippets_dir = os.path.join(self.core_dir, "snippets")
@@ -915,9 +919,8 @@ class LeanStackUpgrader:
             "ssl_stapling_verify",
         ]
         directives = list(always_strip)
-        for d in conditional_strip:
-            if not owner_content or re.search(rf"^[ \t]*{d}\s+[^;\n]+;", owner_content, re.M):
-                directives.append(d)
+        directives.extend(name for name in conditional_strip
+                          if not owner_content or re.search(rf"^[ \t]*{name}\s+[^;\n]+;", owner_content, re.M))
 
         pattern = rf"^[ \t]*(?:{'|'.join(directives)})\s+[^;\n]+;[ \t]*(?:#[^\r\n]*)?\r?\n?"
         new_content = re.sub(pattern, "", content, flags=re.M)
@@ -1148,14 +1151,14 @@ class LeanStackUpgrader:
                             tracked_files.append(fp)
                             seen_realpaths.add(real_fp)
 
-        original_contents: Dict[str, str] = {}
-        for fp in tracked_files:
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    original_contents[fp] = f.read()
-            except (OSError, UnicodeError):
-                self.log('Angie configuration is unreadable or not valid UTF-8; active files unchanged.', Colors.RED)
-                return False
+        original_contents: dict[str, str] = {}
+        try:
+            for fp in tracked_files:
+                with open(fp, "r", encoding="utf-8") as stream:
+                    original_contents[fp] = stream.read()
+        except (OSError, UnicodeError):
+            self.log('Angie configuration is unreadable or not valid UTF-8; active files unchanged.', Colors.RED)
+            return False
 
         if not original_contents:
             return True
@@ -1169,7 +1172,7 @@ class LeanStackUpgrader:
             opt_has_tls = bool(re.search(r"^[ \t]*ssl_(?:protocols|ciphers|ecdh_curve)\s+[^;\n]+;", original_contents[opt_conf], re.M))
 
         owner_file = None
-        modified_files: Dict[str, str] = {}
+        modified_files: dict[str, str] = {}
 
         if angie_has_tls or (angie_conf in original_contents and not opt_has_tls):
             owner_file = angie_conf
@@ -1306,7 +1309,6 @@ class LeanStackUpgrader:
 
             if ram_mb <= 2048:
                 bp_mb = 512
-                bp_inst = 1
                 sort_buf = "1M"
                 join_buf = "1M"
                 read_rnd = "512K"
@@ -1314,7 +1316,6 @@ class LeanStackUpgrader:
                 max_conn = 150
             elif ram_mb <= 4096:
                 bp_mb = int(ram_mb * 0.35)
-                bp_inst = 2
                 sort_buf = "2M"
                 join_buf = "2M"
                 read_rnd = "1M"
@@ -1322,7 +1323,6 @@ class LeanStackUpgrader:
                 max_conn = 300
             elif ram_mb <= 8192:
                 bp_mb = 2800 if ram_mb >= 6000 else int(ram_mb * 0.40)
-                bp_inst = 2
                 sort_buf = "2M"
                 join_buf = "2M"
                 read_rnd = "1M"
@@ -1330,7 +1330,6 @@ class LeanStackUpgrader:
                 max_conn = 300
             else:
                 bp_mb = int(ram_mb * 0.55)
-                bp_inst = min(cores, max(1, bp_mb // 1024))
                 sort_buf = "4M"
                 join_buf = "4M"
                 read_rnd = "2M"
@@ -2298,7 +2297,7 @@ www-data hard nofile 65535
                 current = deployment._cron_read(path) if os.path.lexists(path) else None
                 if current != before:
                     deployment.publish_cron_tenant_file(path, after, before, owner)
-            except Exception:
+            except Exception:  # noqa: PERF203 -- attempt every independent rollback and report all failures.
                 failed.append(f'{domain} {path.name}')
         if failed:
             raise RuntimeError('Tenant cron recovery required for ' + ', '.join(failed))
@@ -2386,7 +2385,7 @@ www-data hard nofile 65535
         import log_rotation as logs
         changes = {logs.HOST_RULE: logs.effective_host_rule(root)}
         prepared = []
-        for index, ((domain, user, _, _), vhost) in enumerate(zip(sites, vhosts)):
+        for index, ((domain, user, _, _), vhost) in enumerate(zip(sites, vhosts, strict=True)):
             account = logs.account_identity(user)
             changes[logs.SITE_PREFIX + user] = logs.site_rule(root, user)
             before, candidate = vhosts[vhost]
@@ -2589,7 +2588,8 @@ www-data hard nofile 65535
                     if os.path.isdir(wp_parent):
                         os.makedirs(mu_dir, exist_ok=True)
                         try:
-                            import pwd, grp
+                            import pwd
+                            import grp
                             u_info = pwd.getpwnam(user)
                             w_info = grp.getgrnam("www-data")
                             os.chown(mu_dir, u_info.pw_uid, w_info.gr_gid)
@@ -2709,7 +2709,8 @@ from           noreply@{domain}
                     except Exception:
                         pass
                     try:
-                        import pwd, grp
+                        import pwd
+                        import grp
                         u_info = pwd.getpwnam(user)
                         w_info = grp.getgrnam("www-data")
                         for walk_root, dirs, files in os.walk(site_cache_dir):
@@ -2769,7 +2770,8 @@ from           noreply@{domain}
 
                 u_uid, u_gid, w_gid = None, None, None
                 try:
-                    import pwd, grp
+                    import pwd
+                    import grp
                     u_info = pwd.getpwnam(user)
                     u_uid, u_gid = u_info.pw_uid, u_info.pw_gid
                     w_info = grp.getgrnam("www-data")
@@ -2831,7 +2833,6 @@ from           noreply@{domain}
                         wp_config = alt_wpc
 
                 valkey_pass = None
-                valkey_db = "1"
                 if os.path.isfile(wp_config):
                     try:
                         with open(wp_config, "r") as f_wpc:
@@ -2840,16 +2841,12 @@ from           noreply@{domain}
                         m_pass = re.search(r"define\s*\(\s*['\"]WP_REDIS_PASSWORD['\"]\s*,\s*['\"]([^'\"]+)['\"]", wpc)
                         if m_pass:
                             valkey_pass = m_pass.group(1)
-                        m_db = re.search(r"define\s*\(\s*['\"]WP_REDIS_DATABASE['\"]\s*,\s*([0-9]+)", wpc)
-                        if m_db:
-                            valkey_db = m_db.group(1)
 
                         modified = False
                         db_define = re.search(r"define\s*\(\s*['\"]WP_REDIS_DATABASE['\"]\s*,\s*[0-9]+\s*\)", wpc)
                         if db_define and not re.search(r"WP_REDIS_DATABASE['\"]\s*,\s*0\s*\)", db_define.group(0)):
                             wpc = wpc.replace(db_define.group(0), "define( 'WP_REDIS_DATABASE', 0 )", 1)
                             modified = True
-                            valkey_db = "0"
                         # 4a. Backfill / Harmonize WP_REDIS_USERNAME and WP_REDIS_USER
                         if re.search(r"define\s*\(\s*['\"]WP_REDIS_USERNAME['\"]\s*,\s*['\"][^'\"]*['\"]\s*\)", wpc):
                             wpc_new = re.sub(
@@ -3162,7 +3159,8 @@ from           noreply@{domain}
                                         pass
                                 rel_target = os.path.join("plugins", "query-monitor", "wp-content", "db.php")
                                 os.symlink(rel_target, qm_dropin)
-                                import pwd, grp
+                                import pwd
+                                import grp
                                 try:
                                     u_info = pwd.getpwnam(user)
                                     w_info = grp.getgrnam("www-data")
@@ -3170,10 +3168,11 @@ from           noreply@{domain}
                                 except Exception:
                                     pass
                                 self.log(f"Installed Query Monitor db.php drop-in symlink for {domain}", Colors.GREEN, prefix="  ✔")
-                            except Exception as e:
+                            except Exception:
                                 try:
                                     shutil.copy2(qm_source, qm_dropin)
-                                    import pwd, grp
+                                    import pwd
+                                    import grp
                                     u_info = pwd.getpwnam(user)
                                     w_info = grp.getgrnam("www-data")
                                     os.chown(qm_dropin, u_info.pw_uid, w_info.gr_gid)
@@ -3196,7 +3195,8 @@ from           noreply@{domain}
                 wp_content_dir = os.path.join(site_path, "wp-content")
                 if os.path.isdir(wp_content_dir):
                     try:
-                        import pwd, grp
+                        import pwd
+                        import grp
                         u_info = pwd.getpwnam(user)
                         w_info = grp.getgrnam("www-data")
                         os.chown(wp_content_dir, u_info.pw_uid, w_info.gr_gid)
@@ -3268,8 +3268,8 @@ from           noreply@{domain}
                     with open(real_path, "r", encoding="utf-8", errors="replace") as f:
                         lines = f.readlines()
                     cleaned = [
-                        l for l in lines
-                        if not ("not allowed to use" in l and "--chdir" in l)
+                        line for line in lines
+                        if not ("not allowed to use" in line and "--chdir" in line)
                     ]
                     if len(cleaned) != len(lines):
                         with open(real_path, "w", encoding="utf-8") as f:
@@ -3307,7 +3307,8 @@ from           noreply@{domain}
                                     env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
             if output.tell() > 8192 or errors.tell() > 8192:
                 raise RuntimeError('Background manager client output exceeded its bound')
-            output.seek(0); errors.seek(0)
+            output.seek(0)
+            errors.seek(0)
             stdout, stderr = output.read(8192).decode(errors='replace'), errors.read(8192).decode(errors='replace')
             if result.returncode:
                 raise subprocess.CalledProcessError(result.returncode, command, stdout, stderr)
@@ -3620,7 +3621,7 @@ from           noreply@{domain}
                     self.log(f"Successfully installed {', '.join(missing)}.", Colors.GREEN, prefix="  ✔")
                     return True
                 else:
-                    self.log(f"Notice: Failed to install some recommended packages automatically.", Colors.YELLOW, prefix="  ⚠️")
+                    self.log("Notice: Failed to install some recommended packages automatically.", Colors.YELLOW, prefix="  ⚠️")
                     return False
         return False
 
@@ -3636,8 +3637,8 @@ from           noreply@{domain}
         if os.path.exists(os_rel_path):
             try:
                 with open(os_rel_path) as f_os:
-                    for l in f_os:
-                        k, _, v = l.partition("=")
+                    for line in f_os:
+                        k, _, v = line.partition("=")
                         k, v = k.strip(), v.strip().strip('"\'')
                         if k in os_info:
                             os_info[k] = v
@@ -3651,7 +3652,7 @@ from           noreply@{domain}
             return True
 
         if hasattr(os, "geteuid") and os.geteuid() != 0 and target_root == "/":
-            self.log(f"Notice: Sury PHP repository configuration skipped (unprivileged)", Colors.DIM, prefix="  ℹ")
+            self.log("Notice: Sury PHP repository configuration skipped (unprivileged)", Colors.DIM, prefix="  ℹ")
             return True
 
         try:
@@ -3670,10 +3671,8 @@ from           noreply@{domain}
             # Clean up obsolete PPA list files
             import glob
             for legacy in glob.glob(f"{sources_dir}/*ondrej-ubuntu-php*.list") + glob.glob(f"{sources_dir}/*ondrej-ubuntu-php*.sources"):
-                try:
+                with suppress(OSError):
                     os.remove(legacy)
-                except Exception:
-                    pass
 
             with open(sources_file, "w") as f:
                 f.write(f"deb [signed-by={keyring_file}] https://packages.sury.org/php/ {codename} main\n")

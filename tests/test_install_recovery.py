@@ -128,6 +128,18 @@ class InstallRecoveryTests(unittest.TestCase):
         self.assertIn('Unreviewed Angie workload', self.preview())
         self.assertNotIn('Plan ID', self.preview())
 
+    def test_uninstall_preview_lists_each_changed_file(self):
+        paths = ('etc/first.conf', 'etc/second.conf')
+        receipt = self.receipt()
+        with receipt.step('configure', paths):
+            for name in paths:
+                self.file(name, 'installed')
+        receipt.finish()
+        for name in paths:
+            self.file(name, 'operator edit')
+        _, _, _, problems = recovery.uninstall_plan(self.root, self.lock)
+        self.assertEqual({problem.rsplit(': ', 1)[1] for problem in problems}, set(paths))
+
     def test_generated_angie_revision_is_owned_only_after_recorded_absence(self):
         receipt = self.receipt()
         with receipt.step('configure web', ('etc/angie/angie.conf', recovery.REVISION_MARKER)):

@@ -2,9 +2,12 @@
 
 import os
 from pathlib import Path
+import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 GUARD = Path(__file__).resolve().parents[1] / "tests/integration/guard.sh"
@@ -106,6 +109,37 @@ class TestIntegrationGuard(unittest.TestCase):
         )
         self.assert_rejected(result)
         self.assertFalse(evidence.exists())
+
+    def test_cron_density_refuses_before_starting_a_worker(self):
+        result = subprocess.run(
+            [sys.executable, str(GUARD.with_name("cron_density.py"))],
+            env=dict(os.environ, LEANSTACK_EXPECTED_MACHINE_ID=VM_ID, LEANSTACK_ORIGIN_MACHINE_ID=VM_ID),
+            cwd=self.work, capture_output=True, text=True, timeout=5,
+        )
+        self.assert_rejected(result)
+
+    def test_density_timer_caps_dispatch_before_controller_polls(self):
+        timer_batches = runpy.run_path(str(GUARD.with_name("cron_density.py")))["timer_batches"]
+        root = Path(self.work)
+        queue = root / "queue"
+        queue.write_text("#!/bin/sh\necho '{}'\nexit 1\n")
+        queue.chmod(0o700)
+        run = subprocess.run
+
+        def service(args, **kwargs):
+            if args[0] == "systemd-run":
+                command = args[args.index("/bin/bash"):]
+                for _ in range(5):
+                    run(command, timeout=5)
+            if args[:2] == ["systemctl", "stop"] and args[-1].endswith(".service"):
+                return subprocess.CompletedProcess(args, 5)
+            if args[:2] == ["systemctl", "show"]:
+                return subprocess.CompletedProcess(args, 0, stdout="not-found\n")
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(subprocess, "run", side_effect=service):
+            records = timer_batches(queue, root)
+        self.assertEqual([(status, report) for status, report, _ in records], [(1, {})] * 4)
 
     def test_rejects_missing_or_invalid_expected_identity(self):
         for arguments in [[], [VM_ID], [VM_ID, ORIGIN_ID, OTHER_ID]]:

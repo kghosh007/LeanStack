@@ -41,7 +41,7 @@ class TestPhase8Lifecycle(unittest.TestCase):
             evidence = Path(directory) / "run"
             for action in ("fresh", "baseline", "seed", "repeat-install", "upgrade", "legacy-upgrade",
                            "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast",
-                           "bridge-cache", "mixed-cache"):
+                           "bridge-cache", "mixed-cache", "soak-smoke", "soak-checkout"):
                 with self.subTest(action=action):
                     result = subprocess.run(["bash", str(INTEGRATION / "phase8_lifecycle.sh"), action, str(evidence)],
                                             env=env, capture_output=True, timeout=5)
@@ -195,6 +195,55 @@ class TestPhase8Lifecycle(unittest.TestCase):
                     result = subprocess.run(["python3", str(INTEGRATION / "phase8_lifecycle.py"), "seed-order",
                                              str(orders)], capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_checkout_acknowledgment_uses_only_the_named_origin_and_one_order_id(self):
+        domain = 'shop.example.test'
+        for redirect in ('/checkout/order-received/42/?key=private',
+                         'https://shop.example.test/?order-received=42&key=private'):
+            self.assertEqual(phase8.acknowledged_order({'result': 'success', 'redirect': redirect}, domain), 42)
+        for redirect in ('https://neighbor.example.test/?order-received=42', '/checkout/',
+                         '/?order-received=1&order-received=2', '/?order-received=0'):
+            with self.assertRaises(ValueError):
+                phase8.acknowledged_order({'result': 'success', 'redirect': redirect}, domain)
+
+    def test_matched_soaks_require_complete_windows_durable_orders_and_relative_p95(self):
+        boot = '12345678-1234-1234-1234-123456789abc'
+        with tempfile.TemporaryDirectory() as work:
+            base, candidate = (Path(work) / name for name in ('base', 'candidate'))
+            for directory, revision, micros in ((base, '1', 100000), (candidate, '2', 110000)):
+                directory.mkdir()
+                manifest = dict(samples=1440, boot=boot, oom_kill=2, workload='a'*64, revision=revision*40)
+                (directory / 'soak.json').write_text(json.dumps(manifest))
+                (directory / 'soak-end.json').write_text(json.dumps(dict(boot=boot, elapsed=86400, oom_kill=2)))
+                rows = {'a': [], 'b': []}
+                with (directory / 'samples.tsv').open('w') as samples:
+                    for n in range(1440):
+                        shop = 'ab'[n % 2]
+                        rows[shop].append(str(n+10))
+                        samples.write(f'{shop}\t{60*n}\t200\t0.{micros:06d}\t{n+10}\n')
+                for shop, ids in rows.items():
+                    (directory / f'orders-{shop}.before').write_text('1\n')
+                    (directory / f'orders-{shop}.after').write_text('\n'.join(['1', *ids])+'\n')
+            phase8.compare_soaks(base, candidate)
+            changed = candidate / 'samples.tsv'
+            original = changed.read_text()
+            changed.write_text(original.replace('0.110000', '0.110001'))
+            with self.assertRaisesRegex(ValueError, '10%'):
+                phase8.compare_soaks(base, candidate)
+            for broken in (original.replace('\t200\t', '\t503\t', 1), original.split('\n', 1)[1]):
+                changed.write_text(broken)
+                with self.assertRaises(ValueError):
+                    phase8.soak_window(candidate, 1440)
+            changed.write_text(original)
+            after = candidate / 'orders-a.after'
+            with after.open('a') as orders:
+                orders.write('10\n')
+            with self.assertRaisesRegex(ValueError, 'persisted'):
+                phase8.compare_soaks(base, candidate)
+            after.write_bytes((base / 'orders-a.after').read_bytes())
+            (candidate / 'soak-end.json').write_text(json.dumps(dict(boot=boot, elapsed=86400, oom_kill=3)))
+            with self.assertRaisesRegex(ValueError, 'OOM'):
+                phase8.compare_soaks(base, candidate)
 
 
 if __name__ == "__main__":

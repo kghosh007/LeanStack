@@ -63,7 +63,7 @@ SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package po
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | QA-02 | `test(release): record the supported OS and CPU matrix` | Qualify Ubuntu 22.04 and 24.04, each on amd64 and arm64, with independent fresh and populated-upgrade paths. Reuse QA-01 receipts when candidate and scope match. Report all eight paths and declared runtime transitions with passed, failed, blocked and unrun counts. Track the four Ubuntu 26.04 candidate paths separately. |
-| QA-03 | `test(perf): measure two-shop and density workloads` | Agree workload, soak duration and thresholds before measurement. Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
+| QA-03 | `test(perf): measure two-shop and density workloads` | Run the approved matched 24-hour windows. Require zero HTTP 5xx responses and OOM kills, exactly-once persistence of every acknowledged order and candidate checkout p95 at most 1.10 times baseline. [Harness and evidence](docs/implementation/evidence/QA-03.md) Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
 | QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
 
 ### 7. Deliver later extensions · 7 remaining · target 53/53

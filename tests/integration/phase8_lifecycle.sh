@@ -558,15 +558,97 @@ checkout() {
     http "$B" "$page" -c "$cookies" -b "$cookies" > "$run/checkout.html"
     nonce=$(check nonce "$run/checkout.html")
     http "$B" '/?wc-ajax=checkout' -b "$cookies" -c "$cookies" \
+        -o "$run/checkout-response.json" -w '%{http_code}\t%{time_total}\n' \
         --data "woocommerce-process-checkout-nonce=$nonce" --data 'billing_first_name=Phase8' \
         --data 'billing_last_name=Fixture' --data 'billing_country=US' --data 'billing_state=CA' \
         --data 'billing_address_1=1 Fixture Road' --data 'billing_city=Sacramento' \
         --data 'billing_postcode=95814' --data 'billing_phone=2025550100' \
         --data 'billing_email=checkout@fixture-b.example.test' --data 'payment_method=bacs' \
-        --data 'terms=on' --data 'terms-field=1' > "$run/checkout-response.json"
+        --data 'terms=on' --data 'terms-field=1' > "$run/checkout-timing.tsv"
     python3 -c 'import json,sys
 assert json.load(open(sys.argv[1])).get("result") == "success", "fixture checkout failed"
 ' "$run/checkout-response.json"
+    rm -- "$cookies"
+}
+
+# Exercise one pinned checkout each minute, alternating the two synthetic shops.
+# Args: none. The action selects two samples for smoke or 1,440 for release qualification.
+# Stdout: private observations in the guarded guest run directory. Only the comparison emits release metrics.
+# Returns: nonzero on a missed slot, failed HTTP request, OOM, changed boot or mismatched order history.
+soak_checkout() {
+    local shops=("${P8_CACHE_SHOP_A:-$A}" "${P8_CACHE_SHOP_B:-$B}") labels=(a b)
+    local samples=1440 boot oom started deadline now elapsed i index label domain id status seconds workload
+    [[ "$action" != soak-smoke ]] || samples=2
+    [[ "${shops[0]}" != "${shops[1]}" ]]
+    if (( samples == 1440 )); then
+        check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
+    fi
+    boot=$(< /proc/sys/kernel/random/boot_id)
+    oom=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat)
+    [[ "$oom" =~ ^[0-9]+$ ]]
+    # Page IDs in batches to keep the fixture observation from loading the full store into PHP.
+    snapshot_ids() {
+        wp eval '
+        for ($page=1; ; $page++) {
+            $ids=wc_get_orders(["billing_email"=>"checkout@fixture-b.example.test","limit"=>100,
+                "paged"=>$page,"return"=>"ids","orderby"=>"ID","order"=>"ASC"]);
+            foreach ($ids as $id) { echo (int)$id, "\n"; }
+            if (count($ids)<100) { break; }
+        }'
+    }
+    {
+        sha256sum "$driver/phase8_lifecycle.sh" "$driver/phase8_lifecycle.py" | cut -d' ' -f1
+        cat /etc/machine-id
+        uname -mr
+        nproc
+        awk '$1=="MemTotal:"' /proc/meminfo
+        for index in 0 1; do
+            domain=${shops[index]}
+            site "$domain"
+            wp eval '$p=wc_get_product((int)get_option("phase8_product_id"));
+                if (!$p || $p->get_name()!=="P8.1 fixture" || !$p->is_virtual() || (float)$p->get_price()!==10.0 ||
+                    !has_filter("pre_wp_mail") || (get_option("woocommerce_bacs_settings")["enabled"]??"")!=="yes") exit(1);
+                echo get_bloginfo("version")," ",WC_VERSION," ",PHP_VERSION,"\n";'
+            printf '%s\n' "$domain"
+            snapshot_ids > "$run/orders-${labels[index]}.before"
+            sha256sum "$run/orders-${labels[index]}.before" | cut -d' ' -f1
+            http "$domain" / -o /dev/null
+        done
+    } > "$run/workload"
+    workload=$(sha256sum "$run/workload" | cut -d' ' -f1)
+    printf '{"revision":"%s","boot":"%s","oom_kill":%s,"workload":"%s","samples":%s}\n' \
+        "$candidate" "$boot" "$oom" "$workload" "$samples" > "$run/soak.json"
+    read -r started _ < /proc/uptime
+    started=${started%.*}
+    for ((i=0;i<samples;i++)); do
+        index=$((i%2)); label=${labels[index]}; B=${shops[index]}
+        read -r now _ < /proc/uptime
+        elapsed=$((${now%.*}-started))
+        (( elapsed >= 60*i && elapsed < 60*(i+1) )) || fail 'checkout missed its assigned minute'
+        http "${shops[1-index]}" / -o /dev/null
+        http "${shops[1-index]}" '/?rest_route=/wc/store/v1/cart' | python3 -c 'import json,sys; assert "totals" in json.load(sys.stdin)'
+        checkout
+        id=$(check ack "$run/checkout-response.json" "$B")
+        IFS=$'\t' read -r status seconds < "$run/checkout-timing.tsv"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$elapsed" "$status" "$seconds" "$id" >> "$run/samples.tsv"
+        read -r now _ < /proc/uptime
+        deadline=$((started+60*(i+1)-${now%.*}))
+        (( deadline >= 0 )) || fail 'checkout exceeded its assigned minute'
+        sleep "$deadline"
+    done
+    read -r now _ < /proc/uptime
+    oom=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat)
+    [[ "$oom" =~ ^[0-9]+$ ]]
+    for index in 0 1; do
+        site "${shops[index]}"
+        snapshot_ids > "$run/orders-${labels[index]}.after"
+    done
+    if (( samples == 1440 )); then
+        check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
+    fi
+    printf '{"boot":"%s","oom_kill":%s,"elapsed":%s}\n' "$(< /proc/sys/kernel/random/boot_id)" "$oom" \
+        "$((${now%.*}-started))" > "$run/soak-end.json"
+    if (( samples == 2 )); then check soak-smoke "$run"; else check soak-window "$run"; fi
 }
 
 # Observe warmed public pages and private carts throughout a selected-site cache change.
@@ -918,8 +1000,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache) ;;
-    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke) ;;
+    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -946,6 +1028,7 @@ case "$action" in
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
     mixed-cache) mixed_cache_case ;;
+    soak-checkout|soak-smoke) soak_checkout ;;
     health) health_case ;;
     rotate|rotate-fast) rotation ;;
 esac

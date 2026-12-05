@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 
 DOMAINS = ("fixture-a.example.test", "fixture-b.example.test")
@@ -147,6 +148,72 @@ def checkout_orders(before, after):
     verify_orders(after)
 
 
+def acknowledged_order(response, domain):
+    """Extract the acknowledged order ID without writing the WooCommerce order key to results."""
+    require(isinstance(response, dict) and response.get("result") == "success"
+            and isinstance(response.get("redirect"), str), "checkout acknowledgment missing")
+    url = urlsplit(response["redirect"])
+    require((not url.scheme and not url.netloc) or (url.scheme == "https" and url.netloc == domain),
+            "unexpected checkout redirect origin")
+    path = re.search(r"/order-received/([1-9][0-9]*)/?$", url.path)
+    ids = parse_qs(url.query).get("order-received", []) + ([path[1]] if path else [])
+    require(len(ids) == 1 and re.fullmatch(r"[1-9][0-9]*", ids[0]), "checkout acknowledgment lacks one order ID")
+    return int(ids[0])
+
+
+def soak_window(directory, count):
+    """Validate a completed two-shop run and return its workload, revision and nearest-rank p95."""
+    root = Path(directory)
+    manifest = load(root / "soak.json")
+    require(isinstance(manifest, dict) and type(manifest.get("samples")) is int and manifest["samples"] == count
+            and isinstance(manifest.get("revision"), str) and re.fullmatch("[0-9a-f]{40}", manifest["revision"])
+            and isinstance(manifest.get("workload"), str) and re.fullmatch("[0-9a-f]{64}", manifest["workload"]),
+            "invalid workload manifest")
+    end = load(root / "soak-end.json")
+    require(isinstance(end, dict) and type(end.get("elapsed")) is int and end["elapsed"] >= count * 60
+            and end.get("boot") == manifest.get("boot") and isinstance(end.get("boot"), str)
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", end["boot"])
+            and type(end.get("oom_kill")) is int and end["oom_kill"] >= 0 and type(manifest.get("oom_kill")) is int
+            and end["oom_kill"] == manifest["oom_kill"], "incomplete window, reboot or OOM kill")
+    times = []
+    accepted = {"a": [], "b": []}
+    with (root / "samples.tsv").open() as stream:
+        for index, line in enumerate(stream):
+            parts = line.rstrip("\n").split("\t")
+            require(index < count and len(parts) == 5, "unexpected checkout sample")
+            shop, started, http_status, seconds, order = parts
+            require(shop == ("a", "b")[index % 2] and started.isdecimal()
+                    and index * 60 <= int(started) < (index + 1) * 60 and http_status == "200"
+                    and re.fullmatch(r"[0-9]+\.[0-9]{6}", seconds) and re.fullmatch(r"[1-9][0-9]*", order),
+                    "missing slot or failed checkout")
+            micros = int(seconds.replace(".", ""))
+            require(micros > 0, "missing checkout duration")
+            times.append(micros)
+            accepted[shop].append(int(order))
+    require(len(times) == count, "missing checkout samples")
+    for shop, observed in accepted.items():
+        snapshots = []
+        for suffix in ("before", "after"):
+            rows = (root / f"orders-{shop}.{suffix}").read_text().splitlines()
+            require(all(re.fullmatch(r"[1-9][0-9]*", row) for row in rows), "invalid order snapshot")
+            snapshots.append([int(row) for row in rows])
+        before, after = snapshots
+        require(len(set(after)) == len(after) and after == before + observed,
+                "acknowledged and persisted orders differ")
+    return manifest, sorted(times)[(95 * count + 99) // 100 - 1]
+
+
+def compare_soaks(baseline_dir, candidate_dir):
+    """Apply the approved relative release gate only to two complete, matched 24-hour windows."""
+    baseline, before = soak_window(baseline_dir, 1440)
+    candidate, after = soak_window(candidate_dir, 1440)
+    require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"],
+            "expected the same workload on distinct builds")
+    print(json.dumps({"baseline": baseline["revision"], "candidate": candidate["revision"],
+                      "baseline_p95_us": before, "candidate_p95_us": after, "checkouts_per_build": 1440}))
+    require(after * 10 <= before * 11, "candidate checkout p95 exceeded the 10% regression limit")
+
+
 def verify_markers(directory, expected):
     """Require every request once, with the first archived and the last live."""
     require(len(expected) >= 2 and len(expected) == len(set(expected)), "invalid request marker manifest")
@@ -185,6 +252,10 @@ def main():
         "nonce": ("page",),
         "seed-order": ("path",),
         "orders": ("before", "after"),
+        "ack": ("path", "domain"),
+        "soak-smoke": ("directory",),
+        "soak-window": ("directory",),
+        "soak-compare": ("before", "after"),
         "markers": ("directory", "manifest"),
     }.items():
         case = cases.add_parser(name)
@@ -220,6 +291,14 @@ def dispatch(args):
         verify_orders(orders)
     elif args.case == "orders":
         checkout_orders(load(args.before), load(args.after))
+    elif args.case == "ack":
+        print(acknowledged_order(load(args.path), args.domain))
+    elif args.case == "soak-smoke":
+        soak_window(args.directory, 2)
+    elif args.case == "soak-window":
+        soak_window(args.directory, 1440)
+    elif args.case == "soak-compare":
+        compare_soaks(args.before, args.after)
     elif args.case == "markers":
         verify_markers(Path(args.directory), Path(args.manifest).read_text().splitlines())
 

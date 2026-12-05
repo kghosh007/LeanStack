@@ -508,7 +508,7 @@ def create_profile(profiles_path: str, args: list[str]) -> int:
     """Create one operational profile from flags and optional prompts.
     Why: Operators configure reusable site defaults and explicit plugin or theme requirements.
     Args: profiles_path selects the document and args contains the CLI operands and flags.
-    How: Load existing profiles, collect and validate settings, then publish the new entry.
+    How: Parse all arguments, load the profiles, validate the settings and publish the new entry.
     Returns: Exit status 0 on creation or 1 on invalid input, duplicate name or persistence failure.
     """
     p_name = ""
@@ -528,7 +528,11 @@ def create_profile(profiles_path: str, args: list[str]) -> int:
     # Parse command line arguments
     for arg in args:
         if arg.startswith("--name="):
-            p_name = arg.split("=", 1)[1]
+            name = arg.split("=", 1)[1]
+            if p_name or not name:
+                print("ERROR: Supply one nonempty profile name.", file=sys.stderr)
+                return 1
+            p_name = name
         elif arg.startswith("--description="):
             desc = arg.split("=", 1)[1]
         elif arg.startswith("--php="):
@@ -565,8 +569,11 @@ def create_profile(profiles_path: str, args: list[str]) -> int:
             admin_e = arg.split("=", 1)[1]
         elif arg in ("--non-interactive", "--batch"):
             non_interactive = True
-        elif not arg.startswith("-") and not p_name:
+        elif arg and not arg.startswith("-") and not p_name:
             p_name = arg
+        else:
+            print("ERROR: Unexpected argument for profile creation.", file=sys.stderr)
+            return 1
 
     # Load existing profiles
     try:
@@ -836,8 +843,10 @@ def main() -> NoReturn:
         sys.exit(create_profile(profiles_path, args))
 
     elif cmd == "delete":
-        name = sys.argv[3] if len(sys.argv) > 3 else ""
-        sys.exit(delete_profile(profiles_path, name))
+        if len(sys.argv) != 4:
+            print("Usage: profiles.py delete <profiles_file> <name>", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(delete_profile(profiles_path, sys.argv[3]))
 
     else:
         print(f"Unknown command: {cmd}", file=sys.stderr)

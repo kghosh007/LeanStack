@@ -18,6 +18,25 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_profile_mutations_reject_unused_arguments(self):
+        from pathlib import Path
+        helper = Path(BASE_DIR) / "core/lib/profiles.py"
+        original = b"studio:\n  description: Existing profile\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            for command, operands in (
+                ("create", ["agency", "--dry-run"]),
+                ("create", ["agency", "second-name"]),
+                ("create", ["agency", "--name=second-name"]),
+                ("delete", ["studio", "--dry-run"]),
+            ):
+                with self.subTest(command=command, operands=operands):
+                    path.write_bytes(original)
+                    result = subprocess.run([sys.executable, helper, command, path, *operands],
+                                            stdin=subprocess.DEVNULL, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(path.read_bytes(), original)
+
     def test_invalid_profiles_survive_create(self):
         from pathlib import Path
         command = Path(BASE_DIR) / "core/lib/profiles.py"

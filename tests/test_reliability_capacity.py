@@ -163,6 +163,15 @@ class SiteAdmissionTests(unittest.TestCase):
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_mutating_commands_reject_unused_operands_before_opening_state(self):
+        for args in (("site:php", "preview.example", "8.3"), ("site:pool", "preview.example"),
+                     ("profile:delete", "preview"), ("profile:rm", "preview")):
+            with self.subTest(args=args):
+                result = self.invoke(*args, "--dry-run")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, "Usage:|unknown option")
+                self.assertFalse(self.registry.exists())
+
     def test_placement_reserves_an_existing_pool_once_and_binds_retries(self):
         self.success(self.create("one.example", "--max-children=4", "--memory-limit=128M"))
         self.success(self.create("two.example", "--placement=dedicated", "--max-children=1"))

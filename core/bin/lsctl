@@ -1777,9 +1777,12 @@ PY
         ;;
 
     profile:delete|profile:rm)
+        if [[ $# -ne 2 || -z ${2:-} ]]; then
+            echo "Usage: sudo lsctl profile:delete <name>" >&2
+            exit 1
+        fi
         require_root
-        P_NAME="${2:-}"
-        [ -z "$P_NAME" ] && { echo "Usage: sudo lsctl profile:delete <name>"; exit 1; }
+        P_NAME="$2"
         if [ -f "${LIB_DIR}/profiles.py" ]; then
             leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" delete "$PROFILES_FILE" "$P_NAME"
         else
@@ -1899,18 +1902,21 @@ else:
         ;;
 
     site:php)
+        if [[ $# -ne 3 || -z ${2:-} || -z ${3:-} ]]; then
+            echo "Usage: sudo lsctl site:php <domain> <8.1|8.2|8.3|8.4|8.5>" >&2
+            exit 1
+        fi
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        init_db
-        DOMAIN="${2:-}"
-        NEW_PHP="${3:-}"
-        [ -z "$DOMAIN" ] || [ -z "$NEW_PHP" ] && { echo "Usage: sudo lsctl site:php <domain> <8.1|8.2|8.3|8.4|8.5>"; exit 1; }
+        DOMAIN="$2"
+        NEW_PHP="$3"
         validate_domain "$DOMAIN" || exit 1
         [[ "$NEW_PHP" =~ ^8\.[1-5]$ ]] || { echo "ERROR: Unsupported PHP version '$NEW_PHP'." >&2; exit 1; }
         PHP_ROOT="$(php_pool_root)"
         [ ! -d "${PHP_ROOT}/${NEW_PHP}" ] && { echo "ERROR: PHP ${NEW_PHP} is not installed on this system."; exit 1; }
 
+        init_db
         SITE_ROW=$(db_query 'SELECT id,user,php_version,memory_limit FROM sites WHERE domain=?;' "$DOMAIN")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found."; exit 1; }
         IFS='|' read -r SITE_ID USER_NAME OLD_PHP MEMORY_LIMIT <<< "$SITE_ROW"
@@ -2065,7 +2071,6 @@ else:
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
-        init_db
         DOMAIN=""
         NEW_MODE=""
         NEW_MAX=""
@@ -2094,6 +2099,7 @@ else:
                 *) echo "ERROR: invalid pool mode '$NEW_MODE'." >&2; exit 1 ;;
             esac
         fi
+        init_db
         SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, id FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
         IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID <<< "$SITE_ROW"

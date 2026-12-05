@@ -441,12 +441,42 @@ create_cleanup_user() {
     userdel -r "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
 }
 
+# Withdraw the failed creation's routes before releasing the account or its data.
+# Args: none. Uses only the vhost, cache zone and pool claimed by this creation.
+# Stdout: service diagnostics. Retains the identity and files for review on uncertain withdrawal.
+# Returns: zero after attempted services release the route and tenant processes drain, otherwise nonzero.
+create_withdraw_services() {
+    local path attempt status
+    if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
+        create_require_unused_paths "${VHOST_FILE}.retiring" "${ZONE_FILE}.retiring" || return $?
+        for path in "$VHOST_FILE" "$ZONE_FILE"; do
+            mv -T -- "$path" "${path}.retiring" || return $?
+            CREATE_FILES+=("${path}.retiring")
+        done
+        angie -t && systemctl reload angie || return $?
+    fi
+    [[ "$CREATE_FPM_RELOADED" == 1 ]] || return 0
+    withdraw_fpm_pool "$POOL_FILE" "$SOCKET_PATH" "$PHP_VER" || return $?
+    # A graceful reload may close its listener while an older child finishes a request.
+    for attempt in {0..8}; do
+        if leanstack_maintenance_external pgrep -u "$USER_NAME" >/dev/null; then
+            [[ "$attempt" == 8 ]] || sleep 0.5
+        else
+            status=$?
+            [[ "$status" == 1 ]] && return 0
+            return "$status"
+        fi
+    done
+    echo "ERROR: Processes still run under $USER_NAME." >&2
+    return 1
+}
+
 # Release the lease and roll back only resources claimed by the failed creation.
 # Args: $1 is the exit status from the original provisioning command.
 # Stdout: rollback diagnostics; no credentials.
 # Returns: the original exit status, including when cleanup needs operator intervention.
 create_finish() {
-    local status="$1" registered angie_withdrawn=1
+    local status="$1" registered
     [[ "$BASHPID" == "$CREATE_OWNER" ]] || return "$status"
     trap - EXIT
     set +e
@@ -460,21 +490,14 @@ create_finish() {
             echo "ERROR: Registration for $DOMAIN is uncertain. Tenant resources retained for controlled recovery." >&2
         elif [[ "$CREATE_ACL" == attempted ]]; then
             echo "ERROR: ACL publication for $USER_NAME is uncertain. Tenant resources retained for controlled recovery." >&2
+        elif ! create_withdraw_services; then
+            echo "ERROR: Service withdrawal for $DOMAIN is unconfirmed. Tenant resources retained for controlled recovery." >&2
         elif [[ "$CREATE_ACL" == owned ]] && ! valkey_acl unset-owned "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"; then
             echo "ERROR: ACL rollback for $USER_NAME failed. Tenant resources retained for controlled recovery." >&2
         else
             create_cleanup_paths
             create_cleanup_databases
-            if [[ "$CREATE_FPM_RELOADED" == 1 ]]; then
-                systemctl reload "php${PHP_VER}-fpm" || echo "ERROR: Rollback could not reload php${PHP_VER}-fpm." >&2
-            fi
-            if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
-                if ! { angie -t && systemctl reload angie; }; then
-                    angie_withdrawn=0
-                    echo "ERROR: Rollback could not validate or reload Angie. ACME state retained." >&2
-                fi
-            fi
-            if [[ "${CREATE_ACME_STATE:-0}" == 1 && "$angie_withdrawn" == 1 ]]; then
+            if [[ "${CREATE_ACME_STATE:-0}" == 1 ]]; then
                 leanstack_maintenance_external python3 -I "${LIB_DIR}/angie_tls.py" retire /var/lib/angie/acme \
                     "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" || echo "ERROR: ACME state retained for inspection." >&2
             fi

@@ -225,9 +225,14 @@ sudo() {
             conn.execute("CREATE TRIGGER reject_registration BEFORE INSERT ON sites "
                          "WHEN NEW.domain='new.example.test' BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
         cleanup = "".join(self.function(name) for name in (
+            "create_require_unused_paths", "site_fpm_listener", "withdraw_fpm_pool", "create_withdraw_services",
             "create_cleanup_paths", "create_cleanup_databases", "create_cleanup_user", "create_finish",
         )).replace("/etc/hosts", str(host / "etc/hosts"))
-        self.env.update(FIXTURE_HOST=str(host), LEANSTACK_ROOT=str(self.work))
+        pgrep = self.work / "pgrep"
+        pgrep.write_text("#!/bin/sh\nexit 1\n")
+        pgrep.chmod(0o755)
+        self.env.update(FIXTURE_HOST=str(host), LEANSTACK_ROOT=str(self.work),
+                        PATH=str(self.work) + ":" + self.env["PATH"])
         stubs = """
 mariadb() { printf '%s\\n' "$@" >> "$FIXTURE_HOST/database-cleanup.sql"; }
 valkey_acl() {
@@ -249,6 +254,8 @@ CREATE_FILES=("$FIXTURE_HOST/etc/angie/http.d/$DOMAIN.conf"
               "$FIXTURE_HOST/etc/php/$PHP_VER/fpm/pool.d/$USER_NAME.conf")
 CREATE_DIRS=("$FIXTURE_HOST/var/cache/angie/sites/$DOMAIN" "$FIXTURE_HOST/etc/angie/tenant-custom/$DOMAIN")
 CREATE_HOSTS=1 CREATE_DB=1 CREATE_DB_USER=1 CREATE_USER=1 CREATE_HOME=1
+VHOST_FILE=${CREATE_FILES[0]} ZONE_FILE=${CREATE_FILES[1]} POOL_FILE=${CREATE_FILES[2]}
+SOCKET_PATH="$FIXTURE_HOST/run/php/php$PHP_VER-$USER_NAME.sock"
 CREATE_FPM_RELOADED=1 CREATE_ANGIE_RELOADED=1
 CREATE_PENDING= CREATE_ACL=owned VALKEY_PASS=fixture-valkey
 trap 'create_finish "$?"' EXIT

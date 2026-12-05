@@ -45,6 +45,7 @@ class SiteAclLifecycleTests(unittest.TestCase):
     set -- "${@/127.0.0.1:443/$FIXTURE_TLS_ENDPOINT}"
 fi
 exec /usr/bin/openssl "$@"''')
+        self.fixture.stub('pgrep', 'exit 1')
         self.fixture.stub('useradd', 'touch ' + shlex.quote(str(self.user_added)))
         self.fixture.stub('userdel', 'touch ' + shlex.quote(str(self.user_deleted)) +
                           '\nrm -rf -- ' + shlex.quote(str(self.host / 'home')) + '/"${@: -1}"')
@@ -889,6 +890,49 @@ fi
 exit 0""")
         self.assert_rollback(43, 'PHP-FPM reload', True)
         self.assertNotIn('restart php8.5-fpm', calls.read_text().splitlines())
+
+    def test_create_keeps_tenant_resources_when_service_withdrawal_is_unconfirmed(self):
+        calls = self.root / 'sql-calls'
+        self.fixture.stub('mariadb', 'echo "$*" >> ' + shlex.quote(str(calls)) + '\ncat >/dev/null')
+        self.fixture.stub('systemctl', '[[ "$*" != "reload php8.5-fpm" ]] || exit 43')
+        result = self.fixture.create('unconfirmed.example.test')
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertIn('retained', result.stderr.lower())
+        self.assertFalse(self.user_deleted.exists())
+        self.assertNotIn('DROP ', calls.read_text())
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
+            owner, = db.execute('SELECT user FROM pending_site_accounts WHERE domain=?',
+                                ('unconfirmed.example.test',)).fetchone()
+        self.assertTrue((self.host / 'home' / owner / 'htdocs').is_dir())
+        self.assertTrue((self.host / 'etc/php/8.5/fpm/pool.d' / (owner + '.conf')).is_file())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+        self.fixture.assert_ok(self.fixture.contender())
+
+    def test_failed_create_keeps_both_routes_and_acl_on_unconfirmed_angie_withdrawal(self):
+        self.fixture.stub('systemctl', '[[ "$*" != "reload angie" ]] || exit 43')
+        result = self.fixture.create('edge-held.example.test')
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertIn('Service withdrawal', result.stderr)
+        self.assertFalse(self.user_deleted.exists())
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
+            owner, = db.execute('SELECT user FROM pending_site_accounts WHERE domain=?',
+                                ('edge-held.example.test',)).fetchone()
+        self.assertTrue((self.host / 'etc/angie/http.d/edge-held.example.test.conf.retiring').is_file())
+        self.assertTrue((self.host / 'etc/angie/cache-zones/edge-held.example.test.conf.retiring').is_file())
+        self.assertTrue((self.host / 'etc/php/8.5/fpm/pool.d' / (owner + '.conf')).is_file())
+        self.assertIsNotNone(valkey.get_user(self.credentials, self.socket, owner))
+        self.unchanged_other()
+
+    def test_failed_create_keeps_account_while_a_tenant_process_drains(self):
+        self.fixture.stub('pgrep', 'exit 0')
+        self.fixture.edit('lsctl', self.end_create, '        exit 43\n' + self.end_create)
+        result = self.fixture.create('draining.example.test')
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertIn('Processes still run', result.stderr)
+        self.assertFalse(self.user_deleted.exists())
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
 
     def test_required_create_failures_keep_status_and_release_lock(self):
         self.fixture.stub('useradd', '[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99\nexit 9')

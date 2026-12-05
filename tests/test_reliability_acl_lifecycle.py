@@ -195,6 +195,18 @@ exec /usr/bin/getent "$@"''')
         self.assertFalse(slot.exists())
         self.unchanged_other()
 
+    def test_unexpected_contents_remain_in_the_private_home_stage(self):
+        home = self.interrupt_home('mv -nT -- "$directory" "$home"')
+        slot, = home.parent.glob('.leanstack-create-*')
+        document_root = slot / 'home/htdocs'
+        document_root.mkdir()
+        content = document_root / 'operator-file'
+        content.write_bytes(b'preserve')
+        self.assertNotEqual(self.fixture.create('interrupted.example.test').returncode, 0)
+        self.assertFalse(home.exists())
+        self.assertEqual(content.read_bytes(), b'preserve')
+        self.unchanged_other()
+
     def test_retry_after_webroot_publication_preserves_original_directory(self):
         home = self.interrupt_home(f'rm -- "{self.host}/home/${{USER_NAME}}/.leanstack-create"')
         webroot = home / 'htdocs'

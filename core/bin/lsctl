@@ -479,7 +479,8 @@ create_publish_home() {
     permissions=$(stat -c %a -- "$directory")
     (( (8#$permissions & 022) == 0 )) || { echo "ERROR: Tenant home permits another writer." >&2; return 1; }
     other=$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .leanstack-create ! -name htdocs -printf x -quit)
-    if [[ -n "$other" ]]; then
+    # Document root publication starts only after the home has reached its final path.
+    if [[ -n "$other" || ( "$published" == 0 && ( -e "$directory/htdocs" || -L "$directory/htdocs" ) ) ]]; then
         echo "ERROR: Tenant home contains unexpected files for $USER_NAME." >&2
         return 1
     fi

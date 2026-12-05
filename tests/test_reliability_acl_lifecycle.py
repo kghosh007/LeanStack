@@ -323,6 +323,47 @@ exit 0""")
         self.assertEqual(policy.read_bytes(), b"# synchronized proxy policy\n")
         self.assertEqual((snippets / "ssl-headers.conf").read_bytes(), (source / "ssl-headers.conf").read_bytes())
 
+    def test_site_create_validates_healthy_angie_once(self):
+        calls = self.root / 'angie-validations'
+        self.fixture.stub('angie', f'if [[ "$1" == -t ]]; then echo validate >> {shlex.quote(str(calls))}; fi')
+        self.selected()
+        self.assertEqual(calls.read_text().splitlines(), ['validate'])
+
+    def test_site_create_preserves_unrelated_angie_validation_error(self):
+        calls = self.root / 'angie-validations'
+        self.fixture.stub('angie', f'''if [[ "$1" == -t ]]; then
+    echo validate >> {shlex.quote(str(calls))}
+    echo "invalid certificate configuration" >&2
+    exit 43
+fi''')
+        result = self.fixture.create('invalid-edge.example.test')
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertIn('invalid certificate configuration', result.stderr)
+        self.assertEqual(calls.read_text().splitlines(), ['validate'])
+        self.assertNotIn('reload angie', self.services.read_text())
+        self.unchanged_other()
+
+    def test_site_create_revalidates_the_optional_purge_fallback(self):
+        domain = 'purge-fallback.example.test'
+        angie = self.host / 'etc/angie'
+        for path in ['modules.d/cache-purge.conf', 'modules/ngx_http_cache_purge_module.so']:
+            module = angie / path
+            module.parent.mkdir(parents=True, exist_ok=True)
+            module.touch()
+        vhost = angie / 'http.d' / (domain + '.conf')
+        calls = self.root / 'angie-validations'
+        self.fixture.stub('angie', f'''if [[ "$1" == -t ]]; then
+    echo validate >> {shlex.quote(str(calls))}
+    if grep -q '^[[:space:]]*fastcgi_cache_purge ' {shlex.quote(str(vhost))}; then
+        echo 'angie: [emerg] unknown directive "fastcgi_cache_purge" in {vhost}:34' >&2
+        exit 1
+    fi
+fi''')
+        self.fixture.assert_ok(self.fixture.create(domain))
+        self.assertEqual(calls.read_text().splitlines(), ['validate', 'validate'])
+        self.assertNotRegex(vhost.read_text(), r'(?m)^\s*fastcgi_cache_purge ')
+        self.unchanged_other()
+
     def test_long_hostnames_use_bounded_independent_acme_clients(self):
         domains = ('fixture-cutover.example.test', '1' + 'a' * 62 + '.example.test')
         for domain in domains:

@@ -2826,11 +2826,20 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
             CREATE_ACME_STATE=1
         fi
         if type -P angie &>/dev/null; then
-            if ! angie -t &>/dev/null; then
-                sed -i "s|fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";|return 204;|g" "$VHOST_FILE"
-            fi
             CREATE_STAGE="Angie validation for $DOMAIN"
-            angie -t
+            # Keep the trailing diagnostic without buffering warnings from every configured site.
+            ANGIE_STATUS=0
+            ANGIE_DIAGNOSTIC=$(angie -t 2>&1 | tail -c 16384) || ANGIE_STATUS=$?
+            printf '%s\n' "$ANGIE_DIAGNOSTIC" >&2
+            if (( ANGIE_STATUS != 0 )); then
+                # Retry only the supported fallback for this vhost's optional purge module.
+                if [[ "$PURGE_DIRECTIVE" == "return 204;" ||
+                      "$ANGIE_DIAGNOSTIC" != *"unknown directive \"fastcgi_cache_purge\" in ${VHOST_FILE}:"* ]]; then
+                    exit "$ANGIE_STATUS"
+                fi
+                sed -i "s|^\([[:space:]]*\)fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";[[:space:]]*\$|\1return 204;|" "$VHOST_FILE"
+                angie -t
+            fi
             CREATE_STAGE="Angie reload for $DOMAIN"
             CREATE_ANGIE_RELOADED=1
             systemctl reload angie

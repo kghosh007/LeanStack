@@ -780,6 +780,23 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
                 self.assertFalse(os.path.exists(sb["new_pool"]))
                 os.unlink(retained)
 
+    def test_same_version_retry_reports_retained_switch_resources(self):
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        cli = [os.path.join(BASE_DIR, "core/bin/lsctl"), "site:php", "test.example", "8.2"]
+        for path in (sb["vhost_file"] + ".bak", sb["new_pool"], sb["new_pool"] + ".retiring"):
+            with self.subTest(path=path):
+                with open(path, "wb") as stream:
+                    stream.write(b"pending publication")
+                pending = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+                self.assertNotEqual(pending.returncode, 0)
+                self.assertIn(path, pending.stderr)
+                with open(path, "rb") as stream:
+                    self.assertEqual(stream.read(), b"pending publication")
+                os.unlink(path)
+        complete = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
+
     def test_site_php_success_and_cache_isolation(self):
         """Verify site:php updates vhost, cleans old pool/socket, purges per-site cache files without deleting directories, and preserves global/sibling caches."""
         sb = self._setup_sandbox()

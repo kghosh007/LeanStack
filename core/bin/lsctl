@@ -1680,14 +1680,36 @@ else:
         IFS='|' read -r SITE_ID USER_NAME OLD_PHP MEMORY_LIMIT <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
 
-        [ "$OLD_PHP" == "$NEW_PHP" ] && { echo "Notice: Site is already executing on PHP ${NEW_PHP}."; exit 0; }
-
+        [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$OLD_PHP" =~ ^8\.[1-5]$ ]] || {
+            echo "ERROR: Invalid registered PHP identity for $DOMAIN." >&2
+            exit 1
+        }
         site_resource_paths
         NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/pool.d/${USER_NAME}.conf"
         OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/pool.d/${USER_NAME}.conf"
         NEW_SOCKET="${RUN_PHP_DIR}/php${NEW_PHP}-${USER_NAME}.sock"
         OLD_SOCKET="${RUN_PHP_DIR}/php${OLD_PHP}-${USER_NAME}.sock"
         OLD_RETIRED="${OLD_POOL}.retiring"
+        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
+        VHOST_STAGED="${VHOST_FILE}.staged"
+        VHOST_BAK="${VHOST_FILE}.bak"
+        if [[ "$OLD_PHP" == "$NEW_PHP" ]]; then
+            # A registry commit can precede old-pool withdrawal or acknowledgement of a rollback.
+            for retained in "$VHOST_BAK" "$VHOST_STAGED" "${VHOST_FILE}.retiring" \
+                    "$PHP_ROOT"/8.[1-5]/fpm/pool.d/"${USER_NAME}.conf"{,.retiring,.staged,.bak}; do
+                if [[ "$retained" != "$OLD_POOL" && ( -e "$retained" || -L "$retained" ) ]]; then
+                    echo "ERROR: Registration already specifies PHP $NEW_PHP. Review retained resource $retained." >&2
+                    exit 1
+                fi
+            done
+            [[ -f "$OLD_POOL" && ! -L "$OLD_POOL" ]] || { echo "ERROR: Registered pool missing or redirected at $OLD_POOL." >&2; exit 1; }
+            if [[ -z "${LEANSTACK_ROOT:-}" ]] && { [[ ! -S "$OLD_SOCKET" ]] || [[ "$(site_fpm_listener "$OLD_SOCKET")" != 1 ]]; }; then
+                echo "ERROR: Registered PHP socket is not listening at $OLD_SOCKET." >&2
+                exit 1
+            fi
+            echo "Notice: Site is already registered on PHP ${NEW_PHP}."
+            exit 0
+        fi
 
         admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET" >/dev/null || exit 1
         if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
@@ -1701,9 +1723,6 @@ else:
                 fi
             done
         fi
-        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
-        VHOST_STAGED="${VHOST_FILE}.staged"
-        VHOST_BAK="${VHOST_FILE}.bak"
         if [[ ! -f "$VHOST_FILE" || -L "$VHOST_FILE" ]]; then
             echo "ERROR: Virtual host file '$VHOST_FILE' is missing or is not a regular file." >&2
             exit 1

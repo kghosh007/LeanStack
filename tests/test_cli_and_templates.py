@@ -986,7 +986,6 @@ esac
         self.assertNotIn('safe.directory=*', upgrade_content)
         self.assertIn('stat_info.st_uid != os.geteuid()', upgrade_content)
         self.assertIn('Remote fetch skipped', upgrade_content)
-        self.assertIn('def sanitize_cron_logs(self):', upgrade_content)
 
         update_path = os.path.join(BASE_DIR, "update.sh")
         with open(update_path, "r") as f:

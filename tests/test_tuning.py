@@ -112,9 +112,8 @@ class TestHardwareTuning(unittest.TestCase):
             self.assertTrue(check_pqc_and_tls13()["pqc_supported"])
             del outputs[("list", "-tls-groups")]
             inventory = check_pqc_and_tls13()
-            self.assertFalse(inventory["tls_groups_observed"])
-            self.assertFalse(inventory["pqc_supported"])
-            self.assertFalse(inventory["x25519_supported"])
+            self.assertIsNone(inventory["pqc_supported"])
+            self.assertIsNone(inventory["x25519_supported"])
             self.assertFalse(inventory["prime256v1_supported"])
             self.assertFalse(inventory["tls12_ecdhe_supported"])
 
@@ -149,7 +148,7 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertTrue(tls_info["tls13_supported"])
         self.assertTrue(tls_info["tls12_ecdhe_supported"])
         self.assertTrue(tls_info["prime256v1_supported"])
-        if tls_info["tls_groups_observed"]:
+        if tls_info["x25519_supported"] is not None:
             self.assertTrue(tls_info["x25519_supported"])
         self.assertIn("prime256v1", tls_info["recommended_ecdh_curve"])
         self.assertIn("ECDHE-ECDSA-AES128-GCM-SHA256", tls_info["recommended_ciphers"])

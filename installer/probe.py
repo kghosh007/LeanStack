@@ -74,12 +74,11 @@ class TlsInfo(TypedDict):
     """Local OpenSSL observations and the installer policy offered to native validation."""
 
     openssl_version: str
-    tls_groups_observed: bool
-    pqc_supported: bool
+    pqc_supported: bool | None
     tls13_supported: bool
     tls12_ecdhe_supported: bool
     prime256v1_supported: bool
-    x25519_supported: bool
+    x25519_supported: bool | None
     recommended_ecdh_curve: str
     recommended_ciphers: str
 
@@ -456,25 +455,24 @@ def check_pqc_and_tls13() -> TlsInfo:
     Why: The installer can recommend a curve list before Angie is installed.
     Args: None.
     How: Match complete names from successful OpenSSL listings. Older releases lack the TLS group listing.
-    Returns: Capabilities observed locally and policy strings. An origin handshake is required to report the negotiated group.
+    Returns: Local capabilities and policy strings. Group support is None when the CLI cannot list groups. Only a handshake establishes negotiation.
     """
     ver_out = run_cmd(["openssl", "version"])
-    groups = set(run_cmd(["openssl", "list", "-tls-groups"]).lower().split(":")) - {""}
+    groups = re.findall(r"[^:\s]+", run_cmd(["openssl", "list", "-tls-groups"]).lower())
     curves_out = run_cmd(["openssl", "ecparam", "-list_curves"])
     cipher_rows = [line.split() for line in run_cmd(["openssl", "ciphers", "-s", "-v", TLS_CIPHERS]).splitlines()]
     enabled = {(row[0], row[1]) for row in cipher_rows if len(row) >= 2}
     policy = TLS_CIPHERS.split(":")
-    pqc_supported = "x25519mlkem768" in groups
+    pqc_supported = "x25519mlkem768" in groups if groups else None
 
     return {
         "openssl_version": ver_out or "unknown",
-        "tls_groups_observed": bool(groups),
         "pqc_supported": pqc_supported,
         "tls13_supported": any((name, "TLSv1.3") in enabled for name in policy if name.startswith("TLS_")),
         "tls12_ecdhe_supported": any((name, "TLSv1.2") in enabled for name in policy if name.startswith("ECDHE-")),
-        "prime256v1_supported": bool(groups & {"p-256", "secp256r1", "prime256v1"})
+        "prime256v1_supported": not {"p-256", "secp256r1", "prime256v1"}.isdisjoint(groups)
         or bool(re.search(r"(?m)^\s*prime256v1\s*:", curves_out)),
-        "x25519_supported": "x25519" in groups,
+        "x25519_supported": "x25519" in groups if groups else None,
         "recommended_ecdh_curve": HYBRID_GROUPS if pqc_supported else CONVENTIONAL_GROUPS,
         "recommended_ciphers": TLS_CIPHERS,
     }

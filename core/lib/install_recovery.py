@@ -1,6 +1,7 @@
 """Durable, scoped receipts for installer changes and their reversal."""
 
 import argparse
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager, ExitStack, nullcontext
 import fcntl
 import hashlib
@@ -345,8 +346,14 @@ class InstallReceipt:
         self.save()
 
     @contextmanager
-    def step(self, label, paths=(), *, units=(), tunables=(), packages=False, database=False):
-        """Persist the undo inputs before invoking one bounded installer stage."""
+    def step(self, label: str, paths: Iterable[str] = (), *, units: Iterable[str] = (), tunables: Iterable[str] = (),
+             packages: bool = False, database: bool = False) -> Iterator[None]:
+        """Persist the before-image for one bounded installer stage and observe its outcome.
+        Why: A failed stage can still have changed files, units or database settings.
+        Args: label names the stage, paths, units and tunables select resources, packages marks APT changes and database requests SQL observation.
+        How: Require the lease, capture the inventory before yielding and attempt readback even on failure.
+        Returns: Yield None for the writer. Re-raise the original failure if readback also fails.
+        """
         require_lock(self.lock)
         baseline = next((item['units']['mariadb.service']['before'] for item in self.record['steps']
                          if 'mariadb.service' in item['units']), None)
@@ -439,8 +446,21 @@ def changes_in(receipt, uninstalling):
     for step in receipt.record['steps']:
         for section in RESOURCE_TYPES:
             for name, entry in step.get(section, {}).items():
-                if uninstalling and step.get('packages') and (section == 'units' or name.startswith('etc/php/')):
-                    continue
+                if step.get('packages'):
+                    if uninstalling and section == 'units':
+                        continue
+                    if section == 'files' and (name == 'etc/php' or name.startswith('etc/php/')):
+                        # Older package receipts included module links and their missing parents.
+                        # Neither APT's defaults nor PHP's enablement markers belong to this replay.
+                        if not uninstalling and name.endswith('.ini') and (
+                                'after' not in entry or entry['before'] != entry['after']):
+                            before = entry['before']
+                            current = image(host_path(receipt.root, name))
+                            fresh = step['files'].get(str(Path(name).parent), {}).get('before', False) is None
+                            if current != before or (fresh and entry.get('after') is not None):
+                                if not fresh or 'after' not in entry or current != entry['after']:
+                                    raise RuntimeError(f'Review historical PHP module state before recovery: {name}')
+                        continue
                 original = entry.get('artifact')
                 if original and Path(original).name != original:
                     raise ValueError('Invalid recovery artifact name')

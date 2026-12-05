@@ -1,10 +1,15 @@
 """Paths and runtime state written by each live installer stage."""
 
 import os
+from collections.abc import Iterable
 from pathlib import Path
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING
 
 from deployment import COMMANDS, HELPERS, UNIT_ALIASES, unit_payload
+
+if TYPE_CHECKING:
+    from install_recovery import InstallReceipt
 
 
 REPOSITORIES = {
@@ -19,8 +24,13 @@ NATIVE_UNITS = ('angie.service', 'mariadb.service', 'valkey.service', 'valkey-se
 THP = ('sys/kernel/mm/transparent_hugepage/enabled', 'sys/kernel/mm/transparent_hugepage/defrag')
 
 
-def unit_links(units, root=Path('/')):
-    """Enumerate the named systemd entries in standard persistent enablement directories."""
+def unit_links(units: Iterable[str], root: Path = Path('/')) -> set[str]:
+    """Enumerate persistent systemd enablement entries for the installer receipt.
+    Why: Rollback needs the links that activating packaged units can change.
+    Args: units names managed services or timers, and root is the live or fixture filesystem root.
+    How: Combine known and discovered dependency directories with unit names and package aliases.
+    Returns: Paths relative to root. The inventory does not follow linked dependency directories.
+    """
     unit_directory = root / 'etc/systemd/system'
     targets = {unit_directory}
     targets.update(unit_directory / name for name in ('basic.target.wants', 'multi-user.target.wants',
@@ -31,9 +41,16 @@ def unit_links(units, root=Path('/')):
     return {(directory / name).relative_to(root).as_posix() for directory in targets for name in names}
 
 
-def paths_with_parents(paths, root):
-    result = set(paths)
+def paths_with_parents(paths: Iterable[str], root: Path) -> set[str]:
+    """Include missing parent directories in a stage's before-image.
+    Why: Recovery must also remove empty directories created by the stage.
+    Args: paths yields relative resource names and root selects their filesystem.
+    How: Collect each name and ascend until an existing parent or the root is reached.
+    Returns: Unique resource paths including the missing ancestors.
+    """
+    result: set[str] = set()
     for name in paths:
+        result.add(name)
         for parent in Path(name).parents:
             if parent == Path('.') or os.path.lexists(root / parent):
                 break
@@ -41,30 +58,50 @@ def paths_with_parents(paths, root):
     return result
 
 
-def record(receipt, label, paths=(), **kwargs):
-    """Track only live host mutations. Offline render keeps its existing path."""
+def record(receipt: 'InstallReceipt | None', label: str, paths: Iterable[str] = (), *,
+           units: Iterable[str] = (), tunables: Iterable[str] = (), packages: bool = False,
+           database: bool = False) -> AbstractContextManager[None]:
+    """Open the recovery stage for a live installer write.
+    Why: Offline rendering and live installation share the same publishing functions.
+    Args: receipt selects the live operation or None, label names the stage, paths, units and tunables name resources, packages and database select package or SQL tracking.
+    How: Record the missing path ancestors and forward the stage's resource inventory to the receipt.
+    Returns: A context manager that records the stage outcome, or a no-op for offline rendering.
+    """
     if receipt is None:
         return nullcontext()
-    return receipt.step(label, paths_with_parents(paths, receipt.root), **kwargs)
+    return receipt.step(label, paths_with_parents(paths, receipt.root), units=units, tunables=tunables,
+                        packages=packages, database=database)
 
 
-def native_units(php_versions):
+def native_units(php_versions: Iterable[str]) -> tuple[str, ...]:
+    """List native services whose state an install may change.
+    Why: Package setup and activation can start a previously inactive unit.
+    Args: php_versions yields the selected major.minor releases.
+    How: Append each versioned FPM service to the fixed set of stack services.
+    Returns: A tuple of systemd service names in installation order.
+    """
     return (*NATIVE_UNITS, *(f'php{version}-fpm.service' for version in php_versions))
 
 
-def repository_paths(root):
+def repository_paths(root: Path) -> set[str]:
+    """Inventory APT repository files before package setup.
+    Why: Reinstall can also replace previously configured PHP source lists.
+    Args: root is the live or fixture filesystem root.
+    How: Combine fixed repository paths with matching legacy source files.
+    Returns: Relative keyring and APT source paths.
+    """
     base = root / 'etc/apt/sources.list.d'
     return REPOSITORIES | {path.relative_to(root).as_posix()
                            for suffix in ('list', 'sources') for path in base.glob(f'*ondrej-ubuntu-php*.{suffix}')}
 
 
-def php_enablement(versions):
-    return {f'etc/php/{version}/{sapi}/conf.d/{priority}-{module}.ini'
-            for version in versions for sapi in ('cli', 'fpm') for priority, module in
-            (('20', 'igbinary'), ('20', 'redis'), ('25', 'redis'), ('20', 'apcu'))}
-
-
-def host_paths(repo):
+def host_paths(repo: Path) -> set[str]:
+    """Inventory files and directories created during host preparation.
+    Why: The installer owns only selected snippets, TLS assets and service directories.
+    Args: repo is the checkout providing Angie snippets.
+    How: Combine the shipped snippet filenames with fixed host paths.
+    Returns: Paths relative to the installation root.
+    """
     snippets = {f'etc/angie/snippets/{path.name}' for path in (repo / 'core/snippets').glob('*.conf')}
     return snippets | set(TLS_ASSETS) | {
         'etc/valkey', 'var/lib/valkey', 'etc/angie/http.d', 'etc/angie/cache-zones',
@@ -72,7 +109,13 @@ def host_paths(repo):
     }
 
 
-def control_paths(repo):
+def control_paths(repo: Path) -> set[str]:
+    """Enumerate CLI resources deployed by the installer.
+    Why: Rollback must use the same command and helper inventory as installation.
+    Args: repo is the selected checkout containing the core payload.
+    How: Combine shipped templates and binaries, manifest entries, aliases and control directories.
+    Returns: Paths relative to the installation root. Unreadable payload directories raise OSError.
+    """
     sources = repo / 'core'
     binaries = {path.name for path in (sources / 'bin').iterdir()
                 if path.is_file() and not path.is_symlink() and not path.name.startswith(('.', 'cp-'))}
@@ -84,9 +127,14 @@ def control_paths(repo):
     }
 
 
-def registry_paths(root):
-    """Record a registry and SQLite sidecars at the actual canonical location."""
-    result = set()
+def registry_paths(root: Path) -> set[str]:
+    """Locate the current and compatibility SQLite registries and their sidecars.
+    Why: SQLite can create or remove a journal while the installer migrates a registry.
+    Args: root is the canonical installation or fixture root.
+    How: Resolve each parent against the two known locations before adding sidecar names.
+    Returns: Relative paths. A redirected registry raises ValueError.
+    """
+    result: set[str] = set()
     for name in REGISTRY:
         path = root / name
         parent = path.parent.resolve()
@@ -96,8 +144,13 @@ def registry_paths(root):
     return result
 
 
-def background_paths(repo, root):
-    """Use the same systemd payload inventory as the installer writer."""
+def background_paths(repo: Path, root: Path) -> set[str]:
+    """Inventory the files used to publish and enable the systemd payload.
+    Why: Recovery needs the unit files, drop-ins, links and serving revision marker.
+    Args: repo is the source checkout and root selects the installed enablement directories.
+    How: Combine the deployment manifest with its expected links and revision marker.
+    Returns: Relative resource paths. Manifest errors propagate before the installer writes files.
+    """
     files = unit_payload(repo / 'systemd')
     units = {name for name in files if '/' not in name} | set(UNIT_ALIASES)
     from install_recovery import REVISION_MARKER

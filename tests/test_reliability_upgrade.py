@@ -438,21 +438,29 @@ class TuningPackageBoundaryTests(unittest.TestCase):
         if args[0] == 'apt-get' and args[1] == 'install':
             self.operation.mark.assert_any_call('PHP 8.5 extensions', package_changes_started=True)
         result = 17 if self.failure and self.failure in args else 0
+        if args[0] == 'phpquery' and args[-3:] == ['fpm', '-m', 'redis']:
+            result = getattr(self, 'fpm_redis_state', result)
         probe = self.confirmed_output if self.upgrader.upgrade_stage.endswith('module verification') else self.probe_output
         return subprocess.CompletedProcess(args, result, probe if '-m' in args else '', '')
 
     def test_success_rechecks_required_extensions_and_refuses_incomplete_result(self):
         self.assertTrue(self.upgrader.reconcile_php_opcache())
-        self.assertEqual([command[0] for command in self.commands], ['php8.5', 'apt-get', 'phpenmod', 'php8.5'])
+        self.assertEqual([cmd[0] for cmd in self.commands if cmd[0] != 'phpquery'],
+                         ['php8.5', 'php-fpm8.5', 'apt-get', 'php8.5', 'php-fpm8.5'])
         self.commands.clear()
         self.confirmed_output = 'redis\n'
         self.assertFalse(self.upgrader.reconcile_php_opcache())
         self.assertEqual(self.upgrader.upgrade_stage, 'PHP 8.5 module verification')
 
-    def test_missing_module_enabler_is_required_failure(self):
-        with mock.patch.object(UPGRADE.shutil, 'which', side_effect=lambda name: None if name == 'phpenmod' else name):
-            self.assertFalse(self.upgrader.reconcile_php_opcache())
-        self.assertEqual(self.upgrader.upgrade_stage, 'PHP 8.5 module enable')
+    def test_fpm_admin_disable_and_conflicting_link_block_upgrade(self):
+        self.probe_output = self.confirmed_output
+        for state, reason in ((32, 'disabled by administrator'), (34, 'modified configuration link')):
+            self.fpm_redis_state = state
+            self.commands.clear()
+            with self.subTest(state=state), redirect_stderr(io.StringIO()) as output:
+                self.assertFalse(self.upgrader.reconcile_php_opcache())
+            self.assertIn('fpm/redis: ' + reason, output.getvalue())
+            self.assertFalse(any(cmd[0] in ('apt-get', 'phpenmod') for cmd in self.commands))
 
     def test_similar_module_name_does_not_satisfy_required_extension(self):
         self.probe_output = 'redis_helper\napcu\nigbinary\n'
@@ -469,14 +477,10 @@ class TuningPackageBoundaryTests(unittest.TestCase):
     def test_failed_probe_does_not_blindly_install_packages(self):
         self.failure = '-m'
         self.assertFalse(self.upgrader.reconcile_php_opcache())
-        self.assertEqual(len(self.commands), 1)
+        self.assertFalse(any(command[0] == 'apt-get' for command in self.commands))
         self.operation.mark.assert_any_call('PHP 8.5 module discovery')
 
-    def test_failed_enable_stops_and_record_failure_prevents_install(self):
-        self.failure = 'phpenmod'
-        self.assertFalse(self.upgrader.reconcile_php_opcache())
-        self.assertEqual(self.commands[-1][0], 'phpenmod')
-        self.commands.clear()
+    def test_record_failure_prevents_install(self):
         self.operation.mark.side_effect = OSError('record full')
         self.assertFalse(self.upgrader.reconcile_php_opcache())
         self.assertEqual(self.commands, [])
@@ -484,7 +488,8 @@ class TuningPackageBoundaryTests(unittest.TestCase):
     def test_php_empty_or_unchanged_inventory_is_successful_noop(self):
         self.probe_output = 'redis\napcu\nigbinary\n'
         self.assertTrue(self.upgrader.reconcile_php_opcache())
-        self.assertEqual(len(self.commands), 1)
+        self.assertTrue(all(cmd[0] in ('phpquery', 'php8.5', 'php-fpm8.5') for cmd in self.commands))
+        self.assertIn(['php-fpm8.5', '-m'], self.commands)
         self.commands.clear()
         with mock.patch.object(UPGRADE.os.path, 'isdir', return_value=False):
             self.assertTrue(self.upgrader.reconcile_php_opcache())

@@ -38,6 +38,10 @@ class InstallRecoveryTests(unittest.TestCase):
     def receipt(self):
         return recovery.InstallReceipt.create(self.root, self.lock)
 
+    def test_missing_parents_of_streamed_paths_are_recorded(self):
+        self.assertEqual(install_scope.paths_with_parents(iter(['etc/angie/snippets/site.conf']), self.root),
+                         {'etc', 'etc/angie', 'etc/angie/snippets', 'etc/angie/snippets/site.conf'})
+
     def preview(self):
         output = io.StringIO()
         with redirect_stdout(output):
@@ -218,6 +222,43 @@ with MaintenanceLock(test_root=root) as lock:
         with mock.patch.object(recovery, 'native', return_value=''):
             self.assertTrue(receipt.recover(accept_packages=True))
         self.assertTrue(receipt.record['packages_retained'])
+
+    def test_legacy_package_receipt_retains_fresh_php_defaults_on_retry(self):
+        status = self.file('var/lib/dpkg/status', 'original packages')
+        self.file('etc/os-release', 'ID=ubuntu')
+        module = 'etc/php/8.3/fpm/conf.d/20-redis.ini'
+        receipt = self.receipt()
+        with receipt.step('package setup', install_scope.paths_with_parents([module], self.root), packages=True):
+            status.write_text('PHP packages installed')
+            for name in ('redis', 'calendar'):
+                target = self.file(f'etc/php/8.3/mods-available/{name}.ini', f'extension={name}.so')
+                directory = self.root / 'etc/php/8.3/fpm/conf.d'
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / f'20-{name}.ini').symlink_to(target)
+        with redirect_stderr(io.StringIO()):
+            self.assertFalse(receipt.recover())
+        self.assertTrue((self.root / module).is_symlink())
+        with mock.patch.object(recovery, 'native', return_value=''):
+            self.assertTrue(receipt.recover(accept_packages=True))
+            self.assertTrue(receipt.recover(accept_packages=True))
+        self.assertTrue((directory / '20-calendar.ini').is_symlink())
+
+    def test_old_partial_recovery_reports_missing_package_link(self):
+        self.file('etc/os-release', 'ID=ubuntu')
+        name = 'etc/php/8.3/fpm/conf.d/20-redis.ini'
+        receipt = self.receipt()
+        with receipt.step('package setup', install_scope.paths_with_parents([name], self.root), packages=True):
+            module = self.file('etc/php/8.3/mods-available/redis.ini', 'extension=redis.so')
+            link = self.root / name
+            link.parent.mkdir(parents=True)
+            link.symlink_to(module)
+        link.unlink()
+        with redirect_stderr(io.StringIO()) as report:
+            self.assertFalse(receipt.recover(accept_packages=True))
+        self.assertIn(name, report.getvalue())
+        self.assertFalse(link.is_symlink())
+        link.symlink_to(module)
+        self.assertTrue(receipt.recover(accept_packages=True))
 
     def test_new_timer_stops_before_removal(self):
         receipt = self.receipt()

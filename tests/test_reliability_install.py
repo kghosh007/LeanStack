@@ -52,6 +52,17 @@ class InstallerFailureTests(unittest.TestCase):
         cache.start()
         self.addCleanup(cache.stop)
 
+    def test_admin_disabled_fpm_module_blocks_package_changes_and_activation(self):
+        from php_extensions import ExtensionUnavailable
+        with mock.patch.object(provision.shutil, "which", return_value="/fixture/phpquery"), \
+             mock.patch.object(Path, "is_dir", return_value=True), \
+             mock.patch.object(provision, "missing_extensions",
+                               side_effect=ExtensionUnavailable("PHP 8.3 requires fpm/redis: disabled by administrator")), \
+             mock.patch.object(provision, "_run") as command:
+            with self.assertRaisesRegex(RuntimeError, "fpm/redis: disabled by administrator"):
+                provision.install_packages(["8.3"])
+        command.assert_not_called()
+
     def test_required_command_error_is_bounded_and_redacted(self):
         detail = "https://user:password@example.test/a?token=secret\nAuthorization: Bearer private-value\n\x1b[31m denied " + "x" * 3000
         with mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], 42, "", detail)):
@@ -108,7 +119,7 @@ class InstallerFailureTests(unittest.TestCase):
             calls = []
             def command(argv, **kwargs):
                 calls.append(argv)
-                return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 0, "igbinary\nredis\napcu\n" if argv[-1] == "-m" else "", "")
             with self.subTest(missing=missing), \
                  mock.patch.object(provision.shutil, "which", side_effect=lambda name: None if name == missing else "/fixture/" + name), \
                  mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
@@ -126,6 +137,8 @@ class InstallerFailureTests(unittest.TestCase):
                      f"brotli_{missing}_module.so" not in path.name), autospec=True), \
                  mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
                  mock.patch.object(provision, "configure_angie_repo", return_value=True), \
+                 mock.patch.object(provision, "missing_extensions", return_value=[]), \
+                 mock.patch.object(provision, "require_extensions"), \
                  mock.patch.object(provision, "_run") as run:
                 provision.install_packages(["8.3"])
                 web_calls = [call.args[0] for call in run.call_args_list if "angie-module-brotli" in call.args[0]]

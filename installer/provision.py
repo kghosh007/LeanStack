@@ -24,6 +24,7 @@ from deployment import ANGIE_READINESS_CONF, install_angie_snippets
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
 from install_recovery import installation
+from php_extensions import missing_extensions, require_extensions
 import valkey
 from valkey import TENANT_ACL_COMMANDS, tenant_acl_line
 
@@ -752,6 +753,11 @@ def installed_packages():
 
 def install_packages(php_versions, *, lock=None):
     """Install host packages. Runs only when applying onto / as root."""
+    # Refuse existing administrator disables or conflicts before APT touches any packages.
+    if shutil.which("phpquery"):
+        for version in php_versions:
+            if (Path("/etc/php") / version).is_dir():
+                missing_extensions(version)
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     apt = partial(_run, env=env, maintenance_lock=lock, hold_lease=True) if lock else partial(_run, env=env)
@@ -783,7 +789,7 @@ def install_packages(php_versions, *, lock=None):
             f"php{ver}-gd", f"php{ver}-intl", f"php{ver}-bcmath", f"php{ver}-soap"
         ]
         ensure_packages(apt, installed, [*pkgs, "msmtp", "msmtp-mta"], dpkg_opts, "PHP packages")
-        _run(["phpenmod", "-v", str(ver), "igbinary", "redis", "apcu"], phase="PHP extensions")
+        require_extensions(ver)
     if not shutil.which("wp"):
         dest = "/usr/local/bin/wp"
         _download("https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar",
@@ -959,7 +965,7 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
                 operation = Path(tempfile.mkdtemp(prefix='valkey-install-', dir=CACHE_OPERATIONS))
             phase = 'package setup'
             package_paths = scope.repository_paths(receipt.root) if receipt else set()
-            package_paths.update(scope.php_enablement(php_versions), {'usr/local/bin/wp', 'usr/sbin/policy-rc.d'})
+            package_paths.update({'usr/local/bin/wp', 'usr/sbin/policy-rc.d'})
             with scope.record(receipt, phase, package_paths, units=units, packages=True):
                 with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
                     install_packages(php_versions, **({'lock': maintenance_lock} if receipt else {}))

@@ -1576,6 +1576,7 @@ innodb_flush_neighbors         = {flush_neighbors}
         from pathlib import Path
         deployment_helper()
         from capacity import host_profile
+        from php_extensions import ExtensionUnavailable, missing_extensions, require_extensions
         root = Path(os.environ.get("LEANSTACK_ROOT") or ("/" if php_root == "/etc/php" else Path(php_root).parent))
         php = host_profile(root.resolve())[2]["php"]
         opcache_mb = php["opcache_memory_consumption"]
@@ -1607,9 +1608,8 @@ opcache.jit_hot_loop = 1
                 changes = {}
                 live = self._live_configuration_root(php_dir, [], '/etc/php') is not None
                 if live and hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run and shutil.which("apt-get"):
-                    ext_probe = self.run_upgrade_command(f"PHP {p_ver} module discovery", [f"php{p_ver}", "-m"])
-                    ext_stdout = ext_probe.stdout.lower().splitlines()
-                    if any(ext not in ext_stdout for ext in ["redis", "apcu", "igbinary"]):
+                    self.record_recovery_stage(f"PHP {p_ver} module discovery")
+                    if missing_extensions(p_ver):
                         pkgs = [
                             f"php{p_ver}-fpm", f"php{p_ver}-cli", f"php{p_ver}-common",
                             f"php{p_ver}-mysql", f"php{p_ver}-curl", f"php{p_ver}-mbstring",
@@ -1622,13 +1622,8 @@ opcache.jit_hot_loop = 1
                         self.record_recovery_stage(f"PHP {p_ver} extensions", package_changes_started=True)
                         self.package_changes_started = True
                         self.run_upgrade_command(f"PHP {p_ver} extensions", ["apt-get", "install", "-y", "-qq", *pkgs], env=env)
-                        self.upgrade_stage = f"PHP {p_ver} module enable"
-                        if not shutil.which("phpenmod"):
-                            raise FileNotFoundError('Required PHP module enabler phpenmod is missing')
-                        self.run_upgrade_command(f"PHP {p_ver} module enable", ["phpenmod", "-v", str(p_ver), "igbinary", "redis", "apcu"])
-                        confirmed = self.run_upgrade_command(f"PHP {p_ver} module verification", [f"php{p_ver}", "-m"])
-                        if any(ext not in confirmed.stdout.lower().splitlines() for ext in ("redis", "apcu", "igbinary")):
-                            raise RuntimeError('Required PHP extensions remain unavailable')
+                        self.record_recovery_stage(f"PHP {p_ver} module verification")
+                        require_extensions(p_ver)
                         reloaded = True
 
                 for target_sub in ["fpm", "cli"]:
@@ -1739,7 +1734,8 @@ opcache.jit_hot_loop = 1
                         return False
                     reloaded = True
             except Exception as e:
-                self.log(f"PHP OPcache reconciliation failed for {p_ver} ({type(e).__name__}); inspect recorded partial state.", Colors.RED)
+                detail = str(e) if isinstance(e, ExtensionUnavailable) else type(e).__name__
+                print(f"PHP {p_ver} reconciliation failed at {self.upgrade_stage}: {detail}", file=sys.stderr)
                 return False
         if reloaded:
             self.log(f"Reconciled PHP OPcache ({opcache_mb}M) & date.timezone=UTC across installed PHP versions.", Colors.GREEN, prefix="  ✔")

@@ -6,11 +6,14 @@ from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -213,7 +216,8 @@ class GatekeeperTests(unittest.TestCase):
         (self.inbox / artifact).write_text("# pending\n")
         for patch in ({"version": True}, {"site_id": True}, {"status": "accepted"},
                       {"revision": "x"}, {"applied_revision": None}, {"applied_revision": "0" * 64},
-                      {"reason": []}, {"status": ["failed"]}, {"effective_mode": "benchmark"},
+                      {"reason": []}, {"status": ["failed"]}, {"attempts": True}, {"attempts": -1},
+                      {"attempts": 4}, {"effective_mode": "benchmark"},
                       {"domain": "neighbor.example"}, {"artifact": "cache-config.conf"}):
             with self.subTest(fields=patch):
                 raw = json.dumps({**accepted, **patch})
@@ -225,6 +229,34 @@ class GatekeeperTests(unittest.TestCase):
                 self.assertEqual(len(self.reloads), 1)
         receipt.write_text(json.dumps(accepted))
         self.assertEqual(self.apply()["revision"], digest(b"# pending\n"))
+        self.assertEqual(len(self.reloads), 2)
+
+    def test_failed_revision_stops_automatic_reloads_until_edit_or_operator_retry(self):
+        draft = self.inbox / 'custom-rules.conf'
+        draft.write_bytes(b'# serving\n')
+        before = self.apply()
+        draft.write_bytes(b'# candidate\n')
+        with mock.patch.object(config, '_apply_angie', side_effect=config.GateError('activation_failed')) as publish:
+            for _ in range(7):
+                failed = self.apply()
+            self.assertEqual(publish.call_count, 3)
+            self.assertEqual(failed['attempts'], 3)
+            self.assertEqual(failed['applied_revision'], before['revision'])
+            receipt = self.live / config.RECEIPT_DIR / (draft.name + '.json')
+            for invalid in (True, 0, 4, '1'):
+                receipt.write_text(json.dumps({**failed, 'attempts': invalid}))
+                with self.assertRaisesRegex(config.GateError, 'status_unavailable'):
+                    self.apply(retry=True)
+            receipt.write_text(json.dumps(failed))
+            self.assertEqual(self.apply(retry=True)['attempts'], 3)
+            self.assertEqual(publish.call_count, 4)
+            # Historical failures did not include a count. They prove one prior attempt.
+            receipt.write_text(json.dumps({key: value for key, value in failed.items() if key != 'attempts'}))
+            self.assertEqual(self.apply()['attempts'], 2)
+            draft.write_bytes(b'# corrected\n')
+            self.assertEqual(self.apply()['attempts'], 1)
+            self.assertEqual(publish.call_count, 6)
+        self.assertEqual(self.apply()['applied_revision'], digest(b'# corrected\n'))
         self.assertEqual(len(self.reloads), 2)
 
     def test_rollback_failure_retains_workspace_and_does_not_claim_applied(self):
@@ -411,6 +443,59 @@ expire_hardening = visit
         result = self.run_with(injected, '--expire-hardening')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.report.read_text().splitlines(), [str(idx) for idx in range(1, 28)])
+
+    def test_two_tenant_burst_coalesces_under_the_host_lease(self):
+        database = self.root / 'var/lib/lsctl/sites.db'
+        database.parent.mkdir(parents=True)
+        tenants = ('first', 'second')
+        name = 'custom-rules.conf'
+        for user in tenants:
+            (self.root / 'home' / user / 'nginx').mkdir(parents=True)
+            live = self.root / 'etc/angie/tenant-custom' / (user + '.example')
+            live.mkdir(parents=True)
+            for directory in (live, *live.parents):
+                if directory == self.root:
+                    break
+                directory.chmod(0o755)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute('CREATE TABLE sites(id INTEGER PRIMARY KEY, domain, user, site_path, php_version)')
+            db.executemany('INSERT INTO sites VALUES(?, ?, ?, ?, ?)',
+                           [(i, user + '.example', user, '/home/' + user + '/htdocs', '8.5')
+                            for i, user in enumerate(tenants, start=1)])
+
+        def submit(user):
+            draft = self.root / 'home' / user / 'nginx' / name
+            pending = draft.with_suffix('.tmp')
+            for revision in range(32):
+                pending.write_text(f'# {user} {revision}\n')
+                pending.replace(draft)
+            return draft.read_bytes()
+
+        # Exercise the registry, cursor, lease, snapshot and receipt writer; stand in for native Angie.
+        injected = f'''import tenant_config
+os.umask(0o022)
+SCAN_LIMIT = 1
+def publish(root, angie, site, artifact, body, lock, linter):
+    lock.require_held()
+    (angie / 'tenant-custom' / site.domain / artifact).write_bytes(body)
+    with Path({str(self.report)!r}).open('a') as events:
+        print(site.domain, file=events)
+tenant_config._apply_angie = publish
+'''
+        with MaintenanceLock(test_root=self.root), ThreadPoolExecutor(max_workers=2) as writers:
+            final = list(writers.map(submit, tenants))
+            blocked = self.run_with(injected, '--scan-once')
+            self.assertEqual(blocked.returncode, 75, blocked.stderr)
+            self.assertFalse(self.report.exists())
+        for _ in range(2):
+            result = self.run_with(injected, '--scan-once')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.report.read_text().splitlines(), [user + '.example' for user in tenants])
+        for user, body in zip(tenants, final):
+            active = self.root / 'etc/angie/tenant-custom' / (user + '.example')
+            receipt = json.loads((active / config.RECEIPT_DIR / (name + '.json')).read_text())
+            self.assertEqual((active / name).read_bytes(), body)
+            self.assertEqual(receipt['applied_revision'], digest(body))
 
     def test_missing_or_dead_listener_scans_then_exits_degraded(self):
         for has_listener in (False, True):

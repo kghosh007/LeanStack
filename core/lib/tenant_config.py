@@ -34,6 +34,7 @@ WorkerInventory = tuple[tuple[int, ...], set[str]]
 CACHE_NAMESPACE = "ls-v2:"
 CACHE_TTL_FILE = "cache-ttl.conf"
 MAX_BYTES = 128 * 1024
+MAX_APPLY_ATTEMPTS = 3
 MIN_TTL, MAX_TTL = 1, 7 * 86400
 MARKER_FILE = "00-leanstack-revision.conf"
 MARKER_HOST = "leanstack-config.invalid"
@@ -135,6 +136,7 @@ class TenantReceipt(TypedDict, total=False):
     status: str
     reason: str
     timestamp: str
+    attempts: int
     effective_mode: str
     revert_at: int
     pool_revision: str
@@ -344,6 +346,10 @@ def _is_receipt(value: object, site: Site, artifact: str) -> TypeGuard[TenantRec
         return False
     if "applied_revision" not in value or not _revision(value.get("revision")):
         return False
+    if "attempts" in value:
+        attempts = value["attempts"]
+        if value["status"] == "applied" or type(attempts) is not int or not 1 <= attempts <= MAX_APPLY_ATTEMPTS:
+            return False
     applied = value["applied_revision"]
     if applied is not None and not _revision(applied) or value["status"] == "applied" and applied != value["revision"]:
         return False
@@ -392,7 +398,7 @@ def _write_receipt(root: Path, path: Path, site: Site, artifact: str, revision: 
                    status: str, reason: str, *, retain_applied: bool = False, **extra: str | int | None) -> TenantReceipt:
     """Publish a checked outcome for one revision.
     Why: A failed attempt must preserve the last confirmed revision and PHP binding.
-    Args: root and path select the status file, site and artifact bind its identity, revision identifies the draft, previous supplies history, status and reason describe the outcome, retain_applied keeps the confirmed digest and extra supplies pool fields.
+    Args: root and path select the status file, site and artifact bind its identity, revision identifies the draft, previous supplies history, status and reason describe the outcome, retain_applied keeps the confirmed digest and extra supplies pool fields or the failed attempt count.
     How: Merge permitted bindings, validate the resulting receipt, sync a temporary file and replace the destination.
     Returns: The published receipt. Invalid evidence or a persistence failure prevents acknowledgment.
     """
@@ -1298,9 +1304,13 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
         if previous.get("revision") == revision and previous.get("status") == "applied":
             return previous
         return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", "applied")
-    if not retry and previous.get("revision") == revision and previous.get("status") == "failed" and (
-            previous.get("reason") in {"candidate_invalid", "lint_rejected", "native_validation_failed"}):
-        return previous
+    attempts = 0
+    if previous.get("revision") == revision and previous.get("status") in {"failed", "unconfirmed"}:
+        # A legacy failure receipt records one observed attempt.
+        attempts = previous.get("attempts", 1)
+        if not retry and (attempts >= MAX_APPLY_ATTEMPTS or
+                          previous.get("reason") in {"candidate_invalid", "lint_rejected", "native_validation_failed"}):
+            return previous
     try:
         if b"\0" in body:
             raise GateError("candidate_invalid")
@@ -1315,5 +1325,6 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
         _apply_angie(root, angie, site, artifact, body, lock, linter)
     except (GateError, RecoveryRequired, OSError, RuntimeError, ValueError) as error:
         status, reason = _failure(error, artifact)
-        return _write_receipt(root, receipt, site, artifact, revision, previous, status, reason)
+        return _write_receipt(root, receipt, site, artifact, revision, previous, status, reason,
+                              attempts=min(attempts + 1, MAX_APPLY_ATTEMPTS))
     return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", "applied")

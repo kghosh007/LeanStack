@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Reconcile registered tenant candidates under the host maintenance lease."""
 
+from __future__ import annotations
+
 import argparse
+from bisect import bisect_left
+from contextlib import suppress
 import os
 import selectors
 import shutil
@@ -12,6 +16,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import FrameType
+from typing import IO
 
 HERE = Path(__file__).resolve().parent
 for directory in (HERE.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
@@ -19,29 +25,47 @@ for directory in (HERE.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/e
         sys.path.insert(0, str(directory))
         break
 
-from maintenance import BUSY_EXIT, FD_ENV, MaintenanceBusy, MaintenanceLock
-from tenant_config import (ARTIFACTS, MARKER_FILE, GateError, expire_hardening, read_registry,
+# Installed and checkout entry points select the verified payload directory before importing its helpers.
+from maintenance import BUSY_EXIT, FD_ENV, MaintenanceBusy, MaintenanceLock  # noqa: E402
+from tenant_config import (ARTIFACTS, MARKER_FILE, GateError, Site, TenantReceipt, expire_hardening, read_registry,  # noqa: E402
                            reconcile_artifact, reload_system_vhosts, selected_inbox, site_inboxes, vhost_fingerprint)
 
 SCAN_SECONDS = 2
 SCAN_LIMIT = 24
 RESCAN_SECONDS = 15
 RESTART_DELAYS = (0.5, 1, 2)
+Cursor = tuple[int, int] | None
+VhostFingerprint = tuple[tuple[str, int, int, int, int], ...]
 
 
 class Shutdown(Exception):
     """Stop after an interrupted mutation has run its normal failure cleanup."""
 
 
-def _shutdown(_signal, _frame):
+# Unwind the foreground listener on a termination signal.
+# Why: Normal cleanup closes the watcher and any active publication context.
+# Args: _signal is the delivered signal number and _frame is the interrupted interpreter frame.
+# How: Raise the shutdown condition from the signal handler.
+# Returns: Never returns normally.
+def _shutdown(_signal: int, _frame: FrameType | None) -> None:
     raise Shutdown()
 
 
-def _log(message):
+# Emit a diagnostic for the foreground operator or service journal.
+# Why: Candidate status output must reach the caller before service shutdown.
+# Args: message is the diagnostic without submitted fields or credentials.
+# How: Flush one line to standard error.
+# Returns: None.
+def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _root_path():
+# Select and validate the host or disposable fixture root.
+# Why: A remapped invocation must stay inside a dedicated temporary directory.
+# Args: None.
+# How: Resolve the configured path and require root privileges for the live host.
+# Returns: The resolved directory. An unsafe selection raises ValueError.
+def _root_path() -> Path:
     root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve(strict=True)
     temporary = Path(tempfile.gettempdir()).resolve()
     if root != Path('/') and (root == temporary or not root.is_relative_to(temporary)):
@@ -51,20 +75,34 @@ def _root_path():
     return root
 
 
-def _linter():
+# Locate the installed Angie policy checker.
+# Why: Compatibility installs can expose either executable name.
+# Args: None.
+# How: Prefer an executable sibling, then the installed canonical path.
+# Returns: The linter path. A missing binary is reported when the candidate is validated.
+def _linter() -> Path:
     for name in (HERE / 'ls-nginx-linter', HERE / 'cp-nginx-linter', Path('/usr/local/bin/ls-nginx-linter')):
         if name.is_file() and os.access(name, os.X_OK):
             return name
     return HERE / 'ls-nginx-linter'
 
 
-def _emit_result(site, artifact, record):
+# Report an outstanding site settings result.
+# Why: The service journal identifies failed or unconfirmed work without exposing the draft.
+# Args: site identifies the registered tenant, artifact names its setting and record is its observed receipt.
+# How: Log the bounded status and reason when the receipt requires attention.
+# Returns: None.
+def _emit_result(site: Site, artifact: str, record: TenantReceipt | None) -> None:
     if record and record['status'] != 'applied':
         _log(f'{site.domain} {artifact}: {record["status"]} ({record["reason"]})')
 
 
-def process_candidate(root, angie, path, linter):
-    """Resolve a one-shot candidate through the registry under live lease ownership."""
+# Resolve an explicit site settings retry under the maintenance lease.
+# Why: The requested file must belong to the currently registered tenant inbox.
+# Args: root selects the host, angie the configuration directory, path the candidate and linter the policy checker.
+# How: Match the path against the registry before asking the existing publication owner to retry.
+# Returns: Zero for an observed applied receipt and one for an unmatched or unapplied candidate. Lease contention propagates.
+def process_candidate(root: Path, angie: Path, path: Path, linter: Path) -> int:
     with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
         for site in read_registry(root):
             try:
@@ -80,18 +118,31 @@ def process_candidate(root, angie, path, linter):
     return 1
 
 
-def _scan(root, angie, linter, cursor=None, remaining=None, *, expiry_only=False):
+# Reconcile one bounded slice of the registered sites in stable order.
+# Why: A burst at one tenant must leave time and memory for the rest of the host.
+# Args: root and angie select the host, linter checks policy, cursor identifies the last slot, remaining bounds this pass and expiry_only selects PHP expiry.
+# How: Seek into the ordered registrations and compute only the slots visited before the count or time limit.
+# Returns: The last visited cursor, outstanding slot count and failed observations. Lease contention propagates.
+def _scan(root: Path, angie: Path, linter: Path, cursor: Cursor = None, remaining: int | None = None,
+          *, expiry_only: bool = False) -> tuple[Cursor, int, int]:
     with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
         sites = read_registry(root)
         artifacts = ('php-hardening.json',) if expiry_only else tuple(ARTIFACTS)
-        work = [((site.id, index), site, name) for site in sites for index, name in enumerate(artifacts)]
+        width = len(artifacts)
+        total = len(sites) * width
+        start = 0
         if cursor is not None:
-            work = [job for job in work if job[0] > cursor] + [job for job in work if job[0] <= cursor]
-        count = len(work) if remaining is None else min(remaining, len(work))
+            position = bisect_left(sites, cursor[0], key=lambda item: item.id)
+            start = position * width
+            if position < len(sites) and sites[position].id == cursor[0]:
+                start += cursor[1] + 1
+        count = total if remaining is None else min(remaining, total)
         deadline, visited, errors = time.monotonic() + SCAN_SECONDS, 0, 0
-        for key, site, artifact in work[:min(count, SCAN_LIMIT)]:
+        for offset in range(min(count, SCAN_LIMIT)):
             if visited and time.monotonic() >= deadline:
                 break
+            position, index = divmod((start + offset) % total, width)
+            site, artifact = sites[position], artifacts[index]
             try:
                 record = (expire_hardening(root, angie, site, lock) if expiry_only
                           else reconcile_artifact(root, angie, site, artifact, lock, linter))
@@ -100,32 +151,45 @@ def _scan(root, angie, linter, cursor=None, remaining=None, *, expiry_only=False
             except (GateError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 _log(f'{site.domain} {artifact}: {str(error) if isinstance(error, GateError) else "status_unavailable"}')
                 errors += 1
-            cursor, visited = key, visited + 1
+            cursor, visited = (site.id, index), visited + 1
         return cursor, count - visited, errors
 
 
-def _watches(root, angie):
+# Select the registered directories that can generate change hints.
+# Why: Watch events accelerate discovery while the periodic scan handles lost events.
+# Args: root is the host root and angie is its configuration directory.
+# How: Resolve each registered inbox and skip inaccessible or ineligible directories.
+# Returns: Absolute directory names for the external watcher.
+def _watches(root: Path, angie: Path) -> tuple[str, ...]:
     watches = [angie / 'http.d']
     for site in read_registry(root):
-        try:
+        with suppress(GateError, OSError, ValueError):
             watches.append(selected_inbox(root, site))
-        except (GateError, OSError, ValueError):
-            continue
     return tuple(str(path) for path in watches if path.is_dir() and not path.is_symlink())
 
 
 class Listener:
     """Own one inotifywait process and coalesce its bytes into scan hints."""
 
-    def __init__(self):
-        self.child = None
-        self.inventory = None
-        self.paths = ()
-        self.started = 0
+    # Allocate the selector before starting a watcher.
+    # Why: Restarted watcher processes share the listener's selector and lifecycle.
+    # Args: None.
+    # How: Initialize empty process, watch-list and partial event state.
+    # Returns: None.
+    def __init__(self) -> None:
+        self.child: subprocess.Popen[bytes] | None = None
+        self.inventory: IO[str] | None = None
+        self.paths: tuple[str, ...] = ()
+        self.started = 0.0
         self.selector = selectors.DefaultSelector()
         self.partial = b''
 
-    def start(self, paths):
+    # Replace the watcher with one monitoring the current directory inventory.
+    # Why: Changes to registered tenants require a new inotify watch list.
+    # Args: paths contains absolute, verified directory names.
+    # How: Write the paths privately, start inotifywait and register its output for bounded reads.
+    # Returns: None. A launch failure cleans up the process and propagates.
+    def start(self, paths: tuple[str, ...]) -> None:
         self.stop()
         executable = shutil.which('inotifywait')
         if not executable:
@@ -142,19 +206,27 @@ class Listener:
                                            '--fromfile', self.inventory.name], stdin=subprocess.DEVNULL,
                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
             # inotifywait opens the watch list after exec, so retain it until stop.
+            if self.child.stdout is None:
+                raise OSError('inotifywait did not open its output pipe')
             self.selector.register(self.child.stdout, selectors.EVENT_READ)
             self.started = time.monotonic()
         except BaseException:
             self.stop()
             raise
 
-    def stop(self):
+    # Stop the watcher and release its file and pipe.
+    # Why: Restarting a listener must retire the previous process group and buffered hints.
+    # Args: None.
+    # How: Deregister the pipe, send TERM and reap the process, escalating after two seconds.
+    # Returns: None. The listener can start again with a new inventory.
+    def stop(self) -> None:
+        self.partial = b''
         if self.inventory is not None:
             self.inventory.close()
             self.inventory = None
         if self.child is None:
             return
-        if self.child.stdout in (key.fileobj for key in self.selector.get_map().values()):
+        if self.child.stdout is not None and self.child.stdout in (key.fileobj for key in self.selector.get_map().values()):
             self.selector.unregister(self.child.stdout)
         try:
             os.killpg(self.child.pid, signal.SIGTERM)
@@ -169,14 +241,20 @@ class Listener:
                 except ProcessLookupError:
                     pass
                 self.child.wait()
-        self.child.stdout.close()
+        if self.child.stdout is not None:
+            self.child.stdout.close()
         self.child = None
 
-    def wait(self, delay):
+    # Read one bounded batch of filesystem hints.
+    # Why: Tenant activity must not grow an unbounded event buffer in the listener.
+    # Args: delay is the maximum idle wait in seconds.
+    # How: Read up to 32 KiB from the selected pipe and retain at most 4 KiB of a partial line.
+    # Returns: Completed path hints, or an empty tuple on timeout. A closed watcher raises OSError.
+    def wait(self, delay: float) -> tuple[Path, ...]:
         if self.child is None:
             time.sleep(delay)
             return ()
-        if self.child.poll() is not None:
+        if self.child.poll() is not None or self.child.stdout is None:
             raise OSError('inotifywait exited')
         if not self.selector.select(delay):
             return ()
@@ -189,13 +267,18 @@ class Listener:
         return tuple(Path(os.fsdecode(path)) for path in events)
 
 
-def run_listener(root, angie, linter):
-    """Watch normally, reconcile periodically, and retry a failed listener with bounded backoff."""
+# Run the periodic reconciler with inotify hints and bounded watcher restarts.
+# Why: Tenants need fair progress even when a watch is lost or host maintenance is busy.
+# Args: root is the host root, angie the configuration directory and linter the policy checker.
+# How: Rebuild watch lists, retain the scan cursor and release the maintenance lease between slices.
+# Returns: One after repeated watcher failure. A shutdown signal unwinds through deterministic cleanup.
+def run_listener(root: Path, angie: Path, linter: Path) -> int:
     if FD_ENV in os.environ:
         raise ValueError('Start the gatekeeper listener without an inherited maintenance descriptor')
     watcher = Listener()
-    cursor = remaining = None
-    scan_at, watch_at, attempted = 0, 0, 0
+    cursor: Cursor = None
+    remaining: int | None = None
+    scan_at, watch_at, attempted = 0.0, 0.0, 0
     system = vhost_fingerprint(root, angie)
     try:
         while True:
@@ -218,7 +301,7 @@ def run_listener(root, angie, linter):
                 scan_at, watch_at = _handle_hints(watcher, watcher.wait(delay), angie, scan_at, watch_at)
                 if watcher.child is not None and now - watcher.started > 5:
                     attempted = 0
-            except (OSError, sqlite3.Error, ValueError) as error:
+            except (OSError, sqlite3.Error, ValueError) as error:  # noqa: PERF203 -- recover each failed watcher without abandoning the cursor.
                 cursor, remaining = _recover_listener(watcher, root, angie, linter, cursor, remaining, error)
                 if attempted >= len(RESTART_DELAYS):
                     return 1
@@ -230,7 +313,13 @@ def run_listener(root, angie, linter):
         watcher.selector.close()
 
 
-def _handle_hints(watcher, hints, angie, scan_at, watch_at):
+# Adjust discovery deadlines after a watch event.
+# Why: Repeated changes to the same slot should schedule a single scan.
+# Args: watcher owns the process, hints are observed paths, angie selects the vhosts and scan_at and watch_at are monotonic deadlines.
+# How: Bring the scan forward for recognized names and refresh a changed watch directory.
+# Returns: The revised scan and inventory deadlines.
+def _handle_hints(watcher: Listener, hints: tuple[Path, ...], angie: Path, scan_at: float,
+                  watch_at: float) -> tuple[float, float]:
     if any(path.name in ARTIFACTS or (path.parent == angie / 'http.d'
            and path.suffix == '.conf' and path.name != MARKER_FILE) for path in hints):
         scan_at = min(scan_at, time.monotonic() + 0.1)
@@ -240,7 +329,13 @@ def _handle_hints(watcher, hints, angie, scan_at, watch_at):
     return scan_at, watch_at
 
 
-def _recover_listener(watcher, root, angie, linter, cursor, remaining, error):
+# Attempt a normal reconciliation slice after a listener failure.
+# Why: Lost hints must not discard the previous position or stall all tenants.
+# Args: watcher owns the failed process, root and angie select the host, linter checks policy, cursor and remaining describe the pass and error gives the cause.
+# How: Stop the watcher, log the error class and retain the cursor when the recovery scan cannot proceed.
+# Returns: The cursor and remaining work for the next iteration.
+def _recover_listener(watcher: Listener, root: Path, angie: Path, linter: Path, cursor: Cursor,
+                      remaining: int | None, error: Exception) -> tuple[Cursor, int | None]:
     watcher.stop()
     _log(f'Gatekeeper listener degraded ({type(error).__name__}); reconciling pending candidates')
     try:
@@ -250,7 +345,12 @@ def _recover_listener(watcher, root, angie, linter, cursor, remaining, error):
     return cursor, remaining
 
 
-def _reconcile_system(root, angie, previous):
+# Check for operator changes to the root-managed vhosts.
+# Why: An unconfirmed reload needs a diagnostic tied to the observed generation.
+# Args: root selects the host, angie its configuration directory and previous is the last observed fingerprint.
+# How: Compare fingerprints and repeat the check under the maintenance lease before activation.
+# Returns: The observed fingerprint, including after a reported activation failure.
+def _reconcile_system(root: Path, angie: Path, previous: VhostFingerprint) -> VhostFingerprint:
     current = vhost_fingerprint(root, angie)
     if current == previous:
         return previous
@@ -265,7 +365,12 @@ def _reconcile_system(root, angie, previous):
         return current
 
 
-def _scan_until_done(root, angie, linter, expiry_only):
+# Run one complete operator-requested pass in bounded slices.
+# Why: A one-shot invocation must cover registrations beyond the first slice.
+# Args: root and angie select the host, linter checks policy and expiry_only selects strict-mode expiry.
+# How: Carry the last cursor and outstanding count until all selected slots have had a turn.
+# Returns: Zero for a successful pass and one when any observation failed.
+def _scan_until_done(root: Path, angie: Path, linter: Path, expiry_only: bool) -> int:
     failures, cursor, remaining = 0, None, None
     while True:
         cursor, remaining, errors = _scan(root, angie, linter, cursor, remaining, expiry_only=expiry_only)
@@ -274,8 +379,12 @@ def _scan_until_done(root, angie, linter, expiry_only):
             return int(bool(failures))
 
 
-def main(argv=None):
-    """Dispatch the production listener and checked one-shot control commands."""
+# Dispatch the installed listener or one-shot operator command.
+# Why: Both CLI spellings use the same trust checks, lease and outcome codes.
+# Args: argv supplies command arguments or None to read the process arguments.
+# How: Validate the root and dispatch exactly one listener, candidate, scan or expiry operation.
+# Returns: Zero for success, the busy exit code for a held lease or one for a failed operation.
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--process', type=Path)

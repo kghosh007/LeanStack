@@ -323,11 +323,33 @@ def verify_markers(directory, expected):
     require(locations[expected[-1].encode()] == live, "final request is missing from the live log")
 
 
+def verify_restored_tuning(path, php, live_buffer, root=Path("/")):
+    """Compare installed settings with the interrupted request and check the first database startup."""
+    record = load(path)
+    require(record["php"] == php, "restored PHP series changed")
+    require(hashlib.sha256(record["payload"].encode()).hexdigest() == record["sha256"], "tuning digest changed")
+    profile = json.loads(record["payload"])
+    directives = [line.split() for line in (root / "etc/valkey/valkey.conf").read_text().splitlines()]
+    require([fields for fields in directives if fields and fields[0] == "maxmemory"] ==
+            [["maxmemory", profile["valkey"]["maxmemory"]]], "Valkey maxmemory differs from original tuning")
+    ini = (root / "etc/php" / php / "fpm/conf.d/99-leanstack-opcache.ini").read_text()
+    require(re.findall(r"(?m)^opcache\.memory_consumption\s*=\s*(\d+)\s*$", ini) ==
+            [str(profile["php"]["opcache_memory_consumption"])], "FPM OPcache differs from original tuning")
+    angie = (root / "etc/angie/angie.conf").read_text()
+    require(re.findall(r"(?m)^\s*worker_connections\s+(\d+)\s*;", angie) ==
+            [str(profile["angie"]["worker_connections"])], "Angie connections differ from original tuning")
+    if live_buffer != "existing":
+        expected = profile["mariadb"]["innodb_buffer_pool_size_mb"] * 1024**2
+        live = int(live_buffer)
+        require(live == expected, f"Fresh MariaDB uses {live} buffer pool bytes. Original tuning requested {expected}.")
+
+
 def main():
     """Dispatch read-only assertions for the guest driver."""
     parser = argparse.ArgumentParser(description=__doc__)
     cases = parser.add_subparsers(dest="case", required=True)
     for name, fields in {
+        "restored-tuning": ("path", "php", "live_buffer"),
         "payload": ("checkout", "revision", "entry", "script"),
         "site": ("path", "domain"),
         "pair": ("path",),
@@ -357,7 +379,9 @@ def main():
 
 def dispatch(args):
     """Use explicit field selection when emitting tenant observations."""
-    if args.case == "payload":
+    if args.case == "restored-tuning":
+        verify_restored_tuning(Path(args.path), args.php, args.live_buffer)
+    elif args.case == "payload":
         print(verify_payload(Path(args.checkout), args.revision, Path(args.entry), args.script))
     elif args.case == "site":
         site = site_info(args.path, args.domain)

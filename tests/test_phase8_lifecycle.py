@@ -35,6 +35,27 @@ def fixture_observations():
 
 
 class TestPhase8Lifecycle(unittest.TestCase):
+    def test_fresh_database_must_apply_saved_buffer_pool_before_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, value in {
+                "etc/valkey/valkey.conf": "maxmemory 128mb",
+                "etc/php/8.5/fpm/conf.d/99-leanstack-opcache.ini": "opcache.memory_consumption = 296",
+                "etc/angie/angie.conf": "    worker_connections 4096;",
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text(value + "\n")
+            saved = root / "saved.json"
+            payload = json.dumps({"valkey": {"maxmemory": "128mb"}, "php": {"opcache_memory_consumption": 296},
+                                  "angie": {"worker_connections": 4096}, "mariadb": {"innodb_buffer_pool_size_mb": 2369}})
+            saved.write_text(json.dumps({"php": "8.5", "sha256": hashlib.sha256(payload.encode()).hexdigest(),
+                                         "payload": payload}))
+            with self.assertRaisesRegex(ValueError, "134217728.*2484076544"):
+                phase8.verify_restored_tuning(saved, "8.5", "134217728", root)
+            phase8.verify_restored_tuning(saved, "8.5", "2484076544", root)
+            phase8.verify_restored_tuning(saved, "8.5", "existing", root)
+
     def test_duplicate_case_requires_the_selected_domain_conflict(self):
         source = (INTEGRATION / "phase8_lifecycle.sh").read_text()
         lifecycle = source.split("\nlifecycle() {", 1)[1].split("\n}", 1)[0]

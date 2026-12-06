@@ -114,7 +114,7 @@ bootstrap() {
 # Stdout: bootstrap and service checks within the private case log.
 # Returns: nonzero on stale recovery state, a missed interruption, an unsafe retry or failed readback.
 resume_bootstrap() {
-    local entry=$1 state=/var/lib/leanstack saved tuning unit wrong path result=0
+    local entry=$1 state=/var/lib/leanstack saved tuning unit wrong path result=0 new_database=0
     saved="$state/install-settings.pending"
     tuning="$state/install-recovery/bootstrap-tuning.json"
     unit="ls-qa-resume-$(cat /proc/sys/kernel/random/uuid).service"
@@ -123,6 +123,9 @@ resume_bootstrap() {
     for path in "$saved" "$tuning" "$state/bootstrap-recovery"; do
         [[ ! -e "$path" && ! -L "$path" ]] || fail 'fixture already has pending installer state'
     done
+    if [[ ! -e /var/lib/mysql && ! -L /var/lib/mysql && ! -e /usr/sbin/mariadbd && ! -e /usr/sbin/mysqld ]]; then
+        new_database=1
+    fi
     printf 'version=1\nphp=%s\n' "$php" > "$run/input.conf"
     phase=interrupt-after-tuning
     # A separate cgroup lets the test interrupt only this install and all children holding its lease.
@@ -155,21 +158,10 @@ resume_bootstrap() {
     grep -Fq "Using original PHP $php tuning" "$run/retry.log"
     [[ ! -e "$saved" && ! -e "$tuning" && ! -e "$state/bootstrap-recovery" ]]
     for unit in angie "php${php}-fpm" mariadb valkey.service; do systemctl is-active "$unit"; done
-    python3 - "$run/saved-tuning.json" "$php" <<'PY'
-import hashlib
-import json
-import sys
-from pathlib import Path
-
-record = json.loads(Path(sys.argv[1]).read_text())
-assert record["php"] == sys.argv[2]
-assert hashlib.sha256(record["payload"].encode()).hexdigest() == record["sha256"]
-profile = json.loads(record["payload"])
-directives = [line.split() for line in Path("/etc/valkey/valkey.conf").read_text().splitlines()]
-assert [fields for fields in directives if fields and fields[0] == "maxmemory"] == [
-    ["maxmemory", profile["valkey"]["maxmemory"]]
-]
-PY
+    phase=verify-restored-tuning
+    local live_buffer=existing
+    if (( new_database )); then live_buffer=$(mariadb -NBe 'SELECT @@GLOBAL.innodb_buffer_pool_size'); fi
+    check restored-tuning "$run/saved-tuning.json" "$php" "$live_buffer"
 }
 
 # Run the checked standalone wrapper against the selected guest-local release and verify both tenants.

@@ -143,7 +143,8 @@ class InstallerMaintenanceTests(unittest.TestCase):
 
 
 def bootstrap_fixture(test):
-    temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-")
+    # The public installer checks all ancestors. CI scratch may be on a group-writable checkout.
+    temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-", dir="/tmp")
     test.addCleanup(temporary.cleanup)
     root = Path(temporary.name)
     for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git', 'core/bin', 'core/lib'):
@@ -159,7 +160,7 @@ def bootstrap_fixture(test):
     shutil.copyfile(ROOT / 'core/lib/install_recovery.py', root / 'core/lib/install_recovery.py')
     (root / 'core/version.json').write_text('{"version":"1.3.2"}')
     (root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nNAME=Ubuntu\n')
-    source = (ROOT / 'install.sh').read_text().replace('"$EUID"', '"0"')
+    source = (ROOT / 'install.sh').read_text().replace('[ "$EUID" -ne 0 ]', '[ 0 -ne 0 ]')
     source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
     source = source.replace('TMP_PAYLOAD="/tmp/leanstack_dryrun_$$"', f'TMP_PAYLOAD="{root}/dryrun-$$"')
     for prefix in ('/etc/', '/var/', '/run/', '/opt/'):
@@ -195,12 +196,13 @@ if name=='git' and operation=='clone':
 if name=='curl' and os.environ.get('TEST_CURL_FAILURE'): raise SystemExit(18)
 if name=='curl' and '-o' in sys.argv: Path(sys.argv[sys.argv.index('-o')+1]).write_text('fixture key')
 '''
-    child = f'''import sys, os
+    child = f'''import sys, os, json
 from pathlib import Path
 sys.path.insert(0, {str(ROOT / 'core/lib')!r})
 from maintenance import MaintenanceLock
 if '-c' in sys.argv or '-m' in sys.argv:
     os.execv(sys.executable,[sys.executable,*sys.argv[1:]])
+(Path(os.environ['FIXTURE'])/'child-args').write_text(json.dumps(sys.argv[1:]))
 if '--dry-run' in sys.argv:
     assert not os.environ.get('LEANSTACK_MAINTENANCE_FD')
     (Path(os.environ['FIXTURE'])/'child').write_text('dry-run')

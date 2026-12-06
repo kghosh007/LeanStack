@@ -11,6 +11,7 @@ set -euo pipefail
 LEANSTACK_VERSION="1.3.2"
 DEFAULT_REPO_URL="${LEANSTACK_REPO_URL:-https://github.com/kghosh007/LeanStack.git}"
 BOOTSTRAP_STATE="/var/lib/leanstack/bootstrap-recovery"
+PENDING_SETTINGS="/var/lib/leanstack/install-settings.pending"
 RECOVERY_RUNNER="/var/lib/leanstack/install-recovery/recover.pyz"
 PRODUCTION_CHECKOUT="/opt/leanstack"
 export PYTHONDONTWRITEBYTECODE=1
@@ -42,19 +43,18 @@ elif [ -d "/opt/leanstack/installer" ]; then
     INSTALL_DIR="/opt/leanstack"
 fi
 
-# Load centralized version if repository clone exists
-if [ -f "${INSTALL_DIR}/core/version.json" ] && command -v python3 >/dev/null 2>&1; then
-    LEANSTACK_VERSION="$(bootstrap_external python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", "1.3.0"))' "${INSTALL_DIR}/core/version.json" 2>/dev/null || echo "1.3.0")"
-fi
-
 DRY_RUN=0
 NON_INTERACTIVE=0
 RECOVER=0
 ACCEPT_PACKAGES=0
-BOOTSTRAP_CONFIRMED=0
 CHECKPOINT=""
 HAS_CHECKPOINT=0
-TUI_ARGS=()
+CONFIG_PATH=""
+CLI_PHP=""
+PRIMARY_PHP=""
+PRINT_CONFIG=0
+DEFAULT_PHP="8.5"
+PHP_SERIES_PATTERN='^[1-9][0-9]?\.(0|[1-9][0-9]?)$'
 
 # ANSI Color Codes
 CYAN='\033[0;36m'
@@ -64,26 +64,132 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-for arg in "$@"; do
-    if [ "$arg" == "--dry-run" ]; then
-        DRY_RUN=1
-    elif [ "$arg" == "--non-interactive" ]; then
-        NON_INTERACTIVE=1
-    elif [ "$arg" == "--recover" ]; then
-        RECOVER=1
-    elif [ "$arg" == "--accept-package-changes" ]; then
-        ACCEPT_PACKAGES=1
-    elif [[ "$arg" == --exact-checkpoint=* ]]; then
-        CHECKPOINT="${arg#*=}"
-        HAS_CHECKPOINT=1
-    elif [ "$arg" == "--exact-checkpoint" ]; then
-        echo "ERROR: Use --exact-checkpoint=<verified-checkpoint-id>." >&2
-        exit 2
+# Reject malformed input before acquiring a lease or preparing packages.
+# Args: $1 is a public diagnostic without operator-supplied values.
+# Stdout: none. Writes the diagnostic to stderr.
+# Returns: exits the bootstrap with status 2.
+bootstrap_input_error() {
+    echo "ERROR: $1" >&2
+    exit 2
+}
+
+# Check who can replace entries on the path to a settings file.
+# Args: $1 is the absolute, normalized parent directory, possibly awaiting creation.
+# Stdout: none.
+# Returns: zero for protected ancestors. Unsafe ownership or traversal exits with status 2.
+bootstrap_check_settings_directory() {
+    local parent=$1 owner mode
+    while [[ -n "$parent" ]]; do
+        if [[ -e "$parent" || -L "$parent" ]]; then
+            [[ -d "$parent" && ! -L "$parent" ]] || bootstrap_input_error "Invalid settings directory."
+            read -r owner mode < <(stat -c '%u %a' -- "$parent") || bootstrap_input_error "Cannot inspect settings directory."
+            [[ "$owner" == 0 || "$owner" == "$EUID" ]] && (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) ||
+                bootstrap_input_error "Settings directory permits untrusted replacement."
+        fi
+        parent=${parent%/*}
+    done
+}
+
+# Read the private host policy once, including on base systems without Python.
+# Args: $1 is a path to a private, operator-owned settings file of at most 4096 bytes.
+# Stdout: none. Sets FILE_PHP and FILE_CHECKPOINT on success.
+# Returns: zero for a valid version 1 file. Invalid input exits before host mutation.
+bootstrap_read_settings() {
+    local file line body version="" seen_checkpoint=0
+    local LC_ALL=C
+    FILE_PHP="" FILE_CHECKPOINT=""
+    file=$1
+    [[ "$file" == /* ]] || file="$PWD/$file"
+    [[ -f "$file" && ! -L "$file" ]] ||
+        bootstrap_input_error "Settings must be a regular file without symlinks."
+    # Check replacement rights before opening. A sticky shared ancestor such as /tmp
+    # protects the next entry when that entry belongs to root or the caller.
+    bootstrap_check_settings_directory "${file%/*}"
+    [[ $(stat -c '%u:%a:%h' -- "$file") =~ ^${EUID}:(400|600):1$ ]] ||
+        bootstrap_input_error "Settings must be owned by the installer user, private (0400 or 0600) and singly linked."
+    # read succeeds on a NUL or when the byte bound is reached. Only EOF is valid.
+    if IFS= read -r -d '' -n 4097 body < "$file" || [[ ${#body} != "$(stat -c '%s' -- "$file")" ]]; then
+        bootstrap_input_error "Settings must be plain text of at most 4096 bytes."
     fi
-    if [[ "$arg" != --exact-checkpoint=* && "$arg" != --recover && "$arg" != --accept-package-changes ]]; then
-        TUI_ARGS+=("$arg")
-    fi
+    while IFS= read -r line; do
+        case "$line" in
+            ''|'#'*) ;;
+            version=1) [[ -z "$version" ]] || bootstrap_input_error "Duplicate settings version."; version=1 ;;
+            php=*) [[ -z "$FILE_PHP" && ${line#php=} =~ $PHP_SERIES_PATTERN ]] ||
+                       bootstrap_input_error "Invalid or repeated PHP series in settings."
+                   FILE_PHP=${line#php=} ;;
+            exact-checkpoint=*) [[ "$seen_checkpoint" == 0 && ${line#*=} =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] ||
+                                    bootstrap_input_error "Invalid or repeated checkpoint in settings."
+                                FILE_CHECKPOINT=${line#*=}; seen_checkpoint=1 ;;
+            *) bootstrap_input_error "Unknown settings field or unsupported version." ;;
+        esac
+    done <<< "$body"
+    [[ -n "$version" && -n "$FILE_PHP" ]] || bootstrap_input_error "Settings require version=1 and a PHP series."
+}
+
+# Serialize the effective settings for preview and retry using the same format.
+# Args: none. PRIMARY_PHP is a validated series and CHECKPOINT is empty or validated.
+# Stdout: versioned host settings, one field per line.
+# Returns: zero on success or a write failure from printf.
+bootstrap_print_settings() {
+    printf 'version=1\nphp=%s\n' "$PRIMARY_PHP" || return 1
+    if [[ -n "$CHECKPOINT" ]]; then printf 'exact-checkpoint=%s\n' "$CHECKPOINT"; fi
+}
+
+# Bind a retry to the last unfinished public installation.
+# Args: none. Reads the protected pending file if present.
+# Stdout: none. Restores saved settings after checking explicit input for conflicts.
+# Returns: zero for a new or compatible request. Conflicts exit before deployment.
+bootstrap_resume_settings() {
+    [[ -e "$PENDING_SETTINGS" || -L "$PENDING_SETTINGS" ]] || return 0
+    bootstrap_read_settings "$PENDING_SETTINGS"
+    [[ -z "$PRIMARY_PHP" || "$PRIMARY_PHP" == "$FILE_PHP" ]] ||
+        bootstrap_input_error "PHP selection conflicts with the unfinished installation."
+    [[ "$HAS_CHECKPOINT" == 0 || "$CHECKPOINT" == "$FILE_CHECKPOINT" ]] ||
+        bootstrap_input_error "Checkpoint conflicts with the unfinished installation."
+    PRIMARY_PHP=$FILE_PHP
+    CHECKPOINT=$FILE_CHECKPOINT
+    if [[ -n "$CHECKPOINT" ]]; then HAS_CHECKPOINT=1; fi
+}
+
+while (( $# )); do
+    arg=$1
+    shift
+    case "$arg" in
+        --config|--php)
+            [[ $# -gt 0 && -n "$1" && "$1" != --* ]] || bootstrap_input_error "Missing installer option value."
+            arg="$arg=$1"; shift ;;
+    esac
+    case "$arg" in
+        --config=*) [[ -z "$CONFIG_PATH" && -n ${arg#*=} ]] || bootstrap_input_error "Empty or repeated config path."
+                    CONFIG_PATH=${arg#*=} ;;
+        --php=*) [[ -z "$CLI_PHP" && ${arg#*=} =~ $PHP_SERIES_PATTERN ]] ||
+                     bootstrap_input_error "Expected a single numeric PHP series (for example 8.4)."
+                 CLI_PHP=${arg#*=} ;;
+        --dry-run) DRY_RUN=1 ;;
+        --print-config) PRINT_CONFIG=1 ;;
+        --non-interactive) NON_INTERACTIVE=1 ;;
+        --recover) RECOVER=1 ;;
+        --accept-package-changes) ACCEPT_PACKAGES=1 ;;
+        --exact-checkpoint=*) [[ "$HAS_CHECKPOINT" == 0 ]] || bootstrap_input_error "Repeated recovery checkpoint."
+                              CHECKPOINT=${arg#*=}; HAS_CHECKPOINT=1 ;;
+        --exact-checkpoint) bootstrap_input_error "Use --exact-checkpoint=<verified-checkpoint-id>." ;;
+        -h|--help)
+            echo 'Usage: install.sh [--config FILE] [--php SERIES] [--non-interactive] [--print-config | --dry-run] [--exact-checkpoint=ID]'
+            echo '       install.sh --recover [--accept-package-changes]'
+            exit 0 ;;
+        *) bootstrap_input_error "Unknown installer argument. See install.sh --help." ;;
+    esac
 done
+if (( RECOVER )) && [[ -n "$CONFIG_PATH$CLI_PHP" || "$PRINT_CONFIG" == 1 ]]; then
+    bootstrap_input_error "Standalone recovery uses its original settings."
+fi
+if [[ -n "$CONFIG_PATH" ]]; then
+    bootstrap_read_settings "$CONFIG_PATH"
+    PRIMARY_PHP=$FILE_PHP
+    if [[ "$HAS_CHECKPOINT" == 0 && -n "$FILE_CHECKPOINT" ]]; then CHECKPOINT=$FILE_CHECKPOINT; HAS_CHECKPOINT=1; fi
+fi
+if [[ -n "$CLI_PHP" ]]; then PRIMARY_PHP=$CLI_PHP; fi
 if { [ "$ACCEPT_PACKAGES" -eq 1 ] && [ "$RECOVER" -eq 0 ]; } ||
    { [ "$RECOVER" -eq 1 ] && [ "$DRY_RUN" -eq 1 ]; }; then
     echo "ERROR: Package-state acceptance requires standalone recovery without --dry-run." >&2
@@ -97,9 +203,20 @@ if [ "$HAS_CHECKPOINT" -eq 1 ] && [ "$RECOVER" -eq 1 ]; then
     echo "ERROR: The checkpoint for recovery is read from the original installer receipt." >&2
     exit 2
 fi
+if (( PRINT_CONFIG )); then
+    (( DRY_RUN == 0 )) || bootstrap_input_error "Choose either --print-config or --dry-run."
+    bootstrap_resume_settings
+    PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
+    bootstrap_print_settings
+    exit 0
+fi
 if [ "$DRY_RUN" -eq 1 ]; then
     bootstrap_close_descriptor
     export PYTHONDONTWRITEBYTECODE=1
+fi
+
+if [ -f "${INSTALL_DIR}/core/version.json" ] && command -v python3 >/dev/null 2>&1; then
+    LEANSTACK_VERSION="$(bootstrap_external python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version", "1.3.0"))' "${INSTALL_DIR}/core/version.json" 2>/dev/null || echo "1.3.0")"
 fi
 
 echo -e "${CYAN}${BOLD}"
@@ -245,10 +362,14 @@ bootstrap_safe_state() {
         [ -d "$BOOTSTRAP_STATE" ] && [ "$(stat -c '%u:%a' "$BOOTSTRAP_STATE")" = "${EUID}:700" ]
 }
 
+# Create or verify the private bootstrap journal under the maintenance lease.
+# Args: none. BOOTSTRAP_STATE is the fixed journal location.
+# Stdout: none.
+# Returns: zero for a verified journal, nonzero on unsafe ownership or I/O failure.
 bootstrap_begin() {
     if [ ! -d "$BOOTSTRAP_STATE" ]; then
         [ "$(readlink -m "$BOOTSTRAP_STATE")" = "$BOOTSTRAP_STATE" ] || return 1
-        mkdir -p "$(dirname "$BOOTSTRAP_STATE")" || return 1
+        (umask 077; mkdir -p "$(dirname "$BOOTSTRAP_STATE")") || return 1
         mkdir -m 700 "$BOOTSTRAP_STATE" || return 1
         sync -f "$BOOTSTRAP_STATE" || return 1
     fi
@@ -325,6 +446,22 @@ bootstrap_archive() {
     sync -f "$archive"
 }
 
+# Retire the saved settings only after observing a committed installation.
+# Args: none. The caller holds the host maintenance lease.
+# Stdout: none.
+# Returns: zero after durable removal or when no settings exist, nonzero on I/O failure.
+bootstrap_finish_settings() {
+    if [[ -e "$PENDING_SETTINGS" || -L "$PENDING_SETTINGS" ]]; then
+        bootstrap_read_settings "$PENDING_SETTINGS"
+        rm -- "$PENDING_SETTINGS" || return 1
+        sync -f "${PENDING_SETTINGS%/*}" || return 1
+    fi
+}
+
+# Reconcile an interrupted bootstrap under the host maintenance lease.
+# Args: none. The saved receipt identifies the checkout, packages and external checkpoint.
+# Stdout: the recovery runner's operator report. Diagnostics also go to stderr.
+# Returns: zero for verified recovery or an observed commit. Unresolved state remains pending.
 bootstrap_recover() {
     if [ -f "$RECOVERY_RUNNER" ]; then
         local args=(recover)
@@ -337,7 +474,7 @@ bootstrap_recover() {
             [ -f "$RECOVERY_RUNNER" ] &&
             command python3 -I "$RECOVERY_RUNNER" bootstrap-committed "$(stat -c '%d:%i' "$BOOTSTRAP_STATE")";
         }; then
-            bootstrap_archive
+            bootstrap_finish_settings && bootstrap_archive
             return $?
         fi
         bootstrap_checkout_restore || return 1
@@ -368,14 +505,23 @@ bootstrap_child() (
     exit "$result"
 )
 
+# Collect missing input and review it before bootstrap or provisioning changes the host.
+# Args: none. PRIMARY_PHP may already be selected by a file, flag or saved settings.
+# Stdout: the selected public PHP series. Prompts use the controlling terminal.
+# Returns: zero for a confirmed selection, 130 for cancellation, 2 for invalid input.
 bootstrap_confirm() {
-    [ "$NON_INTERACTIVE" -eq 1 ] && return 0
     local answer
-    if [ ! -c /dev/tty ] || ! read -r -p 'Allow LeanStack to prepare packages and its source checkout? [y/N] ' answer </dev/tty; then
-        echo "ERROR: No interactive consent. Use --non-interactive for unattended deployment." >&2
-        return 130
+    if [[ -z "$PRIMARY_PHP" && "$NON_INTERACTIVE" == 0 ]]; then
+        IFS= read -r -p "Primary PHP series [$DEFAULT_PHP]: " PRIMARY_PHP </dev/tty ||
+            { echo "ERROR: No interactive input. Use --non-interactive for unattended deployment." >&2; return 130; }
     fi
-    [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || return 130
+    PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
+    [[ "$PRIMARY_PHP" =~ $PHP_SERIES_PATTERN ]] || bootstrap_input_error "Invalid PHP series."
+    printf 'Selected primary PHP: %s\n' "$PRIMARY_PHP"
+    if [[ "$NON_INTERACTIVE" == 0 && "$DRY_RUN" == 0 ]]; then
+        IFS= read -r -p 'Prepare packages, deploy LeanStack and apply host tuning? [y/N] ' answer </dev/tty &&
+            [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || return 130
+    fi
 }
 
 if [ "$DRY_RUN" -eq 0 ]; then
@@ -384,6 +530,11 @@ if [ "$DRY_RUN" -eq 0 ]; then
         exit 1
     fi
     bootstrap_maintenance_acquire || exit $?
+    bootstrap_check_settings_directory "${PENDING_SETTINGS%/*}"
+    if [[ -d "${PENDING_SETTINGS%/*}" ]]; then
+        parent_mode=$(stat -c '%a' -- "${PENDING_SETTINGS%/*}")
+        (( (8#$parent_mode & 022) == 0 )) || bootstrap_input_error "Installer state directory permits other writers."
+    fi
     if [ "$RECOVER" -eq 1 ]; then
         bootstrap_recover
         exit $?
@@ -405,6 +556,18 @@ if [ "$DRY_RUN" -eq 0 ]; then
         alias "$bootstrap_command=bootstrap_external $bootstrap_command"
     done
     unset bootstrap_command
+fi
+
+bootstrap_resume_settings
+bootstrap_confirm || exit $?
+if [[ "$DRY_RUN" == 0 ]]; then
+    bootstrap_begin || exit 1
+    if [[ ! -e "$PENDING_SETTINGS" ]]; then
+        # Publish a complete policy before recording or changing package state.
+        pending=$(mktemp -- "${PENDING_SETTINGS}.XXXXXXXX")
+        bootstrap_print_settings > "$pending" && sync -f "$pending" &&
+            mv -T -- "$pending" "$PENDING_SETTINGS" && sync -f "${PENDING_SETTINGS%/*}" || exit 1
+    fi
 fi
 
 # 3. Bootstrap Prerequisites (preserve existing repositories and package state)
@@ -434,8 +597,6 @@ if [ "$DRY_RUN" -eq 0 ]; then
         fi
     done
     if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
-        bootstrap_confirm || exit $?
-        BOOTSTRAP_CONFIRMED=1
         bootstrap_checkpoint || exit 1
         bootstrap_packages_before || exit 1
         echo "Installing missing bootstrap prerequisites: ${MISSING_PKGS[*]}"
@@ -476,7 +637,6 @@ else
         echo "ERROR: Install target contains an incomplete or unrelated payload. Existing files were preserved: $INSTALL_DIR" >&2
         exit 1
     fi
-    if [ "${BOOTSTRAP_CONFIRMED:-0}" -eq 0 ]; then bootstrap_confirm || exit $?; fi
     bootstrap_checkpoint || exit 1
     mkdir -p "$(dirname "$INSTALL_DIR")"
     bootstrap_begin || exit 1
@@ -541,14 +701,13 @@ if [ -f "${INSTALL_DIR}/installer/tui.py" ]; then
         unset LEANSTACK_BOOTSTRAP_ID
     fi
     echo -e "${GREEN}🚀 Initializing LeanStack Hardware Prober & Installer TUI...${NC}\n"
-    if [ "$NON_INTERACTIVE" -eq 0 ] && [ ! -t 0 ] && [ -t 1 ] && [ -c /dev/tty ]; then
-        command python3 -B "${INSTALL_DIR}/installer/tui.py" "${TUI_ARGS[@]}" </dev/tty
-    else
-        command python3 -B "${INSTALL_DIR}/installer/tui.py" "${TUI_ARGS[@]}"
-    fi
+    TUI_ARGS=(--php "$PRIMARY_PHP" --non-interactive)
+    if (( DRY_RUN )); then TUI_ARGS+=(--dry-run); fi
+    command python3 -B "${INSTALL_DIR}/installer/tui.py" "${TUI_ARGS[@]}"
     if [ "$DRY_RUN" -eq 0 ] && [ -d "$BOOTSTRAP_STATE" ]; then
         : > "$BOOTSTRAP_STATE/completed"
         sync -f "$BOOTSTRAP_STATE"
+        bootstrap_finish_settings
         bootstrap_archive
     fi
 else

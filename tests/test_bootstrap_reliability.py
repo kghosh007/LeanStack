@@ -24,6 +24,94 @@ class BootstrapReliabilityTests(unittest.TestCase):
         log = self.root / 'commands'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def test_host_config_and_flags_resolve_the_same_plan(self):
+        config = self.root / 'agency host.conf'
+        config.write_text('version=1\nphp=8.4\n')
+        config.chmod(0o600)
+        by_file = self.run_bootstrap('--print-config', '--config', str(config))
+        by_flag = self.run_bootstrap('--print-config', '--php=8.4')
+        self.assertEqual((by_file.returncode, by_flag.returncode), (0, 0))
+        self.assertEqual(by_file.stdout, config.read_text())
+        self.assertEqual(by_file.stdout, by_flag.stdout)
+        override = self.run_bootstrap('--php', '8.3', '--config=' + str(config), '--print-config')
+        self.assertEqual(override.stdout, 'version=1\nphp=8.3\n')
+        self.assertFalse(self.calls())
+        self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
+
+    def test_invalid_install_input_stops_before_host_changes(self):
+        config = self.root / 'host.conf'
+        for body, mode in [(b'version=1\nphp=8.4\n', 0o644),
+                           (b'version=2\nphp=8.4\n', 0o600),
+                           (b'version=1\nphp=8.4\nphp=8.3\n', 0o600),
+                           (b'version=1\nphp=8.4\nunused=private-value\n', 0o600),
+                           (b'version=1\nphp=8.\x004\n', 0o600)]:
+            with self.subTest(body=body, mode=mode):
+                config.write_bytes(body)
+                config.chmod(mode)
+                result = self.run_bootstrap('--config', str(config))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn('private-value', result.stdout + result.stderr)
+        for args in [('--bogus',), ('--php=',), ('--php', '--dry-run'),
+                     ('--php=8.4', '--php=8.3'), ('--config',)]:
+            self.assertEqual(self.run_bootstrap(*args).returncode, 2)
+        self.assertFalse(self.calls())
+        self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
+
+    def test_retry_uses_original_settings_after_config_disappears(self):
+        config = self.root / 'host.conf'
+        config.write_text('version=1\nphp=8.3\n')
+        config.chmod(0o600)
+        first = self.run_bootstrap('--config', str(config))
+        self.assertEqual(first.returncode, 23, first.stderr)
+        pending = self.root / 'var/lib/leanstack/install-settings.pending'
+        self.assertEqual(pending.read_bytes(), config.read_bytes())
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        config.unlink()
+        conflict = self.run_bootstrap('--php=8.4')
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn('conflicts', conflict.stderr)
+        preview = self.run_bootstrap('--print-config')
+        self.assertEqual(preview.stdout, 'version=1\nphp=8.3\n')
+        retry = self.run_bootstrap(TEST_CHILD_EXIT='0')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        args = json.loads((self.root / 'child-args').read_text())
+        self.assertEqual(args[-3:], ['--php', '8.3', '--non-interactive'])
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.run_bootstrap('--print-config').stdout, 'version=1\nphp=8.5\n')
+
+    def test_standalone_preview_needs_no_python_or_checkout(self):
+        self.restrict_path()
+        (self.root / 'bin/python3').unlink()
+        self.fresh_payload()
+        config = self.root / 'host.conf'
+        config.write_text('version=1\nphp=8.4\nexact-checkpoint=before-install\n')
+        config.chmod(0o400)
+        preview = self.run_bootstrap('--config', str(config), '--print-config')
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertEqual(preview.stdout, config.read_text())
+        link = self.root / 'alias'
+        link.symlink_to(config)
+        self.assertEqual(self.run_bootstrap('--config', str(link), '--print-config').returncode, 2)
+        self.assertFalse(self.calls())
+
+    def test_prompt_reaches_same_child_and_cancel_leaves_no_installation(self):
+        tty = self.root / 'no-controlling-tty'
+        tty.write_text('8.4\n')
+        env = dict(self.env, TEST_CHILD_EXIT='0')
+        interactive = subprocess.run(['bash', str(self.script), '--dry-run'], env=env, cwd=self.root,
+                                     text=True, capture_output=True, timeout=10)
+        self.assertEqual(interactive.returncode, 0, interactive.stderr)
+        child = self.root / 'child-args'
+        selected = child.read_text()
+        self.assertEqual(self.run_bootstrap('--dry-run', '--php=8.4', TEST_CHILD_EXIT='0').returncode, 0)
+        self.assertEqual(child.read_text(), selected)
+        tty.write_text('n\n')
+        cancelled = subprocess.run(['bash', str(self.script), '--php=8.4'], env=env, cwd=self.root,
+                                   text=True, capture_output=True, timeout=10)
+        self.assertEqual(cancelled.returncode, 130, cancelled.stderr)
+        self.assertFalse((self.root / 'var/lib/leanstack').exists())
+        self.assertFalse(self.calls())
+
     def restrict_path(self):
         for command in ('awk', 'nproc', 'ls', 'xargs', 'basename', 'dirname', 'sed', 'cat', 'flock', 'stat',
                         'mkdir', 'rm', 'find', 'chmod', 'readlink', 'cp', 'sync', 'cmp', 'mv', 'mktemp'):

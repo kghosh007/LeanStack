@@ -103,6 +103,22 @@ sudo ./install.sh
 sudo ./install.sh --non-interactive --php=8.4
 ```
 
+To reuse host settings, save the following as a root-owned file with mode `0600` or `0400` in a protected directory. The installer reads literal `key=value` lines. Blank lines and lines beginning with `#` are allowed.
+
+```ini
+version=1
+php=8.4
+```
+
+```bash
+sudo ./install.sh --config /root/leanstack.conf --print-config
+sudo ./install.sh --config /root/leanstack.conf --non-interactive
+```
+
+Version 1 selects the primary PHP series and accepts an optional `exact-checkpoint` identifier for a verified host checkpoint. Explicit flags override file values on a new installation. The preview prints the effective settings and exits before provisioning. An interactive install collects missing PHP input and asks for confirmation before deployment.
+
+After an interruption, run the reported recovery command if requested. Retry with the original choices or omit the configuration. The private pending settings file preserves the selected PHP series and checkpoint through rollback. A conflicting retry stops before package changes. A successful installation clears the pending file. The provisioner probes hardware and package availability on each attempt.
+
 Choose site profiles through `lsctl` after installation. Bootstrap reuses an existing checkout. Use `lsctl update` for managed upgrades. If installation fails, read both the failed phase and the rollback result before retrying.
 
 ### Dry-Run Simulation (Safe testing on any machine without root):

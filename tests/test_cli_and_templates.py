@@ -18,6 +18,24 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_profile_commands_redact_inline_passwords(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'profiles.yaml'
+            path.write_text('studio:\n  php: "8.4"\n  admin_pass: "fixture-private-password"\n')
+            path.chmod(0o600)
+            env = {**os.environ, 'LEANSTACK_PROFILES': str(path)}
+            env.pop('LEANSTACK_ROOT', None)
+            for cli in ('lsctl', 'cpctl'):
+                for args in [('profile:list', '--json'), ('profile:show', 'studio', '--json')]:
+                    run = subprocess.run([os.path.join(BASE_DIR, 'core/bin', cli), *args],
+                                         env=env, text=True, capture_output=True, check=True)
+                    self.assertNotIn('fixture-private-password', run.stdout + run.stderr)
+                    data = json.loads(run.stdout)
+                    profile = data['studio'] if args[0] == 'profile:list' else data
+                    self.assertEqual(profile['php'], '8.4')
+                    self.assertEqual(profile['admin_pass'], '[REDACTED]')
+
     def test_profile_mutations_reject_unused_arguments(self):
         from pathlib import Path
         helper = Path(BASE_DIR) / "core/lib/profiles.py"
@@ -1938,7 +1956,7 @@ exit 0
             self.assertEqual(del_def_ret, 1)
 
     def test_site_creation_admin_email_and_mail_dispatch_resilience(self):
-        """Verify lsctl wp:create admin email enforcement and send_site_credentials_email helper."""
+        """Creation sends a site URL and offers a local credential lookup after registration."""
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_path, "r") as f:
             code = f.read()
@@ -1947,10 +1965,22 @@ exit 0
         self.assertIn("ADMIN_USER=\"admin_${RAND_ADMIN_SUFFIX}\"", code)
         # Check non-interactive admin-email error
         self.assertIn("ERROR: Admin email is required. Please specify --admin-email=<email>", code)
-        # Check send_site_credentials_email function
-        self.assertIn("send_site_credentials_email()", code)
-        self.assertIn("WORDPRESS ACCESS CREDENTIALS", code)
-        self.assertIn("send_site_credentials_email \"$DOMAIN\"", code)
+        self.assertIn('send_site_ready_email "$DOMAIN" "$ADMIN_EMAIL" "$USER_NAME" "$WEB_ROOT"', code)
+        completion = code.split('send_site_ready_email "$DOMAIN"', 1)[1].split('exit 0', 1)[0]
+        self.assertNotIn('ADMIN_PASS', completion)
+        self.assertIn('site:info ${DOMAIN} --show-credentials', completion)
+        function = re.search(r'^send_site_ready_email\(\) \{.*?^\}', code, re.M | re.S).group()
+        with tempfile.TemporaryDirectory() as directory:
+            from pathlib import Path
+            sendmail = Path(directory) / 'sendmail'
+            message = Path(directory) / 'message'
+            sendmail.write_text('#!/bin/sh\ncat > "$MAIL_FIXTURE"\n')
+            sendmail.chmod(0o755)
+            env = dict(os.environ, PATH=directory + ':' + os.environ['PATH'], MAIL_FIXTURE=str(message))
+            run = subprocess.run(['bash', '-c', function + '\nsend_site_ready_email studio.test agency@studio.test tenant /unused'],
+                                 env=env, text=True, capture_output=True, check=True)
+            self.assertIn('https://studio.test/wp-login.php', message.read_text())
+            self.assertNotIn('Password:', message.read_text() + run.stdout + run.stderr)
 
 
 if __name__ == "__main__":

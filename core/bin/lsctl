@@ -808,93 +808,35 @@ grant_valkey_socket() {
     fi
 }
 
-send_site_credentials_email() {
-    local domain="$1"
-    local admin_user="$2"
-    local admin_pass="$3"
-    local admin_email="$4"
-    local db_name="$5"
-    local db_user="$6"
-    local db_pass="$7"
-    local table_prefix="$8"
-    local php_ver="$9"
-    local profile="${10}"
-    local user_name="${11}"
-    local web_root="${12}"
-
-    [ -z "$admin_email" ] && return 0
-
-    local mail_subject="[LeanStack] WordPress Credentials: https://${domain}"
-    local mail_body="Hello,
-
-Your WordPress instance for https://${domain} has been successfully provisioned by LeanStack.
-
-==============================================================================
-WORDPRESS ACCESS CREDENTIALS
-==============================================================================
-Site URL:         https://${domain}
-Admin Login URL:  https://${domain}/wp-login.php
-Admin Username:   ${admin_user}
-Admin Password:   ${admin_pass}
-Admin Email:      ${admin_email}
-
-==============================================================================
-DATABASE DETAILS
-==============================================================================
-Database Name:    ${db_name}
-Database User:    ${db_user}
-Database Pass:    ${db_pass}
-Table Prefix:     ${table_prefix}
-Database Host:    localhost (UNIX Socket /run/mysqld/mysqld.sock)
-
-==============================================================================
-ARCHITECTURE & DEPLOYMENT
-==============================================================================
-Profile Used:     ${profile}
-PHP Version:      PHP ${php_ver}
-Tenant User:      ${user_name}
-Web Root:         ${web_root}
-FastCGI Cache:    Active (Angie Enterprise Microcaching)
-Object Cache:     Active (Valkey Socket DB 0)
-Created At:       $(date -u +'%Y-%m-%d %H:%M:%S UTC')
-
-==============================================================================
--- 
-LeanStack Autonomous Control Plane
-"
-
-    local dispatched=0
-
-    # Non-SMTP Attempt 1: Direct OS sendmail / msmtp MTA pipe
-    if type -P sendmail &>/dev/null; then
-        sendmail -t -i <<EOF 2>/dev/null || true
-To: ${admin_email}
+# Notify the validated administrator after the registration commits.
+# Args: $1 is the domain, $2 the administrator email, $3 the Unix user and $4 the site root.
+# Stdout: none. Delivery failures are advisory and reported on stderr.
+# Returns: zero. Mail delivery is optional and cannot roll back a ready site.
+send_site_ready_email() {
+    local domain="$1" address="$2" user="$3" site_root="$4"
+    local subject="Your WordPress site is ready: ${domain}"
+    local body="Your WordPress site is ready. Sign in or request a password reset at https://${domain}/wp-login.php"
+    if type -P sendmail >/dev/null && sendmail -t -i <<EOF
+To: ${address}
 From: LeanStack <noreply@${domain}>
-Subject: ${mail_subject}
-Date: $(date -R)
+Subject: ${subject}
 Content-Type: text/plain; charset=UTF-8
 
-${mail_body}
+${body}
 EOF
-        dispatched=1
+    then
+        return 0
     fi
-
-    # Non-SMTP Attempt 2: WordPress Core native wp_mail() via WP-CLI
-    if [ "$dispatched" -eq 0 ] && [ -x "$PHP_BIN" ] && [ -x "$WP_BIN" ] && [ -d "$web_root" ]; then
-        sudo -u "${user_name}" "$PHP_BIN" "$WP_BIN" eval '
-        $to = $args[0];
-        $subj = $args[1];
-        $body = $args[2];
-        $from = "noreply@" . $args[3];
-        $headers = array("From: LeanStack <" . $from . ">", "Content-Type: text/plain; charset=UTF-8");
-        wp_mail($to, $subj, $body, $headers);
-        ' "$admin_email" "$mail_subject" "$mail_body" "$domain" --path="${web_root}" >/dev/null 2>&1 || true
-        dispatched=1
+    if [[ -x "$PHP_BIN" && -x "$WP_BIN" ]] &&
+        sudo -u "$user" "$PHP_BIN" "$WP_BIN" eval-file - "$address" "$subject" "$body" --path="$site_root" >/dev/null 2>&1 <<'PHP'
+<?php
+exit(wp_mail($args[0], $args[1], $args[2]) ? 0 : 1);
+PHP
+    then
+        return 0
     fi
-
-    if [ "$dispatched" -eq 1 ]; then
-        echo "✔ Non-SMTP provisioning credentials dispatched to ${admin_email}"
-    fi
+    echo "Warning: site is ready, but the administrator notification could not be sent." >&2
+    return 0
 }
 
 if [ -n "${LEANSTACK_ROOT:-}" ]; then
@@ -1190,7 +1132,7 @@ Commands:
   bridge:backup     Save private, verified before-images of installed bridge copies
   bridge:retire     Retire one qualified site (--domain=example.com --origin-only)
   site:tls        Report the named origin certificate, UTC expiry and system trust as JSON
-  site:info       Display full credentials & configuration (--json supported)
+  site:info       Display site configuration (--json, --show-credentials)
   profile:list    List all available operational profiles (--json supported)
   profile:show    Display full details of a profile (--json supported)
   profile:create  Create or scaffold a custom profile
@@ -2961,8 +2903,7 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 
         trap leanstack_maintenance_release EXIT
 
-        # Dispatch non-SMTP site credentials email to administrator
-        send_site_credentials_email "$DOMAIN" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "$DB_NAME" "$DB_USER" "$DB_PASS" "$TABLE_PREFIX" "$PHP_VER" "$PROFILE" "$USER_NAME" "$WEB_ROOT"
+        send_site_ready_email "$DOMAIN" "$ADMIN_EMAIL" "$USER_NAME" "$WEB_ROOT"
 
         echo ""
         echo "=========================================================="
@@ -2979,7 +2920,7 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
         echo "Profile:         ${PROFILE}"
         echo "Tenant User:     ${USER_NAME}"
         echo "Admin User:      ${ADMIN_USER}"
-        echo "Admin Pass:      ${ADMIN_PASS}"
+        echo "Retrieve credentials locally: sudo lsctl site:info ${DOMAIN} --show-credentials"
         echo "Admin Email:     ${ADMIN_EMAIL}"
         echo "DB Name:         ${DB_NAME}"
         echo "Table Prefix:    ${TABLE_PREFIX}"

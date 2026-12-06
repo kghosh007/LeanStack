@@ -185,7 +185,7 @@ sudo cpctl profile:show agency_woocommerce
 
 ### 3.2 Site Provisioning (`wp:create` / `site:create`)
 
-Site creation provisions a Linux account, PHP-FPM pool, MariaDB database, Valkey credentials, WordPress files and Angie configuration. Each resource takes effect at a different stage. If setup fails, read the command's cleanup result before retrying.
+Site creation provisions a Linux account, PHP-FPM pool, MariaDB database, Valkey credentials, WordPress files and Angie configuration. Each resource takes effect at a different stage. If setup fails, read the command's cleanup result before retrying. On success, the administrator notification contains the WordPress sign-in URL. The local host administrator can explicitly retrieve the registered passwords.
 
 ```bash
 # 1. Standard agency site with default profile
@@ -224,11 +224,14 @@ sudo cpctl site:list
 # Output site list in JSON
 sudo cpctl site:list --json
 
-# View complete site metadata, database credentials, table prefix, and paths
+# View site metadata, table prefix and paths
 sudo cpctl site:info example.com
 
-# Output site credentials in JSON
+# Output site metadata in JSON with passwords redacted
 sudo cpctl site:info example.com --json
+
+# Explicitly reveal the registered WordPress and database credentials
+sudo cpctl site:info example.com --show-credentials
 ```
 
 ---

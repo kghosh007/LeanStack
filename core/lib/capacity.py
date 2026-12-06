@@ -88,6 +88,16 @@ class Pool:
 
 
 @dataclass(frozen=True)
+class ConfiguredPool(Pool):
+    """Parsed pool cost and the configured identity, listener and process manager."""
+
+    name: str
+    user: str
+    listen: str
+    mode: str
+
+
+@dataclass(frozen=True)
 class MemoryState:
     """Inputs for a host state. Pool instance keys refer to individual masters."""
 
@@ -325,7 +335,7 @@ def fpm_instance(settings: IniSettings, version: str) -> FpmInstance:
     return FpmInstance(opcode_bytes, jit_bytes, apcu_bytes * segments)
 
 
-def _read_pool(path: Path, version: str, ini: IniSettings) -> tuple[Pool, str, str, str, str]:
+def _read_pool(path: Path, version: str, ini: IniSettings) -> ConfiguredPool:
     """Read one bounded FPM pool declaration.
     Why: Admission must identify the Unix owner, socket, worker cap and maximum PHP allocation.
     Args: path is the resolved pool file, version selects its master and ini contains effective SAPI defaults.
@@ -347,7 +357,7 @@ def _read_pool(path: Path, version: str, ini: IniSettings) -> tuple[Pool, str, s
               for key in ("php_admin_value[memory_limit]", "php_value[memory_limit]") if key in settings]
     if "php_admin_value[memory_limit]" not in settings:
         limits.append(_ini_memory(ini, "memory_limit", "128M"))
-    return Pool(version, children, max(limits)), names[0], user, listen, mode
+    return ConfiguredPool(version, children, max(limits), names[0], user, listen, mode)
 
 
 def _pool_includes(root: Path, directory: Path) -> Sequence[Path]:
@@ -842,7 +852,7 @@ class PhpInventory:
     """Known PHP instances and pools plus ambiguity that blocks growth."""
 
     instances: dict[str, FpmInstance] = field(default_factory=dict)
-    pools: dict[Path, Pool] = field(default_factory=dict)
+    pools: dict[Path, ConfiguredPool] = field(default_factory=dict)
     registered: dict[str, Path] = field(default_factory=dict)
     includes: dict[str, Sequence[Path]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
@@ -879,18 +889,19 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
         for path in paths:
             try:
                 resolved = _rooted(root, path).resolve()
-                pool, name, user, listen, mode = _read_pool(resolved, version, ini)
-                if name in names or listen in sockets or resolved in current.pools:
-                    raise ValueError(f"{path}: duplicate FPM pool identity or socket {listen}")
-                names.add(name)
-                sockets.add(listen)
+                pool = _read_pool(resolved, version, ini)
+                if pool.name in names or pool.listen in sockets or resolved in current.pools:
+                    raise ValueError(f"{path}: duplicate FPM pool identity or socket {pool.listen}")
+                names.add(pool.name)
+                sockets.add(pool.listen)
                 current.pools[resolved] = pool
                 for domain, site in sites.items():
                     owner = site.owner
-                    if owner not in (name, user, path.stem):
+                    if owner not in (pool.name, pool.user, path.stem):
                         continue
-                    if (owner, owner, site.version, site.mode, site.memory_limit) != (name, user, version, mode, pool.memory_limit) or (
-                            path != fpm / "pool.d" / f"{owner}.conf" or Path(listen).name != f"php{version}-{owner}.sock"):
+                    if (owner, owner, site.version, site.mode, site.memory_limit) != (
+                            pool.name, pool.user, version, pool.mode, pool.memory_limit) or (
+                            path != fpm / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
                         raise ValueError(f"{path}: pool conflicts with registered site {domain}")
                     if pool.children < site.reserved_workers:
                         current.errors.append(f"{domain}: configured cap {pool.children} is below reserved worker floor {site.reserved_workers}")
@@ -1097,8 +1108,9 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
     cron = {site: _cron_limit(root, root / "etc/php" / row.version, row.owner, {}) for site, row in sites.items()}
-    baseline = MemoryState(services, {name: proposed_instances[name] for name in current.instances},
-                           list(current.pools.values()), list(cron.values()))
+    # An empty remapped master uses the reference settings in both the budget and its inventory.
+    current.instances = {name: proposed_instances[name] for name in current.instances}
+    baseline = MemoryState(services, current.instances, list(current.pools.values()), list(cron.values()))
     next_services = dict(services)
     storage = None
     if action == "create":
@@ -1148,13 +1160,17 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
     owners = {path: site for site, path in plan.inventory.registered.items()}
     if output == "json":
         pools = [{"source": str(path), "domain": owners.get(path), "php": pool.instance,
+                  "pool": pool.name, "user": pool.user, "listen": pool.listen, "mode": pool.mode,
                   "workers": pool.children, "php_limit_bytes": pool.memory_limit,
                   "worker_allowance_bytes": NATIVE_WORKER_BYTES} for path, pool in plan.inventory.pools.items()]
+        masters = {name: {"master_bytes": FPM_MASTER_BYTES, "opcache_bytes": instance.opcache,
+                          "jit_bytes": instance.jit, "apcu_bytes": instance.apcu}
+                   for name, instance in plan.inventory.instances.items()}
         print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
                           "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal,
                           "memory": plan.memory, "ram_source": plan.ram["source"],
                           "available_memory_bytes": plan.ram["available_bytes"],
-                          "cache_storage": plan.storage, "current_pools": pools}))
+                          "cache_storage": plan.storage, "current_pools": pools, "current_fpm_masters": masters}))
     else:
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
         print(memory_table(plan.memory))

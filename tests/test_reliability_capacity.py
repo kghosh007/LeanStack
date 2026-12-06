@@ -247,6 +247,13 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertEqual(report["memory"]["requested_worker_bytes"], 128 * MIB)
         self.assertEqual([(row["domain"], row["php_limit_bytes"]) for row in report["current_pools"]],
                          [("neighbor.example", 128 * MIB)])
+        pool = report["current_pools"][0]
+        self.assertEqual(pool["user"], pool["pool"])
+        self.assertEqual(Path(pool["listen"]).name, f'php8.5-{pool["user"]}.sock')
+        self.assertEqual(pool["mode"], "ondemand")
+        masters = report["current_fpm_masters"]
+        self.assertEqual(sum(row["opcache_bytes"] for row in masters.values()),
+                         report["memory"]["current_reservations_bytes"]["fpm_opcache"])
         self.assertNotIn("admin_pass", result.stdout)
 
     def test_mutating_commands_reject_unused_operands_before_opening_state(self):

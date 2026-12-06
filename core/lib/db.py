@@ -346,7 +346,17 @@ def original_creation(db_path: str, domain: str, options: list[str]) -> list[str
     How: Check the stored version and fields, then compare supplied settings with the saved values. Report only the conflicting option name.
     Returns: Saved values in CREATE_FIELDS order, or an empty list when no reservation exists. Missing snapshots, invalid settings and conflicts raise ValueError.
     """
-    rows = query(db_path, "SELECT settings FROM pending_site_accounts WHERE domain=?", [domain])
+    path = Path(db_path).absolute()
+    if not path.exists():
+        return []
+    # Resolve before initializing or migrating the registry. Legacy account rows
+    # without a settings column must still block a new installation for that domain.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_site_accounts)")}
+        if not columns:
+            return []
+        field = "settings" if "settings" in columns else "NULL"
+        rows = conn.execute(f"SELECT {field} FROM pending_site_accounts WHERE domain=?", (domain,)).fetchall()
     if not rows:
         return []
     data: object = rows[0][0]

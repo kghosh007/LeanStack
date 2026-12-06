@@ -18,6 +18,24 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_versioned_agency_file_is_portable_and_refuses_links(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profiles.yaml"
+            path.write_text('studio:\n  schema_version: 1\n  php: "8.4"\n  placement: dedicated\n'
+                            '  max_children: 3\n  plugins:\n    - "woocommerce"\n  required_plugins:\n    - "woocommerce"\n')
+            path.chmod(0o600)
+            helper = Path(BASE_DIR) / "core/lib/profiles.py"
+            outputs = [subprocess.check_output([sys.executable, *flags, helper, "agency-settings", path, "studio"])
+                       for flags in ([], ["-S"])]
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(outputs[0].split(b"\0")[-4:], [b"plugin\twoocommerce\t1", b"dedicated", b"3", b""])
+            alias = path.with_name("alias.yaml")
+            alias.symlink_to(path)
+            result = subprocess.run([sys.executable, helper, "agency-settings", alias, "studio"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+
     def test_profile_commands_redact_inline_passwords(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:

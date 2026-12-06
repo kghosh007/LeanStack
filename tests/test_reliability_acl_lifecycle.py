@@ -144,6 +144,19 @@ exec /usr/bin/getent "$@"''')
             self.assertEqual(row, (user, '8.5', 'original_admin', 'fixture-original', 'fixture@example.test', 1, 1))
         self.unchanged_other()
 
+    def test_agency_file_can_be_removed_after_account_reservation(self):
+        policy = self.root / "agency.yaml"
+        policy.write_text('studio:\n  schema_version: 1\n  php: "8.5"\n  placement: dedicated\n'
+                          '  max_children: 1\n  admin_user: original_operator\n')
+        policy.chmod(0o600)
+        _, user = self.interrupt_account_creation("--profile=studio", f"--site-config={policy}")
+        policy.unlink()
+        self.fixture.assert_ok(self.fixture.control("lsctl", "site:create", "--domain=interrupted.example.test"))
+        with closing(sqlite3.connect(self.fixture.env["LEANSTACK_DB"])) as db:
+            row = db.execute("SELECT user,profile_used,admin_user,reserved_workers FROM sites").fetchone()
+        self.assertEqual(row, (user, "studio", "original_operator", 1))
+        self.unchanged_other()
+
     def test_private_password_input_survives_an_interrupted_creation(self):
         password = "fixture private \\ pass&word"
         args = ('site:create', '--domain=interrupted.example.test', '--admin-pass-stdin')

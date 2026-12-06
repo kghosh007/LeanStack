@@ -238,6 +238,38 @@ sudo lsctl doctor
 
 ## Agency Profiles (`core/config/profiles.yaml`)
 
+Both create commands accept a private agency YAML file. Select a named profile with
+`--profile`. Explicit CLI settings override profile values. Once the CLI reserves
+the account, a domain-only retry uses the saved settings even if the agency file moves.
+
+```yaml
+studio:
+  schema_version: 1
+  php: "8.4"
+  placement: dedicated
+  max_children: 2
+  memory_limit: "128M"
+  admin_email: "ops@example.org"
+  plugins:
+    - "woocommerce"
+  required_plugins:
+    - "woocommerce"
+```
+
+```sh
+sudo chmod 600 /root/agency.yaml
+sudo lsctl site:create --domain=shop.example.org --site-config=/root/agency.yaml --profile=studio
+```
+
+Use a root-owned regular file in protected directories. The reader accepts up to
+64 KiB of named flat mappings, scalar settings and one-level lists. Quote PHP
+versions and the `cache` values `"on"` and `"off"`. Other version 1 fields are
+`description`, `pool_mode`, `admin_user`, `timezone`, `cf`, `theme` and
+`require_theme`. The `cache` field controls the WordPress `WP_CACHE` constant.
+Omit administrator credentials to generate them, or supply a password through
+`--admin-pass-stdin`. A dedicated profile needs an explicit worker count in the
+file or the command. Both placements currently charge the full pool cap.
+
 LeanStack comes with declarative profiles:
 
 * **`default`**: Standard high-density WordPress profile (PHP 8.5, 256M RAM, dynamic workers, Redis cache).

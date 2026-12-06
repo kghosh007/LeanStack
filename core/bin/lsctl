@@ -400,72 +400,21 @@ create_check_account() {
 # Stdout: none. Populates effective WordPress, runtime and placement settings for reservation.
 # Returns: zero after validating the request. An invalid profile, failed admission prerequisite or missing email stops creation.
 create_resolve_settings() {
-    case "$PLACEMENT" in
-        shared) ;;
-        dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; exit 1; } ;;
-        *) echo "ERROR: --placement must be shared or dedicated." >&2; exit 1 ;;
-    esac
-
-    # Parse YAML Profile safely using Python Helper (LS-20)
-    PROFILE_DATA=""
-    if [ -f "${LIB_DIR}/profiles.py" ]; then
-        if ! PROFILE_DATA=$(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" get "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
-            echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
-            exit 1
-        fi
-    else
-        if ! PROFILE_DATA=$(leanstack_maintenance_external python3 -c "
-import sys, json
-try:
-    import yaml
-    with open(sys.argv[1], 'r') as f:
-        data = yaml.safe_load(f) or {}
-    p = data.get(sys.argv[2])
-    if not p: sys.exit(2)
-    print(json.dumps(p))
-except Exception:
-    sys.exit(1)
-" "$PROFILES_FILE" "$PROFILE" 2>/dev/null); then
-            echo "ERROR: Profile '$PROFILE' not found in $PROFILES_FILE" >&2
-            exit 1
-        fi
-    fi
-
-    # Parse the selected profile once. Keep passwords out of child process arguments.
+    local reader=creation-settings source="$PROFILES_FILE"
+    if [[ -n "$SITE_CONFIG" ]]; then reader=agency-settings; source=$SITE_CONFIG; fi
     local -a values
-    mapfile -d '' -t values < <(leanstack_maintenance_external python3 -c '
-import json, re, sys
-profile = json.load(sys.stdin)
-plugins = profile.get("plugins") or []
-required = profile.get("required_plugins", [])
-theme = profile.get("theme") or ""
-require_theme = profile.get("require_theme", False)
-slug = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
-if not isinstance(plugins, list) or not isinstance(required, list) or any(
-        not isinstance(item, str) or not slug.fullmatch(item) for item in [*plugins, *required]):
-    sys.exit("ERROR: Profile plugins and required_plugins must be lists of WordPress slugs.")
-if not set(required) <= set(plugins):
-    sys.exit("ERROR: Every required plugin must also appear in plugins.")
-if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
-        (theme or require_theme) and not slug.fullmatch(theme)):
-    sys.exit("ERROR: Expected a theme slug and a boolean require_theme.")
-components = [f"plugin\t{item}\t{int(item in required)}" for item in dict.fromkeys(plugins)]
-if theme:
-    components.append(f"theme\t{theme}\t{int(require_theme)}")
-fields = [profile.get("admin_user", ""), profile.get("admin_email", ""), profile.get("admin_pass", ""),
-          profile.get("php", "8.5"), profile.get("pool_mode", "ondemand"), profile.get("memory_limit", "256M"),
-          profile.get("timezone", "UTC"), profile.get("cache", "on"), int(bool(profile.get("cf", False))),
-          "\n".join(components)]
-values = [str(field) for field in fields]
-if any("\0" in value for value in values):
-    sys.exit("ERROR: NUL in site profile settings")
-sys.stdout.buffer.write(("\0".join(values) + "\0").encode())
-' <<< "$PROFILE_DATA")
-    (( ${#values[@]} == 10 )) || { echo "ERROR: Could not resolve site profile settings." >&2; exit 1; }
+    mapfile -d '' -t values < <(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" "$reader" "$source" "$PROFILE")
+    (( ${#values[@]} == 12 )) || { echo "ERROR: Could not resolve site profile settings." >&2; return 1; }
     P_ADMIN_USER=${values[0]} P_ADMIN_EMAIL=${values[1]} P_ADMIN_PASS=${values[2]} P_PHP=${values[3]}
     P_POOL_MODE=${values[4]} P_MEM=${values[5]} P_TIMEZONE=${values[6]} P_CACHE=${values[7]}
     P_CF=${values[8]} COMPONENTS=${values[9]}
-
+    PLACEMENT=${PLACEMENT-${values[10]}}
+    CLI_MAX_CHILDREN=${CLI_MAX_CHILDREN:-${values[11]}}
+    case "$PLACEMENT" in
+        shared) ;;
+        dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; return 1; } ;;
+        *) echo "ERROR: --placement must be shared or dedicated." >&2; return 1 ;;
+    esac
     ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
     if [ -z "$ADMIN_USER" ]; then
         RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
@@ -1212,6 +1161,7 @@ Options for wp:create:
     --admin-email=me@site.com    (Prompted interactively if omitted)
     --admin-pass-stdin           (Read from a private file or pipe. Auto-generates if omitted from CLI and profile)
     --memory-limit=512M          (Overrides profile default)
+    --site-config=PATH           (Private version 1 agency YAML, selects --profile or default)
     --max-children=2             (Starting PHP worker cap per site, subject to capacity)
     --placement=shared|dedicated (Dedicated reserves --max-children workers and their RAM budget)
     --acme-staging               (Use Let's Encrypt staging for this site)
@@ -2357,7 +2307,8 @@ EOF
         CLI_POOL_MODE=""
         unset CLI_MEM_LIMIT
         CLI_MAX_CHILDREN=""
-        PLACEMENT=shared
+        unset PLACEMENT
+        SITE_CONFIG=""
         ACME_DIRECTORY=https://acme-v02.api.letsencrypt.org/directory
         ACME_STAGING=0
         CLI_CF=""
@@ -2368,6 +2319,9 @@ EOF
                 --force) ;;
                 --domain=*) DOMAIN="${arg#*=}" ;;
                 --profile=*) PROFILE="${arg#*=}" ;;
+                --site-config=*)
+                    [[ -z "$SITE_CONFIG" && -n "${arg#*=}" ]] || { echo "ERROR: Supply one agency file path." >&2; exit 1; }
+                    SITE_CONFIG="${arg#*=}" ;;
                 --admin-user=*) CLI_ADMIN_USER="${arg#*=}" ;;
                 --admin-email=*) CLI_ADMIN_EMAIL="${arg#*=}" ;;
                 --admin-pass=*|--admin-pass-stdin)
@@ -2411,7 +2365,6 @@ EOF
         fi
         if [[ "$password_source" == stdin ]]; then create_read_admin_password || exit 1; fi
 
-        init_db
         # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
         create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
                        IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS)
@@ -2437,6 +2390,7 @@ EOF
             fi
         fi
 
+        init_db
         EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
         [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then

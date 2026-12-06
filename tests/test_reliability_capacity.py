@@ -160,6 +160,33 @@ class SiteAdmissionTests(unittest.TestCase):
                     self.assertNotIn("private-value", result.stderr)
                     self.assertFalse(self.registry.exists())
 
+    def test_agency_file_controls_worker_reservations_on_both_create_aliases(self):
+        policy = self.root / "agency.yaml"
+        policy.write_text('studio:\n  schema_version: 1\n  php: "8.4"\n  placement: dedicated\n'
+                          '  max_children: 2\n  memory_limit: "128M"\n'
+                          'news:\n  schema_version: 1\n  php: "8.4"\n  placement: shared\n'
+                          '  max_children: 1\n  memory_limit: "96M"\n')
+        policy.chmod(0o600)
+        for command, name in (("site:create", "studio"), ("wp:create", "news")):
+            result = self.invoke(command, f"--domain={name}.example", f"--site-config={policy}", f"--profile={name}")
+            self.success(result)
+        with closing(sqlite3.connect(self.registry)) as connection:
+            rows = connection.execute("SELECT domain, php_version, memory_limit, reserved_workers FROM sites ORDER BY domain")
+            self.assertEqual(list(rows), [("news.example", "8.4", "96M", 0), ("studio.example", "8.4", "128M", 2)])
+
+    def test_invalid_agency_files_stop_before_site_allocation(self):
+        policy = self.root / "agency.yaml"
+        for fields, mode in (("  max_children: 2\n  max_children: 1\n", 0o600),
+                             ("  unknown_option: true\n", 0o600), ("  max_children: true\n", 0o600),
+                             ("  memory_limit: 0M\n", 0o600), ("  php: \"8.4\"\n", 0o644)):
+            with self.subTest(fields=fields, mode=mode):
+                policy.write_text("default:\n  schema_version: 1\n" + fields)
+                policy.chmod(mode)
+                denied = self.create("refused.example", f"--site-config={policy}")
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertFalse(self.registry.exists())
+                self.assertFalse((self.root / "home").exists())
+
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

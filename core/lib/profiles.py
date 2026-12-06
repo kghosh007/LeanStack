@@ -19,6 +19,7 @@ import stat
 import tempfile
 from types import ModuleType
 from typing import NoReturn, TypeGuard
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from capacity import parse_memory_limit
 
@@ -108,6 +109,16 @@ def load_yaml(text: str) -> Profiles:
             raise ValueError("Expected named profiles with named settings")
         return document
 
+    return flat_profiles(text)
+
+
+def flat_profiles(text: str) -> Profiles:
+    """Read named profiles in LeanStack's portable YAML subset.
+    Why: Agency configuration must have identical meaning with and without PyYAML.
+    Args: text is a UTF-8 document of named flat mappings, scalar fields and scalar lists.
+    How: Parse indentation and typed scalars and reject duplicate profiles or fields.
+    Returns: Named mappings, or ValueError for ambiguous or unsupported syntax.
+    """
     profiles: Profiles = {}
     current: dict[str, object] | None = None
     list_key: str | None = None
@@ -193,6 +204,113 @@ def load_profiles(profiles_path: str) -> Profiles:
         raise FileNotFoundError(f"Profiles configuration file '{profiles_path}' not found.")
     with open(profiles_path, "r", encoding="utf-8") as f:
         return load_yaml(f.read())
+
+
+def private_profiles(path: Path) -> Profiles:
+    """Read an operator-owned versioned agency file from protected directories.
+    Why: Site configuration controls privileged provisioning and must resist path substitution.
+    Args: path identifies a private regular file, limited to 64 KiB.
+    How: Pin each directory, refuse links and unsafe ownership, then bound the read on the checked descriptor.
+    Returns: Portable YAML mappings. Unsafe files and invalid documents raise ValueError or OSError.
+    """
+    path = path.absolute()
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", directory_flags)
+    try:
+        for part in path.parts[1:-1]:
+            if part == "..":
+                raise ValueError("Agency configuration path cannot traverse a parent directory")
+            child = os.open(part, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            info = os.fstat(directory)
+            sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not sticky_root):
+                raise ValueError("Agency configuration has an untrusted parent directory")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > 65536):
+                raise ValueError("Agency configuration must be a private operator-owned regular file of at most 64 KiB")
+            raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("Agency configuration exceeds 64 KiB")
+    finally:
+        os.close(directory)
+    return flat_profiles(raw.decode("utf-8"))
+
+
+def creation_fields(profile: dict[str, object], *, versioned: bool) -> list[str]:
+    """Resolve a selected agency profile into the fields consumed by site creation.
+    Why: Both create aliases need the same component requirements and placement defaults.
+    Args: profile contains one named mapping. versioned selects the strict private-file contract.
+    How: Validate the schema and component slugs, then serialize settings in the create command's field order.
+    Returns: NUL-free strings suitable for a private pipe. Invalid settings raise ValueError.
+    """
+    if versioned:
+        allowed = {"schema_version", "description", "php", "pool_mode", "placement", "max_children", "memory_limit",
+                   "admin_user", "admin_email", "timezone", "cache", "cf", "plugins", "required_plugins",
+                   "theme", "require_theme"}
+        if type(profile.get("schema_version")) is not int or profile["schema_version"] != 1:
+            raise ValueError("Expected agency schema_version: 1")
+        if profile.keys() - allowed:
+            raise ValueError("Unrecognized agency profile field")
+        for key in ("description", "php", "pool_mode", "placement", "admin_user", "admin_email", "timezone", "theme"):
+            if key in profile and not isinstance(profile[key], str):
+                raise ValueError(f"Agency field {key} requires a string")
+        if not re.fullmatch(r"8\.[1-5]", str(profile.get("php", "8.5"))):
+            raise ValueError("Unsupported agency PHP version")
+        if profile.get("pool_mode", "ondemand") not in ("ondemand", "static", "dynamic"):
+            raise ValueError("Unknown agency pool mode")
+        if profile.get("placement", "shared") not in ("shared", "dedicated"):
+            raise ValueError("Unknown agency placement")
+        if "max_children" in profile:
+            count = profile["max_children"]
+            if type(count) is not int or not 1 <= count <= 999999999:
+                raise ValueError("Agency max_children requires a positive integer of at most nine digits")
+        if "memory_limit" in profile:
+            parse_memory_limit(profile["memory_limit"], "agency memory_limit")
+        if not isinstance(profile.get("cf", False), bool) or profile.get("cache", "on") not in ("on", "off"):
+            raise ValueError('Agency cf requires a boolean and cache requires "on" or "off"')
+        user = profile.get("admin_user", "")
+        if user and (str(user).lower() == "admin" or not re.fullmatch(r"[a-zA-Z0-9_.-]+", str(user))):
+            raise ValueError("Agency administrator name must be valid and distinct from admin")
+        email = profile.get("admin_email", "")
+        if email and not re.fullmatch(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", str(email)):
+            raise ValueError("Invalid agency administrator email")
+        try:
+            ZoneInfo(str(profile.get("timezone", "UTC")))
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise ValueError("Unknown agency timezone") from error
+    plugins = profile.get("plugins", [])
+    required = profile.get("required_plugins", [])
+    theme = profile.get("theme", "")
+    require_theme = profile.get("require_theme", False)
+    slug = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
+    if not versioned:
+        plugins = plugins or []
+        theme = theme or ""
+    if not isinstance(plugins, list) or not isinstance(required, list) or any(
+            not isinstance(item, str) or not slug.fullmatch(item) for item in [*plugins, *required]):
+        raise ValueError("Profile plugins and required_plugins must be lists of WordPress slugs")
+    if not set(required) <= set(plugins):
+        raise ValueError("Every required plugin must also appear in plugins")
+    if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
+            (theme or require_theme) and not slug.fullmatch(theme)):
+        raise ValueError("Expected a theme slug and a boolean require_theme")
+    components = [f"plugin\t{item}\t{int(item in required)}" for item in dict.fromkeys(plugins)]
+    if theme:
+        components.append(f"theme\t{theme}\t{int(require_theme)}")
+    fields = [str(profile.get(key, default)) for key, default in (
+        ("admin_user", ""), ("admin_email", ""), ("admin_pass", ""), ("php", "8.5"),
+        ("pool_mode", "ondemand"), ("memory_limit", "256M"), ("timezone", "UTC"), ("cache", "on"))]
+    fields.extend([str(int(bool(profile.get("cf", False)))), "\n".join(components),
+                   str(profile.get("placement", "shared")) if versioned else "shared",
+                   str(profile.get("max_children", "")) if versioned else ""])
+    if any("\0" in field for field in fields):
+        raise ValueError("NUL in site profile settings")
+    return fields
 
 
 def save_profiles(profiles_path: str, profiles: Profiles) -> None:
@@ -842,6 +960,17 @@ def main() -> NoReturn:
         json_mode = len(sys.argv) > 4 and (sys.argv[4] == "1" or sys.argv[4] == "--json")
         sys.exit(show_profile(profiles_path, name, json_mode))
 
+    elif cmd in ("creation-settings", "agency-settings") and len(sys.argv) == 4:
+        try:
+            versioned = cmd == "agency-settings"
+            documents = private_profiles(Path(profiles_path)) if versioned else load_profiles(profiles_path)
+            if sys.argv[3] not in documents:
+                raise ValueError("Selected site profile not found")
+            fields = creation_fields(documents[sys.argv[3]], versioned=versioned)
+            sys.stdout.buffer.write(("\0".join(fields) + "\0").encode())
+        except (OSError, ValueError) as error:
+            sys.exit(f"ERROR: {error}")
+        sys.exit(0)
     elif cmd == "get":
         name = sys.argv[3] if len(sys.argv) > 3 else ""
         key = sys.argv[4] if len(sys.argv) > 4 else None

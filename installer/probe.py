@@ -47,6 +47,8 @@ class RamInfo(TypedDict):
     total_mb: int
     total_bytes: int
     available_mb: int
+    available_bytes: int | None
+    source: str
     swap_total_mb: int
     has_zram: bool
 
@@ -250,12 +252,14 @@ class HardwareProbe:
         Why: Admission and tuning need physical RAM before allocating service budgets.
         Args: None.
         How: Read meminfo and swaps, or synthesize measurements for a simulated RAM size.
-        Returns: RAM in bytes and MiB, swap in MiB and zram presence. Missing totals use the installer's fallback.
+        Returns: Physical RAM with its source, optional available bytes, swap in MiB and zram presence. Missing totals use the installer's fallback.
         """
         info: RamInfo = {
             "total_mb": 0,
             "total_bytes": 0,
             "available_mb": 0,
+            "available_bytes": None,
+            "source": "fallback",
             "swap_total_mb": 0,
             "has_zram": False
         }
@@ -263,6 +267,8 @@ class HardwareProbe:
             info["total_mb"] = self.sim_ram_mb
             info["total_bytes"] = self.sim_ram_mb * MIB
             info["available_mb"] = int(self.sim_ram_mb * 0.8)
+            info["available_bytes"] = info["available_mb"] * MIB
+            info["source"] = "simulation"
             info["swap_total_mb"] = 2048
             return info
 
@@ -270,17 +276,22 @@ class HardwareProbe:
             try:
                 with open(self._path("/proc/meminfo"), "r") as f:
                     for line in f:
-                        parts = line.split(":")
-                        key = parts[0].strip()
-                        val = parts[1].strip().split()[0]
+                        match = re.fullmatch(r"(MemTotal|MemAvailable|SwapTotal):\s+([0-9]+)\s+kB\s*", line)
+                        if not match:
+                            continue
+                        key, value = match.groups()
+                        kib = int(value)
                         if key == "MemTotal":
-                            info["total_mb"] = int(val) // 1024
-                            info["total_bytes"] = int(val) * 1024
+                            info["total_mb"] = kib // 1024
+                            info["total_bytes"] = kib * 1024
+                            if kib:
+                                info["source"] = "procfs"
                         elif key == "MemAvailable":
-                            info["available_mb"] = int(val) // 1024
+                            info["available_mb"] = kib // 1024
+                            info["available_bytes"] = kib * 1024
                         elif key == "SwapTotal":
-                            info["swap_total_mb"] = int(val) // 1024
-            except Exception:
+                            info["swap_total_mb"] = kib // 1024
+            except (OSError, ValueError):
                 pass
 
         if os.path.exists(self._path("/proc/swaps")):
@@ -292,6 +303,7 @@ class HardwareProbe:
                 pass
 
         if info["total_mb"] == 0:
+            info["source"] = "fallback"
             info["total_mb"] = 2048 if self.root == "/" else 8192
             info["total_bytes"] = info["total_mb"] * MIB
         return info

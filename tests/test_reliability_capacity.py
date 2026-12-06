@@ -21,6 +21,26 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class MemoryCapacityTests(unittest.TestCase):
+    def test_native_admission_needs_measured_total_and_distinguishes_missing_available(self):
+        from installer.probe import HardwareProbe
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "proc").mkdir()
+            source = root / "proc/meminfo"
+            probe = HardwareProbe(root=root)
+            source.write_text("MemTotal: 1234567 kB\n")
+            observed = probe.probe_ram()
+            self.assertEqual((observed["total_bytes"], observed["source"]), (1234567 * 1024, "procfs"))
+            self.assertIsNone(observed["available_bytes"])
+            source.write_text("MemTotal: 1234567 kB\nMemAvailable: 0 kB\n")
+            self.assertEqual(probe.probe_ram()["available_bytes"], 0)
+            source.write_text("MemTotal: 123 Furlongs\n")
+            missing = probe.probe_ram()
+            self.assertEqual(missing["source"], "fallback")
+            with mock.patch.object(HardwareProbe, "probe_ram", return_value=missing):
+                with self.assertRaisesRegex(ValueError, "physical RAM"):
+                    capacity.host_profile(Path("/"))
+
     def test_php_limit_units_and_invalid_values(self):
         for text, expected in [("131072k", 128 * MIB), ("128M", 128 * MIB),
                                ("1g", 1024 * MIB), ("134217728", 128 * MIB)]:

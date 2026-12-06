@@ -273,7 +273,9 @@ file or the command. Both placements currently charge the full pool cap.
 
 `site:capacity` reports current and proposed RAM commitments in MiB and the
 cache filesystem's byte and inode budget. Add `--json` for exact bytes, pool
-source paths and the observation time. A fitting proposal exits 0. A shortage
+source paths and the observation time. The preview reports available RAM from
+Linux separately from modeled headroom and reports a missing measurement as
+unknown. Native admission requires a measured physical total. A fitting proposal exits 0. A shortage
 exits 1 and gives the limiting resource. An unreadable or ambiguous inventory
 also exits 1 and writes the diagnostic to stderr. A preview allocates no tenant
 resources. Creation checks capacity again under the host maintenance lock.

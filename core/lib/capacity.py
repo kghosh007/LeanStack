@@ -16,7 +16,10 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, Mapping, Optional, Sequence, TypedDict
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence, TypedDict
+
+if TYPE_CHECKING:
+    from installer.probe import RamInfo
 
 MIB = 1024 ** 2
 REFERENCE_MEMORY_LIMIT = "128M"
@@ -772,12 +775,12 @@ def _valkey_reservation(root: Path, fallback: int) -> int:
     return cap
 
 
-def host_profile(root: Path) -> tuple[int, int, HostProfile]:
-    """Calculate the reference settings for the selected host.
+def _measure_host(root: Path) -> tuple["RamInfo", int, HostProfile]:
+    """Measure physical resources and calculate reference service settings.
     Why: Capacity checks and host tuning reuse the installer hardware model.
     Args: root selects the native host or a fixture with optional RAM and core overrides.
     How: Locate the installer probe and calculate service settings using selected hardware.
-    Returns: Physical RAM in bytes, core count and the four service profiles. Probe errors propagate.
+    Returns: RAM observation with its source, core count and service profiles. Unknown native RAM raises ValueError.
     """
     for repository in (Path(__file__).resolve().parents[2], root / "opt/leanstack", Path("/opt/leanstack")):
         if (repository / "installer/probe.py").is_file():
@@ -792,11 +795,24 @@ def host_profile(root: Path) -> tuple[int, int, HostProfile]:
                 simulations[option] = _positive_count(os.environ[name], name)
     probe = HardwareProbe(root=root, **simulations)
     hardware: HardwareInfo = {"ram": probe.probe_ram(), "cpu": probe.probe_cpu(), "storage": probe.probe_storage()}
-    total, cores = hardware["ram"]["total_bytes"], hardware["cpu"]["cores"]
+    ram, cores = hardware["ram"], hardware["cpu"]["cores"]
+    if root == Path("/") and ram["source"] != "procfs":
+        raise ValueError("Cannot measure physical RAM from /proc/meminfo; capacity is unknown")
     calculator = TuningCalculator(hardware, root=root)
-    return total, cores, {"mariadb": calculator.calculate_mariadb(include_durability=False),
+    return ram, cores, {"mariadb": calculator.calculate_mariadb(include_durability=False),
                           "valkey": calculator.calculate_valkey(), "php": calculator.calculate_php_settings(),
                           "angie": calculator.calculate_angie()}
+
+
+def host_profile(root: Path) -> tuple[int, int, HostProfile]:
+    """Select the sizing inputs used by tuning and placement commands.
+    Why: Existing callers consume physical bytes, CPU count and reference service settings.
+    Args: root selects a native or remapped host.
+    How: Project the three historical return fields from the shared host measurement.
+    Returns: Physical bytes, CPU count and service profiles. Unknown native capacity raises ValueError.
+    """
+    ram, cores, profile = _measure_host(root)
+    return ram["total_bytes"], cores, profile
 
 
 def _cron_limit(root: Path, php_dir: Path, user: str, changes: Mapping[Path, str]) -> int:
@@ -1054,6 +1070,7 @@ class SiteCapacity:
     memory: MemoryBudget | None = None
     storage: CacheStorageBudget | None = None
     refusal: str = ""
+    ram: Optional["RamInfo"] = None
 
 
 def site_capacity(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
@@ -1075,7 +1092,8 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]) + "; reconcile configuration before growing capacity")
     _running_masters(root, directories)
-    total, cores, profile = host_profile(root)
+    ram, cores, profile = _measure_host(root)
+    total = ram["total_bytes"]
     services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
     cron = {site: _cron_limit(root, root / "etc/php" / row.version, row.owner, {}) for site, row in sites.items()}
@@ -1098,7 +1116,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
     reason = storage_refusal(storage) if storage else ""
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
-    return SiteCapacity(addition.children, current, memory, storage, reason)
+    return SiteCapacity(addition.children, current, memory, storage, reason, ram)
 
 
 def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
@@ -1125,7 +1143,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
     How: Render the measured snapshot and identify registered pools using the captured registry mapping.
     Returns: Status 0 on fit, 1 on shortage. Invalid or incomplete preview input raises ValueError.
     """
-    if plan.memory is None or plan.storage is None or output not in ("table", "json"):
+    if plan.memory is None or plan.storage is None or plan.ram is None or output not in ("table", "json"):
         raise ValueError("Expected a complete site creation proposal and table or json output")
     owners = {path: site for site, path in plan.inventory.registered.items()}
     if output == "json":
@@ -1134,10 +1152,15 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
                   "worker_allowance_bytes": NATIVE_WORKER_BYTES} for path, pool in plan.inventory.pools.items()]
         print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
                           "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal,
-                          "memory": plan.memory, "cache_storage": plan.storage, "current_pools": pools}))
+                          "memory": plan.memory, "ram_source": plan.ram["source"],
+                          "available_memory_bytes": plan.ram["available_bytes"],
+                          "cache_storage": plan.storage, "current_pools": pools}))
     else:
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
         print(memory_table(plan.memory))
+        available = plan.ram["available_bytes"]
+        displayed = "unknown" if available is None else f"{available / MIB:.2f} MiB"
+        print(f"Available memory ({plan.ram['source']}): {displayed}")
         disk = plan.storage
         print(f"Cache filesystem {disk['source']}: {disk['required_bytes']} bytes and {disk['required_inodes']} "
               f"inodes required, {disk['available_bytes']} bytes and {disk['available_inodes']} inodes after reserve.")

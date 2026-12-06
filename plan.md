@@ -14,6 +14,8 @@ Keep one lifecycle operation in charge of sequencing and one resource owner in c
 
 ### Alignment work in execution order
 
+**Shared PHP capacity.** Use one configurable host target, defaulting to four workers. The CLI prices the most expensive shared workers that could run together. A guarded trial transferred the whole budget between PHP 8.3 and 8.4 while a dedicated site served. Next, integrate a managed shared master and fair slot allocation into site creation, resize and retirement. Preserve per-site identity and sockets. Verify interruption and concurrent requests through the installed CLI before activating pooled RAM accounting. Use the secondary VPS for independent trials and the populated primary for compatibility. [Shared PHP evidence](docs/implementation/evidence/PL-03.md#shared-php-worker-trials)
+
 **Baseline on 6 December 2026.** The original outcomes stand at **3/20 local and 29/53 overall**. **0/7 alignment gates** below have passed in full. These gates qualify the clarified release requirements. They are tracked separately, with no double counting when a commit also advances an original outcome. Each gate names the owner, dependency, proposed commit boundaries and release evidence. [Nine-requirement audit and code-quality baseline](docs/audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
 | Gate and owner | Dependencies and commit sequence | Exit evidence through the installed interface |

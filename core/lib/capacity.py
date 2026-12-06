@@ -95,6 +95,8 @@ class ConfiguredPool(Pool):
     user: str
     listen: str
     mode: str
+    limit_source: str
+    limit_directive: str
 
 
 @dataclass(frozen=True)
@@ -340,7 +342,7 @@ def _read_pool(path: Path, version: str, ini: IniSettings) -> ConfiguredPool:
     Why: Admission must identify the Unix owner, socket, worker cap and maximum PHP allocation.
     Args: path is the resolved pool file, version selects its master and ini contains effective SAPI defaults.
     How: Parse the single pool section and combine the worker cap with the largest applicable memory limit.
-    Returns: Pool, section name, owner, listen address and mode. Invalid declarations raise ValueError.
+    Returns: Pool identity, worker cap, priced limit and its source. Invalid declarations raise ValueError.
     """
     body = path.read_text(encoding="utf-8")
     names = re.findall(r"(?m)^\s*\[([^]\n]+)\]\s*(?:;.*)?$", body)
@@ -353,11 +355,14 @@ def _read_pool(path: Path, version: str, ini: IniSettings) -> ConfiguredPool:
     if not listen or mode not in {"static", "dynamic", "ondemand"} or "include" in settings:
         raise ValueError(f"{path}: invalid or ambiguous FPM pool settings")
     children = _positive_count(settings.get("pm.max_children", ""), f"{path}: pm.max_children")
-    limits = [parse_memory_limit(settings[key], f"{path}: {key}")
+    limits = [(parse_memory_limit(settings[key], f"{path}: {key}"), str(path), key)
               for key in ("php_admin_value[memory_limit]", "php_value[memory_limit]") if key in settings]
     if "php_admin_value[memory_limit]" not in settings:
-        limits.append(_ini_memory(ini, "memory_limit", "128M"))
-    return ConfiguredPool(version, children, max(limits), names[0], user, listen, mode)
+        value, source = ini.get("memory_limit", ("128M", "PHP default"))
+        limits.append((parse_memory_limit(value, f"{source}: memory_limit"), str(source), "memory_limit"))
+    # Admission uses the largest applicable limit. On a tie, identify the pool directive first.
+    size, origin, directive = max(limits, key=lambda option: option[0])
+    return ConfiguredPool(version, children, size, names[0], user, listen, mode, origin, directive)
 
 
 def _pool_includes(root: Path, directory: Path) -> Sequence[Path]:
@@ -1152,7 +1157,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
     """Display a new site's projected RAM and cache filesystem capacity.
     Why: Operators and automation need the same answer before creating a tenant.
     Args: plan contains the measured proposal, domain and placement_mode identify the request, and output is table or json.
-    How: Render the measured snapshot and identify registered pools using the captured registry mapping.
+    How: Render the snapshot and the source of each priced worker limit, then identify registered pools from the registry mapping.
     Returns: Status 0 on fit, 1 on shortage. Invalid or incomplete preview input raises ValueError.
     """
     if plan.memory is None or plan.storage is None or plan.ram is None or output not in ("table", "json"):
@@ -1162,6 +1167,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
         pools = [{"source": str(path), "domain": owners.get(path), "php": pool.instance,
                   "pool": pool.name, "user": pool.user, "listen": pool.listen, "mode": pool.mode,
                   "workers": pool.children, "php_limit_bytes": pool.memory_limit,
+                  "php_limit_source": pool.limit_source, "php_limit_directive": pool.limit_directive,
                   "worker_allowance_bytes": NATIVE_WORKER_BYTES} for path, pool in plan.inventory.pools.items()]
         masters = {name: {"master_bytes": FPM_MASTER_BYTES, "opcache_bytes": instance.opcache,
                           "jit_bytes": instance.jit, "apcu_bytes": instance.apcu}
@@ -1174,6 +1180,9 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
     else:
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
         print(memory_table(plan.memory))
+        for pool in plan.inventory.pools.values():
+            print(f"PHP {pool.instance} [{pool.name}]: {pool.children} workers × {pool.memory_limit / MIB:.2f} MiB "
+                  f"PHP limit ({pool.limit_source}: {pool.limit_directive})")
         available = plan.ram["available_bytes"]
         displayed = "unknown" if available is None else f"{available / MIB:.2f} MiB"
         print(f"Available memory ({plan.ram['source']}): {displayed}")

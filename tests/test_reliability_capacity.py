@@ -258,10 +258,47 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertEqual(pool["user"], pool["pool"])
         self.assertEqual(Path(pool["listen"]).name, f'php8.5-{pool["user"]}.sock')
         self.assertEqual(pool["mode"], "ondemand")
+        self.assertEqual(pool["php_limit_source"], pool["source"])
+        self.assertEqual(pool["php_limit_directive"], "php_admin_value[memory_limit]")
         masters = report["current_fpm_masters"]
         self.assertEqual(sum(row["opcache_bytes"] for row in masters.values()),
                          report["memory"]["current_reservations_bytes"]["fpm_opcache"])
         self.assertNotIn("admin_pass", result.stdout)
+
+    def test_capacity_traces_the_configured_limit_of_a_package_pool(self):
+        fpm = self.root / "etc/php/8.5/fpm"
+        (fpm / "pool.d").mkdir(parents=True)
+        (fpm / "conf.d").mkdir()
+        pool = fpm / "pool.d/www.conf"
+        base = "[www]\nuser=www-data\nlisten=/run/php/www.sock\npm=dynamic\npm.max_children=5\n"
+        pool.write_text(base)
+        args = ("site:capacity", "--domain=next.example", "--max-children=1")
+        for name, value, source, directive in (
+            (None, 128, "PHP default", "memory_limit"),
+            ("php.ini", 224, str(fpm / "php.ini"), "memory_limit"),
+            ("conf.d/99-host.ini", 256, str(fpm / "conf.d/99-host.ini"), "memory_limit"),
+            ("pool.d/www.conf", 96, str(pool), "php_admin_value[memory_limit]"),
+        ):
+            with self.subTest(source=source):
+                if name == "pool.d/www.conf":
+                    pool.write_text(base + f"php_admin_value[memory_limit]={value}M\n")
+                elif name:
+                    (fpm / name).write_text(f"memory_limit={value}M\n")
+                result = self.invoke(*args, "--json")
+                report = json.loads(result.stdout)
+                self.assertEqual(result.returncode, int(not report["fits"]))
+                row, = report["current_pools"]
+                self.assertEqual((row["workers"], row["php_limit_bytes"], row["php_limit_source"],
+                                  row["php_limit_directive"]), (5, value * MIB, source, directive))
+        table = self.invoke(*args)
+        self.assertIn(str(pool), table.stdout)
+        self.assertIn("php_admin_value[memory_limit]", table.stdout)
+        for soft_limit, expected_limit, source in ((64, 256, fpm / "conf.d/99-host.ini"), (320, 320, pool)):
+            with self.subTest(soft_limit=soft_limit):
+                pool.write_text(base + f"php_value[memory_limit]={soft_limit}M\n")
+                row, = json.loads(self.invoke(*args, "--json").stdout)["current_pools"]
+                self.assertEqual((row["php_limit_bytes"], row["php_limit_source"]), (expected_limit * MIB, str(source)))
+        self.assertFalse(self.registry.exists())
 
     def test_mutating_commands_reject_unused_operands_before_opening_state(self):
         for args in (("site:php", "preview.example", "8.3"), ("site:pool", "preview.example"),

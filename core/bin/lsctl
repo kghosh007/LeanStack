@@ -428,6 +428,10 @@ create_resolve_settings() {
         "$MEMORY_SOURCE" >/dev/null || exit 1
     [[ "$COMMAND" != site:capacity ]] || return 0
     ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
+    if [[ -n "$ADMIN_USER" && ( "${ADMIN_USER,,}" == admin || ! "$ADMIN_USER" =~ ^[a-zA-Z0-9_.-]+$ ) ]]; then
+        echo "ERROR: Select a valid WordPress administrator name other than admin." >&2
+        return 1
+    fi
     if [ -z "$ADMIN_USER" ]; then
         RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
         ADMIN_USER="admin_${RAND_ADMIN_SUFFIX}"

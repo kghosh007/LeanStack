@@ -180,6 +180,13 @@ class SiteAdmissionTests(unittest.TestCase):
                     self.assertNotIn("private-value", result.stderr)
                     self.assertFalse(self.registry.exists())
 
+    def test_new_sites_reject_the_reserved_wordpress_administrator_name(self):
+        for command, name in (("wp:create", "admin"), ("site:create", "AdMiN")):
+            denied = self.invoke(command, "--domain=new.example", f"--admin-user={name}")
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("administrator name", denied.stderr)
+            self.assertFalse(self.registry.exists())
+
     def test_agency_file_controls_worker_reservations_on_both_create_aliases(self):
         policy = self.root / "agency.yaml"
         policy.write_text('studio:\n  schema_version: 1\n  php: "8.4"\n  placement: dedicated\n'

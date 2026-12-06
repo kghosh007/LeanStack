@@ -260,6 +260,9 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertEqual(pool["mode"], "ondemand")
         self.assertEqual(pool["php_limit_source"], pool["source"])
         self.assertEqual(pool["php_limit_directive"], "php_admin_value[memory_limit]")
+        current = report["memory"]["current_reservations_bytes"]
+        self.assertEqual(sum(row["worker_budget_bytes"] for row in report["current_pools"]),
+                         current["fpm_pool_limits"] + current["fpm_worker_native"])
         masters = report["current_fpm_masters"]
         self.assertEqual(sum(row["opcache_bytes"] for row in masters.values()),
                          report["memory"]["current_reservations_bytes"]["fpm_opcache"])
@@ -290,9 +293,11 @@ class SiteAdmissionTests(unittest.TestCase):
                 row, = report["current_pools"]
                 self.assertEqual((row["workers"], row["php_limit_bytes"], row["php_limit_source"],
                                   row["php_limit_directive"]), (5, value * MIB, source, directive))
+                self.assertEqual(row["worker_budget_bytes"], 5 * (value + 32) * MIB)
         table = self.invoke(*args)
         self.assertIn(str(pool), table.stdout)
         self.assertIn("php_admin_value[memory_limit]", table.stdout)
+        self.assertIn("640.00 MiB worker budget", table.stdout)
         for soft_limit, expected_limit, source in ((64, 256, fpm / "conf.d/99-host.ini"), (320, 320, pool)):
             with self.subTest(soft_limit=soft_limit):
                 pool.write_text(base + f"php_value[memory_limit]={soft_limit}M\n")

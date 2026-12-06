@@ -98,6 +98,16 @@ class ConfiguredPool(Pool):
     limit_source: str
     limit_directive: str
 
+    @property
+    def worker_budget_bytes(self) -> int:
+        """Return the RAM charged for this pool's configured workers.
+        Why: Operators need each pool's contribution to the host capacity decision.
+        Args: None.
+        How: Charge each allowed child its PHP memory limit and native worker allowance.
+        Returns: Modeled worker bytes. The parent FPM master's shared costs are separate.
+        """
+        return self.children * (self.memory_limit + NATIVE_WORKER_BYTES)
+
 
 @dataclass(frozen=True)
 class MemoryState:
@@ -1167,6 +1177,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
         pools = [{"source": str(path), "domain": owners.get(path), "php": pool.instance,
                   "pool": pool.name, "user": pool.user, "listen": pool.listen, "mode": pool.mode,
                   "workers": pool.children, "php_limit_bytes": pool.memory_limit,
+                  "worker_budget_bytes": pool.worker_budget_bytes,
                   "php_limit_source": pool.limit_source, "php_limit_directive": pool.limit_directive,
                   "worker_allowance_bytes": NATIVE_WORKER_BYTES} for path, pool in plan.inventory.pools.items()]
         masters = {name: {"master_bytes": FPM_MASTER_BYTES, "opcache_bytes": instance.opcache,
@@ -1181,8 +1192,9 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
         print(memory_table(plan.memory))
         for pool in plan.inventory.pools.values():
-            print(f"PHP {pool.instance} [{pool.name}]: {pool.children} workers × {pool.memory_limit / MIB:.2f} MiB "
-                  f"PHP limit ({pool.limit_source}: {pool.limit_directive})")
+            print(f"PHP {pool.instance} [{pool.name}]: {pool.worker_budget_bytes / MIB:.2f} MiB worker budget "
+                  f"for {pool.children} workers at {pool.memory_limit / MIB:.2f} MiB PHP "
+                  f"+ {NATIVE_WORKER_BYTES / MIB:.2f} MiB native each ({pool.limit_source}: {pool.limit_directive})")
         available = plan.ram["available_bytes"]
         displayed = "unknown" if available is None else f"{available / MIB:.2f} MiB"
         print(f"Available memory ({plan.ram['source']}): {displayed}")

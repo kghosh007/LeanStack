@@ -273,7 +273,8 @@ file or the command. Both placements currently charge the full pool cap.
 
 `site:capacity` reports current and proposed RAM commitments in MiB and the
 cache filesystem's byte and inode budget. Each configured PHP pool lists its worker
-count and the source of the PHP limit used in the budget. Add `--json` for exact
+count, PHP limit source, native allowance and total worker budget. Five workers with
+a 256 MiB PHP limit and 32 MiB native allowance each cost 1,440 MiB. Add `--json` for exact
 bytes, the source file and directive (or the PHP default), and the observation time.
 The preview reports available RAM from
 Linux separately from modeled headroom and reports a missing measurement as

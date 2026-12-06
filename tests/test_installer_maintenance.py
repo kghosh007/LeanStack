@@ -1,5 +1,6 @@
 """Real installer lock contention and child ownership with all host effects stubbed."""
 from contextlib import redirect_stdout, redirect_stderr
+import hashlib
 import io
 import json
 import os
@@ -65,11 +66,21 @@ class InstallerMaintenanceTests(unittest.TestCase):
             self.assertEqual(json.loads(second.kwargs["input"]), document)
             receipt.reload.assert_called_once_with()
             original = json.loads(path.read_bytes())
-            for label, fields in [("changed payload", {"payload": "{}"}),
-                                  ("conflicting PHP", {"php": "8.3"}),
-                                  ("invalid version", {"version": True})]:
-                with self.subTest(label):
-                    damaged = json.dumps(original | fields)
+            duplicate = original["payload"].replace('"php":{', '"php":{"ambiguous":1,"ambiguous":2,', 1)
+            self.assertNotEqual(duplicate, original["payload"])
+            cases = {
+                "changed payload": json.dumps(original | {"payload": "{}"}),
+                "conflicting PHP": json.dumps(original | {"php": "8.3"}),
+                "invalid version": json.dumps(original | {"version": True}),
+                "unknown field": json.dumps(original | {"php_override": "8.3"}),
+                "duplicate series": '{"php":"8.3",' + json.dumps(original)[1:],
+                "duplicate tuning field": json.dumps(original | {
+                    "payload": duplicate, "sha256": hashlib.sha256(duplicate.encode()).hexdigest(),
+                }),
+            }
+            for label, damaged in cases.items():
+                with self.subTest(label), mock.patch.object(tui.LeanStackInstaller, "audit_environment",
+                                                          side_effect=AssertionError("reached audit with invalid tuning")):
                     path.write_text(damaged)
                     self.assertEqual(invoke(parent), 1)
                     self.assertEqual(child.call_count, 2)

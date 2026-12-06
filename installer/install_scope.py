@@ -23,6 +23,19 @@ MAX_TUNING_BYTES = 256 * 1024
 _private_state: Callable[[Path], Path] = state_directory
 
 
+def _tuning_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Decode one object in the persisted tuning record.
+    Why: Two values for a setting make the original selection ambiguous.
+    Args: pairs contains decoded JSON members in source order.
+    How: Compare the number of distinct keys with the number supplied.
+    Returns: Unique members. Repeated keys raise ValueError without exposing their values.
+    """
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("Duplicate retained tuning field")
+    return members
+
+
 def retained_tuning(root: Path, php: str) -> str | None:
     """Read the exact tuning input accepted for an unfinished public installation.
     Why: Retrying after a package or service restart can otherwise select different settings.
@@ -34,14 +47,15 @@ def retained_tuning(root: Path, php: str) -> str | None:
         raw = read_private_file(root / TUNING_RECORD, MAX_TUNING_BYTES)
     except FileNotFoundError:
         return None
-    record: object = json.loads(raw)
-    if (not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1
+    record: object = json.loads(raw, object_pairs_hook=_tuning_members)
+    if (not isinstance(record, dict) or record.keys() != {"version", "php", "payload", "sha256"}
+            or type(record["version"]) is not int or record["version"] != 1
             or record.get("php") != php or not isinstance(record.get("payload"), str)):
         raise ValueError("Invalid retained tuning or conflicting PHP series")
     payload: str = record["payload"]
     if hashlib.sha256(payload.encode()).hexdigest() != record.get("sha256"):
         raise ValueError("Retained tuning digest mismatch")
-    document: object = json.loads(payload)
+    document: object = json.loads(payload, object_pairs_hook=_tuning_members)
     if not isinstance(document, dict) or not all(isinstance(document.get(key), dict)
             for key in ("hardware", "php", "valkey", "mariadb", "angie", "kernel")):
         raise ValueError("Incomplete retained tuning document")

@@ -728,7 +728,8 @@ fi''')
         self.assertEqual((home / 'tmp').stat().st_mode & 0o777, 0o700)
         changes = assignments.read_text().splitlines()
         self.assertIn(f'{user}:{user} {home}/tmp', changes)
-        self.assertLess(changes.index(f'{user}:{user} {home}/tmp'), changes.index(f'{user}:{user} {home}'))
+        self.assertLess(changes.index(f'{user}:{user} {home}/tmp'), changes.index(f'{user}:www-data {home}'))
+        self.assertEqual(home.stat().st_mode & 0o777, 0o750)
         self.unchanged_other()
 
     def delete(self):
@@ -1299,10 +1300,9 @@ exit 99''')
         self.unchanged_other()
 
     def test_ambiguous_registration_retains_the_published_tenant(self):
-        self.fixture.edit('lsctl', '        # Dispatch non-SMTP site credentials',
-                          '        exit 31\n        # Dispatch non-SMTP site credentials')
-        self.fixture.edit('lsctl', '        trap leanstack_maintenance_release EXIT\n\n        exit 31',
-                          '        exit 31')
+        # SQLite commits the registration but the caller loses the successful return.
+        commit = 'finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN" "$RESERVED_WORKERS"'
+        self.fixture.edit('lsctl', commit, commit + '\n        exit 31')
         result = self.fixture.create('selected.example.test')
         self.assertEqual(result.returncode, 31, result.stderr + result.stdout)
         self.assertIn('Registration for selected.example.test is uncertain', result.stderr)

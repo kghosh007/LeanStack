@@ -213,32 +213,8 @@ def private_profiles(path: Path) -> Profiles:
     How: Pin each directory, refuse links and unsafe ownership, then bound the read on the checked descriptor.
     Returns: Portable YAML mappings. Unsafe files and invalid documents raise ValueError or OSError.
     """
-    path = path.absolute()
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    directory = os.open("/", directory_flags)
-    try:
-        for part in path.parts[1:-1]:
-            if part == "..":
-                raise ValueError("Agency configuration path cannot traverse a parent directory")
-            child = os.open(part, directory_flags, dir_fd=directory)
-            os.close(directory)
-            directory = child
-            info = os.fstat(directory)
-            sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
-            if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not sticky_root):
-                raise ValueError("Agency configuration has an untrusted parent directory")
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                    or info.st_mode & 0o077 or info.st_size > 65536):
-                raise ValueError("Agency configuration must be a private operator-owned regular file of at most 64 KiB")
-            raw = stream.read(65537)
-            if len(raw) > 65536:
-                raise ValueError("Agency configuration exceeds 64 KiB")
-    finally:
-        os.close(directory)
-    return flat_profiles(raw.decode("utf-8"))
+    from recovery import read_private_file
+    return flat_profiles(read_private_file(path, 65536).decode("utf-8"))
 
 
 def creation_fields(profile: dict[str, object], *, versioned: bool) -> list[str]:

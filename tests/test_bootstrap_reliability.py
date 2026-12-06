@@ -66,18 +66,37 @@ class BootstrapReliabilityTests(unittest.TestCase):
         pending = self.root / 'var/lib/leanstack/install-settings.pending'
         self.assertEqual(pending.read_bytes(), config.read_bytes())
         self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        self.assertIn('--retain-tuning', json.loads((self.root / 'child-args').read_text()))
+        tuning = pending.parent / 'install-recovery/bootstrap-tuning.json'
+        tuning.parent.mkdir(mode=0o700, exist_ok=True)
+        tuning.write_bytes(b'private fixture plan')
+        tuning.chmod(0o600)
         config.unlink()
         conflict = self.run_bootstrap('--php=8.4')
         self.assertEqual(conflict.returncode, 2)
         self.assertIn('conflicts', conflict.stderr)
         preview = self.run_bootstrap('--print-config')
         self.assertEqual(preview.stdout, 'version=1\nphp=8.3\n')
+        self.assertEqual(tuning.read_bytes(), b'private fixture plan')
         retry = self.run_bootstrap(TEST_CHILD_EXIT='0')
         self.assertEqual(retry.returncode, 0, retry.stderr)
         args = json.loads((self.root / 'child-args').read_text())
         self.assertEqual(args[-3:], ['--php', '8.3', '--non-interactive'])
         self.assertFalse(pending.exists())
+        self.assertFalse(tuning.exists())
         self.assertEqual(self.run_bootstrap('--print-config').stdout, 'version=1\nphp=8.5\n')
+
+    def test_orphan_tuning_requires_review_before_bootstrap(self):
+        path = self.root / 'var/lib/leanstack/install-recovery/bootstrap-tuning.json'
+        for ancestor in ("var", "var/lib", "var/lib/leanstack", "var/lib/leanstack/install-recovery"):
+            (self.root / ancestor).mkdir(mode=0o700, exist_ok=True)
+        path.write_bytes(b'retained input')
+        path.chmod(0o600)
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('no matching bootstrap settings', result.stderr)
+        self.assertEqual(path.read_bytes(), b'retained input')
+        self.assertFalse((self.root / 'child-args').exists())
 
     def test_standalone_preview_needs_no_python_or_checkout(self):
         self.restrict_path()

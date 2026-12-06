@@ -36,6 +36,10 @@ from deployment import (BACKGROUND_UNITS, background_activation_units, install_f
 from install_recovery import JOIN_ENV, InstallReceipt, installation, unit_details as query_unit
 
 
+HOST_ROOT = Path("/")
+TuningInput = TuningDocument | str
+
+
 class HostCommand(Protocol):
     """The provisioner's synchronous command interface consumed by installation phases."""
 
@@ -70,10 +74,10 @@ class HostAudit(TypedDict):
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
-                 transactional: bool = False) -> None:
+                 transactional: bool = False, retain_tuning: bool = False) -> None:
         """Initialize one installer session.
         Why: Phases share the selected runtime, lease and recovery receipt.
-        Args: dry_run selects simulation, non_interactive selects unattended execution, php_ver is the primary series and transactional enables recovery.
+        Args: dry_run selects simulation, non_interactive selects unattended execution, php_ver is the primary series, transactional enables recovery and retain_tuning binds the public bootstrap plan.
         How: Initialize empty phase results and leave the host untouched.
         Returns: None.
         """
@@ -85,6 +89,7 @@ class LeanStackInstaller:
         self.warnings: list[str] = []
         self.maintenance_lock: MaintenanceLock | None = None
         self.transactional = transactional
+        self.retain_tuning = retain_tuning
         self.receipt: InstallReceipt | None = None
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -277,12 +282,23 @@ class LeanStackInstaller:
         # Step 1: Hardware Probing & Auto-Tuning
         print(f"{Style.BOLD}{Style.BRIGHT_CYAN}>>> Step 1/4: Probing Host Hardware & Calculating Optimal Tuning Profiles...{Style.RESET}")
         time.sleep(0.3)
-        probe = HardwareProbe()
-        hw = probe.probe_all()
-        calculator = TuningCalculator(hw)
-        profile_data = calculator.generate_full_profile()
-        
-        print(format_summary_card(profile_data))
+        lock = self.maintenance_lock
+        if self.retain_tuning and not self.dry_run and (lock is None or not lock.inherited):
+            raise RuntimeError("Retaining tuning requires the public install.sh maintenance lease")
+        saved = scope.retained_tuning(HOST_ROOT, self.selected_php) if self.retain_tuning else None
+        profile_data: TuningInput
+        if saved is None:
+            hw = HardwareProbe().probe_all()
+            document = TuningCalculator(hw).generate_full_profile()
+            # Publish before displaying the selection. Even the following audit can be interrupted.
+            if self.retain_tuning and not self.dry_run and lock is not None:
+                profile_data = scope.retain_tuning(HOST_ROOT, self.selected_php, document, lock)
+            else:
+                profile_data = document
+            print(format_summary_card(document))
+        else:
+            profile_data = saved
+            print(f"Using original PHP {self.selected_php} tuning from {HOST_ROOT / scope.TUNING_RECORD}.")
         print("")
 
         # Step 2: System Audit & Sanitization
@@ -325,7 +341,7 @@ class LeanStackInstaller:
                 self.execute_pipeline(profile_data)
             self.render_completion_card()
 
-    def execute_pipeline(self, tuning_data: TuningDocument) -> None:
+    def execute_pipeline(self, tuning_data: TuningInput) -> None:
         """Run all installation phases under one lease.
         Why: Programmatic pipeline callers need the same exclusion as the public installer.
         Args: tuning_data is the resolved host tuning document.
@@ -335,7 +351,7 @@ class LeanStackInstaller:
         with self._maintenance():
             return self._execute_pipeline(tuning_data)
 
-    def _execute_pipeline(self, tuning_data: TuningDocument) -> None:
+    def _execute_pipeline(self, tuning_data: TuningInput) -> None:
         """Execute and report the ordered installation phases.
         Why: A successful deployment requires all preceding phases to finish.
         Args: tuning_data contains the resolved service settings shared by the phases.
@@ -367,7 +383,7 @@ class LeanStackInstaller:
             except Exception as e:
                 self._fail_phase(title, e, spinner)
 
-    def _run_provision(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _run_provision(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Provision host services under the installation lease.
         Why: The service child must act as part of the same maintenance operation.
         Args: tuning contains service settings and spinner owns the phase display.
@@ -377,7 +393,7 @@ class LeanStackInstaller:
         with self._maintenance():
             return self._provision_child(tuning, spinner)
 
-    def _provision_child(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _provision_child(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Pass the tuning document to the service provisioner.
         Why: The subprocess must receive the selected PHP and recovery operation with bounded descriptor inheritance.
         Args: tuning is the effective host document and spinner is the pipeline's progress display.
@@ -402,7 +418,8 @@ class LeanStackInstaller:
             if env is None:
                 raise RuntimeError("Installer receipt requires a held maintenance lease")
             env[JOIN_ENV] = self.receipt.directory.name
-        proc = subprocess.run(cmd, input=json.dumps(tuning), text=True, cwd=self.base_dir,
+        payload = tuning if isinstance(tuning, str) else json.dumps(tuning)
+        proc = subprocess.run(cmd, input=payload, text=True, cwd=self.base_dir,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, pass_fds=pass_fds)
         if proc.returncode != 0:
             for line in proc.stderr.splitlines():
@@ -419,7 +436,7 @@ class LeanStackInstaller:
         if self.dry_run and f"php{self.selected_php}" not in proc.stdout:
             raise RuntimeError(f"provision dry-run did not list php{self.selected_php}")
 
-    def _run_phase6(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _run_phase6(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Publish the local control plane under recovery tracking.
         Why: Command and template changes must be attributable to the installation.
         Args: tuning holds the host settings and spinner is the phase display.
@@ -431,7 +448,7 @@ class LeanStackInstaller:
             with scope.record(self.receipt, 'control plane deployment', paths):
                 return self._deploy_control_plane(tuning, spinner)
 
-    def _deploy_control_plane(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _deploy_control_plane(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Install and verify commands, templates and the control registry.
         Why: The installer must record a usable CLI before reporting its installed version.
         Args: tuning is the resolved service document and spinner is the phase display.
@@ -536,7 +553,7 @@ class LeanStackInstaller:
         }
         _write_text("/etc/leanstack/version.json", json.dumps(version_data, indent=2))
 
-    def _run_phase7(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _run_phase7(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Deploy background services inside the installer transaction.
         Why: Unit files and activation state must be recoverable together.
         Args: tuning contains host settings and spinner is the phase display.
@@ -548,7 +565,7 @@ class LeanStackInstaller:
             with scope.record(self.receipt, 'background service deployment', paths, units=BACKGROUND_UNITS):
                 return self._deploy_background_units(tuning, spinner)
 
-    def _deploy_background_units(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+    def _deploy_background_units(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Install host jobs and preserve the operator's cron timer policy.
         Why: Upgrades must honor a paused timer while checking new service activation.
         Args: tuning contains the host settings and spinner is the phase display.
@@ -629,16 +646,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Simulate installation without modifying host system")
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
     parser.add_argument("--php", default="8.5", help="Default primary PHP runtime (Default: 8.5)")
+    parser.add_argument("--retain-tuning", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.retain_tuning and not args.non_interactive:
+        parser.error("Retained bootstrap tuning requires the resolved non-interactive settings")
 
     installer = LeanStackInstaller(
         dry_run=args.dry_run,
         non_interactive=args.non_interactive,
         php_ver=args.php,
         transactional=True,
+        retain_tuning=args.retain_tuning,
     )
     try:
-        installer.run()
+        lease = installer._maintenance() if args.retain_tuning and not args.dry_run else nullcontext()
+        with lease:
+            installer.run()
     except MaintenanceBusy as error:
         print(f"BUSY: {error}", file=sys.stderr)
         return 75

@@ -25,6 +25,62 @@ class InstallerMaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.root = temporary_host_lock(self)
 
+    def test_interrupted_bootstrap_reuses_reviewed_tuning_without_probing_again(self):
+        from contextlib import nullcontext
+        from installer.probe import HardwareProbe, TuningCalculator
+        document = TuningCalculator(HardwareProbe(sim_ram_mb=6144, sim_cores=2).probe_all()).generate_full_profile()
+        path = self.root / "var/lib/leanstack/install-recovery/bootstrap-tuning.json"
+        audit = {"has_conflicts": False, "installed_map": {}, "stale_repos": [], "stale_keys": [], "total_packages": 0}
+        flags = ["--retain-tuning", "--non-interactive", "--php", "8.4"]
+        receipt = mock.Mock(directory=path.parent)
+        children = [subprocess.CompletedProcess([], 1, "", "interrupted"),
+                    subprocess.CompletedProcess([], 0, "", "")]
+        def invoke(parent):
+            # A real child process owns its inherited descriptor. Give each in-process invocation its own copy.
+            options = parent.child_options()
+            options["env"]["LEANSTACK_MAINTENANCE_FD"] = str(os.dup(options["pass_fds"][0]))
+            with mock.patch.dict(os.environ, options["env"]):
+                return tui.main(flags)
+
+        with maintenance.MaintenanceLock() as parent, \
+             mock.patch.object(tui, "HOST_ROOT", self.root), mock.patch.object(tui.time, "sleep"), \
+             mock.patch.object(tui, "HardwareProbe") as probe, mock.patch.object(tui, "TuningCalculator") as calculator, \
+             mock.patch.object(tui.LeanStackInstaller, "audit_environment",
+                               side_effect=[RuntimeError("audit interrupted"), audit, audit]), \
+             mock.patch.object(tui, "installation", side_effect=lambda lock: nullcontext(receipt)), \
+             mock.patch.object(tui.LeanStackInstaller, "execute_pipeline",
+                               lambda installer, tuning: installer._run_provision(tuning, mock.Mock())), \
+             mock.patch.object(tui.subprocess, "run", side_effect=children) as child, \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            calculator.return_value.generate_full_profile.return_value = document
+            self.assertEqual(invoke(parent), 1)
+            child.assert_not_called()
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            probe.side_effect = AssertionError("retry recomputed hardware tuning")
+            self.assertEqual(invoke(parent), 1)
+            self.assertEqual(invoke(parent), 0)
+            first, second = child.call_args_list
+            self.assertEqual(first.kwargs["input"], second.kwargs["input"])
+            self.assertEqual(json.loads(second.kwargs["input"]), document)
+            receipt.reload.assert_called_once_with()
+            original = json.loads(path.read_bytes())
+            for label, fields in [("changed payload", {"payload": "{}"}),
+                                  ("conflicting PHP", {"php": "8.3"}),
+                                  ("invalid version", {"version": True})]:
+                with self.subTest(label):
+                    damaged = json.dumps(original | fields)
+                    path.write_text(damaged)
+                    self.assertEqual(invoke(parent), 1)
+                    self.assertEqual(child.call_count, 2)
+                    self.assertEqual(path.read_text(), damaged)
+
+    def test_bootstrap_dry_run_never_publishes_a_tuning_record(self):
+        with mock.patch.object(tui, "HOST_ROOT", self.root), mock.patch.object(tui.time, "sleep"), \
+             mock.patch.object(tui.LeanStackInstaller, "execute_pipeline") as pipeline, redirect_stdout(io.StringIO()):
+            self.assertEqual(tui.main(["--dry-run", "--non-interactive", "--retain-tuning"]), 0)
+            pipeline.assert_called_once()
+            self.assertFalse((self.root / tui.scope.TUNING_RECORD).parent.exists())
+
     def test_both_installer_entry_points_resolve_checkout_dependencies(self):
         package = self.root / 'installer'
         package.mkdir()

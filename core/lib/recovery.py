@@ -329,6 +329,43 @@ def replace_file(source: Path | str, target: Path | str, owner: Sequence[int]) -
         Path(temporary).unlink(missing_ok=True)
 
 
+def read_private_file(path: Path, limit: int) -> bytes:
+    """Read a bounded operator-owned file through protected directory descriptors.
+    Why: Recovery and site policy must reject path substitutions and oversized inputs.
+    Args: path identifies a regular private file and limit is its maximum byte length.
+    How: Pin each directory, verify ownership and modes, refuse links and read at most one byte beyond the limit.
+    Returns: The checked bytes. Missing paths, unsafe metadata or excess data raise OSError or ValueError.
+    """
+    if limit <= 0:
+        raise ValueError("Private file size limit must be positive")
+    path = path.absolute()
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", directory_flags)
+    try:
+        for part in path.parts[1:-1]:
+            if part == "..":
+                raise ValueError("Private configuration path cannot traverse a parent directory")
+            child = os.open(part, directory_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            info = os.fstat(directory)
+            sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+            if info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022 and not sticky_root):
+                raise ValueError("Private configuration has an untrusted parent directory")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > limit):
+                raise ValueError("Expected a private operator-owned regular file within the configured size limit")
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("Private configuration exceeds size limit")
+    finally:
+        os.close(directory)
+    return raw
+
+
 def write_operation(directory: Path | str, name: str, record: Mapping[str, object], lock: MaintenanceLock) -> None:
     """Durably publish one private recovery receipt.
     Why: A later process must see a complete phase before taking the next action.

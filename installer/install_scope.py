@@ -1,15 +1,69 @@
 """Paths and runtime state written by each live installer stage."""
 
+import hashlib
+import json
 import os
-from collections.abc import Iterable
-from pathlib import Path
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from deployment import COMMANDS, HELPERS, UNIT_ALIASES, unit_payload
+from install_recovery import STATE, state_directory
+from maintenance import MaintenanceLock
+from recovery import read_private_file, write_operation
 
 if TYPE_CHECKING:
     from install_recovery import InstallReceipt
+    from installer.probe import TuningDocument
+
+
+TUNING_RECORD = STATE / "bootstrap-tuning.json"
+MAX_TUNING_BYTES = 256 * 1024
+_private_state: Callable[[Path], Path] = state_directory
+
+
+def retained_tuning(root: Path, php: str) -> str | None:
+    """Read the exact tuning input accepted for an unfinished public installation.
+    Why: Retrying after a package or service restart can otherwise select different settings.
+    Args: root is the host or fixture filesystem root and php is the selected major.minor series.
+    How: Read a bounded private record, check its version, PHP and payload digest, then check the service sections.
+    Returns: Original JSON text or None if absent. Invalid state raises ValueError or OSError before provisioning.
+    """
+    try:
+        raw = read_private_file(root / TUNING_RECORD, MAX_TUNING_BYTES)
+    except FileNotFoundError:
+        return None
+    record: object = json.loads(raw)
+    if (not isinstance(record, dict) or type(record.get("version")) is not int or record["version"] != 1
+            or record.get("php") != php or not isinstance(record.get("payload"), str)):
+        raise ValueError("Invalid retained tuning or conflicting PHP series")
+    payload: str = record["payload"]
+    if hashlib.sha256(payload.encode()).hexdigest() != record.get("sha256"):
+        raise ValueError("Retained tuning digest mismatch")
+    document: object = json.loads(payload)
+    if not isinstance(document, dict) or not all(isinstance(document.get(key), dict)
+            for key in ("hardware", "php", "valkey", "mariadb", "angie", "kernel")):
+        raise ValueError("Incomplete retained tuning document")
+    return payload
+
+
+def retain_tuning(root: Path, php: str, document: "TuningDocument", lock: MaintenanceLock) -> str:
+    """Durably retain selected tuning before the first provisioning phase.
+    Why: The public bootstrap must reuse one accepted plan through failure and rollback.
+    Args: root is the host or fixture filesystem root, php selects the runtime, document is fresh tuning and lock is the held host lease.
+    How: Serialize once, bind the payload digest and PHP series, and publish through the existing receipt writer.
+    Returns: The exact JSON text to send to the provisioner. A conflict or failed write stops installation.
+    """
+    lock.require_held()
+    if retained_tuning(root, php) is not None:
+        raise ValueError("Retained tuning appeared before publication")
+    payload = json.dumps(document, allow_nan=False, separators=(",", ":"))
+    record = {"version": 1, "php": php, "sha256": hashlib.sha256(payload.encode()).hexdigest(), "payload": payload}
+    if len(json.dumps(record, indent=2).encode()) + 1 > MAX_TUNING_BYTES:
+        raise ValueError("Tuning document exceeds the recovery record limit")
+    write_operation(_private_state(root), TUNING_RECORD.name, record, lock)
+    return payload
 
 
 REPOSITORIES = {

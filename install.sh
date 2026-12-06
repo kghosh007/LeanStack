@@ -13,6 +13,7 @@ DEFAULT_REPO_URL="${LEANSTACK_REPO_URL:-https://github.com/kghosh007/LeanStack.g
 BOOTSTRAP_STATE="/var/lib/leanstack/bootstrap-recovery"
 PENDING_SETTINGS="/var/lib/leanstack/install-settings.pending"
 RECOVERY_RUNNER="/var/lib/leanstack/install-recovery/recover.pyz"
+TUNING_RECORD="${RECOVERY_RUNNER%/*}/bootstrap-tuning.json"
 PRODUCTION_CHECKOUT="/opt/leanstack"
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -286,24 +287,6 @@ elif ls /sys/block/*/queue/rotational &>/dev/null; then
 fi
 
 echo -e "${GREEN}✔ Probed Resources:${NC} ${TOTAL_CORES} vCPUs, ${TOTAL_RAM_MB} MB RAM (~$(( (TOTAL_RAM_MB + 512) / 1024 )) GB), Storage: ${DISK_TYPE}"
-if [ -f "${INSTALL_DIR}/installer/probe.py" ] && command -v python3 >/dev/null 2>&1; then
-    (cd "$INSTALL_DIR" && bootstrap_external python3 -m installer.probe --simulate-ram="$TOTAL_RAM_MB" --simulate-cores="$TOTAL_CORES") || true
-else
-    if [ "$TOTAL_RAM_MB" -le 2048 ]; then
-        CALC_BP="512M"
-        CALC_VALKEY="128MB"
-    elif [ "$TOTAL_RAM_MB" -le 4096 ]; then
-        CALC_BP="$(( TOTAL_RAM_MB * 35 / 100 ))M"
-        CALC_VALKEY="$(( TOTAL_RAM_MB * 10 / 100 ))MB"
-    elif [ "$TOTAL_RAM_MB" -le 8192 ]; then
-        CALC_BP="2800M"
-        CALC_VALKEY="$(( TOTAL_RAM_MB * 10 / 100 ))MB"
-    else
-        CALC_BP="$(( TOTAL_RAM_MB * 55 / 100 ))M"
-        CALC_VALKEY="2048MB"
-    fi
-    echo -e "${CYAN}  Auto-calculated Baseline:${NC} MariaDB Buffer Pool: ${CALC_BP} | Valkey Cache: ${CALC_VALKEY}"
-fi
 
 # Python may not exist yet. Acquire the same native flock before bootstrap writes;
 # the Python installer subsequently validates and adopts this actual descriptor.
@@ -451,8 +434,17 @@ bootstrap_archive() {
 # Stdout: none.
 # Returns: zero after durable removal or when no settings exist, nonzero on I/O failure.
 bootstrap_finish_settings() {
+    local mode
     if [[ -e "$PENDING_SETTINGS" || -L "$PENDING_SETTINGS" ]]; then
         bootstrap_read_settings "$PENDING_SETTINGS"
+        if [[ -e "$TUNING_RECORD" || -L "$TUNING_RECORD" ]]; then
+            bootstrap_check_settings_directory "${TUNING_RECORD%/*}"
+            mode=$(stat -c '%a' -- "$TUNING_RECORD") || return 1
+            [[ -f "$TUNING_RECORD" && ! -L "$TUNING_RECORD" && -O "$TUNING_RECORD" &&
+               $(stat -c '%h' -- "$TUNING_RECORD") == 1 ]] && (( (8#$mode & 077) == 0 )) ||
+                bootstrap_input_error "Retained tuning has unexpected ownership or permissions."
+            rm -- "$TUNING_RECORD" && sync -f "${TUNING_RECORD%/*}" || return 1
+        fi
         rm -- "$PENDING_SETTINGS" || return 1
         sync -f "${PENDING_SETTINGS%/*}" || return 1
     fi
@@ -538,6 +530,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
     if [ "$RECOVER" -eq 1 ]; then
         bootstrap_recover
         exit $?
+    fi
+    if [[ ! -e "$PENDING_SETTINGS" && ( -e "$TUNING_RECORD" || -L "$TUNING_RECORD" ) ]]; then
+        bootstrap_input_error "Retained tuning has no matching bootstrap settings. Review the installer state."
     fi
     if [ -e "$BOOTSTRAP_STATE" ] || [ -L "$BOOTSTRAP_STATE" ]; then
         echo "ERROR: Bootstrap recovery is pending. Run install.sh --recover." >&2
@@ -701,7 +696,9 @@ if [ -f "${INSTALL_DIR}/installer/tui.py" ]; then
         unset LEANSTACK_BOOTSTRAP_ID
     fi
     echo -e "${GREEN}🚀 Initializing LeanStack Hardware Prober & Installer TUI...${NC}\n"
-    TUI_ARGS=(--php "$PRIMARY_PHP" --non-interactive)
+    TUI_ARGS=()
+    if [[ -f "$PENDING_SETTINGS" ]]; then TUI_ARGS+=(--retain-tuning); fi
+    TUI_ARGS+=(--php "$PRIMARY_PHP" --non-interactive)
     if (( DRY_RUN )); then TUI_ARGS+=(--dry-run); fi
     command python3 -B "${INSTALL_DIR}/installer/tui.py" "${TUI_ARGS[@]}"
     if [ "$DRY_RUN" -eq 0 ] && [ -d "$BOOTSTRAP_STATE" ]; then

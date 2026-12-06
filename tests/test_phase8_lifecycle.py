@@ -96,7 +96,7 @@ lsctl() {
         env = os.environ | {"LEANSTACK_EXPECTED_MACHINE_ID": "", "LEANSTACK_ORIGIN_MACHINE_ID": ""}
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "run"
-            for action in ("fresh", "baseline", "seed", "repeat-install", "upgrade", "legacy-upgrade",
+            for action in ("fresh", "baseline", "resume-install", "seed", "repeat-install", "upgrade", "legacy-upgrade",
                            "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast",
                            "bridge-cache", "mixed-cache", "soak-smoke", "soak-checkout"):
                 with self.subTest(action=action):

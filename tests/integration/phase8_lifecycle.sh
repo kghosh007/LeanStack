@@ -97,12 +97,79 @@ bootstrap() {
         printf '%s  %s\n' "$digest" "$entry" | sha256sum --check
     fi
     phase=bootstrap-install
-    LEANSTACK_REPO_URL="file://$P8_BARE_REPO" host_command bash "$entry" --non-interactive --php="$php" </dev/null
+    if [[ "$action" == resume-install ]]; then
+        resume_bootstrap "$entry"
+    else
+        LEANSTACK_REPO_URL="file://$P8_BARE_REPO" host_command bash "$entry" --non-interactive --php="$php" </dev/null
+    fi
     phase=bootstrap-payload
     check_repo "$revision"
     [[ $(git -C "$root" remote get-url origin) == "file://$P8_BARE_REPO" ]]
     check payload "$root" "$revision" "$entry" "$revision:install.sh"
     native_checks
+}
+
+# Interrupt the public installer after it publishes tuning, then complete its documented recovery.
+# Args: $1 is the verified public install.sh outside the checkout on this guarded VM.
+# Stdout: bootstrap and service checks within the private case log.
+# Returns: nonzero on stale recovery state, a missed interruption, an unsafe retry or failed readback.
+resume_bootstrap() {
+    local entry=$1 state=/var/lib/leanstack saved tuning unit wrong path result=0
+    saved="$state/install-settings.pending"
+    tuning="$state/install-recovery/bootstrap-tuning.json"
+    unit="ls-qa-resume-$(cat /proc/sys/kernel/random/uuid).service"
+    wrong=8.4
+    [[ "$wrong" != "$php" ]] || wrong=8.3
+    for path in "$saved" "$tuning" "$state/bootstrap-recovery"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || fail 'fixture already has pending installer state'
+    done
+    printf 'version=1\nphp=%s\n' "$php" > "$run/input.conf"
+    phase=interrupt-after-tuning
+    # A separate cgroup lets the test interrupt only this install and all children holding its lease.
+    systemd-run --unit="$unit" --property=RuntimeMaxSec=300 --property=TimeoutStopSec=10 \
+        --property="StandardOutput=append:$run/first-install.log" --property=StandardError=inherit \
+        --setenv="LEANSTACK_REPO_URL=file://$P8_BARE_REPO" bash "$entry" --non-interactive --config "$run/input.conf"
+    for _ in {1..3000}; do
+        [[ ! -f "$tuning" ]] || break
+        systemctl is-active --quiet "$unit" || fail 'installer exited before publishing its tuning'
+        sleep 0.1
+    done
+    if [[ ! -f "$tuning" ]]; then systemctl stop "$unit"; fail 'timed out waiting for tuning'; fi
+    systemctl kill --signal=KILL "$unit"
+    systemctl stop "$unit"
+    cmp "$saved" "$run/input.conf"
+    cp "$tuning" "$run/saved-tuning.json"
+    rm -- "$run/input.conf"
+    phase=recover-bootstrap
+    LEANSTACK_REPO_URL="file://$P8_BARE_REPO" host_command bash "$entry" --recover </dev/null
+    [[ ! -e "$state/bootstrap-recovery" ]]
+    cmp "$tuning" "$run/saved-tuning.json"
+    sha256sum "$saved" "$tuning" /var/lib/dpkg/status > "$run/before-conflict.sha256"
+    phase=reject-conflicting-php
+    host_command bash "$entry" --non-interactive --php="$wrong" </dev/null > "$run/conflict.log" 2>&1 || result=$?
+    [[ $result == 2 && ! -e "$state/bootstrap-recovery" ]]
+    grep -Fq 'PHP selection conflicts with the unfinished installation' "$run/conflict.log"
+    sha256sum --check "$run/before-conflict.sha256"
+    phase=resume-original-install
+    LEANSTACK_REPO_URL="file://$P8_BARE_REPO" host_command bash "$entry" --non-interactive </dev/null > "$run/retry.log" 2>&1
+    grep -Fq "Using original PHP $php tuning" "$run/retry.log"
+    [[ ! -e "$saved" && ! -e "$tuning" && ! -e "$state/bootstrap-recovery" ]]
+    for unit in angie "php${php}-fpm" mariadb valkey.service; do systemctl is-active "$unit"; done
+    python3 - "$run/saved-tuning.json" "$php" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record["php"] == sys.argv[2]
+assert hashlib.sha256(record["payload"].encode()).hexdigest() == record["sha256"]
+profile = json.loads(record["payload"])
+directives = [line.split() for line in Path("/etc/valkey/valkey.conf").read_text().splitlines()]
+assert [fields for fields in directives if fields and fields[0] == "maxmemory"] == [
+    ["maxmemory", profile["valkey"]["maxmemory"]]
+]
+PY
 }
 
 # Run the checked standalone wrapper against the selected guest-local release and verify both tenants.
@@ -1029,8 +1096,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke) ;;
-    *) printf 'Usage: %s {fresh|baseline|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke) ;;
+    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -1047,6 +1114,7 @@ case "$action" in
     fresh|baseline)
         [[ ! -e "$root" && ! -L "$root" ]]
         if [[ "$action" == fresh ]]; then bootstrap "$candidate"; else bootstrap "$baseline"; fi ;;
+    resume-install) bootstrap "$candidate" ;;
     seed) seed ;;
     repeat-install) repeat_install ;;
     upgrade) upgrade "$candidate" ;;

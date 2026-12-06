@@ -74,6 +74,8 @@ The standalone [update script](../../update.sh) delegates source selection, back
 
 ## Local placement contract
 
+This section describes the shipped admission model qualified under PL-01. A shared site's private pool currently incurs its full worker cap during create. The clarified release requires an enforceable common concurrency budget for shared sites. Preserve the identity and compatibility contracts below while qualifying that change. [Target resource boundaries](../audits/2026-12-06/PRODUCT-ALIGNMENT.md#target-boundaries-and-operator-behavior)
+
 Shared and dedicated sites both use a private PHP-FPM pool, socket and Angie configuration. Dedicated placement reserves a minimum worker count and its estimated RAM budget for one registration. CPU scheduling stays shared. MariaDB and Valkey remain host services. Operators can mix placements on one host, independently of the WordPress profile and FPM mode.
 
 - Create a dedicated site with `lsctl site:create --domain=shop.example --placement=dedicated --max-children=4 --memory-limit=128M`. The cap and reservation commit with the registration. New sites default to shared.

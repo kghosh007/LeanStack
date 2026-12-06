@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import fcntl
 import shutil
@@ -201,7 +202,8 @@ class InstallerMaintenanceTests(unittest.TestCase):
 def bootstrap_fixture(test):
     temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-")
     test.addCleanup(temporary.cleanup)
-    root = Path(temporary.name)
+    # Include a remapped path component even when the system temp directory is /tmp.
+    root = Path(temporary.name) / 'var' / 'host'
     for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git', 'core/bin', 'core/lib'):
         (root / name).mkdir(parents=True)
     for name in ('tui.py', 'provision.py', 'probe.py', 'telemetry.py', 'install_scope.py'):
@@ -219,10 +221,8 @@ def bootstrap_fixture(test):
     # The fixture directory represents /. Check its descendants as on the real host.
     source = source.replace('while [[ -n "$parent" ]]; do',
                             'while [[ -n "$parent" && "$parent" != "$FIXTURE" ]]; do')
+    source = re.sub(r'/(?:etc|var|run|opt)/', lambda match: str(root) + match[0], source)
     source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
-    source = source.replace('TMP_PAYLOAD="/tmp/leanstack_dryrun_$$"', f'TMP_PAYLOAD="{root}/dryrun-$$"')
-    for prefix in ('/etc/', '/var/', '/run/', '/opt/'):
-        source = source.replace(prefix, str(root) + prefix)
     script = root / 'install.sh'
     script.write_text(source)
     ordinary = '''import json, os, sys, shutil

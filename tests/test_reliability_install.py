@@ -114,6 +114,26 @@ class InstallerFailureTests(unittest.TestCase):
             write.assert_not_called()
             activate.assert_not_called()
 
+    def test_database_selection_precedes_optional_diagnostics(self):
+        for server_present, tuner_present in ((False, False), (True, False), (True, True)):
+            with self.subTest(server_present=server_present, tuner_present=tuner_present), \
+                 mock.patch.object(provision.shutil, "which", side_effect=lambda name: (
+                     None if name == "mariadbd" and not server_present else "/fixture/" + name)), \
+                 mock.patch.object(provision, "installed_packages", return_value={"mysqltuner"} if tuner_present else set()), \
+                 mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
+                 mock.patch.object(provision, "configure_angie_repo", return_value=True), \
+                 mock.patch.object(provision, "_run") as run:
+                provision.install_packages([], lock=mock.Mock())
+                installs = [call.args[0] for call in run.call_args_list if call.args[0][:2] == ["apt-get", "install"]]
+                servers = [argv for argv in installs if "mariadb-server" in argv]
+                diagnostics = [argv for argv in installs if "mysqltuner" in argv]
+                self.assertEqual(len(servers), int(not server_present))
+                self.assertEqual(len(diagnostics), int(not tuner_present))
+                if servers and diagnostics:
+                    self.assertLess(installs.index(servers[0]), installs.index(diagnostics[0]))
+                if diagnostics:
+                    self.assertIn("--no-install-recommends", diagnostics[0])
+
     def test_partial_existing_stack_still_installs_required_components(self):
         for missing, package in (("mariadbd", "mariadb-server"), ("valkey-cli", "valkey-tools")):
             calls = []

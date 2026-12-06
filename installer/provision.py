@@ -746,8 +746,13 @@ def installed_packages():
     return {row.split()[0].split(':', 1)[0] for row in rows if row.endswith('\tinstalled')}
 
 
-def install_packages(php_versions, *, lock=None):
-    """Install host packages. Runs only when applying onto / as root."""
+def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | None = None) -> None:
+    """Install host services and the extensions needed by each selected PHP series.
+    Why: A diagnostic package must never select the host's database server through APT recommendations.
+    Args: php_versions lists requested PHP series. An optional held lock covers package operations.
+    How: Check administrator module settings, configure repositories and install the server before its diagnostics.
+    Returns: None. A required command failure stops provisioning before later package phases.
+    """
     # Refuse existing administrator disables or conflicts before APT touches any packages.
     if shutil.which("phpquery"):
         for version in php_versions:
@@ -760,7 +765,7 @@ def install_packages(php_versions, *, lock=None):
     dpkg_opts = ["-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
     base = [
         "curl", "ca-certificates", "gnupg", "lsb-release", "sqlite3", "git", "inotify-tools", "logrotate", "acl",
-        "msmtp", "msmtp-mta", "mysqltuner", "zram-tools", "cpufrequtils",
+        "msmtp", "msmtp-mta", "zram-tools", "cpufrequtils",
         "htop", "iotop", "iftop", "net-tools", "unattended-upgrades",
     ]
     apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="repository prerequisites")
@@ -772,6 +777,8 @@ def install_packages(php_versions, *, lock=None):
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages")
     if not shutil.which("mariadbd") or not shutil.which("mariadb"):
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages")
+    # Ubuntu recommends a default server even when the administrator supplies MariaDB outside dpkg.
+    ensure_packages(apt, installed, ["mysqltuner"], [*dpkg_opts, "--no-install-recommends"], "database diagnostics")
     if not shutil.which("angie") or _missing_brotli_modules():
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
             phase="web packages")

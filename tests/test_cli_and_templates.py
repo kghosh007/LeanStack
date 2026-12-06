@@ -538,20 +538,26 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertNotIn("dirname( dirname( dirname( __DIR__ ) ) )", hp)
 
     def test_db_path_harmonization(self):
-        """Verify gatekeeper and cron queue check LEANSTACK_DB and /var/lib/lsctl/sites.db."""
-        gk_path = os.path.join(BASE_DIR, "core", "lib", "tenant_config.py")
-        with open(gk_path, "r") as f:
-            gk = f.read()
-        self.assertIn("LEANSTACK_DB", gk)
-        self.assertIn('root / "var/lib/lsctl/sites.db"', gk)
-        self.assertIn('root / "var/lib/cpctl/sites.db"', gk)
-
-        cron_path = os.path.join(BASE_DIR, "core", "lib", "cron.py")
-        with open(cron_path, "r") as f:
-            cq = f.read()
-        self.assertIn("LEANSTACK_DB", cq)
-        self.assertIn('root / "var/lib/lsctl/sites.db"', cq)
-        self.assertIn('root / "var/lib/cpctl/sites.db"', cq)
+        """Both consumers prefer the current registry and retain legacy paths and live overrides."""
+        from pathlib import Path
+        from unittest.mock import patch
+        sys.path.insert(0, str(Path(BASE_DIR) / 'core/lib'))
+        self.addCleanup(sys.path.pop, 0)
+        from cron import _site_registry
+        from tenant_config import registry_path
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            os.environ.pop('LEANSTACK_DB', None)
+            root = Path(directory)
+            current = root / 'var/lib/lsctl/sites.db'
+            legacy = root / 'var/lib/cpctl/sites.db'
+            for path in (legacy, current):
+                path.parent.mkdir(parents=True)
+                path.touch()
+                self.assertEqual(registry_path(root), path)
+                self.assertEqual(_site_registry(root), path)
+            os.environ['LEANSTACK_DB'] = str(legacy)
+            self.assertEqual(registry_path(Path('/')), legacy)
+            self.assertEqual(_site_registry(Path('/')), legacy)
 
     def test_cf_sync_permissions(self) -> None:
         """Seed a readable default once and preserve synchronized bytes on repeated deployments."""
@@ -971,8 +977,7 @@ esac
         watcher_path = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
         with open(watcher_path, "r") as f:
             watcher_content = f.read()
-        self.assertIn('chmod 755 "${web_root}/wp-content"', watcher_content)
-        self.assertIn('for sub in plugins themes uploads mu-plugins; do', watcher_content)
+        self.assertIn('command python3 "$MAINTENANCE_LIB/tenant_permissions.py"', watcher_content)
 
     def test_php_hardening_gatekeeper_and_watcher_lockdown_toggle(self):
         """The watcher uses the checked hardening workflow and never writes shared status."""
@@ -1325,15 +1330,7 @@ exit 0
 
 
     def test_watcher_and_lsctl_htaccess_permissions(self):
-        """Verify ls-watcher, lsctl, and ls-upgrade enforce chmod 644 on .htaccess, robots.txt, and llms.txt."""
-        watcher_bin = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
-        with open(watcher_bin, "r") as f:
-            watcher = f.read()
-        self.assertIn("chmod 644", watcher)
-        self.assertIn(".htaccess", watcher)
-        self.assertIn("robots.txt", watcher)
-        self.assertIn("llms.txt", watcher)
-
+        """Creation and upgrade retain the required permissions for public site files."""
         lsctl_bin = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_bin, "r") as f:
             lsctl = f.read()

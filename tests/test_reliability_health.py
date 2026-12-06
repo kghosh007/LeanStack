@@ -25,6 +25,17 @@ class HealthTests(unittest.TestCase):
         web = home / "public_html"
         uploads = web / "wp-content/uploads"
         uploads.mkdir(parents=True)
+        content = web / 'wp-content'
+        directories = [content, uploads]
+        for name in ('plugins', 'themes', 'mu-plugins'):
+            directory = content / name
+            directory.mkdir()
+            directories.append(directory)
+        for directory in directories:
+            directory.chmod(0o700)
+        public_files = [web / name for name in ('.htaccess', 'robots.txt', 'llms.txt')]
+        for path in public_files:
+            path.touch(mode=0o600)
         image = uploads / "fixture.jpg"
         image.touch(mode=0o600)
         settings = web / "wp-config.php"
@@ -38,10 +49,15 @@ class HealthTests(unittest.TestCase):
         self.assertGreater(repair_site(*args), 0)
         self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
         self.assertEqual(home.stat().st_mode & 0o777, 0o750)
+        for directory in directories:
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+        for path in public_files:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
         self.assertEqual(image.stat().st_mode & 0o777, 0o600)
         self.assertEqual(other.stat().st_mode & 0o777, 0o700)
         self.assertEqual(repair_site(*args), 0)
         linked = web / ".htaccess"
+        linked.unlink()
         os.link(image, linked)
         with self.assertRaisesRegex(ValueError, "Review tenant ownership or type"):
             repair_site(*args)

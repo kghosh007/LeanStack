@@ -187,6 +187,8 @@ sudo cpctl profile:show agency_woocommerce
 
 Site creation provisions a Linux account, PHP-FPM pool, MariaDB database, Valkey credentials, WordPress files and Angie configuration. Each resource takes effect at a different stage. If setup fails, read the command's cleanup result before retrying. On success, the administrator notification contains the WordPress sign-in URL. The local host administrator can explicitly retrieve the registered passwords.
 
+To supply a password from a secret manager or private file, use `--admin-pass-stdin`. The CLI accepts one password of up to 4096 bytes, with an optional final newline. Without an explicit password or a profile password, LeanStack generates one. An interrupted site creation retains the original password. Supplying a different value on retry reports a conflict.
+
 ```bash
 # 1. Standard agency site with default profile
 sudo cpctl wp:create --domain=example.com

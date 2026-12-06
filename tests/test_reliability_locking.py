@@ -425,9 +425,9 @@ class ControlMutationTests(LockProcessFixture):
         path.write_text("#!/bin/bash\n" + body + "\n")
         path.chmod(0o700)
 
-    def control(self, name, *args):
+    def control(self, name, *args, input_text=None):
         return subprocess.run([str(self.bin / name), *args], env=self.env,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, input=input_text, timeout=10)
 
     def hold_maintenance(self):
         owner = self.holder('with MaintenanceLock():\n print("ready", flush=True)\n input()')

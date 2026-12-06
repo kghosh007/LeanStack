@@ -518,6 +518,25 @@ sys.stdout.buffer.write(("\0".join(values) + "\0").encode())
     if [[ -z "$ADMIN_PASS" ]]; then ADMIN_PASS=$(openssl rand -hex 12); fi
 }
 
+# Read one private WordPress administrator password without forwarding it in an argument.
+# Args: none. Stdin is a pipe or file containing 1 to 4096 bytes and an optional final LF.
+# Stdout: none. Sets CLI_ADMIN_PASS. Embedded line breaks and NUL bytes are invalid.
+# Returns: zero on success, nonzero on invalid input or after ten seconds waiting for EOF.
+create_read_admin_password() {
+    local LC_ALL=C status=0
+    if [[ -t 0 ]]; then
+        echo "ERROR: Supply --admin-pass-stdin from a private file or pipe." >&2
+        return 1
+    fi
+    IFS= read -r -d '' -n 4098 -t 10 CLI_ADMIN_PASS || status=$?
+    CLI_ADMIN_PASS=${CLI_ADMIN_PASS%$'\n'}
+    if [[ "$status" != 1 || -z "$CLI_ADMIN_PASS" || ${#CLI_ADMIN_PASS} -gt 4096 ||
+          "$CLI_ADMIN_PASS" == *$'\n'* || "$CLI_ADMIN_PASS" == *$'\r'* ]]; then
+        echo "ERROR: Expected one complete administrator password of 1 to 4096 bytes." >&2
+        return 1
+    fi
+}
+
 # Publish the reserved account's home, or verify the same unpopulated directory on retry.
 # Args: $1 is the absolute home path derived from USER_NAME under the maintenance lease.
 # Stdout: none. Sets CREATE_HOME_SLOT and CREATE_HOME_WITNESS for the handoff to file provisioning.
@@ -1191,7 +1210,7 @@ Options for wp:create:
     --pool-mode=ondemand         (ondemand, dynamic, or static)
     --admin-user=user            (Default: unique random admin_<6chars>)
     --admin-email=me@site.com    (Prompted interactively if omitted)
-    --admin-pass=secret          (Auto-generates if omitted)
+    --admin-pass-stdin           (Read from a private file or pipe. Auto-generates if omitted from CLI and profile)
     --memory-limit=512M          (Overrides profile default)
     --max-children=2             (Starting PHP worker cap per site, subject to capacity)
     --placement=shared|dedicated (Dedicated reserves --max-children workers and their RAM budget)
@@ -2333,6 +2352,7 @@ EOF
         CLI_ADMIN_USER=""
         CLI_ADMIN_EMAIL=""
         CLI_ADMIN_PASS=""
+        password_source=""
         CLI_PHP=""
         CLI_POOL_MODE=""
         unset CLI_MEM_LIMIT
@@ -2350,7 +2370,14 @@ EOF
                 --profile=*) PROFILE="${arg#*=}" ;;
                 --admin-user=*) CLI_ADMIN_USER="${arg#*=}" ;;
                 --admin-email=*) CLI_ADMIN_EMAIL="${arg#*=}" ;;
-                --admin-pass=*) CLI_ADMIN_PASS="${arg#*=}" ;;
+                --admin-pass=*|--admin-pass-stdin)
+                    [[ -z "$password_source" ]] || { echo "ERROR: Supply one administrator password source." >&2; exit 1; }
+                    if [[ "$arg" == --admin-pass-stdin ]]; then
+                        password_source=stdin
+                    else
+                        password_source=argument
+                        CLI_ADMIN_PASS="${arg#*=}"
+                    fi ;;
                 --php=*) CLI_PHP="${arg#*=}" ;;
                 --acme-staging) ACME_STAGING=1; ACME_DIRECTORY=https://acme-staging-v02.api.letsencrypt.org/directory ;;
                 --acme-*) echo "ERROR: Unknown ACME option '${arg%%=*}'." >&2; exit 1 ;;
@@ -2382,12 +2409,16 @@ EOF
             echo "ERROR: Invalid admin username format." >&2
             exit 1
         fi
+        if [[ "$password_source" == stdin ]]; then create_read_admin_password || exit 1; fi
 
         init_db
         # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
         create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
                        IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS)
-        mapfile -d '' -t saved < <(printf '%s\0' "$@" | leanstack_maintenance_external python3 "${LIB_DIR}/db.py" original-creation "$DB_FILE" "$DOMAIN")
+        mapfile -d '' -t saved < <({
+            printf '%s\0' "$@"
+            if [[ "$password_source" == stdin ]]; then printf '%s\0' "--admin-pass=$CLI_ADMIN_PASS"; fi
+        } | leanstack_maintenance_external python3 "${LIB_DIR}/db.py" original-creation "$DB_FILE" "$DOMAIN")
         if (( ${#saved[@]} == 0 )) || [[ "${saved[-1]}" != complete ]]; then
             echo "ERROR: Could not read original site creation settings." >&2
             exit 1

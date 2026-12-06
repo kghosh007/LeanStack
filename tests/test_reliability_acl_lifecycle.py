@@ -91,7 +91,7 @@ exec /usr/bin/openssl "$@"''')
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             return connection.execute('SELECT domain,user FROM sites').fetchall()
 
-    def interrupt_account_creation(self, *settings: str) -> tuple[Path, str]:
+    def interrupt_account_creation(self, *settings: str, input_text: str | None = None) -> tuple[Path, str]:
         """Kill the CLI after useradd publishes its passwd entry and before the shell records success."""
         account = self.root / 'passwd-entry'
         calls = self.root / 'useradd-calls'
@@ -114,7 +114,8 @@ exec /usr/bin/getent "$@"''')
         anchor = 'CREATE_STAGE="home directory creation for $USER_NAME"'
         self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
         result = self.fixture.control('lsctl', 'wp:create', '--domain=interrupted.example.test',
-                                      '--admin-email=fixture@example.test', '--memory-limit=256M', *settings)
+                                      '--admin-email=fixture@example.test', '--memory-limit=256M', *settings,
+                                      input_text=input_text)
         self.assertEqual(result.returncode, -9, result.stderr)
         self.fixture.edit('lsctl', 'kill -KILL "$BASHPID"\n        ' + anchor, anchor)
         user = account.read_text().split(':')[0]
@@ -141,6 +142,26 @@ exec /usr/bin/getent "$@"''')
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
             row = db.execute('SELECT user,php_version,admin_user,admin_pass,admin_email,is_cf,reserved_workers FROM sites').fetchone()
             self.assertEqual(row, (user, '8.5', 'original_admin', 'fixture-original', 'fixture@example.test', 1, 1))
+        self.unchanged_other()
+
+    def test_private_password_input_survives_an_interrupted_creation(self):
+        password = "fixture private \\ pass&word"
+        args = ('site:create', '--domain=interrupted.example.test', '--admin-pass-stdin')
+        for invalid in ('', 'two\nlines', 'bad\x00input', 'x' * 4097):
+            refusal = self.fixture.control('lsctl', *args, input_text=invalid)
+            self.assertNotEqual(refusal.returncode, 0)
+            self.assertIn('administrator password', refusal.stderr)
+            self.assertFalse(self.user_added.exists())
+        self.interrupt_account_creation('--admin-pass-stdin', input_text=password + '\n')
+        conflict = self.fixture.control('lsctl', *args, input_text='different-fixture')
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn('conflict for --admin-pass', conflict.stderr)
+        self.assertNotIn('different-fixture', conflict.stderr + conflict.stdout)
+        done = self.fixture.control('lsctl', *args, input_text=password)
+        self.fixture.assert_ok(done)
+        self.assertNotIn(password, done.stdout + done.stderr)
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
+            self.assertEqual(connection.execute('SELECT admin_pass FROM sites').fetchall(), [(password,)])
         self.unchanged_other()
 
     def test_account_creation_retry_reuses_the_published_identity(self) -> None:

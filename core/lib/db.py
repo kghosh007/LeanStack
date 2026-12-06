@@ -5,7 +5,8 @@ Unified, parameterized SQLite interface for LeanStack control plane operations.
 Eliminates bash SQL concatenation and SQL injection vectors (LS-20).
 """
 
-from __future__ import annotations
+# Historical upgrade commands load this module directly from its file. Dataclasses
+# need concrete field types when that loader has no entry in sys.modules.
 import sys
 import os
 import re

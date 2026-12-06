@@ -190,6 +190,45 @@ class SiteAdmissionTests(unittest.TestCase):
     def success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_capacity_preview_prices_both_outcomes_without_allocating_a_site(self):
+        args = ("site:capacity", "--domain=preview.example", "--placement=dedicated",
+                "--php=8.4", "--memory-limit=128M", "--max-children=2")
+        before = set(self.root.rglob("*"))
+        admitted = self.invoke(*args, "--json")
+        self.success(admitted)
+        report = json.loads(admitted.stdout)
+        self.assertTrue(report["fits"])
+        self.assertEqual((report["placement"], report["workers"]), ("dedicated", 2))
+        self.assertEqual(report["memory"]["requested_worker_bytes"], 160 * MIB)
+        self.assertGreater(report["cache_storage"]["available_bytes"], 0)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.env["LEANSTACK_SIMULATE_RAM"] = "1024"
+        refused = self.invoke(*args, "--json")
+        self.assertNotEqual(refused.returncode, 0)
+        projection = json.loads(refused.stdout)
+        self.assertFalse(projection["fits"])
+        self.assertLess(projection["memory"]["surplus_bytes"], 0)
+        self.assertIn("Proposed MiB", self.invoke(*args).stdout)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        create = self.invoke("wp:create", *args[1:], "--admin-email=ops@example.net")
+        self.assertIn(f'deficit {-projection["memory"]["surplus_bytes"]} bytes', create.stderr)
+
+    def test_capacity_inventory_identifies_a_neighbor_and_accepts_agency_file(self):
+        self.success(self.create("neighbor.example", "--memory-limit=128M", "--max-children=1"))
+        policy = self.root / "agency.yaml"
+        policy.write_text('default:\n  schema_version: 1\n  placement: dedicated\n  max_children: 3\n'
+                          '  memory_limit: "96M"\n')
+        policy.chmod(0o600)
+        self.cli = ROOT / "core/bin/cpctl"
+        result = self.invoke("site:capacity", "--domain=next.example", f"--site-config={policy}", "--json")
+        self.success(result)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["workers"], report["placement"]), (3, "dedicated"))
+        self.assertEqual(report["memory"]["requested_worker_bytes"], 128 * MIB)
+        self.assertEqual([(row["domain"], row["php_limit_bytes"]) for row in report["current_pools"]],
+                         [("neighbor.example", 128 * MIB)])
+        self.assertNotIn("admin_pass", result.stdout)
+
     def test_mutating_commands_reject_unused_operands_before_opening_state(self):
         for args in (("site:php", "preview.example", "8.3"), ("site:pool", "preview.example"),
                      ("profile:delete", "preview"), ("profile:rm", "preview")):

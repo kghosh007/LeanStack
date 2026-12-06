@@ -258,6 +258,7 @@ studio:
 
 ```sh
 sudo chmod 600 /root/agency.yaml
+sudo lsctl site:capacity --domain=shop.example.org --site-config=/root/agency.yaml --profile=studio
 sudo lsctl site:create --domain=shop.example.org --site-config=/root/agency.yaml --profile=studio
 ```
 
@@ -269,6 +270,13 @@ versions and the `cache` values `"on"` and `"off"`. Other version 1 fields are
 Omit administrator credentials to generate them, or supply a password through
 `--admin-pass-stdin`. A dedicated profile needs an explicit worker count in the
 file or the command. Both placements currently charge the full pool cap.
+
+`site:capacity` reports current and proposed RAM commitments in MiB and the
+cache filesystem's byte and inode budget. Add `--json` for exact bytes, pool
+source paths and the observation time. A fitting proposal exits 0. A shortage
+exits 1 and gives the limiting resource. An unreadable or ambiguous inventory
+also exits 1 and writes the diagnostic to stderr. A preview allocates no tenant
+resources. Creation checks capacity again under the host maintenance lock.
 
 LeanStack comes with declarative profiles:
 

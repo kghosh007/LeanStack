@@ -415,6 +415,18 @@ create_resolve_settings() {
         dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; return 1; } ;;
         *) echo "ERROR: --placement must be shared or dedicated." >&2; return 1 ;;
     esac
+    PHP_VER="${CLI_PHP:-$P_PHP}"
+    POOL_MODE="${CLI_POOL_MODE:-$P_POOL_MODE}"
+    case "$POOL_MODE" in
+        ondemand|dynamic|static) ;;
+        *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
+    esac
+    MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
+    MEMORY_SOURCE="profile ${PROFILE} memory_limit"
+    if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
+    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
+        "$MEMORY_SOURCE" >/dev/null || exit 1
+    [[ "$COMMAND" != site:capacity ]] || return 0
     ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
     if [ -z "$ADMIN_USER" ]; then
         RAND_ADMIN_SUFFIX=$(leanstack_maintenance_external python3 -c "import secrets, string; pool = string.ascii_letters + string.digits + '_-'; print(''.join(secrets.choice(pool) for _ in range(6)))")
@@ -448,17 +460,6 @@ create_resolve_settings() {
     fi
 
     ADMIN_PASS="${CLI_ADMIN_PASS:-$P_ADMIN_PASS}"
-    PHP_VER="${CLI_PHP:-$P_PHP}"
-    POOL_MODE="${CLI_POOL_MODE:-$P_POOL_MODE}"
-    case "$POOL_MODE" in
-        ondemand|dynamic|static) ;;
-        *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
-    esac
-    MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
-    MEMORY_SOURCE="profile ${PROFILE} memory_limit"
-    if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
-    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
-        "$MEMORY_SOURCE" >/dev/null || exit 1
     SITE_TITLE="${CLI_TITLE:-$DOMAIN}"
     [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
     CACHE_ARG="$P_CACHE"
@@ -1145,6 +1146,7 @@ Commands:
   migrate         Run database schema migrations only
   sync-tenants    Reconcile MU-plugins and configs across all sites
   stack-upgrade   Upgrade server stack component (mariadb|angie|valkey|all) [version]
+  site:capacity   Preview a new site's RAM and cache filesystem costs using create options. Add --json for bytes and inodes.
   db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
@@ -2292,7 +2294,7 @@ EOF
         exit 0
         ;;
 
-    wp:create|site:create)
+    wp:create|site:create|site:capacity)
         if [ -z "${LEANSTACK_ROOT:-}" ]; then
             require_root
         fi
@@ -2309,16 +2311,26 @@ EOF
         CLI_MAX_CHILDREN=""
         unset PLACEMENT
         SITE_CONFIG=""
+        CAPACITY_FORMAT=table
         ACME_DIRECTORY=https://acme-v02.api.letsencrypt.org/directory
         ACME_STAGING=0
         CLI_CF=""
         CLI_TITLE=""
 
         for arg in "${@:2}"; do
+            if [[ "$COMMAND" == site:capacity ]]; then
+                case "$arg" in
+                    --domain=*|--profile=*|--site-config=*|--placement=*|--php=*|--pool-mode=*|--memory-limit=*|--max-children=*|--json) ;;
+                    *) printf "ERROR: Unknown capacity preview option '%s'.\n" "${arg%%=*}" >&2; exit 1 ;;
+                esac
+            fi
             case $arg in
                 --force) ;;
                 --domain=*) DOMAIN="${arg#*=}" ;;
                 --profile=*) PROFILE="${arg#*=}" ;;
+                --json)
+                    [[ "$COMMAND" == site:capacity ]] || { echo "ERROR: Unknown site creation option '--json'." >&2; exit 1; }
+                    CAPACITY_FORMAT=json ;;
                 --site-config=*)
                     [[ -z "$SITE_CONFIG" && -n "${arg#*=}" ]] || { echo "ERROR: Supply one agency file path." >&2; exit 1; }
                     SITE_CONFIG="${arg#*=}" ;;
@@ -2390,11 +2402,17 @@ EOF
             fi
         fi
 
-        init_db
-        EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
-        [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
-        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
-            leanstack_maintenance_external python3 "${LIB_DIR}/php_extensions.py" "$PHP_VER"
+        ACCOUNT_BINDING=""
+        if [[ "$COMMAND" == site:capacity ]]; then
+            (( ${#saved[@]} == 1 )) || { echo "ERROR: An existing site creation is pending. Resume it by domain." >&2; exit 1; }
+        else
+            init_db
+            EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
+            [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
+            if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+                leanstack_maintenance_external python3 "${LIB_DIR}/php_extensions.py" "$PHP_VER"
+            fi
+            ACCOUNT_BINDING=$(db_query 'SELECT domain,user,token FROM pending_site_accounts WHERE domain=?;' "$DOMAIN")
         fi
 
         # System User slug (Domain derived + random 4 hex chars, safe from SIGPIPE)
@@ -2402,7 +2420,6 @@ EOF
         SHORT_SLUG=$(echo "$CLEAN_DOMAIN" | cut -c 1-14 | sed 's/_$//')
         [[ "$SHORT_SLUG" =~ ^[0-9] ]] && SHORT_SLUG="s_${SHORT_SLUG}"
         CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN= CREATE_ACCOUNT_IDS=
-        ACCOUNT_BINDING=$(db_query 'SELECT domain,user,token FROM pending_site_accounts WHERE domain=?;' "$DOMAIN")
         if [[ -n "$ACCOUNT_BINDING" ]]; then
             IFS='|' read -r BOUND_DOMAIN USER_NAME CREATE_ACCOUNT_TOKEN <<< "$ACCOUNT_BINDING"
             if [[ "${BOUND_DOMAIN,,}" != "${DOMAIN,,}" || ! "$USER_NAME" =~ ^${SHORT_SLUG}_[0-9a-f]{4}$ ||
@@ -2425,6 +2442,11 @@ EOF
         site_resource_paths
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
+        if [[ "$COMMAND" == site:capacity ]]; then
+            exec python3 "${LIB_DIR}/capacity.py" preview "${LEANSTACK_ROOT:-/}" "$DB_FILE" "$DOMAIN" "$PHP_VER" \
+                "$MEMORY_LIMIT" "$CLI_MAX_CHILDREN" "$PLACEMENT" "$CAPACITY_FORMAT" "$POOL_FILE" "$SOCKET_PATH" \
+                "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
+        fi
         SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi

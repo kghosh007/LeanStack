@@ -609,12 +609,24 @@ def _cache_usage(path: Path, device: int, deadline: float) -> tuple[int, int]:
     return used_bytes, used_nodes
 
 
-def check_cache_storage(caches: Sequence[CachePath], proposed: CachePath) -> None:
-    """Check space and inodes for a new cache.
+class CacheStorageBudget(TypedDict):
+    """Device-local capacity for the proposed cache after protecting host reserves."""
+
+    source: str
+    reserve_bytes: int
+    reserve_inodes: int
+    available_bytes: int
+    available_inodes: int
+    required_bytes: int
+    required_inodes: int
+
+
+def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath) -> CacheStorageBudget:
+    """Measure space and inodes for a new cache.
     Why: Tenant caches must leave the host filesystem reserve available.
     Args: caches lists existing configured caches and proposed is the requested cache.
     How: Reject overlapping paths, sum device-local reservations and scan actual blocks only for borderline proposals.
-    Returns: None on admission. Insufficient space, inodes or uncertain ownership raises ValueError.
+    Returns: Source, reserves, available capacity and outstanding costs. Ambiguous ownership raises ValueError.
     """
     parent = _nearest_existing(proposed.path)
     device = parent.stat().st_dev
@@ -627,24 +639,55 @@ def check_cache_storage(caches: Sequence[CachePath], proposed: CachePath) -> Non
         directories.add(cache.path)
         if _nearest_existing(cache.path).stat().st_dev == device:
             local.append(cache)
-    free_bytes = max(0, sizes.f_bavail * sizes.f_frsize - max(256 * MIB, sizes.f_blocks * sizes.f_frsize // 20))
-    free_nodes = max(0, sizes.f_favail - max(1024, sizes.f_files // 100))
+    if sizes.f_frsize <= 0 or min(sizes.f_bavail, sizes.f_favail) < 0:
+        raise ValueError(f"{parent}: filesystem byte or inode availability is unknown")
+    reserve_bytes = max(256 * MIB, sizes.f_blocks * sizes.f_frsize // 20)
+    reserve_nodes = max(1024, sizes.f_files // 100)
+    free_bytes = max(0, sizes.f_bavail * sizes.f_frsize - reserve_bytes)
+    free_nodes = max(0, sizes.f_favail - reserve_nodes)
     need_bytes = sum(cache.disk_bytes for cache in local)
     node_targets = {cache.path: min(cache.keys, cache.disk_bytes // sizes.f_frsize) + cache.directories for cache in local}
     need_nodes = sum(node_targets.values())
-    if need_bytes <= free_bytes and need_nodes <= free_nodes:
-        return
-    deadline = time.monotonic() + 5
-    for cache in local:
-        used_bytes, used_nodes = _cache_usage(cache.path, device, deadline)
-        need_bytes -= min(cache.disk_bytes, used_bytes)
-        need_nodes -= min(node_targets[cache.path], used_nodes)
+    if need_bytes > free_bytes or need_nodes > free_nodes:
+        deadline = time.monotonic() + 5
+        for cache in local:
+            used_bytes, used_nodes = _cache_usage(cache.path, device, deadline)
+            need_bytes -= min(cache.disk_bytes, used_bytes)
+            need_nodes -= min(node_targets[cache.path], used_nodes)
+    return {"source": str(parent), "reserve_bytes": reserve_bytes, "reserve_inodes": reserve_nodes,
+            "available_bytes": free_bytes, "available_inodes": free_nodes,
+            "required_bytes": need_bytes, "required_inodes": need_nodes}
+
+
+def storage_refusal(budget: CacheStorageBudget) -> str:
+    """Explain the first exhausted cache filesystem resource.
+    Why: Preview and publication must enforce the same byte and inode thresholds.
+    Args: budget is the device-local snapshot for the proposal.
+    How: Compare each outstanding cost with capacity after reserve, in admission order.
+    Returns: Operator diagnostic, or an empty string when both resources fit.
+    """
+    parent = budget["source"]
+    need_bytes, free_bytes = budget["required_bytes"], budget["available_bytes"]
+    need_nodes, free_nodes = budget["required_inodes"], budget["available_inodes"]
     if need_bytes > free_bytes:
-        raise ValueError(f"{parent}: Angie cache disk budget requires {need_bytes} bytes, {free_bytes} available after reserve; "
-                         f"free {need_bytes - free_bytes} bytes or move the cache to another filesystem")
+        return (f"{parent}: Angie cache disk budget requires {need_bytes} bytes, {free_bytes} available after reserve; "
+                f"free {need_bytes - free_bytes} bytes or move the cache to another filesystem")
     if need_nodes > free_nodes:
-        raise ValueError(f"{parent}: Angie cache inode budget requires {need_nodes} inodes, {free_nodes} available after reserve; "
-                         f"free {need_nodes - free_nodes} inodes or move the cache to another filesystem")
+        return (f"{parent}: Angie cache inode budget requires {need_nodes} inodes, {free_nodes} available after reserve; "
+                f"free {need_nodes - free_nodes} inodes or move the cache to another filesystem")
+    return ""
+
+
+def check_cache_storage(caches: Sequence[CachePath], proposed: CachePath) -> None:
+    """Check that the proposed cache fits its filesystem.
+    Why: Callers may require a storage-only admission decision.
+    Args: caches are existing bounded caches and proposed is the new cache.
+    How: Measure device capacity and apply its byte and inode thresholds.
+    Returns: None on admission. A shortage or ambiguous inventory raises ValueError.
+    """
+    reason = storage_refusal(cache_storage_budget(caches, proposed))
+    if reason:
+        raise ValueError(reason)
 
 
 MARIADB_BUFFERS = {"innodb_buffer_pool": "innodb_buffer_pool_size", "innodb_log_buffer": "innodb_log_buffer_size",
@@ -898,25 +941,23 @@ def memory_table(budget: MemoryBudget) -> str:
     return "\n".join(lines)
 
 
-def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, limit: int, cap: int,
-                      action: str) -> None:
-    """Refuse a proposal that exceeds the modeled host budget.
+def memory_refusal(result: MemoryBudget, cap: int, action: str) -> str:
+    """Explain a proposal that exceeds the modeled host budget.
     Why: Operators need a safe cap and the size of the deficit.
-    Args: total is physical RAM in bytes, current and proposed are snapshots, limit is PHP bytes per worker, cap is the requested count and action names the operation.
-    How: Calculate the surplus and derive a whole-worker cap when the proposal exceeds it.
-    Returns: None if the proposal fits. Otherwise raise ValueError with byte costs and the largest safe cap.
+    Args: result holds byte commitments, cap is the requested worker count and action names the operation.
+    How: Derive a whole-worker cap from the proposal's signed headroom.
+    Returns: An empty string if the proposal fits, otherwise a diagnostic with the exact deficit.
     """
-    result = calculate_memory(total, current, limit, proposed)
     if result["surplus_bytes"] < 0:
         worker = result["requested_worker_bytes"]
         available = cap * worker + result["surplus_bytes"]
         safe = max(0, available // worker)
         advice = ("Lower the worker cap or free capacity before retrying." if safe
                   else "Free capacity before retrying. Even one worker exceeds this budget.")
-        raise ValueError(f"PHP memory budget for {action}: {cap * worker} worker bytes required, "
-                         f"{max(0, available)} bytes available after reservations, "
-                         f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. {advice}\n"
-                         f"{memory_table(result)}")
+        return (f"PHP memory budget for {action}: {cap * worker} worker bytes required, "
+                f"{max(0, available)} bytes available after reservations, "
+                f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. {advice}")
+    return ""
 
 
 def _requested_pool(action: str, domain: str, version: str, limit: int, requested: str,
@@ -1004,14 +1045,25 @@ def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, 
     return instances
 
 
-def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
+@dataclass(frozen=True)
+class SiteCapacity:
+    """Point-in-time proposal. A non-growing resize needs no host or cache measurement."""
+
+    workers: int
+    inventory: PhpInventory
+    memory: MemoryBudget | None = None
+    storage: CacheStorageBudget | None = None
+    refusal: str = ""
+
+
+def site_capacity(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
-               cache_path: Path) -> int:
-    """Admit a site create, resize or PHP migration under the CLI lease.
+               cache_path: Path) -> SiteCapacity:
+    """Price a site create, resize or PHP migration without allocating resources.
     Why: Mutations must preserve existing reservations and budget both sides of a PHP switch.
     Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources.
     How: Verify the inventory and worker floor, then compare current and proposed host costs including any overlap.
-    Returns: Admitted worker cap. Conflicts and exhausted budgets raise ValueError before mutation.
+    Returns: Worker count, inventory, budgets and any shortage. Ambiguous inventory raises ValueError.
     """
     root = root.resolve(strict=True)
     directories, sites, current, old_path, addition = _admitted_pool(
@@ -1019,7 +1071,7 @@ def admit_site(root: Path, registry: Path, action: str, domain: str, version: st
     if action == "pool" and addition.children < sites[domain].reserved_workers:
         raise ValueError(f"{domain}: requested cap is below reserved worker floor {sites[domain].reserved_workers}")
     if action == "pool" and old_path is not None and addition.children <= current.pools[old_path].children:
-        return addition.children
+        return SiteCapacity(addition.children, current)
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]) + "; reconcile configuration before growing capacity")
     _running_masters(root, directories)
@@ -1030,21 +1082,67 @@ def admit_site(root: Path, registry: Path, action: str, domain: str, version: st
     baseline = MemoryState(services, {name: proposed_instances[name] for name in current.instances},
                            list(current.pools.values()), list(cron.values()))
     next_services = dict(services)
+    storage = None
     if action == "create":
         if not any(zone_path.match(str(pattern)) for pattern in includes):
             raise ValueError(f"{zone_path}: proposed cache zone is outside configured Angie includes")
         cache = site_cache(domain, _rooted(root, cache_path).resolve(), zone_path)
         if cache.name in zones or zone_path.exists() or cache_path.exists() or cache_path.is_symlink():
             raise ValueError(f"{zone_path} or {cache_path}: cache path or zone {cache.name} already exists")
-        check_cache_storage(caches, cache)
+        storage = cache_storage_budget(caches, cache)
         next_services["angie_shared_zones"] += cache.zone_bytes
     if action in {"create", "php"}:
         cron[domain] = max(cron.get(domain, 0), _cron_limit(root, root / "etc/php" / version, pool_path.stem, {}))
     pools = [pool for path, pool in current.pools.items() if action != "pool" or path != old_path]
     proposed = MemoryState(next_services, proposed_instances, [*pools, addition], list(cron.values()))
-    _require_capacity(total, baseline, proposed, addition.memory_limit, addition.children,
-                      "PHP switch overlap" if action == "php" else action)
-    return addition.children
+    memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
+    reason = storage_refusal(storage) if storage else ""
+    reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
+    return SiteCapacity(addition.children, current, memory, storage, reason)
+
+
+def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
+               requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
+               cache_path: Path) -> int:
+    """Enforce site capacity under the caller's maintenance lease.
+    Why: A previous read-only preview cannot reserve capacity for a later mutation.
+    Args: root and registry identify the host, action, domain and version select the change, raw_limit and requested size the workers, and pool_path, socket, angie, zone_path and cache_path select its resources.
+    How: Price the proposal once and reject the first exhausted resource before allocation.
+    Returns: Admitted worker count or ValueError with the shortage and itemized memory costs.
+    """
+    plan = site_capacity(root, registry, action, domain, version, raw_limit, requested, pool_path, socket,
+                         angie, zone_path, cache_path)
+    if plan.refusal:
+        table = "\n" + memory_table(plan.memory) if plan.memory else ""
+        raise ValueError(plan.refusal + table)
+    return plan.workers
+
+
+def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, output: str) -> int:
+    """Display a new site's projected RAM and cache filesystem capacity.
+    Why: Operators and automation need the same answer before creating a tenant.
+    Args: plan contains the measured proposal, domain and placement_mode identify the request, and output is table or json.
+    How: Render the measured snapshot and identify registered pools using the captured registry mapping.
+    Returns: Status 0 on fit, 1 on shortage. Invalid or incomplete preview input raises ValueError.
+    """
+    if plan.memory is None or plan.storage is None or output not in ("table", "json"):
+        raise ValueError("Expected a complete site creation proposal and table or json output")
+    owners = {path: site for site, path in plan.inventory.registered.items()}
+    if output == "json":
+        pools = [{"source": str(path), "domain": owners.get(path), "php": pool.instance,
+                  "workers": pool.children, "php_limit_bytes": pool.memory_limit,
+                  "worker_allowance_bytes": NATIVE_WORKER_BYTES} for path, pool in plan.inventory.pools.items()]
+        print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
+                          "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal,
+                          "memory": plan.memory, "cache_storage": plan.storage, "current_pools": pools}))
+    else:
+        print(f"{domain} ({placement_mode}, {plan.workers} workers)")
+        print(memory_table(plan.memory))
+        disk = plan.storage
+        print(f"Cache filesystem {disk['source']}: {disk['required_bytes']} bytes and {disk['required_inodes']} "
+              f"inodes required, {disk['available_bytes']} bytes and {disk['available_inodes']} inodes after reserve.")
+        print(plan.refusal or "Capacity fits.")
+    return int(bool(plan.refusal))
 
 
 def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str]) -> None:
@@ -1190,6 +1288,10 @@ def main(args: Sequence[str]) -> int:
             except MaintenanceBusy as error:
                 print(str(error), file=sys.stderr)
                 return 75
+        elif action == "preview":
+            root, registry, domain, version, memory, cap, placement_mode, output, *paths = values
+            plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap, *map(Path, paths))
+            return show_site_capacity(plan, domain, placement_mode, output)
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
             print(admit_site(Path(root), Path(registry), mutation, domain, version, memory, cap, *map(Path, paths)))

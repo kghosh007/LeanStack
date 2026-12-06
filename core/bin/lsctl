@@ -808,6 +808,31 @@ grant_valkey_socket() {
     fi
 }
 
+# Publish the initial WordPress configuration while the new document root is still host-owned.
+# Args: $1 is the trusted template path, $2 the new config path, $3 the verified private staging directory on the same filesystem.
+# Stdout: none. The caller supplies generated credentials and salts through shell variables.
+# Returns: zero after publishing a complete 0600 file. Existing destinations and write failures stop creation.
+create_publish_wp_config() (
+    umask 077
+    local template pending key
+    local -A fields=(
+        [DB_NAME]="$DB_NAME" [DB_USER]="$DB_USER" [DB_PASS]="$DB_PASS" [DOMAIN]="$DOMAIN"
+        [USER_NAME]="$USER_NAME" [TABLE_PREFIX]="$TABLE_PREFIX" [CACHE_KEY_SALT]="$CACHE_KEY_SALT"
+        [CACHE_CONSTANTS]="$CACHE_LINE" [VALKEY_PASSWORD]="$VALKEY_PASS" [VALKEY_DATABASE]="$VALKEY_DB"
+        [SALT_KEYS]="$SALT_KEYS"
+    )
+    template=$(<"$1") || return 1
+    # Bash performs literal replacement in-process. A spawned renderer would expose
+    # passwords and salts if they were supplied as command arguments.
+    for key in "${!fields[@]}"; do
+        template=${template//"{{$key}}"/"${fields[$key]}"}
+    done
+    pending=$(mktemp -- "$3/wp-config.XXXXXXXX") || return 1
+    trap 'rm -f -- "$pending"' EXIT
+    printf '%s\n' "$template" > "$pending" && sync -f "$pending" &&
+        ln -T -- "$pending" "$2" && sync -f "${2%/*}"
+)
+
 # Notify the validated administrator after the registration commits.
 # Args: $1 is the domain, $2 the administrator email, $3 the Unix user and $4 the site root.
 # Stdout: none. Delivery failures are advisory and reported on stderr.
@@ -2512,12 +2537,10 @@ except (OSError, ValueError) as error:
         CREATE_STAGE="document root publication for $USER_NAME"
         create_publish_webroot "$WEB_ROOT"
         rm -- "/home/${USER_NAME}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
-        leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
         CREATE_USER=1
         # PHP uploads, sessions and temporary files use this directory from the first request.
         mkdir -m 700 -- "/home/${USER_NAME}/tmp"
         chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}/tmp"
-        chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}"
         if ! grep -Fqx "127.0.0.1 ${DOMAIN}" /etc/hosts; then
             CREATE_PENDING="hosts entry for $DOMAIN"
             echo "127.0.0.1 ${DOMAIN}" >> /etc/hosts
@@ -2588,20 +2611,8 @@ EOF
         # Generate wp-config.php
         CREATE_STAGE="WordPress configuration for $DOMAIN"
         WP_CONFIG="${WEB_ROOT}/wp-config.php"
-        cp "${TEMPLATE_DIR}/wp-config.php.tpl" "$WP_CONFIG"
-        sed -i "s|{{DB_NAME}}|${DB_NAME}|g" "$WP_CONFIG"
-        sed -i "s|{{DB_USER}}|${DB_USER}|g" "$WP_CONFIG"
-        sed -i "s|{{DB_PASS}}|${DB_PASS}|g" "$WP_CONFIG"
-        sed -i "s|{{DOMAIN}}|${DOMAIN}|g" "$WP_CONFIG"
-        sed -i "s|{{USER_NAME}}|${USER_NAME}|g" "$WP_CONFIG"
-        sed -i "s|{{TABLE_PREFIX}}|${TABLE_PREFIX}|g" "$WP_CONFIG"
-        sed -i "s|{{CACHE_KEY_SALT}}|${CACHE_KEY_SALT}|g" "$WP_CONFIG"
-        sed -i "s|{{CACHE_CONSTANTS}}|${CACHE_LINE}|g" "$WP_CONFIG"
-        sed -i "s|{{VALKEY_PASSWORD}}|${VALKEY_PASS}|g" "$WP_CONFIG"
-        sed -i "s|{{VALKEY_DATABASE}}|${VALKEY_DB}|g" "$WP_CONFIG"
-
-        awk -v r="$SALT_KEYS" '{gsub(/\{\{SALT_KEYS\}\}/, r)}1' "$WP_CONFIG" > "${WP_CONFIG}.tmp"
-        mv "${WP_CONFIG}.tmp" "$WP_CONFIG"
+        create_publish_wp_config "${TEMPLATE_DIR}/wp-config.php.tpl" "$WP_CONFIG" "$CREATE_HOME_SLOT"
+        leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
 
         # Hardened Multi-Tenant Filesystem Permissions
         chown "${USER_NAME}:www-data" "/home/${USER_NAME}"

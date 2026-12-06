@@ -70,6 +70,36 @@ class TestRegistrationState(unittest.TestCase):
                          (self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"]))
         return self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
+    def test_private_wordpress_config_publication(self):
+        private = self.work / 'private'
+        private.mkdir(mode=0o700)
+        target = self.work / 'wp-config.php'
+        template = (LIB.parent / 'templates/wp-config.php.tpl').read_text()
+        fixture = self.work / 'template'
+        fixture.write_text(template)
+        helper = re.search(r'^create_publish_wp_config\(\) \(.*?^\)$', self.source, re.M | re.S).group()
+        script = helper + '''
+TABLE_PREFIX=site_fixture_ CACHE_LINE="define( 'WP_CACHE', true );"
+VALKEY_PASS=fixture_cache_secret VALKEY_DB=0 SALT_KEYS="define( 'AUTH_KEY', 'fixture_salt' );"
+create_publish_wp_config template wp-config.php private
+'''
+        result = self.bash(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = target.read_text()
+        self.assertNotIn('{{', rendered)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(private.iterdir()), [])
+        for secret in (self.env['DB_PASS'], 'fixture_cache_secret', 'fixture_salt'):
+            self.assertIn(secret, rendered)
+            self.assertNotIn(secret, result.stdout + result.stderr)
+        if shutil.which('php'):
+            subprocess.run(['php', '-l', target], capture_output=True, check=True)
+        target.write_text('operator config')
+        conflict = self.bash(script)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertEqual(target.read_text(), 'operator config')
+        self.assertEqual(list(private.iterdir()), [])
+
     def bash(self, script, env=None):
         return subprocess.run(
             ["/bin/bash", "-c", "set -euo pipefail\nsource \"" + str(LIB / "maintenance.sh") + "\"\n" + script],

@@ -405,6 +405,11 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn("Largest safe cap: 0", denied.stderr)
         self.assertIn("Free capacity before retrying", denied.stderr)
+        self.assertIn("Current MiB", denied.stderr)
+        self.assertIn("Proposed MiB", denied.stderr)
+        self.assertRegex(denied.stderr, r'(?m)^OS and control\s+128\.00\s+128\.00$')
+        self.assertRegex(denied.stderr, r'(?m)^FPM pool limits\s+\d+\.\d{2}\s+\d+\.\d{2}$')
+        self.assertRegex(denied.stderr, r'(?m)^Headroom\s+-?\d+\.\d{2}\s+-\d+\.\d{2}$')
         self.assertNotIn("Choose --max-children", denied.stderr)
         self.assertEqual((pool.read_bytes(), zone.read_bytes()), original)
         self.env["LEANSTACK_SIMULATE_RAM"] = "2048"

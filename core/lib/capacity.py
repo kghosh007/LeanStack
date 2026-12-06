@@ -872,6 +872,32 @@ def _host_services(root: Path, total: int, cores: int, profile: HostProfile, ang
     return services, zones, caches, includes
 
 
+def memory_table(budget: MemoryBudget) -> str:
+    """Render modeled host commitments before and after a proposal.
+    Why: Operators need to identify the reservations behind a worker refusal.
+    Args: budget is the byte-valued snapshot returned by calculate_memory.
+    How: Pair categories from both snapshots and round only the displayed MiB.
+    Returns: A multiline table with physical RAM, total commitments and signed headroom.
+    """
+    current = budget["current_reservations_bytes"]
+    proposed = budget["reservations_bytes"]
+    total = budget["total_bytes"]
+    labels = {"os_and_control": "OS and control", "cli_cron": "CLI cron",
+              "fpm_masters": "FPM masters", "fpm_opcache": "FPM OPcache", "fpm_jit": "FPM JIT",
+              "fpm_apcu": "FPM APCu", "fpm_pool_limits": "FPM pool limits", "fpm_worker_native": "FPM worker native",
+              "innodb_buffer_pool": "InnoDB buffer pool", "innodb_log_buffer": "InnoDB log buffer",
+              "mariadb_working": "MariaDB working memory"}
+    rows = [("Physical RAM", total, total)]
+    for key in sorted(current.keys() | proposed.keys()):
+        label = labels.get(key, key.replace("_", " ").capitalize())
+        rows.append((label, current.get(key, 0), proposed.get(key, 0)))
+    rows.append(("Total commitments", budget["current_usage_bytes"], budget["proposed_usage_bytes"]))
+    rows.append(("Headroom", total - budget["current_usage_bytes"], budget["surplus_bytes"]))
+    lines = [f"{'Memory budget':<24} {'Current MiB':>13} {'Proposed MiB':>13}"]
+    lines.extend(f"{label:<24} {before / MIB:13.2f} {after / MIB:13.2f}" for label, before, after in rows)
+    return "\n".join(lines)
+
+
 def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, limit: int, cap: int,
                       action: str) -> None:
     """Refuse a proposal that exceeds the modeled host budget.
@@ -889,7 +915,8 @@ def _require_capacity(total: int, current: MemoryState, proposed: MemoryState, l
                   else "Free capacity before retrying. Even one worker exceeds this budget.")
         raise ValueError(f"PHP memory budget for {action}: {cap * worker} worker bytes required, "
                          f"{max(0, available)} bytes available after reservations, "
-                         f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. {advice}")
+                         f"deficit {-result['surplus_bytes']} bytes. Largest safe cap: {safe}. {advice}\n"
+                         f"{memory_table(result)}")
 
 
 def _requested_pool(action: str, domain: str, version: str, limit: int, requested: str,

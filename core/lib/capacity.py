@@ -1087,6 +1087,69 @@ def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, 
     return instances
 
 
+class SharedPhpBudget(TypedDict):
+    """Host policy and modeled worker RAM for eligible shared sites after creation."""
+
+    configured_workers: int
+    eligible_sites: int
+    site_worker_caps: int
+    bounded_worker_bytes: int
+    admitted_worker_bytes: int
+    enforced: bool
+
+
+def shared_worker_limit(path: Path) -> int:
+    """Read the operator's host-wide shared PHP worker target.
+    Why: Site profiles cannot make independent promises about one host-wide resource.
+    Args: path is the selected host's protected shared PHP policy file.
+    How: Read the private settings file through pinned directories. Accept one positive count and comment lines.
+    Returns: The configured worker count or four for an absent file. Unsafe or malformed files raise an error.
+    """
+    from recovery import read_private_file
+
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return 4
+    body = read_private_file(path, 4096).decode("ascii")
+    settings = [line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(settings) != 1 or not settings[0].startswith("shared_workers="):
+        raise ValueError(f"{path}: expected one shared_workers=<positive integer> setting")
+    return _positive_count(settings[0].removeprefix("shared_workers="), str(path))
+
+
+def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
+    """Price the most expensive simultaneous combination of eligible shared workers.
+    Why: Tenants can choose different PHP memory limits and different per-site worker caps.
+    Args: slots is the positive host limit and pools contains only shared tenant pools after the proposed creation.
+    How: Fill slots from the largest PHP limit first, counting each pool up to its cap and including native worker RAM.
+    Returns: The hypothetical bounded worker bytes and the full worker commitment used by current admission.
+    """
+    remaining, bounded, admitted = slots, 0, 0
+    for pool in sorted(pools, key=lambda pool: pool.memory_limit, reverse=True):
+        cost = pool.memory_limit + NATIVE_WORKER_BYTES
+        take = min(remaining, pool.children)
+        bounded += take * cost
+        admitted += pool.children * cost
+        remaining -= take
+    return SharedPhpBudget(configured_workers=slots, eligible_sites=len(pools),
+                           site_worker_caps=sum(pool.children for pool in pools),
+                           bounded_worker_bytes=bounded, admitted_worker_bytes=admitted, enforced=False)
+
+
+def shared_php_summary(budget: SharedPhpBudget) -> str:
+    """Explain the configured target and the worker RAM charged during creation.
+    Why: A projected saving must be distinguishable from the capacity actually available to an operator.
+    Args: budget describes eligible shared sites after the proposed creation.
+    How: Display the host target, sum of pool caps and both worker costs in MiB.
+    Returns: A single diagnostic line suitable for previews and create output.
+    """
+    return (f"Shared PHP target: {budget['configured_workers']} workers across {budget['eligible_sites']} sites "
+            f"(sum of site caps: {budget['site_worker_caps']}). Bounded model: "
+            f"{budget['bounded_worker_bytes'] / MIB:.2f} MiB. Current per-site enforcement charges "
+            f"{budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers.")
+
+
 @dataclass(frozen=True)
 class SiteCapacity:
     """Point-in-time proposal. A non-growing resize needs no host or cache measurement."""
@@ -1097,14 +1160,15 @@ class SiteCapacity:
     storage: CacheStorageBudget | None = None
     refusal: str = ""
     ram: Optional["RamInfo"] = None
+    shared_php: SharedPhpBudget | None = None
 
 
 def site_capacity(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
-               cache_path: Path) -> SiteCapacity:
+               cache_path: Path, *, placement_mode: str = "shared") -> SiteCapacity:
     """Price a site create, resize or PHP migration without allocating resources.
     Why: Mutations must preserve existing reservations and budget both sides of a PHP switch.
-    Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources.
+    Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources. placement_mode selects shared or dedicated creation.
     How: Verify the inventory and worker floor, then compare current and proposed host costs including any overlap.
     Returns: Worker count, inventory, budgets and any shortage. Ambiguous inventory raises ValueError.
     """
@@ -1143,20 +1207,30 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
     reason = storage_refusal(storage) if storage else ""
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
-    return SiteCapacity(addition.children, current, memory, storage, reason, ram)
+    shared = None
+    if placement_mode not in ("shared", "dedicated"):
+        raise ValueError("Expected shared or dedicated placement")
+    if action == "create" and placement_mode == "shared":
+        eligible: list[Pool] = [current.pools[path] for name, path in current.registered.items()
+                                if sites[name].reserved_workers == 0]
+        eligible.append(addition)
+        shared = shared_php_budget(shared_worker_limit(root / "etc/lsctl/shared-php.conf"), eligible)
+    return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared)
 
 
 def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
-               cache_path: Path) -> int:
+               cache_path: Path, *, placement_mode: str = "shared") -> int:
     """Enforce site capacity under the caller's maintenance lease.
     Why: A previous read-only preview cannot reserve capacity for a later mutation.
-    Args: root and registry identify the host, action, domain and version select the change, raw_limit and requested size the workers, and pool_path, socket, angie, zone_path and cache_path select its resources.
+    Args: root and registry identify the host, action, domain and version select the change, raw_limit and requested size the workers, and pool_path, socket, angie, zone_path and cache_path select its resources. placement_mode selects the new site's capacity class.
     How: Price the proposal once and reject the first exhausted resource before allocation.
     Returns: Admitted worker count or ValueError with the shortage and itemized memory costs.
     """
     plan = site_capacity(root, registry, action, domain, version, raw_limit, requested, pool_path, socket,
-                         angie, zone_path, cache_path)
+                         angie, zone_path, cache_path, placement_mode=placement_mode)
+    if plan.shared_php is not None:
+        print(shared_php_summary(plan.shared_php), file=sys.stderr)
     if plan.refusal:
         table = "\n" + memory_table(plan.memory) if plan.memory else ""
         raise ValueError(plan.refusal + table)
@@ -1184,13 +1258,15 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
                           "jit_bytes": instance.jit, "apcu_bytes": instance.apcu}
                    for name, instance in plan.inventory.instances.items()}
         print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
-                          "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal,
+                          "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal, "shared_php": plan.shared_php,
                           "memory": plan.memory, "ram_source": plan.ram["source"],
                           "available_memory_bytes": plan.ram["available_bytes"],
                           "cache_storage": plan.storage, "current_pools": pools, "current_fpm_masters": masters}))
     else:
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
         print(memory_table(plan.memory))
+        if plan.shared_php is not None:
+            print(shared_php_summary(plan.shared_php))
         for pool in plan.inventory.pools.values():
             print(f"PHP {pool.instance} [{pool.name}]: {pool.worker_budget_bytes / MIB:.2f} MiB worker budget "
                   f"for {pool.children} workers at {pool.memory_limit / MIB:.2f} MiB PHP "
@@ -1350,11 +1426,14 @@ def main(args: Sequence[str]) -> int:
                 return 75
         elif action == "preview":
             root, registry, domain, version, memory, cap, placement_mode, output, *paths = values
-            plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap, *map(Path, paths))
+            plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap,
+                                 *map(Path, paths), placement_mode=placement_mode)
             return show_site_capacity(plan, domain, placement_mode, output)
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
-            print(admit_site(Path(root), Path(registry), mutation, domain, version, memory, cap, *map(Path, paths)))
+            placement_mode = paths.pop() if len(paths) == 6 else "shared"
+            print(admit_site(Path(root), Path(registry), mutation, domain, version, memory, cap,
+                             *map(Path, paths), placement_mode=placement_mode))
         else:
             raise ValueError("Unknown capacity operation")
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:

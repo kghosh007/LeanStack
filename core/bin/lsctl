@@ -130,10 +130,14 @@ site_resource_paths() {
     SITE_CACHE_DIR="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"
 }
 
+# Check capacity under the current maintenance lease before changing a tenant.
+# Args: operation, PHP version, requested worker cap, pool file, socket and optional create placement.
+# Stdout: Admitted per-site worker count. Creation also reports host planning details on stderr.
+# Returns: Nonzero for an invalid or unfunded proposal.
 admit_site_capacity() {
     leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" admit \
         "${LEANSTACK_ROOT:-/}" "$DB_FILE" "$1" "$DOMAIN" "$2" "$MEMORY_LIMIT" "$3" \
-        "$4" "$5" "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
+        "$4" "$5" "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR" "${@:6}"
 }
 
 fill_spare_servers() {
@@ -2451,7 +2455,7 @@ EOF
                 "$MEMORY_LIMIT" "$CLI_MAX_CHILDREN" "$PLACEMENT" "$CAPACITY_FORMAT" "$POOL_FILE" "$SOCKET_PATH" \
                 "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
         fi
-        SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH") || exit 1
+        SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"

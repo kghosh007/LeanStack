@@ -21,6 +21,11 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class MemoryCapacityTests(unittest.TestCase):
+    def test_shared_target_spans_php_versions(self):
+        budget = capacity.shared_php_budget(4, [Pool("8.3", 4, 128 * MIB), Pool("8.5", 2, 256 * MIB)])
+        self.assertEqual(budget["bounded_worker_bytes"], (2 * 288 + 2 * 160) * MIB)
+        self.assertEqual(budget["admitted_worker_bytes"], (2 * 288 + 4 * 160) * MIB)
+
     def test_native_admission_needs_measured_total_and_distinguishes_missing_available(self):
         from installer.probe import HardwareProbe
         with tempfile.TemporaryDirectory() as directory:
@@ -169,6 +174,41 @@ class SiteAdmissionTests(unittest.TestCase):
 
     def create(self, domain, *args):
         return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
+
+    def test_shared_worker_policy_prices_largest_eligible_slots_once(self):
+        self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
+        self.success(self.create("normal.example", "--max-children=4", "--memory-limit=128M"))
+        self.success(self.create("dedicated.example", "--placement=dedicated",
+                                 "--max-children=1", "--memory-limit=128M"))
+        args = ("site:capacity", "--domain=shop.example", "--memory-limit=256M", "--max-children=2")
+        policy = self.root / "etc/lsctl/shared-php.conf"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "etc").chmod(0o755)
+        policy.parent.chmod(0o755)
+        for slots in (4, 2, 8, 12):
+            if slots != 4:
+                policy.write_text(f"shared_workers={slots}\n")
+                policy.chmod(0o600)
+            result = self.invoke(*args, "--json")
+            self.success(result)
+            report = json.loads(result.stdout)
+            budget = report["shared_php"]
+            self.assertEqual((budget["configured_workers"], budget["eligible_sites"], budget["site_worker_caps"]),
+                             (slots, 2, 6))
+            expected = (2 * 288 + min(slots - 2, 4) * 160) * MIB
+            self.assertEqual(budget["bounded_worker_bytes"], expected)
+            self.assertEqual(budget["admitted_worker_bytes"], (2 * 288 + 4 * 160) * MIB)
+            self.assertFalse(budget["enforced"])
+        created = self.create("shop.example", "--max-children=2", "--memory-limit=256M")
+        self.success(created)
+        self.assertIn("Shared PHP target: 12", created.stderr)
+        for contents, mode in (("shared_workers=0\n", 0o600), ("shared_workers=4\n", 0o644),
+                               ("shared_workers=4\nshared_workers=2\n", 0o600)):
+            policy.write_text(contents)
+            policy.chmod(mode)
+            self.assertNotEqual(self.create("invalid.example", "--max-children=1").returncode, 0)
+        with sqlite3.connect(self.registry) as connection:
+            self.assertEqual(connection.execute("SELECT count(*) FROM sites").fetchone()[0], 3)
 
     def test_unknown_create_arguments_stop_before_registry_initialization(self):
         for command in ("wp:create", "site:create"):

@@ -283,6 +283,22 @@ exits 1 and gives the limiting resource. An unreadable or ambiguous inventory
 also exits 1 and writes the diagnostic to stderr. A preview allocates no tenant
 resources. Creation checks capacity again under the host maintenance lock.
 
+For shared sites, the host-wide planning target defaults to four PHP workers.
+To change it, create `/etc/lsctl/shared-php.conf` as a root-owned file with mode
+`0600` in a protected directory. For example, this file selects eight workers.
+
+```ini
+shared_workers=8
+```
+
+`site:capacity` and both create aliases report the target, the sum of the shared
+sites' worker caps and two RAM amounts. The bounded estimate fills the target
+with the most expensive workers each site can run. Current admission still
+charges the full per-site caps. Dedicated sites and package pools keep their
+separate commitments. In JSON, `shared_php.enforced` is `false` until the
+installed runtime can enforce one shared limit across all PHP versions.
+[Native worker and queue tests](docs/implementation/evidence/PL-03.md#shared-php-worker-trials)
+
 LeanStack comes with declarative profiles:
 
 * **`default`**: Standard high-density WordPress profile (PHP 8.5, 256M RAM, dynamic workers, Redis cache).

@@ -16,7 +16,8 @@ import glob
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 from functools import partial
-from typing import Dict, Any
+from collections.abc import Callable, Iterator, Sequence
+from typing import NoReturn, Protocol, TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/lib"))
@@ -25,30 +26,75 @@ from installer.telemetry import (
     Style, render_banner, render_card, interactive_select,
     interactive_confirm, ProgressSpinner, clear_screen
 )
-from installer.probe import HardwareProbe, TuningCalculator, format_summary_card
-from installer.provision import _run, _write_text, sanitized_detail, host_maintenance, ProvisionError
+from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, format_summary_card
+from installer.provision import (_run as provision_command, _write_text as publish_text, sanitized_detail as redact_detail,
+                                 host_maintenance, ProvisionError)
 from installer import install_scope as scope
-from maintenance import MaintenanceBusy
+from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
                         verify_payload, preflight_cron_install)
-from install_recovery import JOIN_ENV, installation, unit_details
+from install_recovery import JOIN_ENV, InstallReceipt, installation, unit_details as query_unit
+
+
+class HostCommand(Protocol):
+    """The provisioner's synchronous command interface consumed by installation phases."""
+
+    def __call__(self, cmd: list[str], *, phase: str, maintenance_lock: MaintenanceLock | None = None,
+                 hold_lease: bool = False) -> subprocess.CompletedProcess[str]:
+        """Execute one required host command under an optional lease.
+        Why: Native validation and publication must propagate the child's failure.
+        Args: cmd is an argument vector, phase identifies the operation, maintenance_lock owns the lease and hold_lease keeps it in the waiting launcher.
+        How: The provisioner captures text output and raises ProvisionError for a failed required command.
+        Returns: The successful subprocess result, including stdout for readiness checks.
+        """
+        ...
+
+
+# Declare the subset of each historical collaborator used by the TUI. The
+# command, version writer and systemd observer remain owned by their modules.
+_run: HostCommand = provision_command
+_write_text: Callable[[str, str], None] = publish_text
+sanitized_detail: Callable[[object], str] = redact_detail
+provision_error: Callable[[str, str, str], ProvisionError] = ProvisionError
+unit_details: Callable[[str, str, str, str], dict[str, str]] = query_unit
+
+class HostAudit(TypedDict):
+    """Installed package and repository observations used by the preflight display."""
+
+    has_conflicts: bool
+    installed_map: dict[str, list[str]]
+    stale_repos: list[str]
+    stale_keys: list[str]
+    total_packages: int
+
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
-                 transactional: bool = False):
+                 transactional: bool = False) -> None:
+        """Initialize one installer session.
+        Why: Phases share the selected runtime, lease and recovery receipt.
+        Args: dry_run selects simulation, non_interactive selects unattended execution, php_ver is the primary series and transactional enables recovery.
+        How: Initialize empty phase results and leave the host untouched.
+        Returns: None.
+        """
         self.dry_run = dry_run
         self.non_interactive = non_interactive
         self.selected_php = php_ver
-        self.completed_phases = []
-        self.failed_phase = None
-        self.warnings = []
-        self.maintenance_lock = None
+        self.completed_phases: list[str] = []
+        self.failed_phase: str | None = None
+        self.warnings: list[str] = []
+        self.maintenance_lock: MaintenanceLock | None = None
         self.transactional = transactional
-        self.receipt = None
+        self.receipt: InstallReceipt | None = None
         self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    def audit_environment(self) -> Dict[str, Any]:
-        """Detects pre-installed conflicting packages, stale repository lists, and invalid keys."""
+    def audit_environment(self) -> HostAudit:
+        """Inventory installed packages and repository files.
+        Why: The operator needs to see existing packages before package metadata preflight.
+        Args: None.
+        How: Read dpkg status and match known repository and key paths without changing them.
+        Returns: Observed package names, suspect paths, total package count and a preflight flag.
+        """
         categories = {
             "Web Tier": ["angie", "angie-module-brotli", "nginx", "nginx-common", "nginx-core", "nginx-full", "apache2", "apache2-bin", "apache2-data"],
             "Database Tier": ["mariadb-server", "mariadb-client", "mariadb-common", "mysql-server", "mysql-client", "mysql-common"],
@@ -56,7 +102,7 @@ class LeanStackInstaller:
             "PHP Runtimes": ["php-fpm", "php8.1-fpm", "php8.2-fpm", "php8.3-fpm", "php8.4-fpm", "php8.5-fpm"]
         }
         all_pkgs = [p for cat in categories.values() for p in cat]
-        installed_map = {}
+        installed_map: dict[str, list[str]] = {}
         try:
             res = subprocess.run(
                 ["dpkg-query", "-W", "-f=${binary:Package} ${Status}\n"] + all_pkgs,
@@ -113,7 +159,13 @@ class LeanStackInstaller:
             "total_packages": total_installed
         }
 
-    def render_audit_card(self, audit: Dict[str, Any]):
+    def render_audit_card(self, audit: HostAudit) -> None:
+        """Display the host preflight inventory.
+        Why: Operators need to distinguish an empty host from a populated one.
+        Args: audit is the package and repository inventory for this host.
+        How: Render the observed categories, paths and preservation policy.
+        Returns: None. Writes the operator card to stdout.
+        """
         if not audit["has_conflicts"]:
             lines = [
                 f"{Style.BOLD}{Style.BRIGHT_GREEN}✔ Host environment is clean and verified!{Style.RESET}",
@@ -150,7 +202,13 @@ class LeanStackInstaller:
         ])
         print(render_card("PRE-FLIGHT SYSTEM & PACKAGE AUDIT", lines, width=76, color=Style.YELLOW))
 
-    def _fail_phase(self, title, error, spinner):
+    def _fail_phase(self, title: str, error: Exception, spinner: ProgressSpinner) -> NoReturn:
+        """Stop at the failed installer phase.
+        Why: Later phases cannot depend on partial host publication.
+        Args: title identifies the phase, error is the failure and spinner owns its status line.
+        How: Record the failed phase and report sanitized details and completed work.
+        Returns: Never returns. Exits with status 1.
+        """
         self.failed_phase = title
         spinner.fail(f"{title} - ERROR: {sanitized_detail(error)}")
         print("Completed phases: " + ("; ".join(self.completed_phases) or "none"), file=sys.stderr)
@@ -161,7 +219,13 @@ class LeanStackInstaller:
         raise SystemExit(1)
 
     @contextmanager
-    def _maintenance(self):
+    def _maintenance(self) -> Iterator[MaintenanceLock | None]:
+        """Acquire or reuse the installer's host maintenance lease.
+        Why: Nested phases must retain the same owner during host mutation.
+        Args: None.
+        How: Delegate acquisition to the provisioner and restore the previous lease on every exit.
+        Returns: Yields the held lease, or None in simulation. Contention propagates.
+        """
         previous = self.maintenance_lock
         with host_maintenance(previous, dry_run=self.dry_run) as lock:
             self.maintenance_lock = lock
@@ -170,26 +234,43 @@ class LeanStackInstaller:
             finally:
                 self.maintenance_lock = previous
 
-    def sanitize_environment(self, audit: Dict[str, Any]):
+    def sanitize_environment(self, audit: HostAudit) -> None:
+        """Run package metadata preflight under the maintenance lease.
+        Why: Direct callers and the full installer must use the same ownership rule.
+        Args: audit captures the observed package and repository state.
+        How: Hold the lease and invoke the package preflight phase.
+        Returns: None on success. Preflight failures stop installation.
+        """
         with self._maintenance():
             return self._sanitize_environment(audit)
 
-    def _sanitize_environment(self, audit: Dict[str, Any]):
-        """Keep the legacy entry point, but never purge an existing host automatically."""
+    def _sanitize_environment(self, audit: HostAudit) -> None:
+        """Check package metadata while preserving installed services.
+        Why: A populated host needs an explicit package-manager error before provisioning.
+        Args: audit is the preflight inventory associated with this phase.
+        How: Simulate for a dry run or execute the checked APT update and record completion.
+        Returns: None on success. A failed command stops this phase.
+        """
         title = "Non-destructive package preflight"
         spinner = ProgressSpinner(title)
         if self.dry_run:
             spinner.success("Package preflight simulation; existing host is unchanged.")
             return
         try:
-            options = {'maintenance_lock': self.maintenance_lock, 'hold_lease': True} if self.receipt else {}
-            _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase=title, **options)
+            _run(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase=title,
+                 maintenance_lock=self.maintenance_lock if self.receipt else None, hold_lease=bool(self.receipt))
         except Exception as error:
             self._fail_phase(title, error, spinner)
         self.completed_phases.append(title)
         spinner.success("Package metadata checked; existing packages, repositories and data preserved.")
 
-    def run(self):
+    def run(self) -> None:
+        """Run the public installer workflow.
+        Why: Interactive and unattended installation must share the provisioning phases.
+        Args: None.
+        How: Resolve tuning and operator selections, inventory the host and run deployment with its lease and optional recovery receipt.
+        Returns: None on success. Cancellation, contention and provisioning failures propagate.
+        """
         clear_screen()
         print(render_banner())
 
@@ -244,11 +325,23 @@ class LeanStackInstaller:
                 self.execute_pipeline(profile_data)
             self.render_completion_card()
 
-    def execute_pipeline(self, tuning_data: Dict[str, Any]):
+    def execute_pipeline(self, tuning_data: TuningDocument) -> None:
+        """Run all installation phases under one lease.
+        Why: Programmatic pipeline callers need the same exclusion as the public installer.
+        Args: tuning_data is the resolved host tuning document.
+        How: Reuse an active lease or acquire one before entering the phase sequence.
+        Returns: None on success. Contention and phase failures propagate.
+        """
         with self._maintenance():
             return self._execute_pipeline(tuning_data)
 
-    def _execute_pipeline(self, tuning_data: Dict[str, Any]):
+    def _execute_pipeline(self, tuning_data: TuningDocument) -> None:
+        """Execute and report the ordered installation phases.
+        Why: A successful deployment requires all preceding phases to finish.
+        Args: tuning_data contains the resolved service settings shared by the phases.
+        How: Invoke provisioning, control-plane publication and background deployment in order, recording each result.
+        Returns: None on success. Stop on the first failed phase.
+        """
         phases = [
             ("Provision Valkey, MariaDB, Angie, and PHP from the tuning profile", self._run_provision),
             ("Phase 6: Master Control Plane (Deploying /usr/local/bin/cpctl)", self._run_phase6),
@@ -274,11 +367,23 @@ class LeanStackInstaller:
             except Exception as e:
                 self._fail_phase(title, e, spinner)
 
-    def _run_provision(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _run_provision(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Provision host services under the installation lease.
+        Why: The service child must act as part of the same maintenance operation.
+        Args: tuning contains service settings and spinner owns the phase display.
+        How: Acquire or reuse the lease before starting the checked provisioning child.
+        Returns: None on success. Child or lease failures propagate.
+        """
         with self._maintenance():
             return self._provision_child(tuning, spinner)
 
-    def _provision_child(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _provision_child(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Pass the tuning document to the service provisioner.
+        Why: The subprocess must receive the selected PHP and recovery operation with bounded descriptor inheritance.
+        Args: tuning is the effective host document and spinner is the pipeline's progress display.
+        How: Send JSON on stdin, pass the held lease, check child status and refresh the receipt after success.
+        Returns: None on success. Unsupported targets and child failures raise RuntimeError.
+        """
         if not self.dry_run and os.path.abspath(os.environ.get("LEANSTACK_ROOT", "/")) != "/":
             raise RuntimeError("Offline roots require installer.provision --root; the host TUI cannot certify an offline render as deployment.")
         cmd = [
@@ -288,18 +393,25 @@ class LeanStackInstaller:
         ]
         if self.dry_run:
             cmd.append("--dry-run")
-        options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
+        env = None
+        pass_fds: tuple[int, ...] = ()
+        if self.maintenance_lock:
+            options = self.maintenance_lock.child_options()
+            env, pass_fds = options["env"], options["pass_fds"]
         if self.receipt:
-            options['env'][JOIN_ENV] = self.receipt.directory.name
+            if env is None:
+                raise RuntimeError("Installer receipt requires a held maintenance lease")
+            env[JOIN_ENV] = self.receipt.directory.name
         proc = subprocess.run(cmd, input=json.dumps(tuning), text=True, cwd=self.base_dir,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, pass_fds=pass_fds)
         if proc.returncode != 0:
             for line in proc.stderr.splitlines():
                 if line.startswith("Completed phases:"):
                     print("Provisioning " + sanitized_detail(line), file=sys.stderr)
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "provision failed")
         if self.receipt:
-            self.receipt.reload()
+            # The legacy receipt reader checks the lease and reloads the child's durable journal.
+            self.receipt.reload()  # type: ignore[no-untyped-call]
         if proc.stderr.strip():
             warning = sanitized_detail(proc.stderr)
             self.warnings.append(warning)
@@ -307,13 +419,25 @@ class LeanStackInstaller:
         if self.dry_run and f"php{self.selected_php}" not in proc.stdout:
             raise RuntimeError(f"provision dry-run did not list php{self.selected_php}")
 
-    def _run_phase6(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _run_phase6(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Publish the local control plane under recovery tracking.
+        Why: Command and template changes must be attributable to the installation.
+        Args: tuning holds the host settings and spinner is the phase display.
+        How: Acquire the lease and record the control-plane paths around publication.
+        Returns: None on success. Publication and recovery failures propagate.
+        """
         with self._maintenance():
             paths = scope.control_paths(Path(self.base_dir)) if self.receipt else ()
             with scope.record(self.receipt, 'control plane deployment', paths):
                 return self._deploy_control_plane(tuning, spinner)
 
-    def _deploy_control_plane(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _deploy_control_plane(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Install and verify commands, templates and the control registry.
+        Why: The installer must record a usable CLI before reporting its installed version.
+        Args: tuning is the resolved service document and spinner is the phase display.
+        How: Publish helpers and commands, verify deployed files, migrate the schema and write the version record.
+        Returns: None on success. Missing or invalid payloads and failed commands stop publication.
+        """
         if self.dry_run:
             time.sleep(0.3)
             return
@@ -412,14 +536,25 @@ class LeanStackInstaller:
         }
         _write_text("/etc/leanstack/version.json", json.dumps(version_data, indent=2))
 
-    def _run_phase7(self, tuning: Dict[str, Any], spinner: ProgressSpinner):
+    def _run_phase7(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Deploy background services inside the installer transaction.
+        Why: Unit files and activation state must be recoverable together.
+        Args: tuning contains host settings and spinner is the phase display.
+        How: Hold the lease and record the known background files and units during deployment.
+        Returns: None on success. Activation and recovery failures propagate.
+        """
         with self._maintenance():
             paths = scope.background_paths(Path(self.base_dir), self.receipt.root) if self.receipt else ()
             with scope.record(self.receipt, 'background service deployment', paths, units=BACKGROUND_UNITS):
                 return self._deploy_background_units(tuning, spinner)
 
-    def _deploy_background_units(self, tuning: Dict[str, Any], spinner: ProgressSpinner) -> None:
-        """Install host jobs under the maintenance lease and preserve a running or paused cron timer."""
+    def _deploy_background_units(self, tuning: TuningDocument, spinner: ProgressSpinner) -> None:
+        """Install host jobs and preserve the operator's cron timer policy.
+        Why: Upgrades must honor a paused timer while checking new service activation.
+        Args: tuning contains the host settings and spinner is the phase display.
+        How: Observe existing timers, publish units, restore their activation policy and check readiness when transactional.
+        Returns: None on success. A policy mismatch or failed readiness check raises ProvisionError.
+        """
         if self.dry_run:
             time.sleep(0.3)
             return
@@ -444,16 +579,22 @@ class LeanStackInstaller:
             if (observed.get("LoadState") != "loaded" or observed.get("ActiveState") != prior["ActiveState"]
                     or observed.get("UnitFileState") not in ("disabled", "indirect", "static", "enabled")
                     or (observed["UnitFileState"] == "enabled") != (prior["UnitFileState"] == "enabled")):
-                raise ProvisionError("postcheck", "cron timer", "Operator timer settings changed during installation")
+                raise provision_error("postcheck", "cron timer", "Operator timer settings changed during installation")
         if self.receipt:
             for unit in selected:
                 run(["systemctl", "is-active", "--quiet", unit])
             ready = run(["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
                          "--max-time", "5", "http://127.0.0.1:9089/__leanstack_ready"])
             if ready.stdout != "leanstack-angie-ready\n":
-                raise ProvisionError('postcheck', 'Angie readiness', 'Unexpected response body')
+                raise provision_error('postcheck', 'Angie readiness', 'Unexpected response body')
 
-    def render_completion_card(self):
+    def render_completion_card(self) -> None:
+        """Summarize a completed installer or simulation run.
+        Why: Operators need an accurate result and the installed CLI entry points.
+        Args: None.
+        How: Render the dry-run result or the active PHP series and available commands.
+        Returns: None. Writes the result to stdout.
+        """
         title = "LEANSTACK DRY RUN COMPLETE" if self.dry_run else "LEANSTACK DEPLOYMENT COMPLETE"
         if self.dry_run:
             print("\n" + render_card(title, ["Simulation complete. No deployment was performed."], width=76, color=Style.BRIGHT_CYAN))
@@ -477,7 +618,13 @@ class LeanStackInstaller:
             content.append("Completed with warnings; review the optional-operation warnings above.")
         print("\n" + render_card(title, content, width=76, color=Style.BRIGHT_GREEN))
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
+    """Dispatch the installer command.
+    Why: Shell and module entry points use the same arguments and exit statuses.
+    Args: argv is the optional argument list. None uses the process arguments.
+    How: Select the PHP series and execution mode, run the installer and sanitize reported failures.
+    Returns: Status 0 on success, 75 on contention or 1 on a handled failure. Argument errors use argparse status.
+    """
     parser = argparse.ArgumentParser(description="LeanStack TUI Installer")
     parser.add_argument("--dry-run", action="store_true", help="Simulate installation without modifying host system")
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")

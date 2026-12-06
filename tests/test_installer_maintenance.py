@@ -143,8 +143,7 @@ class InstallerMaintenanceTests(unittest.TestCase):
 
 
 def bootstrap_fixture(test):
-    # The public installer checks all ancestors. CI scratch may be on a group-writable checkout.
-    temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-", dir="/tmp")
+    temporary = tempfile.TemporaryDirectory(prefix="ls-bootstrap-")
     test.addCleanup(temporary.cleanup)
     root = Path(temporary.name)
     for name in ('bin', 'run', 'etc/apt/sources.list.d', 'installer', '.git', 'core/bin', 'core/lib'):
@@ -161,6 +160,9 @@ def bootstrap_fixture(test):
     (root / 'core/version.json').write_text('{"version":"1.3.2"}')
     (root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\nNAME=Ubuntu\n')
     source = (ROOT / 'install.sh').read_text().replace('[ "$EUID" -ne 0 ]', '[ 0 -ne 0 ]')
+    # The fixture directory represents /. Check its descendants as on the real host.
+    source = source.replace('while [[ -n "$parent" ]]; do',
+                            'while [[ -n "$parent" && "$parent" != "$FIXTURE" ]]; do')
     source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
     source = source.replace('TMP_PAYLOAD="/tmp/leanstack_dryrun_$$"', f'TMP_PAYLOAD="{root}/dryrun-$$"')
     for prefix in ('/etc/', '/var/', '/run/', '/opt/'):

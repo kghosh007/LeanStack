@@ -92,6 +92,12 @@ class BootstrapReliabilityTests(unittest.TestCase):
         link = self.root / 'alias'
         link.symlink_to(config)
         self.assertEqual(self.run_bootstrap('--config', str(link), '--print-config').returncode, 2)
+        shared = self.root / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        moved = shared / 'host.conf'
+        config.rename(moved)
+        self.assertEqual(self.run_bootstrap('--config', str(moved), '--print-config').returncode, 2)
         self.assertFalse(self.calls())
 
     def test_prompt_reaches_same_child_and_cancel_leaves_no_installation(self):

@@ -1,6 +1,6 @@
 # LeanStack feature and delivery tracker
 
-**Next local CLI outcome: HO-03, recoverable PHP pool changes.** As of 7 December 2026, seven of nine acceptance checks have passed. Two remain on the scheduled path to **4/20 local CLI and 30/53 overall**. Its two prerequisites, AR-02 and AR-03, have passed in their recorded scopes. Next, switch a managed shared tenant between PHP versions. [HO-03 checklist](#ho-03-acceptance-checklist) · [Shared placement checklist](#shared-placement-acceptance-checklist)
+**Next local CLI outcome: HO-03, recoverable PHP pool changes.** As of 7 December 2026, eight of nine acceptance checks have passed. One remains on the scheduled path to **4/20 local CLI and 30/53 overall**. Its two prerequisites, AR-02 and AR-03, have passed in their recorded scopes. Next, qualify create, resize and version switching together on one installed candidate. [HO-03 checklist](#ho-03-acceptance-checklist) · [Shared placement checklist](#shared-placement-acceptance-checklist)
 
 **Progress on 7 December 2026.** 29 of 53 tasks are complete within their recorded scope. Of the remaining 24 tasks, 14 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
@@ -84,7 +84,7 @@ Keep shell bootstrap, SQLite, systemd, the existing maintenance lease and native
 
 ### HO-03 acceptance checklist
 
-Baseline `89c1040`, Ubuntu 24.04 amd64. One check represents one observable result. **7 passed, 2 remaining.** Finish the open rows in order. A row advances when its acceptance evidence is recorded. A failed check stays on the same row. The installed CLI and compatibility alias are `lsctl` and `cpctl`.
+Baseline `89c1040`, Ubuntu 24.04 amd64. One check represents one observable result. **8 passed, 1 remaining.** Finish the open rows in order. A row advances when its acceptance evidence is recorded. A failed check stays on the same row. The installed CLI and compatibility alias are `lsctl` and `cpctl`.
 
 | Check | Status | What passed or what will close the check |
 | --- | --- | --- |
@@ -95,8 +95,8 @@ Baseline `89c1040`, Ubuntu 24.04 amd64. One check represents one observable resu
 | 5. Add a site to a busy shared PHP version (#0335) | Passed | The busy create returned 75 with the pool still staged. The 12-second same-version request completed. Retry by domain through the other alias registered one site. Both other neighbors served 146 requests each. [Installed hot create](evidence/PL-03.md#adding-a-pool-to-a-serving-php-version) |
 | 6. Withdraw a managed shared pool | Passed | Installed retirement recovered after a kernel reload with PHP 8.3 peers and after stopping the last PHP 8.5 pool. Both retries retained the original backup, and capacity admission refused during interruption. [Installed retirement](evidence/PL-03.md#managed-shared-pool-retirement) |
 | 7. Recover an interrupted package-managed version switch | Passed | On the guarded guest, interrupting each of four boundaries recovered the dedicated site through the other alias. A fresh request reached PHP 8.4 after retry and PHP 8.3 after reversal. [Installed switch recovery](evidence/HO-03.md#recover-an-interrupted-package-managed-switch) |
-| 8. Switch a managed shared site between PHP versions | Next | Reuse checked activation and withdrawal on both versions. Verify admission during overlap, a busy destination, rollback and interrupted retry. The site keeps its UID and placement, the host respects the worker cap, and neighbors continue serving. |
-| 9. Qualify the common PHP publication path | Open | Confirm create, resize and version switch use the PHP owner's admission, validation, activation and readback as applicable. Exercise both aliases on one candidate. Record a refused change before publication, rollback with the previous generation serving, a successful retry on the expected version/socket and neighbor traffic. Attach installed results and the engineering checks to HO-03. |
+| 8. Switch a managed shared site between PHP versions | Passed | Both aliases recovered after four interruptions, a busy destination and a failed reload. Three neighbors served throughout with at most four sampled shared workers. [Managed switch](evidence/HO-03.md#managed-shared-version-switch) |
+| 9. Qualify the common PHP publication path | Next | Confirm create, resize and version switch use the PHP owner's admission, validation, activation and readback as applicable. Exercise both aliases on one candidate. Record a refused change before publication, rollback with the previous generation serving, a successful retry on the expected version/socket and neighbor traffic. Attach installed results and the engineering checks to HO-03. |
 
 Checks 5 and 6 also advance shared placement. When check 9 passes and the preceding eight are green, mark HO-03 done once in both release totals. Gate 5 has additional acceptance criteria below.
 

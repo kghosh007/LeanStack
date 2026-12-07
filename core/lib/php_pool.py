@@ -150,10 +150,10 @@ def activate_shared_create(pool: Path) -> None:
         raise SharedPoolBusy(f"{unit}: service is transitioning. Retry shared PHP activation.")
 
 
-def shared_withdrawal_source(pool: Path, socket: Path) -> Path | None:
+def shared_withdrawal_source(pool: Path, socket: Path, peer: Path | None = None) -> Path | None:
     """Identify the registered pool or its retained withdrawal record.
     Why: Retirement must never withdraw another tenant's listener or overlook an interrupted resize or version switch.
-    Args: pool is the absolute managed target derived from the registration; socket is its expected Unix listener.
+    Args: pool is the absolute managed target derived from the registration, socket is its expected Unix listener and peer is the other pool verified by a version-switch checkpoint, or None during retirement.
     How: Check the trusted directory and every pool file for this account across versions. Match the selected declaration's section, owner and socket.
     Returns: The live or retiring pool, or None after completed withdrawal. Conflicting or unsafe paths raise ValueError before teardown.
     """
@@ -169,7 +169,7 @@ def shared_withdrawal_source(pool: Path, socket: Path) -> Path | None:
         if info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise ValueError(f"Unsafe PHP configuration directory {directory}")
     found = [p for pattern in ("*/fpm/pool.d/", "*/fpm/leanstack-shared/pool.d/")
-             for p in php.glob(pattern + pool.name + "*")]
+             for p in php.glob(pattern + pool.name + "*") if p != peer]
     if not found:
         return None
     if len(found) != 1 or found[0] not in (pool, retiring):
@@ -184,14 +184,14 @@ def shared_withdrawal_source(pool: Path, socket: Path) -> Path | None:
     return source
 
 
-def withdraw_shared_pool(pool: Path, socket: Path) -> None:
+def withdraw_shared_pool(pool: Path, socket: Path, peer: Path | None = None) -> None:
     """Withdraw one managed include while retaining the retirement checkpoint for the caller.
     Why: Another tenant may share the same master, while an empty master must stay stopped across boot.
-    Args: pool and socket identify the checked registration under the host lease. The CLI has already withdrawn the site's route.
+    Args: pool and socket identify the checked registration under the host lease. The site route no longer uses this socket. An optional peer names the other pool verified by a version-switch checkpoint.
     How: Drain and reload when peers remain. For the last pool, disable and stop its unit. Retain the renamed file until the CLI confirms kernel listener retirement.
     Returns: None once FPM releases its configuration. Busy or uncertain activation raises and preserves the target or its replay record.
     """
-    source = shared_withdrawal_source(pool, socket)
+    source = shared_withdrawal_source(pool, socket, peer)
     if source is None:
         return
     master = pool.parent.parent
@@ -246,16 +246,30 @@ def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | Non
     Returns: None on success. A failed reload or readback retains the resize journal.
     """
     master = pool.parent.parent
-    version = master.parent.parent.name
     reload_shared_master(master, pending.publish if pending is not None else None)
+    verify_shared_pool(pool, domain)
+
+
+def verify_shared_pool(pool: Path, domain: str) -> None:
+    """Confirm a single site's serving socket and the shared worker budget after activation.
+    Why: Pool creation, resize and version changes require the same runtime observations.
+    Args: pool identifies the selected Unix account and PHP version, and domain selects its fixed revision probe.
+    How: Ask the socket for the managed revision and check allocator activity and the kernel task ceilings.
+    Returns: None on success. A missing probe or unverified budget raises before registration can advance.
+    """
+    version = pool.parent.parent.parent.parent.name
     user = pool.stem
     socket = Path(os.environ.get("LEANSTACK_RUN_PHP_DIR", "/run/php")) / f"php{version}-{user}.sock"
     status = Path(os.environ.get("LEANSTACK_ANGIE_DIR", "/etc/angie")) / "tenant-custom" / domain / ".leanstack-status"
     verify_fpm_revision(socket, Path("/home") / user / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php", domain, status)
     slots = shared_worker_limit(Path("/etc/lsctl/shared-php.conf"))
     subprocess.run(["systemctl", "is-active", "--quiet", "ls-shared-php.service"], check=True, timeout=10)
-    if not shared_runtime_active(Path("/"), {version}, slots):
-        raise RuntimeError(f"PHP {version}: could not confirm the host limit of {slots} shared workers")
+    # A second version may still be re-executing after interruption. Require a complete live inventory.
+    deadline = time.monotonic() + 12
+    while not shared_runtime_active(Path("/"), {version}, slots):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"PHP {version}: could not confirm the host limit of {slots} shared workers")
+        time.sleep(0.1)
 
 
 def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, mode: str, settings: Sequence[str],

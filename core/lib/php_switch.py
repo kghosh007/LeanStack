@@ -10,8 +10,9 @@ from typing import Sequence
 
 from backup import sync_directory
 from maintenance import MaintenanceLock
-from php_pool import revision, site_route
+from php_pool import activate_shared_create, revision, site_route, verify_shared_pool, withdraw_shared_pool
 from recovery import content_metadata, replace_file, signature, write_operation
+from shared_php import SharedPoolBusy, prepare
 
 
 def metadata(path: Path) -> dict[str, object]:
@@ -32,11 +33,11 @@ def checkpoint(action: str, registry: Path, site_id: str, domain: str, user: str
                requested: str, managed: str, lock: MaintenanceLock) -> str:
     """Start, inspect, unwind or finish the journal of one installed site:php operation.
     Why: SQLite, Angie and two PHP services acknowledge different steps; the committed PHP version selects the recovery direction.
-    Args: action selects begin, inspect, restore-route or finish. The registry, site_id, domain and user identify the locked site. The observed and requested values are PHP series, managed is the registry pool type, and lock owns host maintenance.
+    Args: action selects begin, inspect, activate, withdraw, restore-route or finish. The registry, site_id, domain and user identify the locked site. The observed and requested values are PHP series, managed is the registry pool type, and lock owns host maintenance.
     How: Retain verified before and after files privately before publication. Rebuild all target paths from the registration and compare active and temporary files against the recorded generations on every replay.
     Returns: The original PHP version. Changed identities or files, incomplete service cleanup and conflicting retries raise without discarding the journal.
     """
-    if (action not in ("begin", "inspect", "restore-route", "finish") or not re.fullmatch(r"[1-9][0-9]*", site_id)
+    if (action not in ("begin", "inspect", "activate", "withdraw", "restore-route", "finish") or not re.fullmatch(r"[1-9][0-9]*", site_id)
             or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) or not re.fullmatch(r"[a-zA-Z0-9.-]+", domain)
             or any(not re.fullmatch(r"8\.[1-5]", v) for v in (observed, requested))):
         raise ValueError("Invalid registered PHP switch request.")
@@ -99,7 +100,7 @@ def checkpoint(action: str, registry: Path, site_id: str, domain: str, user: str
     active_target = target.with_suffix(".conf.retiring")
     backup = vhost.with_suffix(".conf.bak")
     route_stage = vhost.with_suffix(".conf.staged")
-    pool_stage = target.with_suffix(".conf.staged")
+    pool_stage = target.with_suffix(".conf.ready" if managed == "shared-master" else ".conf.staged")
     allowed = {source: (before,), active_source: (before,), target: (after,), active_target: (after,),
                vhost: (original, routed), backup: (original,), route_stage: (original, routed), pool_stage: (before, after)}
     for path, generations in allowed.items():
@@ -111,7 +112,23 @@ def checkpoint(action: str, registry: Path, site_id: str, domain: str, user: str
     if (not vhost.exists() or not (target if committed else source).is_file()
             or (committed and metadata(vhost) != routed)):
         raise ValueError(f"Cannot confirm the registered PHP route and pool. Review {journal}")
-    if action == "restore-route":
+    if action in ("activate", "withdraw"):
+        if managed != "shared-master" or root != Path("/"):
+            raise ValueError("Shared PHP activation requires the installed managed runtime.")
+        if action == "activate":
+            if committed or target.exists() or pool_stage.exists():
+                raise ValueError("Shared destination already published or staged. Resume the PHP switch.")
+            prepare(root, requested)
+            saved = journal / "new.pool"
+            info = saved.stat()
+            replace_file(saved, pool_stage, (info.st_uid, info.st_gid))
+            activate_shared_create(target)
+            verify_shared_pool(target, domain)
+        else:
+            kept, departed = (target, source) if committed else (source, target)
+            verify_shared_pool(kept, domain)
+            withdraw_shared_pool(departed, Path(sockets[0 if committed else 1]), kept)
+    elif action == "restore-route":
         if committed:
             raise ValueError("The destination PHP registration already committed.")
         saved = journal / "old.route"
@@ -143,6 +160,9 @@ def main(args: Sequence[str]) -> int:
         action, db, site_id, domain, user, observed, requested, managed = args
         with MaintenanceLock() as lock:
             print(checkpoint(action, Path(db), site_id, domain, user, observed, requested, managed, lock))
+    except SharedPoolBusy as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 75
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 1

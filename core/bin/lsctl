@@ -427,14 +427,31 @@ reload_switch_route() {
     fi
 }
 
+# Release the PHP allocation opposite the committed registration, including an interrupted withdrawal.
+# Args: $1 is the PHP series read back from the registration.
+# Stdout: native activation diagnostics.
+# Returns: zero only when the old socket has no kernel listener. Failure retains the switch record.
+release_switch_pool() {
+    local registered="$1" pool="$NEW_POOL" socket="$NEW_SOCKET" version="$NEW_PHP"
+    if [[ "$registered" == "$NEW_PHP" ]]; then pool="$OLD_POOL" socket="$OLD_SOCKET" version="$OLD_PHP"; fi
+    if [[ "$POOL_TYPE" == shared-master ]]; then
+        if [[ -f "$pool" || -f "$pool.retiring" ]]; then switch_record withdraw "$registered" >/dev/null || return $?; fi
+    else
+        if [[ -f "$pool.retiring" ]]; then mv -T -- "$pool.retiring" "$pool" || return $?; fi
+        if [[ -f "$pool" ]]; then withdraw_fpm_pool "$pool" "$socket" "$version" || return $?; fi
+    fi
+    wait_pool_withdrawal "$socket" "$pool.retiring" || return $?
+    if [[ "$POOL_TYPE" == shared-master ]]; then rm -f -- "$socket" "$pool.retiring" || return $?; fi
+}
+
 # Recover an interrupted version switch after checking the immutable file generations.
 # Args: $1 is the PHP version read back from the registration.
 # Stdout: native validation and activation diagnostics.
 # Returns: zero once the committed route serves and the other allocation is withdrawn. Failure retains the checkpoint.
 recover_php_switch() {
-    local registered="$1" departed="$NEW_POOL" socket="$NEW_SOCKET" version="$NEW_PHP" serving="$OLD_SOCKET" listener
+    local registered="$1" serving="$OLD_SOCKET"
     if [[ "$registered" == "$NEW_PHP" ]]; then
-        departed="$OLD_POOL" socket="$OLD_SOCKET" version="$OLD_PHP" serving="$NEW_SOCKET"
+        serving="$NEW_SOCKET"
     else
         switch_record restore-route "$registered" >/dev/null || return $?
     fi
@@ -446,11 +463,7 @@ recover_php_switch() {
     fi
     angie -t || return $?
     reload_switch_route || return $?
-    # During withdrawal, the retained name is the same verified pool outside the include glob.
-    if [[ -f "$departed.retiring" ]]; then mv -T -- "$departed.retiring" "$departed" || return $?; fi
-    if [[ -f "$departed" ]]; then withdraw_fpm_pool "$departed" "$socket" "$version" || return $?; fi
-    listener=$(site_fpm_listener "$socket") || return $?
-    [[ -z "$listener" ]] || { echo "ERROR: Previous PHP listener still serves at $socket." >&2; return 1; }
+    release_switch_pool "$registered" || return $?
     if [[ "$registered" == "$NEW_PHP" && -d "$SITE_CACHE_DIR" ]]; then
         find "$SITE_CACHE_DIR" -type f -delete || return $?
     fi
@@ -1098,12 +1111,27 @@ site_fpm_listener() {
     }' /proc/net/unix
 }
 
+# Wait for FPM to release a listener after its master accepted a new configuration.
+# Args: $1 is the expected Unix socket and $2 the retained include for diagnostics.
+# Stdout: none.
+# Returns: zero once the kernel reports no listener. A failed observation or four-second timeout keeps the retirement record.
+wait_pool_withdrawal() {
+    local socket="$1" retiring="$2" attempt listener
+    for attempt in {0..8}; do
+        listener=$(site_fpm_listener "$socket") || return $?
+        [[ -z "$listener" ]] && return 0
+        [[ "$attempt" == 8 ]] || sleep 0.5
+    done
+    echo "ERROR: PHP still accepts connections for $DOMAIN at $socket. Retained $retiring for retry." >&2
+    return 1
+}
+
 # Withdraw the selected registration's vhost and pools while the host maintenance lease is held.
 # Args: none. Uses the validated registry identity and resource paths after the dump checkpoint.
 # Stdout: native command diagnostics. The registration stays reserved until the caller finishes.
 # Returns: nonzero on validation, activation, ambiguous pool ownership or an outstanding listener.
 withdraw_site_services() {
-    local php_root version pool retiring socket listener attempt status
+    local php_root version pool retiring socket status
     # The verified retirement checkpoint requires Angie validation and reload on every replay.
     rm -f -- "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "$ZONE_FILE"
     angie -t || {
@@ -1128,16 +1156,7 @@ withdraw_site_services() {
             withdraw_package_site_pool "$pool" "$socket" "$version" || return $?
         fi
         retiring="$pool.retiring"
-        # A systemd acknowledgement can precede the release of the kernel listener.
-        for attempt in {0..8}; do
-            listener=$(site_fpm_listener "$socket") || return $?
-            [[ -n "$listener" && "$attempt" != 8 ]] || break
-            sleep 0.5
-        done
-        if [[ -n "$listener" ]]; then
-            echo "ERROR: PHP $version still accepts connections for $DOMAIN. Retained $retiring for retry." >&2
-            return 1
-        fi
+        wait_pool_withdrawal "$socket" "$retiring" || return $?
         rm -f -- "$socket" "$retiring" || return $?
     done
 }
@@ -2031,9 +2050,15 @@ else:
         if [[ -e "$SWITCH_RECORD" || -L "$SWITCH_RECORD" ]]; then
             OLD_PHP=$(switch_record inspect "$REGISTERED_PHP")
         fi
-        NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/pool.d/${USER_NAME}.conf"
-        require_package_pool "$OLD_PHP" "$USER_NAME"
-        OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/pool.d/${USER_NAME}.conf"
+        pool_directory=pool.d
+        if [[ "$POOL_TYPE" == shared-master ]]; then
+            pool_directory=leanstack-shared/pool.d
+            [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Managed shared PHP switching requires the installed runtime." >&2; exit 1; }
+        else
+            require_package_pool "$OLD_PHP" "$USER_NAME"
+        fi
+        NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/${pool_directory}/${USER_NAME}.conf"
+        OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/${pool_directory}/${USER_NAME}.conf"
         NEW_SOCKET="${RUN_PHP_DIR}/php${NEW_PHP}-${USER_NAME}.sock"
         OLD_SOCKET="${RUN_PHP_DIR}/php${OLD_PHP}-${USER_NAME}.sock"
         OLD_RETIRED="${OLD_POOL}.retiring"
@@ -2061,7 +2086,7 @@ else:
         if [[ "$OLD_PHP" == "$NEW_PHP" ]]; then
             # A registry commit can precede old-pool withdrawal or acknowledgement of a rollback.
             for retained in "$VHOST_BAK" "$VHOST_STAGED" "${VHOST_FILE}.retiring" \
-                    "$PHP_ROOT"/8.[1-5]/fpm/pool.d/"${USER_NAME}.conf"{,.retiring,.staged,.bak}; do
+                    "$PHP_ROOT"/8.[1-5]/fpm/{pool.d,leanstack-shared/pool.d}/"${USER_NAME}.conf"{,.retiring,.staged,.ready,.bak}; do
                 if [[ "$retained" != "$OLD_POOL" && ( -e "$retained" || -L "$retained" ) ]]; then
                     echo "ERROR: Registration already specifies PHP $NEW_PHP. Review retained resource $retained." >&2
                     exit 1
@@ -2082,7 +2107,7 @@ else:
         fi
         admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET" >/dev/null || exit 1
         leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" check-route "$VHOST_FILE" "$OLD_SOCKET"
-        for retained in "$OLD_RETIRED" "${NEW_POOL}.retiring" "${NEW_POOL}.staged" "$VHOST_BAK" "$VHOST_STAGED"; do
+        for retained in "$OLD_RETIRED" "${NEW_POOL}.retiring" "${NEW_POOL}.staged" "${NEW_POOL}.ready" "$VHOST_BAK" "$VHOST_STAGED"; do
             if [[ -e "$retained" || -L "$retained" ]]; then
                 echo "ERROR: Review retained PHP switch file $retained before retrying." >&2
                 exit 1
@@ -2090,20 +2115,29 @@ else:
         done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
         switch_record begin "$OLD_PHP" >/dev/null
-        stage_pool_revision "$OLD_POOL" "${NEW_POOL}.staged" "$NEW_SOCKET"
-        mv -T -- "${NEW_POOL}.staged" "$NEW_POOL"
-        activate_fpm_pool "$NEW_PHP" || {
-            status=$?
-            if [[ -n "$FPM_RELOAD_UNIT" ]]; then
-                echo "ERROR: PHP-FPM reload failed before switching $DOMAIN." >&2
-                withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP" || exit 1
-            else
-                echo "ERROR: PHP syntax check failed." >&2
-                rm -- "$NEW_POOL"
-            fi
-            switch_record finish "$OLD_PHP" >/dev/null
-            exit "$status"
-        }
+        if [[ "$POOL_TYPE" == shared-master ]]; then
+            switch_record activate "$OLD_PHP" >/dev/null || {
+                status=$?
+                release_switch_pool "$OLD_PHP" || exit $?
+                switch_record finish "$OLD_PHP" >/dev/null
+                exit "$status"
+            }
+        else
+            stage_pool_revision "$OLD_POOL" "${NEW_POOL}.staged" "$NEW_SOCKET"
+            mv -T -- "${NEW_POOL}.staged" "$NEW_POOL"
+            activate_fpm_pool "$NEW_PHP" || {
+                status=$?
+                if [[ -n "$FPM_RELOAD_UNIT" ]]; then
+                    echo "ERROR: PHP-FPM reload failed before switching $DOMAIN." >&2
+                    withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP" || exit 1
+                else
+                    echo "ERROR: PHP syntax check failed." >&2
+                    rm -- "$NEW_POOL"
+                fi
+                switch_record finish "$OLD_PHP" >/dev/null
+                exit "$status"
+            }
+        fi
 
         READY=0
         for i in {1..8}; do
@@ -2116,7 +2150,7 @@ else:
         done
         if [ $READY -ne 1 ]; then
             echo "ERROR: PHP-FPM socket failed to initialize." >&2
-            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            release_switch_pool "$OLD_PHP"
             switch_record finish "$OLD_PHP" >/dev/null
             exit 1
         fi
@@ -2125,7 +2159,7 @@ else:
         cp -aT -- "$VHOST_FILE" "$VHOST_STAGED"
         if ! leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" route-stage "$VHOST_STAGED" "$OLD_SOCKET" "$NEW_SOCKET"; then
             echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
-            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            release_switch_pool "$OLD_PHP"
             rm -- "$VHOST_STAGED" "$VHOST_BAK"
             switch_record finish "$OLD_PHP" >/dev/null
             exit 1
@@ -2157,14 +2191,14 @@ else:
         if (( SWITCH_STATUS != 0 )); then
             echo "ERROR: Rolling back PHP migration for $DOMAIN." >&2
             restore_config_revision "$VHOST_FILE" "$VHOST_BAK" "$RESTORE_UNIT"
-            withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            release_switch_pool "$OLD_PHP"
             switch_record finish "$OLD_PHP" >/dev/null
             exit "$SWITCH_STATUS"
         fi
         rm -- "$VHOST_BAK"
 
         # Retain the old allocation in the inventory if its release fails.
-        withdraw_fpm_pool "$OLD_POOL" "$OLD_SOCKET" "$OLD_PHP"
+        release_switch_pool "$NEW_PHP"
 
         # LS-02: Purge only per-site cache files without deleting directory structure
         SITE_CACHE="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"

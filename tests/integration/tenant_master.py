@@ -18,6 +18,8 @@ import time
 sys.path.insert(0, "/etc/lsctl/lib")
 from shared_php import ceilings
 from tenant_config import read_fpm_response
+from cron import Site, _result, _tenant_command, host_lock
+from valkey import ADMIN_CREDENTIAL, command as valkey_command, load_admin
 
 
 def run(opcache_mib):
@@ -40,6 +42,7 @@ def run(opcache_mib):
         slices = []
         groups = {}
         identities = []
+        sites = []
         probes = []
         original_sockets = []
         public = root / "listen"
@@ -59,8 +62,9 @@ def run(opcache_mib):
         clean.callback(cleanup)
         socket_paths = []
         for i, (domain, limit) in enumerate(zip(domains, (128, 256))):
-            user, version, web, kind = db.execute("SELECT user,php_version,site_path,pool_type FROM sites WHERE domain=?",
-                                                  (domain,)).fetchone()
+            site_id, user, version, web, kind = db.execute("SELECT id,user,php_version,site_path,pool_type FROM sites "
+                                                          "WHERE domain=?", (domain,)).fetchone()
+            sites.append(Site(site_id, domain, user, web, version))
             assert version == ("8.3", "8.4")[i]
             assert kind == "shared-master" and web == f"/home/{user}/htdocs"
             identities.append((version, pwd.getpwnam(user).pw_uid))
@@ -204,24 +208,47 @@ echo json_encode($out);
                     (line.split() for line in (victim / "memory.events").read_text().splitlines())}
         before = memory_events()
         uid = str(identities[0][1])
-        # Simulate cron and WP-CLI as separate PHP commands in the same slice. Only the second deliberately overruns.
-        normal = subprocess.check_output(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=" + uid,
-                  "--slice=" + slices[0], "/usr/bin/php8.3", "-r", "echo file_get_contents('/proc/self/cgroup');"])
-        assert ("/" + slices[0] + "/").encode() in normal
+        # Launch the installed cron adapter with its original result FD, UID, groups and PHP restrictions.
+        with host_lock(Path("/")):
+            read_fd, write_fd = os.pipe()
+            try:
+                args, directory, env, identity = _tenant_command(sites[0], Path("/"), write_fd)
+                prefix = ["systemd-run", "--scope", "--quiet", "--collect", "--slice=" + slices[0],
+                          "setpriv", "--reuid=" + uid, "--regid=" + str(identity["group"]), "--init-groups"]
+                job = subprocess.run([*prefix, *args], env=env, cwd=directory, pass_fds=(write_fd,),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=60)
+                os.close(write_fd)
+                write_fd = -1
+                assert _result(read_fd, job.returncode)["status"] == "ok"
+            finally:
+                if write_fd >= 0:
+                    os.close(write_fd)
+                os.close(read_fd)
         # A file keeps systemd's command-line variable expansion out of the PHP source.
         workload = root / "bounded-alloc.php"
         workload.write_text("<?php if (!str_contains(file_get_contents('/proc/self/cgroup'), '/" + slices[0] +
                             "/')) { exit(2); } $blocks=[]; for($i=0;$i<480;$i++) { "
-                            "$blocks[]=str_repeat('m',1048576); usleep(2000); }")
+                            "$blocks[]=str_repeat('m',1048576); usleep(6000); }")
         workload.chmod(0o644)
+        credentials = load_admin(Path("/") / ADMIN_CREDENTIAL)
+        def host_services():
+            assert subprocess.check_output(["mariadb", "--batch", "--skip-column-names", "-e", "SELECT 1"],
+                                           timeout=4).strip() == b"1"
+            assert valkey_command(credentials, "/run/valkey/valkey.sock", "PING") == "PONG"
+            status = json.loads(subprocess.check_output(["lsctl", "cron:status", "--json"], timeout=6))
+            assert status["errors"] == []
+        host_services()
         stress = clients.submit(subprocess.run, ["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
                                 "--uid=" + uid, "--slice=" + slices[0], "-p", "OOMScoreAdjust=500",
-                                "/usr/bin/php8.3", "-d", "memory_limit=-1", str(workload)],
+                                "/usr/bin/php8.3", "-d", "memory_limit=-1", "/usr/local/bin/wp",
+                                "--path=" + sites[0].directory, "eval-file", str(workload)],
                                 capture_output=True, timeout=25)
         served = 0
         while not stress.done():
             check(wordpress(socket_paths[1], 1), 1)
             served += 1
+            if served == 2:
+                host_services()
             time.sleep(0.05)
         result = stress.result()
         after = memory_events()
@@ -230,12 +257,46 @@ echo json_encode($out);
                           "neighbor_responses": served}), flush=True)
         assert result.returncode != 0, "The bounded PHP command completed within its allowance"
         assert after["oom_kill"] == before["oom_kill"] + 1, "Expected one tenant-local OOM kill"
-        assert served > 0, "No neighbor response completed during the overrun"
+        assert served >= 2, "No host checks overlapped the neighbor workload"
         check(wordpress(socket_paths[0], 0), 0)
+        host_services()
+        # Keep the sockets open. Observe what ondemand PHP actually releases after all workers exit.
+        deadline = time.monotonic() + 35
+        while any((group / "pids.current").read_text().strip() != "1" for group in groups.values()):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("The two fixture masters did not return to zero workers")
+            time.sleep(0.2)
+        idle_bytes = [int((g / "memory.current").read_text()) for g in groups.values()]
+        idle_ms = []
+        for i, sock in enumerate(socket_paths):
+            start = time.monotonic()
+            check(wordpress(sock, i), i)
+            idle_ms.append(round(1000 * (time.monotonic() - start), 2))
+        subprocess.run(["systemctl", "stop", *units], check=True)
+        assert all(not group.exists() for group in groups.values()) and [p.stat().st_ino for p in socket_paths] == born
+        cold_ms_per_site = []
+        for i, sock in enumerate(socket_paths):
+            start = time.monotonic()
+            first_hit = wordpress(sock, i)
+            while not first_hit.done():
+                assert time.monotonic() - start < 12
+                active = {v: g for v, g in groups.items() if (g / "pids.current").exists()}
+                version = identities[i][0]
+                if version in active:
+                    spare = ceilings(active, [version], 4)
+                    if spare[version]:
+                        with unix_socket.socket(unix_socket.AF_UNIX) as pulse:
+                            pulse.settimeout(0.25)
+                            pulse.connect(str(sock))
+                time.sleep(0.025)
+            check(first_hit, i)
+            cold_ms_per_site.append(round(1000 * (time.monotonic() - start), 2))
         print(json.dumps({"cold_pair_ms": cold_ms, "warm_request_ms": warm_ms, "active_group_bytes": resident,
                           "shared_worker_peak": peak, "tenant_oom_kills": after["oom_kill"] - before["oom_kill"],
                           "neighbor_responses_during_overrun": served, "socket_inodes_preserved": True,
-                          "wordpress": comparisons}))
+                          "wordpress": comparisons, "cron_adapter_completed": True, "wp_cli_reached_oom": True,
+                          "host_probes_during_overrun": True, "zero_worker_bytes": idle_bytes,
+                          "retained_master_first_hit_ms": idle_ms, "released_master_first_hit_ms": cold_ms_per_site}))
 
 
 if __name__ == "__main__":

@@ -11,9 +11,34 @@ sys.path.insert(0, str(ROOT / "core/lib"))
 from db import shared_activation
 from shared_php import ceilings
 import shared_php
+import php_pool
 
 
 class SharedPhpTests(unittest.TestCase):
+    def test_hot_create_leaves_staged_pool_on_busy_and_resumes_after_publication(self):
+        with tempfile.TemporaryDirectory() as folder:
+            master = Path(folder) / "8.3/fpm/leanstack-shared"
+            pools = master / "pool.d"
+            pools.mkdir(parents=True)
+            pool = pools / "tenant.conf"
+            ready = pool.with_suffix(".conf.ready")
+            ready.write_bytes(b"[tenant]\n")
+            def drained(_master, publish):
+                self.assertEqual(_master, master)
+                publish()
+            with patch.object(php_pool, "validate_resize", return_value=True), \
+                 patch.object(php_pool.subprocess, "check_output", return_value=b"active\n"):
+                with patch.object(php_pool, "reload_shared_master", side_effect=shared_php.SharedPoolBusy("busy")):
+                    with self.assertRaises(shared_php.SharedPoolBusy):
+                        php_pool.activate_shared_create(pool)
+                self.assertTrue(ready.exists())
+                self.assertFalse(pool.exists())
+                with patch.object(php_pool, "reload_shared_master", side_effect=drained):
+                    php_pool.activate_shared_create(pool)
+                    php_pool.activate_shared_create(pool)
+                self.assertFalse(ready.exists())
+                self.assertEqual(pool.read_bytes(), b"[tenant]\n")
+
     def test_resize_waits_for_the_last_worker_and_ignores_abandoned_requests(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

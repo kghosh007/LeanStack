@@ -315,22 +315,11 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 # Stdout: native service diagnostics.
 # Returns: nonzero and retains the checkpoint on uncertain activation.
 finish_shared_activation() {
-    local unit="ls-shared-fpm@${PHP_VER}.service" main="${POOL_FILE%/pool.d/*}/php-fpm.conf" attempt
+    local attempt
     create_check_account || return $?
     [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || { echo "ERROR: Missing reserved PHP identity." >&2; return 1; }
     shared_activation_record check || return $?
-    if [[ -f "${POOL_FILE}.ready" ]]; then
-        mv -nT -- "${POOL_FILE}.ready" "$POOL_FILE" && [[ ! -e "${POOL_FILE}.ready" ]] || return 1
-    fi
-    if ! leanstack_maintenance_external "/usr/sbin/php-fpm${PHP_VER}" -t -y "$main"; then
-        mv -T -- "$POOL_FILE" "${POOL_FILE}.ready"
-        return 1
-    fi
-    if systemctl is-active --quiet "$unit"; then
-        systemctl kill --kill-who=main --signal=USR2 "$unit" || return $?
-    else
-        systemctl enable --now "$unit" || return $?
-    fi
+    command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
     systemctl is-active --quiet ls-shared-php.service || return 1
     for attempt in {1..48}; do
         if [[ -S "$SOCKET_PATH" ]] && leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; then
@@ -344,7 +333,8 @@ finish_shared_activation() {
         leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "$VHOST_FILE" || return $?
         mv -nT -- "${VHOST_FILE}.ready" "$VHOST_FILE" && [[ ! -e "${VHOST_FILE}.ready" ]] || return 1
     fi
-    angie -t && systemctl reload angie && shared_activation_record finish
+    angie -t && leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" reload-vhost "$VHOST_FILE" &&
+        shared_activation_record finish
 }
 
 # Validate the admitted PHP configuration and activate it gracefully under the host lease.

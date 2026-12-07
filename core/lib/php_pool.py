@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -70,14 +71,13 @@ def validate_resize(pool: Path, candidates: Mapping[str, str], expected: bytes) 
                                        master_config=master / "php-fpm.conf")
 
 
-def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | None = None) -> None:
-    """Confirm the managed master reloaded and the selected tenant can serve again.
-    Why: Sending USR2 only acknowledges delivery. An old worker can still answer while FPM drains requests.
-    Args: pool is the registered managed pool path, domain identifies its fixed revision probe and pending is the validated resize to publish after draining.
-    How: Park new forks and wait for old workers to finish. Publish, signal the master and confirm re-exec before reopening slots and probing the tenant.
-    Returns: None after activation. A missing master, failed probe or timeout leaves recovery to the resize journal.
+def reload_shared_master(master: Path, publish: Callable[[], None] | None = None) -> None:
+    """Drain a managed PHP version and confirm its master loaded the proposed generation.
+    Why: An early USR2 can reset a neighbor's accepted FastCGI request.
+    Args: master names the version's managed directory. Under the host lease, publish installs the checked change, or None reloads the existing files.
+    How: Park forks, verify the master's identity, publish, then wait for its old address space to disappear before allowing new workers.
+    Returns: None after re-exec. A busy master raises SharedPoolBusy before publication. Later failures leave recovery to the caller's checkpoint.
     """
-    master = pool.parent.parent
     version = master.parent.parent.name
     unit = f"ls-shared-fpm@{version}.service"
     pid = int(subprocess.check_output(["systemctl", "show", "--value", "-p", "MainPID", unit], timeout=10))
@@ -86,8 +86,8 @@ def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | Non
         title = (proc / "cmdline").read_bytes().split(b"\0", 1)[0]
         if title != os.fsencode(f"php-fpm: master process ({master}/php-fpm.conf)") or not previous.read(1):
             raise ValueError(f"{unit}: expected managed PHP master")
-        if pending is not None:
-            pending.publish()
+        if publish is not None:
+            publish()
         subprocess.run(["systemctl", "kill", "--kill-who=main", "--signal=USR2", unit], check=True, timeout=10)
         deadline = time.monotonic() + 12
         # The open maps file belongs to the old address space even when exec preserves the master PID.
@@ -95,6 +95,60 @@ def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | Non
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"{unit}: graceful reload has not drained the previous PHP generation")
             time.sleep(0.1)
+
+
+def activate_shared_create(pool: Path) -> None:
+    """Activate a shared pool bound to the CLI's verified pending registration.
+    Why: A second tenant on a serving PHP version must preserve requests accepted by the first tenant.
+    Args: pool names the absolute managed pool target. The caller holds the host lease and has verified the staged or published bytes against the create checkpoint.
+    How: Validate the prospective config privately. Publish after a live master drains, or start the first master. Reuse the published file on an interrupted retry.
+    Returns: None after activation. Busy and indeterminate services leave the checkpoint available for retry. Invalid input and failed activation raise errors.
+    """
+    master = pool.parent.parent
+    version = master.parent.parent.name
+    if (master.name != "leanstack-shared" or pool.parent.name != "pool.d" or pool.resolve() != pool
+            or not re.fullmatch(r"8\.[1-5]", version) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}\.conf", pool.name)):
+        raise ValueError("Invalid managed PHP pool target.")
+    ready = pool.with_suffix(".conf.ready")
+    staged = os.path.lexists(ready)
+    if staged == os.path.lexists(pool):
+        raise ValueError("Expected exactly one staged or published shared PHP pool.")
+    source = ready if staged else pool
+    if not validate_resize(pool, {str(pool): str(source)}, source.read_bytes()):
+        raise ValueError("The pending shared PHP pool failed native validation.")
+    unit = f"ls-shared-fpm@{version}.service"
+    state = subprocess.check_output(["systemctl", "show", "--value", "-p", "ActiveState", unit], timeout=10).strip()
+
+    def publish() -> None:
+        """Expose the checked pool to FPM once.
+        Why: A retry may follow a completed rename and an unacknowledged reload.
+        Args: None. The enclosing operation owns the staged file and target under the maintenance lock.
+        How: Rename the stage when present and flush the parent directory.
+        Returns: None after publication. A filesystem error preserves the create checkpoint.
+        """
+        if staged:
+            ready.rename(pool)
+        sync_directory(pool.parent)
+
+    if state == b"active":
+        reload_shared_master(master, publish)
+    elif state in (b"inactive", b"failed"):
+        publish()
+        subprocess.run(["systemctl", "enable", "--now", unit], check=True, timeout=60)
+    else:
+        raise SharedPoolBusy(f"{unit}: service is transitioning. Retry shared PHP activation.")
+
+
+def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | None = None) -> None:
+    """Reload a managed pool and verify the selected tenant can serve again.
+    Why: The registry can acknowledge a resize only after the worker and host ceiling agree.
+    Args: pool names the admitted site pool, domain identifies its fixed probe, and pending holds the validated resize to publish after draining.
+    How: Reload the managed master, probe the tenant's revision on its socket and verify the host budget.
+    Returns: None on success. A failed reload or readback retains the resize journal.
+    """
+    master = pool.parent.parent
+    version = master.parent.parent.name
+    reload_shared_master(master, pending.publish if pending is not None else None)
     user = pool.stem
     socket = Path(os.environ.get("LEANSTACK_RUN_PHP_DIR", "/run/php")) / f"php{version}-{user}.sock"
     status = Path(os.environ.get("LEANSTACK_ANGIE_DIR", "/etc/angie")) / "tenant-custom" / domain / ".leanstack-status"
@@ -102,7 +156,7 @@ def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | Non
     slots = shared_worker_limit(Path("/etc/lsctl/shared-php.conf"))
     subprocess.run(["systemctl", "is-active", "--quiet", "ls-shared-php.service"], check=True, timeout=10)
     if not shared_runtime_active(Path("/"), {version}, slots):
-        raise RuntimeError(f"{unit}: could not confirm the host limit of {slots} shared workers")
+        raise RuntimeError(f"PHP {version}: could not confirm the host limit of {slots} shared workers")
 
 
 def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, mode: str, settings: Sequence[str],
@@ -249,6 +303,9 @@ def main(args: Sequence[str]) -> int:
             site_route(pool, old, new)
         elif action == "edit-stage":
             pool.write_bytes(revision(pool, fields))
+        elif action == "activate-create" and not fields:
+            with MaintenanceLock():
+                activate_shared_create(pool)
         else:
             database, site_id, domain, mode, *settings = fields
             with MaintenanceLock() as lock:

@@ -233,12 +233,18 @@ if __name__ == "__main__":
                                                    scratch, includes=(target,))
             sys.stderr.write(result.stderr)
             sys.exit(result.returncode)
+        elif len(sys.argv) == 3 and sys.argv[1] == "reload-vhost":
+            from tenant_config import MARKER_FILE, read_angie_revision, reload_angie_revision
+            root = Path("/")
+            marker = Path(sys.argv[2]).parent / MARKER_FILE
+            if not reload_angie_revision(root, marker, read_angie_revision(root, marker), require_retirement=True):
+                raise ValueError("Could not confirm the new Angie workers are serving. Retry site creation.")
         elif len(sys.argv) == 3 and sys.argv[1] == "verify" and re.fullmatch(r"8\.[1-5]", sys.argv[2]):
             slots = shared_worker_limit(POLICY)
             if not shared_runtime_active(Path("/"), {sys.argv[2]}, slots):
                 raise ValueError("Shared PHP master or host worker ceiling could not be verified")
             print(f"Verified managed PHP {sys.argv[2]} within the host budget of {slots} shared worker slots.")
         else:
-            raise ValueError("Expected serve, prepare ROOT VERSION, validate-vhost TARGET or verify VERSION")
+            raise ValueError("Expected serve, prepare ROOT VERSION, validate-vhost TARGET, reload-vhost TARGET or verify VERSION")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"Shared PHP: {error}")

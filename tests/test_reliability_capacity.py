@@ -25,6 +25,9 @@ class MemoryCapacityTests(unittest.TestCase):
         budget = capacity.shared_php_budget(4, [Pool("8.3", 4, 128 * MIB), Pool("8.5", 2, 256 * MIB)])
         self.assertEqual(budget["bounded_worker_bytes"], (2 * 288 + 2 * 160) * MIB)
         self.assertEqual(budget["admitted_worker_bytes"], (2 * 288 + 4 * 160) * MIB)
+        budget["enforced"] = True
+        self.assertEqual(budget["ram_admission"], "full_site_caps")
+        self.assertIn("Live worker count verified: yes", capacity.shared_php_summary(budget))
 
     def test_native_admission_needs_measured_total_and_distinguishes_missing_available(self):
         from installer.probe import HardwareProbe
@@ -249,6 +252,7 @@ class SiteAdmissionTests(unittest.TestCase):
             self.assertEqual(budget["bounded_worker_bytes"], expected)
             self.assertEqual(budget["admitted_worker_bytes"], (2 * 288 + 4 * 160) * MIB)
             self.assertFalse(budget["enforced"])
+            self.assertEqual(budget["ram_admission"], "full_site_caps")
         created = self.create("shop.example", "--max-children=2", "--memory-limit=256M")
         self.success(created)
         self.assertIn("Shared PHP target: 12", created.stderr)

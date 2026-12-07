@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence, TypedDict
+from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional, Sequence, TypedDict
 
 if TYPE_CHECKING:
     from maintenance import MaintenanceLock
@@ -1121,7 +1121,8 @@ class SharedPhpBudget(TypedDict):
     site_worker_caps: int
     bounded_worker_bytes: int
     admitted_worker_bytes: int
-    enforced: bool
+    enforced: bool  # Published JSON field for the live kernel worker count.
+    ram_admission: Literal["full_site_caps"]
 
 
 def shared_worker_limit(path: Path) -> int:
@@ -1191,7 +1192,8 @@ def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
         remaining -= take
     return SharedPhpBudget(configured_workers=slots, eligible_sites=len(pools),
                            site_worker_caps=sum(pool.children for pool in pools),
-                           bounded_worker_bytes=bounded, admitted_worker_bytes=admitted, enforced=False)
+                           bounded_worker_bytes=bounded, admitted_worker_bytes=admitted, enforced=False,
+                           ram_admission="full_site_caps")
 
 
 def shared_php_summary(budget: SharedPhpBudget) -> str:
@@ -1204,8 +1206,8 @@ def shared_php_summary(budget: SharedPhpBudget) -> str:
     return (f"Shared PHP target: {budget['configured_workers']} workers across {budget['eligible_sites']} sites "
             f"(sum of site caps: {budget['site_worker_caps']}). Bounded model: "
             f"{budget['bounded_worker_bytes'] / MIB:.2f} MiB. "
-            f"Live host limit verified: {'yes' if budget['enforced'] else 'no'}. Conservative admission charges "
-            f"{budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers.")
+            f"Live worker count verified: {'yes' if budget['enforced'] else 'no'}. "
+            f"RAM admission charges full site caps ({budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers).")
 
 
 @dataclass(frozen=True)

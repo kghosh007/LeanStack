@@ -74,7 +74,7 @@ The standalone [update script](../../update.sh) delegates source selection, back
 
 ## Local placement contract
 
-This section describes the shipped admission model qualified under PL-01. A shared site's private pool currently incurs its full worker cap during create. The clarified release requires an enforceable common concurrency budget for shared sites. Preserve the identity and compatibility contracts below while qualifying that change. [Target resource boundaries](../audits/2026-12-06/PRODUCT-ALIGNMENT.md#target-boundaries-and-operator-behavior)
+The installed shared PHP allocator enforces a host worker count across managed masters. In `lsctl site:capacity --json`, `shared_php.enforced` reports whether the running kernel task ceilings verify that count. The separate `ram_admission` field names the RAM pricing rule. With `full_site_caps`, creation charges `admitted_worker_bytes` across all eligible pools. The simultaneous-worker estimate in `bounded_worker_bytes` is available for comparison. [Target resource boundaries](../audits/2026-12-06/PRODUCT-ALIGNMENT.md#target-boundaries-and-operator-behavior)
 
 Shared and dedicated sites both use a private PHP-FPM pool, socket and Angie configuration. Dedicated placement reserves a minimum worker count and its estimated RAM budget for one registration. CPU scheduling stays shared. MariaDB and Valkey remain host services. Operators can mix placements on one host, independently of the WordPress profile and FPM mode.
 

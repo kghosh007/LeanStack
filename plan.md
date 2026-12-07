@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 24 open tasks, 17 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 23 open tasks, 16 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -16,9 +16,7 @@ Keep one lifecycle operation in charge of sequencing and one resource owner in c
 
 **Shared PHP capacity.** Installed shared creation and worker-cap resizing now use the operator's host budget. The default is four workers. Resize waits for the affected PHP version to drain, validates the admitted cap and confirms the serving generation. Both installed CLI names passed interruption and busy-host checks. Continue charging full per-site caps during admission. [Shared creation](docs/implementation/evidence/PL-03.md#installed-shared-php-creation) · [Shared resize](docs/implementation/evidence/PL-03.md#managed-shared-pool-resize)
 
-**Next gate 5 work.** Reuse the checked drain when adding a pool to an already-serving PHP version (#0335). Verify a busy same-version tenant and retry through the creation checkpoint. Then implement managed retirement in its own commit. Check interrupted withdrawal, the last pool in a PHP version and surviving tenants before releasing capacity. Existing-site migration, sustained contention and restart recovery still gate pooled RAM admission.
-
-The next counted local CLI outcome is HO-03. After hot creation and managed retirement, finish interrupted PHP version switches on package-managed and shared pools, then qualify all three PHP operations together. The delivery tracker records each acceptance check, its current status and its evidence. [HO-03 checklist](docs/implementation/DELIVERY-TRACKER.md#ho-03-acceptance-checklist) · [Shared placement checklist](docs/implementation/DELIVERY-TRACKER.md#shared-placement-acceptance-checklist)
+**Next gate 5 work.** HO-03 passed all nine checks. Release progress is 4/20 local CLI outcomes and 30/53 overall. Gate 5 has five of ten checks complete. Migrate between shared and dedicated masters with an explicit site-only maintenance window. New requests to the selected site receive HTTP 503 and Retry-After. Accepted requests must drain, and neighbors must keep serving. Refuse before maintenance if the package master cannot preserve its peers. Sustained contention, restart recovery, protected RAM inputs and pooled admission follow. [Installed PHP results](docs/implementation/evidence/HO-03.md#combined-installed-php-lifecycle)
 
 #### Implementation sequence for HO-03 and shared placement
 

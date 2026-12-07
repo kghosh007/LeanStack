@@ -444,6 +444,23 @@ release_switch_pool() {
     if [[ "$POOL_TYPE" == shared-master ]]; then rm -f -- "$socket" "$pool.retiring" || return $?; fi
 }
 
+# Restrict service commands to the selected fixture before any PHP switch or recovery writes.
+# Args: $1 is the source PHP version and $2 is the destination version.
+# Stdout: none.
+# Returns: zero on the installed host or when every fixture executable resolves under its root.
+check_switch_executables() {
+    [[ -n "${LEANSTACK_ROOT:-}" ]] || return 0
+    local fixture_root service_command executable
+    fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
+    for service_command in "php-fpm$1" "php-fpm$2" angie systemctl; do
+        if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
+                [[ "$executable" != "$fixture_root/"* ]]; then
+            echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2
+            return 1
+        fi
+    done
+}
+
 # Recover an interrupted version switch after checking the immutable file generations.
 # Args: $1 is the PHP version read back from the registration.
 # Stdout: native validation and activation diagnostics.
@@ -2065,18 +2082,8 @@ else:
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         VHOST_STAGED="${VHOST_FILE}.staged"
         VHOST_BAK="${VHOST_FILE}.bak"
-        if [[ -n "${LEANSTACK_ROOT:-}" && ( "$OLD_PHP" != "$NEW_PHP" || -e "$SWITCH_RECORD" ) ]]; then
-            # A remapped switch or recovery must never validate or reload the development host.
-            fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
-            for service_command in "php-fpm${OLD_PHP}" "php-fpm${NEW_PHP}" angie systemctl; do
-                if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
-                        [[ "$executable" != "$fixture_root/"* ]]; then
-                    echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2
-                    exit 1
-                fi
-            done
-        fi
         if [[ -e "$SWITCH_RECORD" ]]; then
+            check_switch_executables "$OLD_PHP" "$NEW_PHP"
             recover_php_switch "$REGISTERED_PHP"
             if [[ "$REGISTERED_PHP" == "$NEW_PHP" ]]; then
                 echo "Recovered $DOMAIN on PHP $NEW_PHP."
@@ -2114,6 +2121,7 @@ else:
             fi
         done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
+        check_switch_executables "$OLD_PHP" "$NEW_PHP"
         switch_record begin "$OLD_PHP" >/dev/null
         if [[ "$POOL_TYPE" == shared-master ]]; then
             switch_record activate "$OLD_PHP" >/dev/null || {

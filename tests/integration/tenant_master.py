@@ -291,12 +291,29 @@ echo json_encode($out);
                 time.sleep(0.025)
             check(first_hit, i)
             cold_ms_per_site.append(round(1000 * (time.monotonic() - start), 2))
+        # On an empty fixture, reserve a worker for each cold start before systemd executes FPM.
+        # Two paid slots stay within the four-slot trial budget even if both listeners wake.
+        subprocess.run(["systemctl", "stop", *units], check=True)
+        assert all(not group.exists() for group in groups.values())
+        for unit in units:
+            service = system / unit
+            body = service.read_text()
+            assert body.count("TasksMax=1\n") == 1
+            service.write_text(body.replace("TasksMax=1\n", "TasksMax=2\n"))
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        prepaid_ms = []
+        for i, sock in enumerate(socket_paths):
+            start = time.monotonic()
+            check(wordpress(sock, i), i)
+            prepaid_ms.append(round(1000 * (time.monotonic() - start), 2))
+            assert (groups[identities[i][0]] / "pids.max").read_text().strip() == "2"
         print(json.dumps({"cold_pair_ms": cold_ms, "warm_request_ms": warm_ms, "active_group_bytes": resident,
                           "shared_worker_peak": peak, "tenant_oom_kills": after["oom_kill"] - before["oom_kill"],
                           "neighbor_responses_during_overrun": served, "socket_inodes_preserved": True,
                           "wordpress": comparisons, "cron_adapter_completed": True, "wp_cli_reached_oom": True,
                           "host_probes_during_overrun": True, "zero_worker_bytes": idle_bytes,
-                          "retained_master_first_hit_ms": idle_ms, "released_master_first_hit_ms": cold_ms_per_site}))
+                          "retained_master_first_hit_ms": idle_ms, "released_master_first_hit_ms": cold_ms_per_site,
+                          "prepaid_cold_first_hit_ms": prepaid_ms}))
 
 
 if __name__ == "__main__":

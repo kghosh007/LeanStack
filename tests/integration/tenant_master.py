@@ -1,0 +1,245 @@
+"""Qualify vendor socket activation, worker lending and per-tenant memory containment on a guarded guest."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+import argparse
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import socket as unix_socket
+import sqlite3
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, "/etc/lsctl/lib")
+from shared_php import ceilings
+from tenant_config import read_fpm_response
+
+
+def run(opcache_mib):
+    subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")), os.environ["LEANSTACK_EXPECTED_MACHINE_ID"],
+                    os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
+    memory = {line.split(":")[0]: line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()}
+    if int(memory["MemAvailable"]) < 1024 * 1024:
+        raise RuntimeError("Expected one GiB of available RAM for the bounded native trial")
+    domains = ["fixture-a.example.test", "fixture-b.example.test"]
+    system = Path("/run/systemd/system")
+    with closing(sqlite3.connect("file:/var/lib/lsctl/sites.db?mode=ro", uri=True)) as db, tempfile.TemporaryDirectory(
+            dir="/run", prefix="lsqual") as tmp, ExitStack() as clean, ThreadPoolExecutor(max_workers=10) as clients:
+        root = Path(tmp)
+        root.chmod(0o755)
+        private = root / "private"
+        private.mkdir(mode=0o700)
+        name = root.name
+        sockets = []
+        units = []
+        slices = []
+        groups = {}
+        identities = []
+        probes = []
+        original_sockets = []
+        public = root / "listen"
+        public.mkdir(mode=0o755)
+        cold_ms, warm_ms, resident = [], [], []
+        files = []
+        def cleanup():
+            if sockets:
+                subprocess.run(["systemctl", "stop", *(p.name for p in sockets)], check=True)
+            if units:
+                subprocess.run(["systemctl", "stop", *units], check=False)
+            if slices:
+                subprocess.run(["systemctl", "stop", *slices], check=False)
+            for path in files:
+                path.unlink()
+            subprocess.run(["systemctl", "daemon-reload"], check=True)
+        clean.callback(cleanup)
+        socket_paths = []
+        for i, (domain, limit) in enumerate(zip(domains, (128, 256))):
+            user, version, web, kind = db.execute("SELECT user,php_version,site_path,pool_type FROM sites WHERE domain=?",
+                                                  (domain,)).fetchone()
+            assert version == ("8.3", "8.4")[i]
+            assert kind == "shared-master" and web == f"/home/{user}/htdocs"
+            identities.append((version, pwd.getpwnam(user).pw_uid))
+            tenant_cmd = ["runuser", "-u", user, "--"]
+            probe = Path(subprocess.check_output([*tenant_cmd, "mktemp", "--suffix=.php",
+                                                  f"/home/{user}/tmp/qualification-XXXXXXXX"], text=True).strip())
+            probes.append(probe)
+            clean.callback(subprocess.run, [*tenant_cmd, "rm", "-f", "--", str(probe)], check=True)
+            script = """<?php
+if (isset($_SERVER['HOLD'])) { usleep(1800000); }
+$out = [PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION, posix_geteuid(), posix_getppid()];
+if (isset($_SERVER['WORDPRESS'])) {
+    require dirname(__DIR__).'/htdocs/wp-load.php';
+    $cache = opcache_get_status(false);
+    $out[] = [get_option('siteurl'), get_bloginfo('version'), defined('WC_VERSION') ? WC_VERSION : '',
+              memory_get_peak_usage(true), $cache ? $cache['cache_full'] : null,
+              $cache ? $cache['memory_usage']['used_memory'] : null];
+}
+echo json_encode($out);
+"""
+            subprocess.run([*tenant_cmd, "tee", str(probe)], input=script, text=True,
+                           stdout=subprocess.DEVNULL, check=True)
+            tenant = name + "-" + str(i)
+            tenant_slice = tenant + ".slice"
+            # Fixed, disposable caps make the overrun comparable across cache sizes.
+            budget = (436, 692)[i]
+            socket = public / (tenant + ".sock")
+            socket_paths.append(socket)
+            config = private / (tenant + ".conf")
+            original = Path(f"/run/php/php{version}-{user}.sock")
+            original_sockets.append(original)
+            pool = (Path("/etc/php") / version / "fpm/leanstack-shared/pool.d" / (user + ".conf")).read_text()
+            assert re.findall(r"(?m)^listen\s*=\s*(\S+)\s*$", pool) == [str(original)]
+            assert re.findall(r"(?m)^pm\s*=\s*(\w+)\s*$", pool) == ["ondemand"]
+            assert re.findall(r"(?m)^php_admin_value\[memory_limit\]\s*=\s*(\w+)\s*$", pool) == [f"{limit}M"]
+            pool, changed = re.subn(r"(?m)^pm\.max_children\s*=\s*\d+\s*$", "pm.max_children = 2", pool)
+            assert changed == 1
+            config.write_text(f"[global]\nerror_log={private}/{tenant}.log\n" + pool.replace(str(original), str(socket), 1))
+            socket_unit, service, slice_file = [system / (tenant + ext) for ext in (".socket", ".service", ".slice")]
+            assert not any(p.exists() for p in (socket_unit, service, slice_file))
+            socket_unit.write_text(f"[Socket]\nListenStream={socket}\nSocketMode=0600\n")
+            service.write_text(f"[Service]\nType=notify\nSlice={tenant_slice}\nReadOnlyPaths={public}\n"
+                               f"TasksMax=1\nEnvironment=FPM_SOCKETS={socket}=3\n"
+                               f"ExecStart=/usr/sbin/php-fpm{version} -F -d opcache.memory_consumption={opcache_mib[i]} "
+                               f"-d opcache.interned_strings_buffer=4 -d opcache.jit_buffer_size=0 -d apc.shm_size=4M -y {config}\n"
+                               "KillSignal=SIGQUIT\n")
+            slice_file.write_text(f"[Slice]\nMemoryMax={budget}M\nMemorySwapMax=0\n")
+            units.append(service.name)
+            sockets.append(socket_unit)
+            slices.append(tenant_slice)
+            files.extend([socket_unit, service, slice_file])
+            groups[version] = Path("/sys/fs/cgroup") / (name + ".slice") / tenant_slice / service.name
+
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "start", *(u.name for u in sockets)], check=True)
+        born = [p.stat().st_ino for p in socket_paths]
+        def check(future, index):
+            raw = future.result(timeout=15)
+            assert raw, (index, "incomplete FastCGI response")
+            php, uid, master_pid, *app = json.loads(raw)
+            assert (php, uid) == identities[index]
+            # The idle worker may already have exited. Its parent must still own this service.
+            cgroup = Path(f"/proc/{int(master_pid)}/cgroup").read_text().strip()
+            assert cgroup.endswith("/" + slices[index] + "/" + units[index])
+            return app
+        def wordpress(sock, i):
+            params = {"HTTP_HOST": domains[i], "SERVER_NAME": domains[i], "HTTPS": "on",
+                      "REQUEST_URI": "/", "WORDPRESS": "1"}
+            return clients.submit(read_fpm_response, sock, probes[i], parameters=params, timeout=12)
+        comparisons = []
+        for cycle in range(2):
+            start = time.monotonic()
+            first = [wordpress(sock, i) for i, sock in enumerate(socket_paths)]
+            deadline = start + 7
+            while not all((path / "pids.max").exists() and (path / "pids.current").read_text().strip() == "1"
+                          for path in groups.values()):
+                assert time.monotonic() < deadline
+                time.sleep(0.025)
+            assert all((p / "pids.max").read_text().strip() == "1" for p in groups.values())
+            ceilings(groups, list(groups), 4)
+            for i, future in enumerate(first):
+                check(future, i)
+            cold_ms.append(round((time.monotonic() - start) * 1000))
+            start = time.monotonic()
+            held = [[clients.submit(read_fpm_response, sock, probes[i], parameters={"HOLD": "1"}, timeout=10)
+                     for _ in range(3)] for i, sock in enumerate(socket_paths)]
+            peak = 0
+            next_scan = 0.0
+            while any(not f.done() for batch in held for f in batch):
+                if time.monotonic() >= next_scan:
+                    spare = ceilings(groups, list(groups), 4)
+                    queues = {cells[4] for cells in (line.split() for line in subprocess.check_output(
+                        ["/usr/bin/ss", "-xlnH"], text=True).splitlines())
+                        if len(cells) >= 5 and cells[1] == "LISTEN" and int(cells[2])}
+                    for (version, _), sock in zip(identities, socket_paths):
+                        if spare[version] and str(sock) in queues:
+                            with unix_socket.socket(unix_socket.AF_UNIX) as pulse:
+                                pulse.settimeout(0.3)
+                                pulse.connect(str(sock))
+                    next_scan = time.monotonic() + 0.25
+                peak = max(peak, sum(int((p / "pids.current").read_text()) - 1 for p in groups.values()))
+                time.sleep(0.025)
+            for i, batch in enumerate(held):
+                for f in batch:
+                    check(f, i)
+            assert peak == 4, peak
+            resident.append([int((p / "memory.current").read_text()) for p in groups.values()])
+            start = time.monotonic()
+            check(clients.submit(read_fpm_response, socket_paths[1], probes[1], timeout=5), 1)
+            warm_ms.append(round(1000 * (time.monotonic() - start), 2))
+            if cycle == 1:
+                for i, original in enumerate(original_sockets):
+                    samples = [[], []]
+                    for trial in range(8):
+                        for variant in (trial % 2, 1 - trial % 2):
+                            start = time.monotonic()
+                            reply = wordpress((original, socket_paths[i])[variant], i)
+                            if variant:
+                                candidate, = check(reply, i)
+                            else:
+                                php, uid, _, baseline = json.loads(reply.result(timeout=15))
+                                assert (php, uid) == identities[i]
+                            samples[variant].append(round(1000 * (time.monotonic() - start), 2))
+                        assert candidate[:3] == baseline[:3] and domains[i] in candidate[0] and candidate[1]
+                        assert bool(candidate[2]) == bool(i), "Expected WordPress and WooCommerce fixtures respectively"
+                    comparisons.append({"php": identities[i][0], "woocommerce": bool(candidate[2]),
+                                        "baseline_warm_median_ms": median(samples[0][1:]),
+                                        "candidate_warm_median_ms": median(samples[1][1:]),
+                                        "baseline_cache_full": baseline[4], "candidate_cache_full": candidate[4],
+                                        "candidate_opcache_mib": opcache_mib[i], "candidate_opcache_used_bytes": candidate[5]})
+            if cycle == 0:
+                subprocess.run(["systemctl", "stop", *units], check=True)
+                assert [p.stat().st_ino for p in socket_paths] == born
+
+        victim = groups["8.3"].parent
+        cap = int((victim / "memory.max").read_text())
+        if cap != 436 * 1024**2 or (victim / "memory.swap.max").read_text().strip() != "0":
+            raise RuntimeError("Refusing pressure without the dedicated 436 MiB fixture ceiling and zero swap")
+        def memory_events():
+            return {key: int(value) for key, value in
+                    (line.split() for line in (victim / "memory.events").read_text().splitlines())}
+        before = memory_events()
+        uid = str(identities[0][1])
+        # Simulate cron and WP-CLI as separate PHP commands in the same slice. Only the second deliberately overruns.
+        normal = subprocess.check_output(["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--uid=" + uid,
+                  "--slice=" + slices[0], "/usr/bin/php8.3", "-r", "echo file_get_contents('/proc/self/cgroup');"])
+        assert ("/" + slices[0] + "/").encode() in normal
+        # A file keeps systemd's command-line variable expansion out of the PHP source.
+        workload = root / "bounded-alloc.php"
+        workload.write_text("<?php if (!str_contains(file_get_contents('/proc/self/cgroup'), '/" + slices[0] +
+                            "/')) { exit(2); } $blocks=[]; for($i=0;$i<480;$i++) { "
+                            "$blocks[]=str_repeat('m',1048576); usleep(2000); }")
+        workload.chmod(0o644)
+        stress = clients.submit(subprocess.run, ["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                                "--uid=" + uid, "--slice=" + slices[0], "-p", "OOMScoreAdjust=500",
+                                "/usr/bin/php8.3", "-d", "memory_limit=-1", str(workload)],
+                                capture_output=True, timeout=25)
+        served = 0
+        while not stress.done():
+            check(wordpress(socket_paths[1], 1), 1)
+            served += 1
+            time.sleep(0.05)
+        result = stress.result()
+        after = memory_events()
+        print(json.dumps({"overrun_exit": result.returncode, "stderr": result.stderr[-512:].decode(errors="replace"),
+                          "memory_events_before": before, "memory_events_after": after,
+                          "neighbor_responses": served}), flush=True)
+        assert result.returncode != 0, "The bounded PHP command completed within its allowance"
+        assert after["oom_kill"] == before["oom_kill"] + 1, "Expected one tenant-local OOM kill"
+        assert served > 0, "No neighbor response completed during the overrun"
+        check(wordpress(socket_paths[0], 0), 0)
+        print(json.dumps({"cold_pair_ms": cold_ms, "warm_request_ms": warm_ms, "active_group_bytes": resident,
+                          "shared_worker_peak": peak, "tenant_oom_kills": after["oom_kill"] - before["oom_kill"],
+                          "neighbor_responses_during_overrun": served, "socket_inodes_preserved": True,
+                          "wordpress": comparisons}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--opcache-mib", nargs=2, type=int, choices=(16, 32, 48, 64, 96, 128), default=(64, 128),
+                        metavar=("WORDPRESS", "WOOCOMMERCE"))
+    run(parser.parse_args().opcache_mib)

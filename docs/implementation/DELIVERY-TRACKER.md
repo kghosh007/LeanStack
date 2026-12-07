@@ -1,8 +1,8 @@
 # LeanStack feature and delivery tracker
 
-**Current milestone — secure host/site configuration and explain installed capacity.** The first dependencies are the effective site plan and the inventory that prices a new site. Use the [alignment work in execution order](../../plan.md#alignment-work-in-execution-order) for commits and exit checks. The bridge is archived and removed from the release. Each CDN-enabled or customized installation retains its own cutover gate. [Installed cutover](evidence/CL-06.md)
+**Next local CLI outcome: HO-03, recoverable PHP pool changes.** As of 7 December 2026, four of nine acceptance checks have passed. Five remain on the scheduled path to **4/20 local CLI and 30/53 overall**. Its two prerequisites, AR-02 and AR-03, have passed in their recorded scopes. Start with adding a site while its PHP version is serving another tenant (#0335). [HO-03 checklist](#ho-03-acceptance-checklist) · [Shared placement checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 6 December 2026.** 29 of 53 tasks are complete within their recorded scope. Of the remaining 24 tasks, 14 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone and retain any qualification limits in the evidence row.
+**Progress on 7 December 2026.** 29 of 53 tasks are complete within their recorded scope. Of the remaining 24 tasks, 14 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
 The original local CLI batch is **3/20**. The additional acceptance gates for the clarified product model are **0/7**. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Gate 1 covers secure configuration, 2 capacity preview, 3 installer/runtime choice, 4 host protection, 5 shared execution, 6 agency templates and 7 integrated qualification. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
@@ -75,12 +75,30 @@ Capture a failing regression before each repair and record the successful check 
 | --- | --- | --- | --- | --- |
 | HO-01 | Partial | Tenant lifecycle | FX-01, FX-02, AR-03 | Creation recovers the reserved account, home and populated WordPress core with their original settings after the profile disappears. A changed public tree stays available for review. Retirement supports verified service withdrawal and registration-bound replay. The ownership handoff, database and runtime allocations, and interrupted reconcile remain open. [Lifecycle evidence](evidence/HO-01.md) |
 | HO-02 | Partial | Angie edge | FX-03, FX-06 | Long hostnames now pass native validation. Vhost, certificate and trusted-range writers still need a common publication path with failed activation, rollback and a serving neighbor. [Angie evidence](evidence/HO-02.md) |
-| HO-03 | Partial | PHP runtime | AR-02, AR-03 | On marked Ubuntu, a PHP 8.3 resize interrupted after FPM reload recovered through the compatibility CLI. Rejected updates and reloads preserved service. PHP 8.3 and 8.4 served a forward and reverse switch. Interrupted version switches, old-pool withdrawal and shared activation remain open. [PHP runtime evidence](evidence/HO-03.md) |
+| HO-03 | Partial | PHP runtime | AR-02, AR-03 | Recoverable pool creation, resize and version switching through the installed CLI. [Acceptance checklist](#ho-03-acceptance-checklist) · [PHP runtime evidence](evidence/HO-03.md) |
 | HO-04 | Partial | Install and upgrade | AR-03, AR-05, HO-01, HO-02, HO-03 | Recovery fixtures preserve PHP package links. The marked VPS retained an explicit FPM disable and reported the missing site prerequisite. A previously shipped host cache template without a provenance receipt needs exact-hash recognition before an unattended upgrade (#0280). Fresh install, repeat install, upgrade, rollback and tenant-preserving uninstall still need release qualification. [Installer and upgrade evidence](evidence/HO-04.md) |
 | HO-05 | Done for the qualified MariaDB patch | MariaDB | HO-01 | Installed create refused a missing grant readback and recovered on retry. Retirement and restore preserved neighboring shops. Two private SQL tenants retained distinct rows, exact grants, durable commits and an explicit server setting from 10.11.13 to 10.11.14 on Ubuntu 24.04 amd64. [Database qualification](evidence/HO-05.md) |
 | HO-06 | Done for the offline command interface | Local CLI | AR-02, HO-01 | Both installed aliases returned matching output and exit status offline for success, conflict, pending retirement, busy and unavailable dependencies. Legacy readers and credential redaction passed. [Offline CLI evidence](evidence/HO-06.md) |
 
 Keep shell bootstrap, SQLite, systemd, the existing maintenance lease and native service validators where they meet the contract. Count a duplicate writer as retired only when every installed entry point reaches the resource owner. [Boundaries and ownership](../audits/2026-12-04/MODULAR-ARCHITECTURE.md#boundaries-and-ownership) · [Managed writer inventory](MANAGED_WRITER_INVENTORY.md)
+
+### HO-03 acceptance checklist
+
+Baseline `89c1040`, Ubuntu 24.04 amd64. One check represents one observable result. **4 passed, 5 remaining.** Finish the open rows in order. A row advances when its acceptance evidence is recorded. A failed check stays on the same row. The installed CLI and compatibility alias are `lsctl` and `cpctl`.
+
+| Check | Status | What passed or what will close the check |
+| --- | --- | --- |
+| 1. Resize a package-managed pool | Passed | A rejected reload preserved the serving pool. After interruption, retry through the other alias recovered the recorded mode. [Installed resize](evidence/HO-03.md#interrupted-pool-resize) |
+| 2. Switch package-managed PHP versions | Passed for forward, reverse and handled failure | PHP 8.3 and 8.4 served the selected site. Admission refusal, failed target reload and rejected registry update preserved the previous route. Process death is covered by check 7. [Installed switch](evidence/HO-03.md#version-switch) |
+| 3. Create the first managed shared site on a PHP version | Passed | Killing create after the new listener appeared and retrying by domain through the other alias produced one serving shop and one registration. [Installed creation](evidence/PL-03.md#installed-shared-php-creation) |
+| 4. Resize a managed shared pool | Passed | Under load the site reached caps of two, one and two. A busy PHP version deferred safely. Interrupted resize recovered, and all 568 neighbor requests succeeded. [Installed resize](evidence/PL-03.md#managed-shared-pool-resize) |
+| 5. Add a site to a busy shared PHP version (#0335) | Next | Use the resize drain before publishing the new pool. A busy neighbor finishes its request. Retry the pending create through the other alias, keep the original settings and observe exactly one registration. The other PHP version and dedicated neighbor continue serving. |
+| 6. Withdraw a managed shared pool | Open | Retire a site while another uses the same version, then retire the last pool on a version. Interrupt withdrawal and retry. Verify the selected listener is gone and surviving sites serve before releasing the recorded capacity. |
+| 7. Recover an interrupted package-managed version switch | Partial | Old-pool validation and a failed reload have private-master evidence. Interrupt the installed command during destination activation, route/registry change and old-pool withdrawal. Retry through the other alias. Verify one committed PHP version, its serving socket and release of the old allocation. [Withdrawal evidence](evidence/HO-03.md#validate-the-old-runtime-before-withdrawal) |
+| 8. Switch a managed shared site between PHP versions | Open | Reuse checked activation and withdrawal on both versions. Verify admission during overlap, a busy destination, rollback and interrupted retry. The site keeps its UID and placement, the host respects the worker cap, and neighbors continue serving. |
+| 9. Qualify the common PHP publication path | Open | Confirm create, resize and version switch use the PHP owner's admission, validation, activation and readback as applicable. Exercise both aliases on one candidate. Record a refused change before publication, rollback with the previous generation serving, a successful retry on the expected version/socket and neighbor traffic. Attach installed results and the engineering checks to HO-03. |
+
+Checks 5 and 6 also advance shared placement. When check 9 passes and the preceding eight are green, mark HO-03 done once in both release totals. Gate 5 has additional acceptance criteria below.
 
 ## 4. Deliver WordPress, cron and cache outcomes
 
@@ -107,6 +125,25 @@ The settings queue and the VPS cron scheduler have different replay rules. A set
 | SC-03 | Partial | Host security | HO-02 | The marked VPS has no running engine or bouncer. Close #0199 by verifying optional installation, WordPress log acquisition, detection, enforcement and expiry while preserving operator access, rate limits and existing rules. [Host inventory and acceptance checks](evidence/SC-03.md) |
 
 New security integrations need a named protection, a scoped owner and an enforcement observation before inclusion. A package, whitelist, TLS probe or PHP restriction alone supplies narrower evidence. [Current security and isolation evidence](../audits/2026-12-04/SYSTEM-AUDIT.md#what-works-what-is-partial-and-where-evidence-ends)
+
+### Shared placement acceptance checklist
+
+Gate 5 has **3 passed checks and 7 remaining**, including one dependency check. PL-03 also requires PL-02 to qualify the tenant jail. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
+
+| Gate 5 check | Status | Evidence or remaining acceptance |
+| --- | --- | --- |
+| Enforce the configurable host worker budget | Passed | The installed workload observed limits of 2, 4, 8 and 12 across PHP 8.3 and 8.4. Dedicated requests succeeded at saturation. [Worker observations](evidence/PL-03.md#installed-shared-php-creation) |
+| Create and recover a new shared runtime | Passed | A 128 MiB WordPress site and a 256 MiB shop used private UIDs and sockets. The interrupted shop creation recovered, and one acknowledged order persisted exactly once. [Installed creation](evidence/PL-03.md#installed-shared-php-creation) |
+| Resize a managed shared site | Passed | Both aliases enforced the changed cap and preserved service during busy refusal, rollback and retry. [Installed resize](evidence/PL-03.md#managed-shared-pool-resize) |
+| Add a pool on a serving PHP version | Next | HO-03 check 5 closes this check with the busy-neighbor and retry evidence. |
+| Retire a managed shared pool | Open | HO-03 check 6 closes this check with interrupted withdrawal and confirmed release of capacity. |
+| Migrate an existing site's pool | Open | Preview the change, apply the reviewed plan, read back the serving site and roll it back. Preserve its registration and private identity. |
+| Serve queued tenants under sustained contention (#0330) | Partial | Short bursts passed. Measure queue delay under sustained same-version and cross-version demand. Verify queued tenants get service and the dedicated neighbor can complete checkout. [Worker trials](evidence/PL-03.md#shared-php-worker-trials) |
+| Recover the worker budget across reload and restart | Partial | Clean restarts served traffic. Exercise overlapping reloads and restart under load. Read back the live cap, queues, dedicated floor and each site's serving pool. [Installed creation](evidence/PL-03.md#installed-shared-php-creation) |
+| Verify inputs for pooled RAM admission | Partial | Reconcile the capacity inventory from gate 2, the effective PHP inventory from gate 3 and the enforceable host RAM controls from gate 4. The installed preview still charges full per-site caps. [Gate dependencies](../../plan.md#alignment-work-in-execution-order) |
+| Admit from the verified shared RAM budget | Open | On identical settings, show the exact dedicated shortfall and admit shared placement when it fits. When neither fits, refuse both before allocation. Test simultaneous creates and verify commitments, isolation and serving neighbors on the mixed host. |
+
+PL-03 already has original mixed-placement and exhausted-capacity evidence. After PL-02 qualifies FPM, WP-CLI and cron isolation, verify those contention results on the final topology and record any change in memory cost. [Mixed-host evidence](evidence/PL-03.md#admission-under-contention) · [Isolation evidence](evidence/PL-02.md)
 
 ## 6. Qualify operations, recovery and release
 

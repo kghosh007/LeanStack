@@ -18,6 +18,8 @@ Keep one lifecycle operation in charge of sequencing and one resource owner in c
 
 **Next gate 5 work.** Reuse the checked drain when adding a pool to an already-serving PHP version (#0335). Verify a busy same-version tenant and retry through the creation checkpoint. Then implement managed retirement in its own commit. Check interrupted withdrawal, the last pool in a PHP version and surviving tenants before releasing capacity. Existing-site migration, sustained contention and restart recovery still gate pooled RAM admission.
 
+The next counted local CLI outcome is HO-03. After hot creation and managed retirement, finish interrupted PHP version switches on package-managed and shared pools, then qualify all three PHP operations together. The delivery tracker records each acceptance check, its current status and its evidence. [HO-03 checklist](docs/implementation/DELIVERY-TRACKER.md#ho-03-acceptance-checklist) · [Shared placement checklist](docs/implementation/DELIVERY-TRACKER.md#shared-placement-acceptance-checklist)
+
 #### Completed step for gate 5 · Enforce the shared worker limit on creation
 
 The following acceptance plan passed through the installed interface on Ubuntu 24.04 amd64. Delivery stands at 3/20 local CLI outcomes, 29/53 overall and 0/7 complete alignment gates. [Measurements and remaining work](docs/implementation/evidence/PL-03.md#installed-shared-php-creation)

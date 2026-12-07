@@ -889,7 +889,8 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
     sockets = set()
     for version, directory in directories.items():
         fpm = directory / "fpm"
-        for retained in sorted((fpm / "pool.d").glob("*.conf.*")):
+        shared = fpm / "leanstack-shared"
+        for retained in (*sorted((fpm / "pool.d").glob("*.conf.*")), *sorted((shared / "pool.d").glob("*.conf.*"))):
             if retained.with_suffix("").suffix != ".conf":
                 continue
             if retained.suffix == ".retiring":
@@ -901,7 +902,6 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
             current.instances[version] = fpm_instance(ini, version)
             current.includes[version] = _pool_includes(root, fpm)
             paths = list(_pool_files(fpm / "php-fpm.conf", current.includes[version]))
-            shared = fpm / "leanstack-shared"
             if any((shared / "pool.d").glob("*.conf.ready")):
                 current.errors.append(f"{shared}: resume the pending shared PHP activation before growing capacity")
             if (shared / "php-fpm.conf").exists():

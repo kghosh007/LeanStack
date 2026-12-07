@@ -4,6 +4,9 @@ StopWhenUnneeded=yes
 
 [Service]
 Type=simple
+RuntimeDirectory=ls-shared-php
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 Slice=lsphp.slice
 ExecStart=/usr/bin/python3 -I /etc/lsctl/lib/shared_php.py serve
 Restart=on-failure

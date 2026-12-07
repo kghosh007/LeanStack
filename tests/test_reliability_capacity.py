@@ -195,8 +195,28 @@ class SiteAdmissionTests(unittest.TestCase):
         result = json.loads(view.stdout)
         self.assertEqual(set(result["current_fpm_masters"]), {"8.3", "8.4", "8.3-shared", "8.4-shared"})
         self.assertFalse(result["shared_php"]["enforced"])
-        for args in (("site:pool", "normal.example", "--max-children=1"),
-                     ("site:php", "normal.example", "8.4"),
+        normal, = (self.root / "etc/php/8.3/fpm/leanstack-shared/pool.d").glob("*.conf")
+        shop, = (self.root / "etc/php/8.4/fpm/leanstack-shared/pool.d").glob("*.conf")
+        before, neighbor = normal.read_bytes(), shop.read_bytes()
+        self.success(self.invoke("site:pool", "normal.example", "--max-children=1"))
+        self.assertEqual(normal.read_bytes(), before.replace(b"pm.max_children = 4", b"pm.max_children = 1"))
+        refused = self.invoke("site:pool", "normal.example", "--max-children=100000", "--force")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("pm.max_children = 1", normal.read_text())
+        for mode in ("static", "dynamic"):
+            refused = self.invoke("site:pool", "normal.example", "--mode=" + mode)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("ondemand", refused.stderr)
+        self.interrupt_resize('command python3 "${LIB_DIR}/php_pool.py" finish-new', mode="ondemand",
+                              domain="normal.example")
+        self.assertTrue(normal.with_suffix(".conf.bak").is_dir())
+        self.assertIn("retained PHP pool publication", self.invoke("site:pool", "shop.example", "--max-children=3").stderr)
+        self.success(subprocess.run([self.cli.with_name("cpctl"), "site:pool", "normal.example", "--max-children=4"],
+                                    env=self.env, text=True, capture_output=True, timeout=15))
+        self.assertFalse(normal.with_suffix(".conf.bak").exists())
+        self.assertEqual(normal.read_bytes(), before)
+        self.assertEqual(shop.read_bytes(), neighbor)
+        for args in (("site:php", "normal.example", "8.4"),
                      ("site:placement", "normal.example", "--placement=dedicated", "--workers=1", "--expected-site-id=1", "--apply"),
                      ("site:delete", "normal.example", "--force")):
             failure = self.invoke(*args)
@@ -503,7 +523,7 @@ class SiteAdmissionTests(unittest.TestCase):
                 self.assertEqual(pool.read_bytes(), original)
                 retained.unlink()
 
-    def interrupt_resize(self, anchor, mode="static"):
+    def interrupt_resize(self, anchor, mode="static", domain="one.example"):
         fixture = self.root / "control"
         (fixture / "bin").mkdir(parents=True)
         for name in ("lib", "config", "templates"):
@@ -513,7 +533,7 @@ class SiteAdmissionTests(unittest.TestCase):
         source = entry.read_text()
         self.assertEqual(source.count(anchor), 1)
         entry.write_text(source.replace(anchor, 'kill -KILL "$BASHPID"\n            ' + anchor))
-        request = ("site:pool", "one.example", "--mode=" + mode, "--max-children=2")
+        request = ("site:pool", domain, "--mode=" + mode, "--max-children=2")
         killed = subprocess.run([entry, *request], env=self.env, text=True, capture_output=True, timeout=15)
         self.assertEqual(killed.returncode, -9, killed.stderr)
         return request

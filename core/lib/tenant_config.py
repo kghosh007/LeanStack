@@ -1031,10 +1031,11 @@ def _disabled_functions(body: bytes) -> tuple[set[str], re.Match[bytes]]:
     return current, matches[0]
 
 
-def validate_fpm_candidates(root: Path, fpm: Path, version: str, candidates: Mapping[str, str], operation: Path) -> bool:
+def validate_fpm_candidates(root: Path, fpm: Path, version: str, candidates: Mapping[str, str], operation: Path,
+                            *, master_config: Path | None = None) -> bool:
     """Check the staged PHP pool configuration with its native parser.
     Why: Activation needs the PHP version and INI tree used by the target service.
-    Args: root selects the host, fpm names its configuration directory, version selects the binary, candidates maps staged files and operation owns the validation workspace.
+    Args: root selects the host, fpm names the version's INI directory, version selects the binary, candidates maps staged files, operation owns scratch and master_config selects a separate master when supplied.
     How: Run the matching FPM parser and check its exit status and reported warnings.
     Returns: True when syntax is confirmed, otherwise False.
     """
@@ -1047,7 +1048,7 @@ def validate_fpm_candidates(root: Path, fpm: Path, version: str, candidates: Map
         if probe.returncode or not probe.stdout.startswith(f"PHP {version}."):
             return False
     command = ["/usr/bin/env", "PHP_INI_SCAN_DIR=" + str(fpm / "conf.d"), binary,
-               "-t", "-y", str(fpm / "php-fpm.conf"), "-c", str(fpm / "php.ini")]
+               "-t", "-y", str(master_config or fpm / "php-fpm.conf"), "-c", str(fpm / "php.ini")]
     result = validate_native_candidates(root / "etc/php", candidates, operation, command)
     return not result.returncode and not re.search(r"\b(?:ERROR|WARNING|FATAL)\b", result.stderr, re.I)
 

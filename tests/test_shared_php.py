@@ -4,14 +4,37 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core/lib"))
 from db import shared_activation
 from shared_php import ceilings
+import shared_php
 
 
 class SharedPhpTests(unittest.TestCase):
+    def test_resize_waits_for_the_last_worker_and_ignores_abandoned_requests(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            request = root / "reload"
+            group = root / "8.3"
+            group.mkdir()
+            groups = {"8.3": group}
+            (group / "pids.max").write_text("1")
+            (group / "pids.current").write_text("2")
+            observed = []
+            def tick(_seconds):
+                self.assertEqual(shared_php.requested_park(groups), "8.3")
+                observed.append(request.read_bytes())
+                (group / "pids.current").write_text("1")
+            with patch.object(shared_php, "RELOAD", request), patch.object(shared_php.time, "sleep", tick):
+                with shared_php.park_master("8.3"):
+                    self.assertEqual(observed, [b"8.3\n", b"8.3\nready\n"])
+                self.assertFalse(request.exists())
+                request.write_bytes(b"8.3\nready\n")
+                self.assertIsNone(shared_php.requested_park(groups))
+
     def test_live_donor_excess_cannot_be_spent_twice(self):
         with tempfile.TemporaryDirectory() as folder:
             groups = {v: Path(folder) / v for v in ("8.3", "8.4")}

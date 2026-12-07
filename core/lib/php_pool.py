@@ -7,13 +7,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Mapping, Sequence
 
 from backup import sync_directory
-from capacity import angie_statements
+from capacity import angie_statements, shared_runtime_active, shared_worker_limit
+from deployment import verify_fpm_revision
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction, content_metadata, signature, write_operation
+from shared_php import SharedPoolBusy, park_master
 from tenant_config import validate_fpm_candidates
 
 
@@ -60,16 +63,53 @@ def validate_resize(pool: Path, candidates: Mapping[str, str], expected: bytes) 
         return False
     if os.environ.get("LEANSTACK_ROOT"):
         return True
-    fpm = pool.parent.parent
+    master = pool.parent.parent
+    fpm = master.parent if master.name == "leanstack-shared" else master
     with tempfile.TemporaryDirectory(prefix="ls-fpm-") as scratch:
-        return validate_fpm_candidates(Path("/"), fpm, fpm.parent.name, candidates, Path(scratch))
+        return validate_fpm_candidates(Path("/"), fpm, fpm.parent.name, candidates, Path(scratch),
+                                       master_config=master / "php-fpm.conf")
+
+
+def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | None = None) -> None:
+    """Confirm the managed master reloaded and the selected tenant can serve again.
+    Why: Sending USR2 only acknowledges delivery. An old worker can still answer while FPM drains requests.
+    Args: pool is the registered managed pool path, domain identifies its fixed revision probe and pending is the validated resize to publish after draining.
+    How: Park new forks and wait for old workers to finish. Publish, signal the master and confirm re-exec before reopening slots and probing the tenant.
+    Returns: None after activation. A missing master, failed probe or timeout leaves recovery to the resize journal.
+    """
+    master = pool.parent.parent
+    version = master.parent.parent.name
+    unit = f"ls-shared-fpm@{version}.service"
+    pid = int(subprocess.check_output(["systemctl", "show", "--value", "-p", "MainPID", unit], timeout=10))
+    proc = Path("/proc") / str(pid)
+    with park_master(version), (proc / "maps").open("rb", buffering=0) as previous:
+        title = (proc / "cmdline").read_bytes().split(b"\0", 1)[0]
+        if title != os.fsencode(f"php-fpm: master process ({master}/php-fpm.conf)") or not previous.read(1):
+            raise ValueError(f"{unit}: expected managed PHP master")
+        if pending is not None:
+            pending.publish()
+        subprocess.run(["systemctl", "kill", "--kill-who=main", "--signal=USR2", unit], check=True, timeout=10)
+        deadline = time.monotonic() + 12
+        # The open maps file belongs to the old address space even when exec preserves the master PID.
+        while os.pread(previous.fileno(), 1, 0):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{unit}: graceful reload has not drained the previous PHP generation")
+            time.sleep(0.1)
+    user = pool.stem
+    socket = Path(os.environ.get("LEANSTACK_RUN_PHP_DIR", "/run/php")) / f"php{version}-{user}.sock"
+    status = Path(os.environ.get("LEANSTACK_ANGIE_DIR", "/etc/angie")) / "tenant-custom" / domain / ".leanstack-status"
+    verify_fpm_revision(socket, Path("/home") / user / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php", domain, status)
+    slots = shared_worker_limit(Path("/etc/lsctl/shared-php.conf"))
+    subprocess.run(["systemctl", "is-active", "--quiet", "ls-shared-php.service"], check=True, timeout=10)
+    if not shared_runtime_active(Path("/"), {version}, slots):
+        raise RuntimeError(f"{unit}: could not confirm the host limit of {slots} shared workers")
 
 
 def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, mode: str, settings: Sequence[str],
            lock: MaintenanceLock) -> None:
     """Publish, reconcile or retire one registration-bound resize journal.
     Why: A killed CLI can leave a new pool on disk while the registry still reports the previous mode.
-    Args: action selects publish, recover, rollback or finish-new, pool is the admitted path, registry identifies the SQLite database, site_id and domain bind the registration, mode is its observed mode, settings holds the proposed changes for publish or the reload flag for recovery, and lock is the host lease.
+    Args: action selects publish, activate-shared, recover, rollback or finish-new, pool is the admitted path, registry identifies the SQLite database, site_id and domain bind the registration, mode is its observed mode, settings holds the proposed changes for publish or the reload flag for recovery, and lock is the host lease.
     How: Expose a complete checked transaction before changing the pool. Restore only known generations and keep evidence until the caller confirms activation and registration.
     Returns: None. Unknown files, conflicting state and incomplete restoration raise an error.
     """
@@ -78,6 +118,8 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
         raise ValueError("Invalid registered PHP pool path or site ID.")
     database = registry.stat()
     identity = {"database": [database.st_dev, database.st_ino], "site_id": site_id, "domain": domain}
+    managed = pool.parent.parent.name == "leanstack-shared"
+    native = not os.environ.get("LEANSTACK_ROOT")
     if action == "publish":
         if os.path.lexists(backup):
             raise ValueError(f"Review retained PHP pool publication at {backup}.")
@@ -94,7 +136,8 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
             write_operation(private, "resize.json", dict(identity, old=mode, new=desired), lock)
             private.rename(backup)
             sync_directory(pool.parent)
-        ConfigTransaction.load(backup, lock).publish()
+        if not (managed and native):
+            ConfigTransaction.load(backup, lock).publish()
         return
 
     if backup.resolve() != backup or not backup.is_dir():
@@ -121,8 +164,11 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
     entry = files[0]
     candidate = dict(entry["candidate"], uid=entry["owner"][0], gid=entry["owner"][1])
     live = content_metadata(signature(pool))
-    native = not os.environ.get("LEANSTACK_ROOT")
-    service = f"php{pool.parent.parent.parent.name}-fpm"
+    if action == "activate-shared":
+        if not managed or tx.record["phase"] != "validated" or live != content_metadata(entry["before"]):
+            raise ValueError(f"Cannot activate an unverified shared pool. Review {backup}.")
+        reload_shared_pool(pool, domain, tx)
+        return
     def reload_pool() -> bool:
         """Confirm that FPM accepted the selected pool generation.
         Why: The CLI may have died after a reload reached the running master.
@@ -130,8 +176,13 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
         How: Reload the affected service on a native host when the prior request could have activated it.
         Returns: True for a successful reload or a fixture without a live service.
         """
-        return (not native or settings != ["reload"]
-                or subprocess.run(["systemctl", "reload", service], timeout=60).returncode == 0)
+        if not native or settings != ["reload"] or (managed and not entry["publish_attempted"]):
+            return True
+        if managed:
+            reload_shared_pool(pool, domain)
+            return True
+        service = f"php{pool.parent.parent.parent.name}-fpm"
+        return subprocess.run(["systemctl", "reload", service], timeout=60).returncode == 0
 
     restore = action == "rollback" or (action == "recover" and mode == binding["old"])
     if (action == "recover" and binding["old"] == binding["new"] and tx.record["phase"] == "published"
@@ -202,6 +253,9 @@ def main(args: Sequence[str]) -> int:
             database, site_id, domain, mode, *settings = fields
             with MaintenanceLock() as lock:
                 resize(action, pool, Path(database), site_id, domain, mode, settings, lock)
+    except SharedPoolBusy as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 75
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

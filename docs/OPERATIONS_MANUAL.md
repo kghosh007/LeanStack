@@ -246,6 +246,9 @@ New sites request two workers by default. Use `--max-children` to request a diff
 sudo cpctl site:pool example.com --max-children=3
 sudo cpctl site:php example.com 8.5
 ```
+
+For a managed shared site, set the per-site cap with `site:pool --max-children=N`. Its pool uses `ondemand`. The host-wide shared worker budget still applies across PHP versions. The CLI gives the selected PHP version six seconds to finish its active workers. If the CLI reports a busy master and exits with status 75, retry during a quieter period. The original configuration stays active. If the CLI was interrupted during publication, run `sudo lsctl site:pool example.com` to reconcile the journal and report the effective worker cap.
+
 Admission accounts for the other sites, shared services, cron, native memory and headroom. PHP migration must also fit its temporary overlap while the old pool serves requests. On a refusal, read the named resource and requested cap. Free capacity, resolve the named inventory discrepancy, or request a smaller pool. `--force` cannot override a capacity refusal. Running sites keep their current caps during this check.
 
 ---

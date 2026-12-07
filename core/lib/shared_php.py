@@ -1,5 +1,8 @@
 """Assign a single host budget to the managed on-demand PHP-FPM masters."""
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+import fcntl
 from pathlib import Path
 import os
 import re
@@ -15,9 +18,67 @@ from capacity import shared_runtime_active, shared_worker_limit
 from recovery import validate_angie_candidates
 
 POLICY = Path("/etc/lsctl/shared-php.conf")
+RELOAD = Path("/run/ls-shared-php/reload")
 GROUPS = Path("/sys/fs/cgroup/lsphp.slice")
 UNIT = re.compile(r"ls-shared-fpm@(8\.[1-5])\.service")
 LISTENER = re.compile(r"/run/php/php(8\.[1-5])-([a-z_][a-z0-9_-]{0,30})\.sock")
+
+
+class SharedPoolBusy(RuntimeError):
+    """No reload signal was sent because the selected master still has workers."""
+
+
+@contextmanager
+def park_master(version: str) -> Iterator[None]:
+    """Hold a drained version at one kernel task while its master re-executes.
+    Why: USR2 can reset a neighbor's accepted connection when on-demand workers still exist.
+    Args: version names the admitted managed PHP version. The caller holds the maintenance lease.
+    How: Publish a locked private inode and wait for the allocator to acknowledge zero workers. Process death releases the lock.
+    Returns: Yields once while new arrivals queue on inherited sockets. Raises SharedPoolBusy before signaling a busy master.
+    """
+    request = version.encode("ascii") + b"\n"
+    with tempfile.NamedTemporaryFile(dir=RELOAD.parent, delete=False) as hold:
+        try:
+            fcntl.flock(hold, fcntl.LOCK_EX)
+            hold.write(request)
+            hold.flush()
+            # Acknowledgments for interrupted callers cannot reach the newly published inode.
+            os.replace(hold.name, RELOAD)
+            deadline = time.monotonic() + 6
+            while os.pread(hold.fileno(), 16, 0) != request + b"ready\n":
+                if time.monotonic() >= deadline:
+                    raise SharedPoolBusy(f"PHP {version} could not drain within six seconds. Retry in a quiet window.")
+                time.sleep(0.05)
+            yield
+        finally:
+            if os.path.exists(hold.name):
+                os.unlink(hold.name)
+            else:
+                RELOAD.unlink(missing_ok=True)
+
+
+def requested_park(groups: dict[str, Path]) -> str | None:
+    """Read and acknowledge a live resize request for one version.
+    Why: A crashed CLI must immediately stop withholding slots, even when it leaves a request file.
+    Args: groups maps installed shared PHP versions to their live cgroups.
+    How: Require the caller's kernel lock. Acknowledge on its inode only after both task limit and occupancy equal one.
+    Returns: The version to exclude from lending this cycle, or None when no active request exists.
+    """
+    try:
+        with RELOAD.open("r+b", buffering=0) as control:
+            try:
+                fcntl.flock(control, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                match = re.fullmatch(rb"(8\.[1-5])\n(ready\n)?", control.read(16))
+                if match and (version := match[1].decode()) in groups:
+                    group = groups[version]
+                    if (not match[2] and (group / "pids.max").read_text().strip() == "1"
+                            and (group / "pids.current").read_text().strip() == "1"):
+                        control.write(b"ready\n")
+                    return version
+    except FileNotFoundError:
+        pass
+    return None
 
 
 def prepare(root: Path, version: str) -> None:
@@ -137,6 +198,9 @@ def serve() -> None:
             queue.extend(path for path in pending if path not in queue)
             pulses = {path: pulses.get(path, 0) for path in queue}
             order = list(dict.fromkeys(pending[path] for path in queue)) or sorted(groups)
+            parked = requested_park(groups)
+            if parked is not None:
+                order = [version for version in order if version != parked] or sorted(groups.keys() - {parked})
             spare = ceilings(groups, order, slots)
             for path in tuple(queue):
                 version = pending[path]

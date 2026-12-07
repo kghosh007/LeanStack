@@ -348,12 +348,19 @@ finish_shared_activation() {
 }
 
 # Validate the admitted PHP configuration and activate it gracefully under the host lease.
-# Args: $1 is the admitted PHP major.minor version whose pool was just written.
+# Args: $1 is the admitted PHP major.minor version. Optional $2 selects the journaled shared-master resize.
 # Stdout: native diagnostics. FPM_RELOAD_UNIT identifies the service that may have received a signal.
 # Returns: zero after accepted reload, otherwise the failed validation or service status.
 activate_fpm_pool() {
-    local version="$1" binary version_output
+    local version="$1" binary version_output status
     FPM_RELOAD_UNIT=""
+    if [[ "${2:-}" == shared-master ]]; then
+        FPM_RELOAD_UNIT="ls-shared-fpm@${version}.service"
+        command python3 "${LIB_DIR}/php_pool.py" activate-shared "$POOL_FILE" "$DB_FILE" "$SITE_ID" "$DOMAIN" "$OLD_MODE" && return 0
+        status=$?
+        if (( status == 75 )); then FPM_RELOAD_UNIT=""; fi
+        return "$status"
+    fi
     if binary=$(type -P "php-fpm${version}"); then
         :
     elif [[ -x "/usr/sbin/php-fpm${version}" ]]; then
@@ -2140,9 +2147,9 @@ else:
             esac
         fi
         init_db
-        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, id FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, id, pool_type FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
-        IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID <<< "$SITE_ROW"
+        IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID POOL_TYPE <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
         [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$PHP_VER" =~ ^8\.[1-5]$ ]] || {
             echo "ERROR: Invalid registered PHP identity for $DOMAIN." >&2
@@ -2150,8 +2157,18 @@ else:
         }
         POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
-        require_package_pool "$PHP_VER" "$USER_NAME"
-        POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
+        FPM_DIR="$(php_pool_root)/${PHP_VER}/fpm"
+        POOL_FILE="${FPM_DIR}/pool.d/${USER_NAME}.conf"
+        if [[ "$POOL_TYPE" == shared-master ]]; then
+            [[ "$POOL_MODE" == ondemand ]] || { echo "ERROR: Managed shared PHP requires ondemand pools." >&2; exit 1; }
+            if [[ -e "$POOL_FILE" || -L "$POOL_FILE" ]]; then
+                echo "ERROR: Package pool conflicts with the managed shared pool for $DOMAIN." >&2
+                exit 1
+            fi
+            POOL_FILE="${FPM_DIR}/leanstack-shared/pool.d/${USER_NAME}.conf"
+        else
+            require_package_pool "$PHP_VER" "$USER_NAME"
+        fi
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         BACKUP="${POOL_FILE}.bak"
         [[ -f "$POOL_FILE" && ! -L "$POOL_FILE" ]] || { echo "ERROR: Expected regular pool file $POOL_FILE." >&2; exit 1; }
@@ -2159,19 +2176,25 @@ else:
             echo "ERROR: Review retained PHP pool publication file ${POOL_FILE}.staged before retrying." >&2
             exit 1
         fi
+        RECOVERED_RESIZE=0
         if [[ -e "$BACKUP" || -L "$BACKUP" ]]; then
             recover_pool_resize recover "$OLD_MODE" reload
+            RECOVERED_RESIZE=1
         fi
         SITE_MAX_CHILDREN=$(admit_site_capacity pool "$PHP_VER" "$NEW_MAX" "$POOL_FILE" "$SOCKET_PATH") || exit 1
+        if [[ "$POOL_TYPE" == shared-master && "$RECOVERED_RESIZE" == 1 && -z "$NEW_MAX" && -z "$NEW_MODE" ]]; then
+            echo ">>> Pool: ${POOL_MODE} max_children=${SITE_MAX_CHILDREN}"
+            exit 0
+        fi
         stage_pool_revision "$POOL_FILE" "" "" "$POOL_MODE" "$SITE_MAX_CHILDREN"
         FPM_RELOAD_UNIT=""
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
-            activate_fpm_pool "$PHP_VER" || {
+            activate_fpm_pool "$PHP_VER" "$POOL_TYPE" || {
                 status=$?
                 recover_pool_resize rollback "$OLD_MODE" "${FPM_RELOAD_UNIT:+reload}" || exit 1
                 if [[ -n "$FPM_RELOAD_UNIT" ]]; then
                     echo "ERROR: PHP-FPM reload failed. Restored and reloaded previous pool '$POOL_FILE'." >&2
-                else
+                elif (( status != 75 )); then
                     echo "ERROR: PHP syntax check failed. Previous configuration restored." >&2
                 fi
                 exit "$status"

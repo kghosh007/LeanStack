@@ -56,6 +56,12 @@ def run(opcache_mib):
                 subprocess.run(["systemctl", "stop", *units], check=False)
             if slices:
                 subprocess.run(["systemctl", "stop", *slices], check=False)
+            # systemd keeps the implicitly created parent active even after the two child slices stop.
+            parent = Path("/sys/fs/cgroup") / (name + ".slice")
+            if parent.exists():
+                if dict(line.split() for line in (parent / "cgroup.events").read_text().splitlines())["populated"] != "0":
+                    raise RuntimeError("Fixture parent still owns live processes")
+                subprocess.run(["systemctl", "stop", parent.name], check=True)
             for path in files:
                 path.unlink()
             subprocess.run(["systemctl", "daemon-reload"], check=True)

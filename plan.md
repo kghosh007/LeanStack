@@ -20,6 +20,23 @@ Keep one lifecycle operation in charge of sequencing and one resource owner in c
 
 The next counted local CLI outcome is HO-03. After hot creation and managed retirement, finish interrupted PHP version switches on package-managed and shared pools, then qualify all three PHP operations together. The delivery tracker records each acceptance check, its current status and its evidence. [HO-03 checklist](docs/implementation/DELIVERY-TRACKER.md#ho-03-acceptance-checklist) · [Shared placement checklist](docs/implementation/DELIVERY-TRACKER.md#shared-placement-acceptance-checklist)
 
+#### Implementation sequence for HO-03 and shared placement
+
+Baseline `67e9fc4`. HO-03 has five open checks and gate 5 has seven. The first two commits serve both lists. Follow the existing [acceptance checklists](docs/implementation/DELIVERY-TRACKER.md#ho-03-acceptance-checklist). Record the candidate, observed failure, retry and neighbor results with each completed check.
+
+| Order | Commit scope | Exit check |
+| --- | --- | --- |
+| 1 | Drain the running master on shared create (#0335). | Under the maintenance lease, publish only after the drain. Confirm a busy refusal, retained original settings, cross-alias retry and uninterrupted neighbors on the installed guest. |
+| 2 | Withdraw managed pools through the retirement checkpoint. | Exercise interrupted removal with a surviving pool and with the last pool. Check the listener, account, capacity and other sites before acknowledging retirement. |
+| 3 | Recover package-managed PHP version switches. | Bind the old and new pool and route to the registration. Kill at destination activation, route change, registry commit and old-pool withdrawal. Retry through the other alias and read back the serving generation. |
+| 4 | Switch a managed shared site between PHP versions. | Reuse the switch record and shared activation/withdrawal. Test busy destination, overlap admission, failed activation and interrupted retry with traffic to both versions and a dedicated site. |
+| 5 | Qualify HO-03 through both installed CLIs. | On one candidate exercise create, resize and version switch, including admission refusal, rollback and successful retry. Verify source contracts, tests, serving sockets and neighbor traffic. |
+| 6 | Migrate existing sites between package-managed and shared pools. | Preview, apply exactly the reviewed registration, verify the new route and roll back. Test stale review, interrupted apply, legacy sites and preservation of tenant identity. |
+| 7 | Qualify sustained scheduling (#0330). | Keep same-version and cross-version tenants queued under the configured host cap. Measure service for each tenant and checkout on a dedicated neighbor. Repair starvation before claiming fairness. |
+| 8 | Qualify reload and restart under load. | Overlap reload with allocator and master recovery. Observe peak workers, delays, dedicated floor and working routes. Repair lost credit or excess admission before continuing. |
+| 9 | Verify the RAM inputs from gates 2–4. | Reconcile all participating masters and pools, PHP limits, protected host services and kernel-enforced limits for tenant work. Exercise tenant memory pressure while the control plane, MariaDB and Valkey serve. Keep the full-cap charge wherever enforcement is unverified. |
+| 10 | Admit from the verified shared RAM budget. | Under the host lease price the most expensive workers that can run together. Verify identical shared/dedicated proposals, exact shortfall, simultaneous creates, both-mode refusal and continued mixed-host service. Reconcile observed and charged bytes before closing gate 5. |
+
 #### Completed step for gate 5 · Enforce the shared worker limit on creation
 
 The following acceptance plan passed through the installed interface on Ubuntu 24.04 amd64. Delivery stands at 3/20 local CLI outcomes, 29/53 overall and 0/7 complete alignment gates. [Measurements and remaining work](docs/implementation/evidence/PL-03.md#installed-shared-php-creation)

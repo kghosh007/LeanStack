@@ -577,6 +577,7 @@ class TestPhase1LifecycleAndCacheIsolation(unittest.TestCase):
         )
         with open(vhost_file, "w") as f:
             f.write(vhost_content)
+        os.chmod(vhost_file, 0o644)
 
         # Setup cache directories
         cache_dir = os.path.join(root, "var", "cache", "angie")
@@ -858,6 +859,40 @@ fi
                 os.unlink(path)
         complete = subprocess.run(cli, env=sb["env"], capture_output=True, text=True)
         self.assertEqual(complete.returncode, 0, complete.stderr)
+
+    def test_interrupted_version_switch_resumes_but_rejects_an_edited_pool(self):
+        import signal
+        import time
+        sb = self._setup_sandbox()
+        self.addCleanup(shutil.rmtree, sb["root"])
+        ctl = Path(BASE_DIR) / "core/bin/lsctl"
+        systemctl = Path(sb["bin_dir"]) / "systemctl"
+        systemctl.write_text('#!/bin/sh\nif [ "$*" = "reload php8.3-fpm" ]; then touch "$CUT"; exec sleep 60; fi\n')
+        cut = Path(sb["root"]) / "cut"
+        args = ["site:php", "test.example", "8.3"]
+        with subprocess.Popen([ctl, *args], env=sb["env"] | {"CUT": str(cut)}, start_new_session=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as cli:
+            try:
+                deadline = time.monotonic() + 15
+                while not cut.exists():
+                    self.assertIsNone(cli.poll(), cli.stderr.read() if cli.poll() is not None else "")
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+            finally:
+                if cli.poll() is None:
+                    os.killpg(cli.pid, signal.SIGKILL)
+        pool = Path(sb["new_pool"])
+        original = pool.read_bytes()
+        pool.write_bytes(original + b"; operator edit\n")
+        systemctl.write_text("#!/bin/sh\nexit 0\n")
+        retry = subprocess.run([ctl, *args], env=sb["env"], capture_output=True, text=True)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(pool.read_bytes(), original + b"; operator edit\n")
+        pool.write_bytes(original)
+        retry = subprocess.run([ctl, *args], env=sb["env"], capture_output=True, text=True)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertFalse(Path(sb["old_pool"]).exists())
+        self.assertTrue(pool.exists())
 
     def test_php_switch_requires_the_registered_upstream(self):
         sb = self._setup_sandbox()

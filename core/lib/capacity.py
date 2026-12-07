@@ -1368,6 +1368,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
     site = sites.get(options.domain)
     if site is None or options.expected_site_id is not None and site.site_id != options.expected_site_id:
         raise ValueError("Selected site registration is absent or changed")
+    if os.path.lexists(registry.parent / f"php-switch-{site.site_id}"):
+        raise ValueError("Resume the pending PHP version switch before changing placement")
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'").fetchone():
             retiring = conn.execute("SELECT 1 FROM pending_site_deletions WHERE site_id=? OR domain=?", (site.site_id, options.domain))

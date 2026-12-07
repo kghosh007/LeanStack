@@ -407,6 +407,56 @@ withdraw_fpm_pool() {
     return 1
 }
 
+# Read or advance a version-switch checkpoint under the inherited host lease.
+# Args: $1 selects the phase and $2 is the current committed PHP series.
+# Stdout: the verified original PHP series.
+# Returns: nonzero for a conflicting registration, changed files or unsafe recovery.
+switch_record() {
+    command python3 "${LIB_DIR}/php_switch.py" "$1" "$DB_FILE" "$SITE_ID" "$DOMAIN" "$USER_NAME" "$2" "$NEW_PHP" "$POOL_TYPE"
+}
+
+# Confirm the accepted Angie generation before withdrawing a socket used by its prior workers.
+# Args: none. VHOST_FILE points at the switch's registered virtual host.
+# Stdout: service diagnostics.
+# Returns: zero after reload and native worker retirement, or the remapped service result in fixtures.
+reload_switch_route() {
+    if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
+        systemctl reload angie
+    else
+        leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" reload-vhost "$VHOST_FILE"
+    fi
+}
+
+# Recover an interrupted version switch after checking the immutable file generations.
+# Args: $1 is the PHP version read back from the registration.
+# Stdout: native validation and activation diagnostics.
+# Returns: zero once the committed route serves and the other allocation is withdrawn. Failure retains the checkpoint.
+recover_php_switch() {
+    local registered="$1" departed="$NEW_POOL" socket="$NEW_SOCKET" version="$NEW_PHP" serving="$OLD_SOCKET" listener
+    if [[ "$registered" == "$NEW_PHP" ]]; then
+        departed="$OLD_POOL" socket="$OLD_SOCKET" version="$OLD_PHP" serving="$NEW_SOCKET"
+    else
+        switch_record restore-route "$registered" >/dev/null || return $?
+    fi
+    leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" check-route "$VHOST_FILE" "$serving" || return $?
+    if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+        [[ -S "$serving" && $(site_fpm_listener "$serving") == 1 ]] || {
+            echo "ERROR: Cannot confirm registered PHP listener $serving." >&2; return 1;
+        }
+    fi
+    angie -t || return $?
+    reload_switch_route || return $?
+    # During withdrawal, the retained name is the same verified pool outside the include glob.
+    if [[ -f "$departed.retiring" ]]; then mv -T -- "$departed.retiring" "$departed" || return $?; fi
+    if [[ -f "$departed" ]]; then withdraw_fpm_pool "$departed" "$socket" "$version" || return $?; fi
+    listener=$(site_fpm_listener "$socket") || return $?
+    [[ -z "$listener" ]] || { echo "ERROR: Previous PHP listener still serves at $socket." >&2; return 1; }
+    if [[ "$registered" == "$NEW_PHP" && -d "$SITE_CACHE_DIR" ]]; then
+        find "$SITE_CACHE_DIR" -type f -delete || return $?
+    fi
+    switch_record finish "$registered" >/dev/null
+}
+
 # Restore a managed configuration after failed validation, activation or registration.
 # Args: $1 is the active file, $2 its retained backup and $3 the service to reload, or empty before activation.
 # Stdout: none. Write the retained backup path to stderr if recovery fails.
@@ -417,7 +467,7 @@ restore_config_revision() {
         echo "ERROR: Could not restore $active. Previous configuration retained at $backup." >&2
         return 1
     fi
-    if [[ -n "$unit" ]] && ! systemctl reload "$unit"; then
+    if [[ -n "$unit" ]] && ! reload_switch_route; then
         echo "ERROR: Previous configuration restored but $unit reload failed. Retained $backup." >&2
         return 1
     fi
@@ -1966,9 +2016,9 @@ else:
         [ ! -d "${PHP_ROOT}/${NEW_PHP}" ] && { echo "ERROR: PHP ${NEW_PHP} is not installed on this system."; exit 1; }
 
         init_db
-        SITE_ROW=$(db_query 'SELECT id,user,php_version,memory_limit FROM sites WHERE domain=?;' "$DOMAIN")
+        SITE_ROW=$(db_query 'SELECT id,user,php_version,memory_limit,pool_type FROM sites WHERE domain=?;' "$DOMAIN")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found."; exit 1; }
-        IFS='|' read -r SITE_ID USER_NAME OLD_PHP MEMORY_LIMIT <<< "$SITE_ROW"
+        IFS='|' read -r SITE_ID USER_NAME OLD_PHP MEMORY_LIMIT POOL_TYPE <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
 
         [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$OLD_PHP" =~ ^8\.[1-5]$ ]] || {
@@ -1976,6 +2026,11 @@ else:
             exit 1
         }
         site_resource_paths
+        REGISTERED_PHP=$OLD_PHP
+        SWITCH_RECORD="$DB_DIR/php-switch-$SITE_ID"
+        if [[ -e "$SWITCH_RECORD" || -L "$SWITCH_RECORD" ]]; then
+            OLD_PHP=$(switch_record inspect "$REGISTERED_PHP")
+        fi
         NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/pool.d/${USER_NAME}.conf"
         require_package_pool "$OLD_PHP" "$USER_NAME"
         OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/pool.d/${USER_NAME}.conf"
@@ -1985,6 +2040,24 @@ else:
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         VHOST_STAGED="${VHOST_FILE}.staged"
         VHOST_BAK="${VHOST_FILE}.bak"
+        if [[ -n "${LEANSTACK_ROOT:-}" && ( "$OLD_PHP" != "$NEW_PHP" || -e "$SWITCH_RECORD" ) ]]; then
+            # A remapped switch or recovery must never validate or reload the development host.
+            fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
+            for service_command in "php-fpm${OLD_PHP}" "php-fpm${NEW_PHP}" angie systemctl; do
+                if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
+                        [[ "$executable" != "$fixture_root/"* ]]; then
+                    echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2
+                    exit 1
+                fi
+            done
+        fi
+        if [[ -e "$SWITCH_RECORD" ]]; then
+            recover_php_switch "$REGISTERED_PHP"
+            if [[ "$REGISTERED_PHP" == "$NEW_PHP" ]]; then
+                echo "Recovered $DOMAIN on PHP $NEW_PHP."
+                exit 0
+            fi
+        fi
         if [[ "$OLD_PHP" == "$NEW_PHP" ]]; then
             # A registry commit can precede old-pool withdrawal or acknowledgement of a rollback.
             for retained in "$VHOST_BAK" "$VHOST_STAGED" "${VHOST_FILE}.retiring" \
@@ -2008,17 +2081,6 @@ else:
             leanstack_maintenance_external python3 "${LIB_DIR}/php_extensions.py" "$NEW_PHP"
         fi
         admit_site_capacity php "$NEW_PHP" "" "$NEW_POOL" "$NEW_SOCKET" >/dev/null || exit 1
-        if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
-            # A remapped switch must never validate or reload the development host.
-            fixture_root=$(readlink -e -- "$LEANSTACK_ROOT")
-            for service_command in "php-fpm${OLD_PHP}" "php-fpm${NEW_PHP}" angie systemctl; do
-                if ! executable=$(type -P "$service_command") || ! executable=$(readlink -e -- "$executable") ||
-                        [[ "$executable" != "$fixture_root/"* ]]; then
-                    echo "ERROR: site:php requires $service_command inside the selected fixture root." >&2
-                    exit 1
-                fi
-            done
-        fi
         leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" check-route "$VHOST_FILE" "$OLD_SOCKET"
         for retained in "$OLD_RETIRED" "${NEW_POOL}.retiring" "${NEW_POOL}.staged" "$VHOST_BAK" "$VHOST_STAGED"; do
             if [[ -e "$retained" || -L "$retained" ]]; then
@@ -2027,6 +2089,7 @@ else:
             fi
         done
         echo ">>> Switching ${DOMAIN} atomically from PHP ${OLD_PHP} to ${NEW_PHP}..."
+        switch_record begin "$OLD_PHP" >/dev/null
         stage_pool_revision "$OLD_POOL" "${NEW_POOL}.staged" "$NEW_SOCKET"
         mv -T -- "${NEW_POOL}.staged" "$NEW_POOL"
         activate_fpm_pool "$NEW_PHP" || {
@@ -2038,6 +2101,7 @@ else:
                 echo "ERROR: PHP syntax check failed." >&2
                 rm -- "$NEW_POOL"
             fi
+            switch_record finish "$OLD_PHP" >/dev/null
             exit "$status"
         }
 
@@ -2053,6 +2117,7 @@ else:
         if [ $READY -ne 1 ]; then
             echo "ERROR: PHP-FPM socket failed to initialize." >&2
             withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            switch_record finish "$OLD_PHP" >/dev/null
             exit 1
         fi
 
@@ -2062,6 +2127,7 @@ else:
             echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
             withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
             rm -- "$VHOST_STAGED" "$VHOST_BAK"
+            switch_record finish "$OLD_PHP" >/dev/null
             exit 1
         fi
         mv -fT -- "$VHOST_STAGED" "$VHOST_FILE"
@@ -2071,7 +2137,7 @@ else:
         if (( SWITCH_STATUS == 0 )); then
             # A failed reload can still have signalled the master.
             RESTORE_UNIT=angie
-            systemctl reload angie || SWITCH_STATUS=$?
+            reload_switch_route || SWITCH_STATUS=$?
         fi
         if (( SWITCH_STATUS == 0 )); then
             db_exec 'UPDATE sites SET php_version=? WHERE id=? AND domain=? AND php_version=?;' \
@@ -2092,6 +2158,7 @@ else:
             echo "ERROR: Rolling back PHP migration for $DOMAIN." >&2
             restore_config_revision "$VHOST_FILE" "$VHOST_BAK" "$RESTORE_UNIT"
             withdraw_fpm_pool "$NEW_POOL" "$NEW_SOCKET" "$NEW_PHP"
+            switch_record finish "$OLD_PHP" >/dev/null
             exit "$SWITCH_STATUS"
         fi
         rm -- "$VHOST_BAK"
@@ -2102,9 +2169,10 @@ else:
         # LS-02: Purge only per-site cache files without deleting directory structure
         SITE_CACHE="${ANGIE_CACHE_DIR}/sites/${DOMAIN}"
         if [ -d "$SITE_CACHE" ]; then
-            find "$SITE_CACHE" -type f -delete 2>/dev/null || true
+            find "$SITE_CACHE" -type f -delete
         fi
 
+        switch_record finish "$NEW_PHP" >/dev/null
         echo "✅ Atomically migrated ${DOMAIN} to PHP ${NEW_PHP}!"
         exit 0
         ;;
@@ -2154,6 +2222,10 @@ else:
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
         IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID POOL_TYPE <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
+        if [[ -e "$DB_DIR/php-switch-$SITE_ID" || -L "$DB_DIR/php-switch-$SITE_ID" ]]; then
+            echo "ERROR: Resume the pending PHP version switch for $DOMAIN before proceeding." >&2
+            exit 1
+        fi
         [[ "$USER_NAME" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$PHP_VER" =~ ^8\.[1-5]$ ]] || {
             echo "ERROR: Invalid registered PHP identity for $DOMAIN." >&2
             exit 1
@@ -2283,6 +2355,10 @@ else:
         CACHE_PREFIX=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
         SITE_ID=$(echo "$SITE_ROW" | cut -d '|' -f 7)
+        if [[ -e "$DB_DIR/php-switch-$SITE_ID" || -L "$DB_DIR/php-switch-$SITE_ID" ]]; then
+            echo "ERROR: Resume the pending PHP version switch for $DOMAIN before proceeding." >&2
+            exit 1
+        fi
         if [[ -n "$EXPECTED_SITE_ID" && "$EXPECTED_SITE_ID" != "$SITE_ID" ]]; then
             echo "ERROR: Registration for $DOMAIN changed. Review site:info before requesting deletion." >&2
             exit 1

@@ -1364,6 +1364,8 @@ Options for wp:create:
 
 Options for site:placement:
   sudo lsctl site:placement example.com [--placement=dedicated --workers=N | --placement=shared]
+    Moving between masters requires --apply --expected-site-id=ID --review=TOKEN from preview.
+    The selected site returns 503 with Retry-After while accepted requests finish. Use --rollback on a pending precommit handoff.
   Add --apply --expected-site-id=ID to commit the previewed choice. CPU scheduling stays shared.
 
 Options for site:pool:
@@ -2063,6 +2065,10 @@ else:
         }
         site_resource_paths
         REGISTERED_PHP=$OLD_PHP
+        if [[ -e "$DB_DIR/placement-$SITE_ID" || -L "$DB_DIR/placement-$SITE_ID" ]]; then
+            echo "ERROR: Resume the pending placement before changing this tenant." >&2
+            exit 1
+        fi
         SWITCH_RECORD="$DB_DIR/php-switch-$SITE_ID"
         if [[ -e "$SWITCH_RECORD" || -L "$SWITCH_RECORD" ]]; then
             OLD_PHP=$(switch_record inspect "$REGISTERED_PHP")
@@ -2264,6 +2270,10 @@ else:
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
         IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID POOL_TYPE <<< "$SITE_ROW"
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
+        if [[ -e "$DB_DIR/placement-$SITE_ID" || -L "$DB_DIR/placement-$SITE_ID" ]]; then
+            echo "ERROR: Resume the pending placement before changing this tenant." >&2
+            exit 1
+        fi
         if [[ -e "$DB_DIR/php-switch-$SITE_ID" || -L "$DB_DIR/php-switch-$SITE_ID" ]]; then
             echo "ERROR: Resume the pending PHP version switch for $DOMAIN before proceeding." >&2
             exit 1
@@ -2397,6 +2407,10 @@ else:
         CACHE_PREFIX=$(echo "$SITE_ROW" | cut -d '|' -f 5)
         WEB_ROOT=$(echo "$SITE_ROW" | cut -d '|' -f 6)
         SITE_ID=$(echo "$SITE_ROW" | cut -d '|' -f 7)
+        if [[ -e "$DB_DIR/placement-$SITE_ID" || -L "$DB_DIR/placement-$SITE_ID" ]]; then
+            echo "ERROR: Resume the pending placement before changing this tenant." >&2
+            exit 1
+        fi
         if [[ -e "$DB_DIR/php-switch-$SITE_ID" || -L "$DB_DIR/php-switch-$SITE_ID" ]]; then
             echo "ERROR: Resume the pending PHP version switch for $DOMAIN before proceeding." >&2
             exit 1

@@ -140,17 +140,15 @@ def ceilings(groups: dict[str, Path], order: list[str], slots: int) -> dict[str,
     return {v: max(0, limits[v] - used[v]) for v in groups}
 
 
-def drain_excess(groups: dict[str, Path], parked: str | None, retiring: set[int]) -> set[int]:
+def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:
     """Gracefully release workers above a donor's reduced kernel ceiling.
     Why: A continuously busy worker can accept new requests indefinitely after pids.max is lowered.
-    Args: groups contains managed version cgroups, parked is the version owned by a reload or None, and retiring tracks signaled workers.
+    Args: groups contains managed version cgroups and retiring tracks workers already asked to finish their accepted requests.
     How: Select only excess child workers from the named managed service. Pin each PID before checking membership and signaling it once.
     Returns: Still-present signaled PIDs for the next scan. Existing requests keep their worker until completion.
     """
     active: set[int] = set()
-    for version, group in groups.items():
-        if version == parked:
-            continue
+    for group in groups.values():
         try:
             members = {int(pid) for pid in (group / "cgroup.procs").read_text().split()}
             limit = int((group / "pids.max").read_text())
@@ -246,8 +244,8 @@ def serve() -> None:
             if parked is not None:
                 order = [version for version in order if version != parked] or sorted(groups.keys() - {parked})
             spare = ceilings(groups, order, slots)
-            if pending:
-                retiring = drain_excess(groups, parked, retiring)
+            if pending or parked is not None:
+                retiring = drain_excess(groups, retiring)
             for path in tuple(queue):
                 version = pending[path]
                 if spare[version] == 0:

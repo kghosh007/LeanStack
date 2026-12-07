@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence, TypedDict
 
 if TYPE_CHECKING:
+    from maintenance import MaintenanceLock
     from installer.probe import RamInfo
 
 MIB = 1024 ** 2
@@ -1052,6 +1053,8 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
     How: Read the inventory and check the proposed identity, existing paths and configured includes.
     Returns: Directories, registered sites, current inventory, old path and proposal. Unsafe targets raise ValueError.
     """
+    if next(registry.parent.glob("placement-[0-9]*"), None) is not None:
+        raise ValueError("Resume the pending placement before admitting another PHP allocation")
     limit = parse_memory_limit(raw_limit, f"{domain}: memory_limit")
     if not re.fullmatch(r"8\.[1-5]", version):
         raise ValueError(f"{domain}: unsupported PHP version {version!r}")
@@ -1343,10 +1346,10 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
     return int(bool(plan.refusal))
 
 
-def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str]) -> None:
+def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str], lock: "MaintenanceLock") -> None:
     """Preview or commit a reservation inside an existing site's admitted pool.
     Why: The operator must see the current registration, full host costs and the effect of a conversion.
-    Args: root selects the host, registry identifies its database, angie is the main config and arguments are site:placement options.
+    Args: root selects the host, registry identifies its database, angie is the main config arguments are site:placement options and lock owns the host lease.
     How: Verify inventory and available RAM under the CLI lease. Apply only to the reviewed registration in one transaction.
     Returns: None after printing the JSON receipt. Invalid or unfunded proposals raise ValueError before committing.
     """
@@ -1358,6 +1361,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
     parser.add_argument("--workers", help="Dedicated worker floor within the configured site:pool cap")
     parser.add_argument("--expected-site-id", type=int, help="Registration ID from the preview, required for --apply")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--review", help="Generation token from the placement preview")
+    parser.add_argument("--rollback", action="store_true", help="Restore the source of a pending placement before commit")
     options = parser.parse_args(arguments)
     if options.apply and (options.placement is None or options.expected_site_id is None):
         raise ValueError("--apply requires --placement and --expected-site-id from preview")
@@ -1378,14 +1383,39 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
     floor = site.reserved_workers if options.placement is None else 0
     if options.workers is not None:
         floor = _positive_count(options.workers, "--workers")
+    if options.rollback and not options.apply:
+        raise ValueError("--rollback requires --apply and the pending placement review")
+    if options.review is not None and not re.fullmatch(r"[a-f0-9]{64}", options.review):
+        raise ValueError("Invalid placement review token")
+    from placement_migration import migrate, paths, review
+    pending = registry.parent / f"placement-{site.site_id}"
+    if any(other != pending for other in registry.parent.glob("placement-[0-9]*")):
+        raise ValueError("Resume the other pending placement before changing tenant capacity")
+    if os.path.lexists(pending):
+        if root != Path("/") or not options.apply or not options.review:
+            raise ValueError(f"Resume the pending placement with its original review token or use --rollback. See {pending}")
+        migrate(paths(site, options.domain, registry), floor, options.review, lock, rollback=options.rollback)
+        print(json.dumps({"site_id": site.site_id, "domain": options.domain, "recovered": True, "rollback": options.rollback}))
+        return
+    if options.rollback:
+        raise ValueError("No pending placement for this registration")
     directories = _version_directories(root / "etc/php")
     _running_masters(root, directories)
     current = _inventory_pools(root, directories, sites, {})
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]))
     pool = current.pools[current.registered[options.domain]]
-    if options.apply and pool.instance.endswith("-shared") and floor:
-        raise ValueError("A managed shared pool requires a placement migration before reserving dedicated workers")
+    supports_shared = site.managed_shared or (root / "etc/systemd/system/ls-shared-fpm@.service").is_file()
+    handoff = supports_shared and options.placement is not None and (floor == 0) != site.managed_shared
+    if handoff and not floor and pool.mode != "ondemand":
+        raise ValueError(f"{options.domain}: select an ondemand pool with site:pool before migrating to shared PHP")
+    token = None
+    if handoff and root == Path("/"):
+        token = review(paths(site, options.domain, registry), floor)
+    if handoff and options.apply and (not token or token != options.review):
+        raise ValueError(f"{options.domain}: managed shared PHP handoff requires a verified current review. Refused before maintenance.")
+    if not handoff and options.review is not None:
+        raise ValueError("This placement review no longer describes a runtime handoff")
     if floor > pool.children:
         raise ValueError(f"{options.domain}: site:pool must admit at least {floor} workers first (current cap {pool.children})")
     total, cores, profile = host_profile(root)
@@ -1393,10 +1423,28 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
     instances = _proposed_fpm(root, "pool", site.version, current, profile)
     cron = [_cron_limit(root, directories[row.version], row.owner, {}) for row in sites.values()]
     state = MemoryState(services, instances, list(current.pools.values()), cron)
-    budget = calculate_memory(total, state, pool.memory_limit)
-    if floor > site.reserved_workers and budget["surplus_bytes"] < 0:
+    proposed = None
+    if handoff and not floor and site.version + "-shared" not in instances:
+        # The worker cap is unchanged, but the first shared pool needs an additional FPM master and caches.
+        proposed = MemoryState(services, {**instances, site.version + "-shared": instances[site.version]}, state.pools, cron)
+    budget = calculate_memory(total, state, pool.memory_limit, proposed)
+    growing = floor > site.reserved_workers or budget["proposed_usage_bytes"] > budget["current_usage_bytes"]
+    if growing and budget["surplus_bytes"] < 0:
         raise ValueError(f"PHP memory budget is overcommitted by {-budget['surplus_bytes']} bytes; free capacity before reserving workers")
-    if options.apply:
+    if options.apply and handoff and token:
+        handoff_paths = paths(site, options.domain, registry)
+        try:
+            migrate(handoff_paths, floor, token, lock)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as failure:
+            # A fresh precommit failure can reopen the original generation. A committed change must replay forward.
+            if handoff_paths.journal.exists() and _registered_sites(registry).get(options.domain) == site:
+                try:
+                    migrate(handoff_paths, floor, token, lock, rollback=True)
+                except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as recovery:
+                    raise ValueError(f"Placement failed ({failure}). Recovery is pending ({recovery}). Use the original review.") from recovery
+                raise ValueError(f"Placement failed ({failure}). Original placement and route restored.") from failure
+            raise
+    elif options.apply:
         with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=rw", uri=True, timeout=2)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             set_reserved_workers(conn, site.site_id, options.domain, floor)
@@ -1404,7 +1452,15 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
                       "placement": "dedicated" if floor else "shared", "current_reserved_workers": site.reserved_workers,
                       "reserved_workers": floor, "pool_workers": pool.children, "cpu": "shared",
                       "worker_bytes": budget["requested_worker_bytes"], "reserved_bytes": floor * budget["requested_worker_bytes"],
-                      "additional_bytes": 0, "host_headroom_bytes": budget["surplus_bytes"],
+                      "additional_bytes": budget["proposed_usage_bytes"] - budget["current_usage_bytes"],
+                      "runtime_handoff": {
+                          "from": "managed shared" if site.managed_shared else "package",
+                          "to": "package" if floor else "managed shared",
+                          "maintenance_scope": options.domain, "maintenance_http_status": 503,
+                          "retry_after_seconds": 5, "drain_supported": token is not None, "review": token,
+                          "reason": "Accepted requests must drain before the socket changes master. Busy sites can defer the change.",
+                      } if handoff else None,
+                      "host_headroom_bytes": budget["surplus_bytes"],
                       "host_reservations_bytes": budget["reservations_bytes"]}))
 
 
@@ -1485,8 +1541,8 @@ def main(args: Sequence[str]) -> int:
             root, registry, angie, *options = values
             from maintenance import MaintenanceBusy, MaintenanceLock
             try:
-                with MaintenanceLock(test_root=None if root == "/" else root):
-                    placement(Path(root), Path(registry), Path(angie), options)
+                with MaintenanceLock(test_root=None if root == "/" else root) as lease:
+                    placement(Path(root), Path(registry), Path(angie), options, lease)
             except MaintenanceBusy as error:
                 print(str(error), file=sys.stderr)
                 return 75
@@ -1502,7 +1558,7 @@ def main(args: Sequence[str]) -> int:
                              *map(Path, paths), placement_mode=placement_mode))
         else:
             raise ValueError("Unknown capacity operation")
-    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     return 0

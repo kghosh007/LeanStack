@@ -434,6 +434,26 @@ class SiteAdmissionTests(unittest.TestCase):
         with closing(sqlite3.connect(self.registry)) as conn:
             self.assertEqual(conn.execute("SELECT reserved_workers FROM sites ORDER BY id").fetchall(), [(0,), (0,)])
 
+    def test_placement_change_requires_a_real_handoff_on_a_managed_host(self):
+        self.success(self.create("legacy.example", "--placement=dedicated", "--max-children=1"))
+        adopted = self.root / "etc/systemd/system/ls-shared-fpm@.service"
+        adopted.parent.mkdir(parents=True, exist_ok=True)
+        adopted.touch()
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        args = ("site:placement", "legacy.example", "--placement=shared")
+        before = pool.read_bytes(), self.registry.read_bytes()
+        preview = self.invoke(*args)
+        self.success(preview)
+        report = json.loads(preview.stdout)
+        self.assertEqual(report["runtime_handoff"]["from"], "package")
+        self.assertEqual(report["runtime_handoff"]["to"], "managed shared")
+        self.assertEqual(report["runtime_handoff"]["maintenance_http_status"], 503)
+        self.assertFalse(report["runtime_handoff"]["drain_supported"])
+        refused = self.invoke(*args, "--apply", "--expected-site-id=" + str(report["site_id"]))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("before maintenance", refused.stderr)
+        self.assertEqual((pool.read_bytes(), self.registry.read_bytes()), before)
+
     def test_dedicated_capacity_refuses_unfunded_or_inconsistent_promises(self):
         self.assertNotEqual(self.create("shop.example", "--placement=dedicated").returncode, 0)
         self.success(self.create("shop.example", "--placement=dedicated", "--max-children=2"))

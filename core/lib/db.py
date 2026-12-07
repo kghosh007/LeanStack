@@ -11,6 +11,8 @@ import sys
 import os
 import re
 import sqlite3
+import hashlib
+import stat
 import json
 import math
 import tempfile
@@ -324,10 +326,10 @@ def create_input() -> list[str]:
     return data[:-1].decode().split("\0")
 
 
-def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: list[str]) -> None:
+def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: list[str], *, managed_shared: bool = False) -> None:
     """Reserve a Unix identity and its original site configuration together.
     Why: A process can stop as soon as useradd publishes the new identity.
-    Args: db_path is the private registry, domain and user are validated tenant names, token is its nonce, fields are resolved settings in CREATE_FIELDS order.
+    Args: db_path is the private registry, domain and user are validated tenant names, token is its nonce, fields are resolved settings in CREATE_FIELDS order and managed_shared selects the new master topology.
     How: Store one versioned settings blob in the same INSERT as the account reservation under the caller's host lease.
     Returns: None after commit. A duplicate reservation or invalid field count fails before resource allocation.
     """
@@ -337,6 +339,9 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
     with closing(get_connection(db_path)) as conn, conn:
         conn.execute("INSERT INTO pending_site_accounts(domain,user,token,settings) VALUES(?,?,?,?)",
                      (domain, user, token, data))
+        if managed_shared:
+            conn.execute("UPDATE pending_site_accounts SET pool_type='shared-master' WHERE domain=? AND token=?",
+                         (domain, token))
 
 
 def original_creation(db_path: str, domain: str, options: list[str]) -> list[str]:
@@ -397,6 +402,50 @@ def set_reserved_workers(conn: sqlite3.Connection, site_id: int, domain: str, wo
     row = conn.execute("SELECT reserved_workers FROM sites WHERE id=? AND domain=?", (site_id, domain)).fetchone()
     if changed.rowcount != 1 or row is None or row[0] != workers:
         raise ValueError("Could not verify the reservation for the selected registration")
+
+
+def shared_activation(db_path: str, action: str, domain: str, user: str, token: str,
+                      paths: Sequence[Path], fields: list[str]) -> None:
+    """Retain or verify the registration across managed FPM activation.
+    Why: Killing create after activating a pool must not recreate a tenant or lose its generated credentials.
+    Args: db_path selects the registry, action selects the phase, domain, user and token bind the account, paths identify its config files and fields holds the registration values.
+    How: Bind the registration to administrator-owned config bytes and the existing pending account. On retry,
+        accept either the staged or published pool, recheck all three files, then reuse the atomic registration.
+    Returns: None. Conflicting files, missing claims or incomplete fields abort before registration.
+    """
+    if len(paths) != 3 or action not in {"stage", "check", "finish"}:
+        raise ValueError("Invalid shared activation checkpoint")
+    signatures = []
+    for index, path in enumerate(paths):
+        staged = path.with_suffix(".conf.ready")
+        if index < 2 and os.path.lexists(staged):
+            if os.path.lexists(path):
+                raise ValueError(f"Both staged and published activation files exist for {path}")
+            path = staged
+        info = path.lstat()
+        if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
+            raise ValueError(f"Unsafe shared activation file {path}")
+        signatures.append(hashlib.sha256(path.read_bytes()).hexdigest())
+    with closing(get_connection(db_path)) as conn, conn:
+        row = conn.execute("SELECT activation FROM pending_site_accounts WHERE domain=? AND user=? AND token=?",
+                           (domain, user, token)).fetchone()
+        if row is None:
+            raise ValueError("Shared activation has no matching pending account")
+        if action == "stage":
+            if (len(fields) != 18 or fields[:2] != [domain, user] or row[0] is not None):
+                raise ValueError("Shared activation registration conflicts with the pending account")
+            conn.execute("UPDATE pending_site_accounts SET activation=? WHERE domain=? AND user=? AND token=?",
+                         (json.dumps([signatures, fields]), domain, user, token))
+            return
+        if row[0] is None:
+            raise ValueError("Missing shared activation checkpoint")
+        expected, values = json.loads(row[0])
+        if (signatures != expected or not isinstance(values, list) or len(values) != 18
+                or not all(isinstance(v, str) for v in values) or values[:2] != [domain, user]):
+            raise ValueError("Shared activation files or registration changed")
+    if action == "finish":
+        finish_site_creation(db_path, token, values)
 
 
 def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserved_workers: int = 0) -> None:
@@ -477,13 +526,18 @@ def main() -> None:
             conn.execute("BEGIN IMMEDIATE")
             ensure_site_columns(conn)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_site_accounts)")}
+            if columns and "pool_type" not in columns:
+                conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN pool_type TEXT")
+            if columns and "activation" not in columns:
+                conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN activation TEXT")
             if columns and "settings" not in columns:
                 conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN settings BLOB")
 
     elif cmd in ("reserve-creation", "original-creation"):
         try:
-            if cmd == "reserve-creation" and len(sys.argv) == 6:
-                reserve_creation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], create_input())
+            if cmd == "reserve-creation" and (len(sys.argv) == 6 or sys.argv[6:] == ["shared-master"]):
+                reserve_creation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], create_input(),
+                                 managed_shared=len(sys.argv) == 7)
             elif cmd == "original-creation" and len(sys.argv) == 4:
                 original = original_creation(db_path, sys.argv[3], create_input())
                 # The trailing record proves the producer finished before the shell consumes any values.
@@ -491,6 +545,14 @@ def main() -> None:
             else:
                 raise ValueError("Invalid site creation registry arguments")
         except (ValueError, sqlite3.Error) as error:
+            sys.exit(f"ERROR: {error}")
+
+    elif cmd == "shared-activation" and len(sys.argv) == 10:
+        try:
+            shared_activation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6],
+                              [Path(p) for p in sys.argv[7:]],
+                              create_input() if sys.argv[3] == "stage" else [])
+        except (OSError, ValueError, sqlite3.Error) as error:
             sys.exit(f"ERROR: {error}")
 
     elif cmd == "finish-site-creation":

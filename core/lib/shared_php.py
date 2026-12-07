@@ -1,0 +1,180 @@
+"""Assign a single host budget to the managed on-demand PHP-FPM masters."""
+from collections import deque
+from pathlib import Path
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+# Isolated mode excludes the script directory. Import only our installed helpers.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from capacity import shared_runtime_active, shared_worker_limit
+from recovery import validate_angie_candidates
+
+POLICY = Path("/etc/lsctl/shared-php.conf")
+GROUPS = Path("/sys/fs/cgroup/lsphp.slice")
+UNIT = re.compile(r"ls-shared-fpm@(8\.[1-5])\.service")
+LISTENER = re.compile(r"/run/php/php(8\.[1-5])-([a-z_][a-z0-9_-]{0,30})\.sock")
+
+
+def prepare(root: Path, version: str) -> None:
+    """Publish the fixed master configuration for one installed PHP version.
+    Why: The package master and shared master must never load the same pool.
+    Args: root is the selected host and version identifies the PHP runtime.
+    How: Create the private pool directory and link a complete main file without replacing an existing configuration.
+    Returns: None on publication or an identical retry. Unsafe paths and conflicting configurations raise an error.
+    """
+    directory = root / "etc/php" / version / "fpm/leanstack-shared"
+    pools = directory / "pool.d"
+    for path in (root / "etc/php", directory.parent.parent, directory.parent, directory, pools):
+        if path in (directory, pools):
+            path.mkdir(mode=0o755, exist_ok=True)
+        info = path.stat()
+        if path.resolve() != path or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f"Unsafe managed PHP directory {path}")
+    config = directory / "php-fpm.conf"
+    body = ("[global]\nerror_log = syslog\n"
+            f"include = {pools}/*.conf\n")
+    with tempfile.NamedTemporaryFile(mode="w", dir=directory) as staged:
+        staged.write(body)
+        staged.flush()
+        os.fsync(staged.fileno())
+        try:
+            os.link(staged.name, config)
+        except FileExistsError:
+            info = config.lstat()
+            if (not config.is_file() or config.is_symlink() or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or config.read_text() != body):
+                raise ValueError(f"Conflicting managed PHP configuration {config}") from None
+
+
+def ceilings(groups: dict[str, Path], order: list[str], slots: int) -> dict[str, int]:
+    """Redistribute kernel task ceilings among eligible PHP versions.
+    Why: Lowering pids.max never evicts a running worker. Its slot remains occupied.
+    Args: groups maps PHP versions to cgroups, order lists versions with demand, and slots is the host budget.
+    How: Split slots in priority order, lower donors, then read back limits and occupancy before granting credit.
+    Returns: Spare fork capacity by version. Invalid or unavailable cgroup accounting raises an error.
+    """
+    wanted = {v: 1 for v in groups}  # One non-lendable task for each master.
+    for index, version in enumerate(order):
+        wanted[version] += slots // len(order) + int(index < slots % len(order))
+    limits = {v: int((g / "pids.max").read_text()) for v, g in groups.items()}
+    for v, limit in limits.items():
+        if limit > wanted[v]:
+            (groups[v] / "pids.max").write_text(str(wanted[v]))
+            limits[v] = wanted[v]
+    used = {v: max(1, int((g / "pids.current").read_text())) for v, g in groups.items()}
+    free = max(0, slots - sum(max(limits[v], used[v]) - 1 for v in groups))
+    for v in order:
+        # A donor above its reduced limit already consumes that excess in 'free'.
+        target = min(wanted[v], max(limits[v], used[v]) + free)
+        if target > limits[v]:
+            (groups[v] / "pids.max").write_text(str(target))
+            free -= max(0, target - max(limits[v], used[v]))
+            limits[v] = target
+    return {v: max(0, limits[v] - used[v]) for v in groups}
+
+
+def waiting(groups: dict[str, Path]) -> dict[str, str]:
+    """Identify pending connections on managed tenant listeners.
+    Why: A parked FPM master can miss the original listen event while another master holds its slots.
+    Args: groups contains active managed PHP versions.
+    How: Read kernel Unix listen queues and bind each nonempty socket to its root-controlled pool file.
+    Returns: Socket paths mapped to versions. A failed kernel inventory raises an error.
+    """
+    rows = subprocess.check_output(["/usr/bin/ss", "-xlnH"], text=True, timeout=3)
+    result: dict[str, str] = {}
+    for line in rows.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[1] != "LISTEN" or fields[2] == "0":
+            continue
+        match = LISTENER.fullmatch(fields[4])
+        if match and match[1] in groups:
+            pool = Path("/etc/php") / match[1] / "fpm/leanstack-shared/pool.d" / (match[2] + ".conf")
+            if pool.is_file() and not pool.is_symlink():
+                result[fields[4]] = match[1]
+    return result
+
+
+def serve() -> None:
+    """Maintain the configured host limit and wake pending tenant sockets.
+    Why: Native per-version FPM masters cannot lend worker slots or wake one another.
+    Args: None. Policy, cgroups and managed pool paths belong to the local host.
+    How: Retain waiting order, redistribute verified credit and send bounded empty connections at 250 ms intervals.
+    Returns: Runs until stopped. Systemd retries failures while existing kernel ceilings remain in force.
+    """
+    queue: deque[str] = deque()
+    pulses: dict[str, int] = {}
+    slots: int | None = None
+    spare: dict[str, int] = {}
+    next_idle_scan = 0.0
+    policy_error = ""
+    while True:
+        groups = {m[1]: path for path in GROUPS.glob("ls-shared-fpm@*.service")
+                  if (m := UNIT.fullmatch(path.name)) and (path / "pids.max").is_file()}
+        if groups:
+            try:
+                slots = shared_worker_limit(POLICY)
+                policy_error = ""
+            except (OSError, ValueError) as error:
+                if str(error) != policy_error:
+                    policy_error = str(error)
+                    print(f"Shared PHP policy: {error}", file=sys.stderr, flush=True)
+            if slots is None:
+                # Existing limits survive an allocator restart. New masters start with zero credit.
+                time.sleep(1)
+                continue
+            # An idle host needs an occasional queue scan to catch a missed listen event.
+            now = time.monotonic()
+            scan = bool(queue) or now >= next_idle_scan or any(value == 0 for value in spare.values())
+            pending = waiting(groups) if scan else {}
+            if scan:
+                next_idle_scan = now + 1
+            queue = deque(path for path in queue if path in pending)
+            queue.extend(path for path in pending if path not in queue)
+            pulses = {path: pulses.get(path, 0) for path in queue}
+            order = list(dict.fromkeys(pending[path] for path in queue)) or sorted(groups)
+            spare = ceilings(groups, order, slots)
+            for path in tuple(queue):
+                version = pending[path]
+                if spare[version] == 0:
+                    pulses[path] = 0
+                elif pulses[path] < 3:
+                    with socket.socket(socket.AF_UNIX) as pulse:
+                        pulse.setblocking(False)
+                        try:
+                            pulse.connect(path)
+                        except (BlockingIOError, ConnectionRefusedError, FileNotFoundError):
+                            continue
+                    pulses[path] += 1
+                    spare[version] -= 1
+                    queue.remove(path)
+                    queue.append(path)
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["serve"]:
+            serve()
+        elif len(sys.argv) == 4 and sys.argv[1] == "prepare" and re.fullmatch(r"8\.[1-5]", sys.argv[3]):
+            prepare(Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
+        elif len(sys.argv) == 3 and sys.argv[1] == "validate-vhost":
+            target = Path(sys.argv[2])
+            with tempfile.TemporaryDirectory() as scratch:
+                result = validate_angie_candidates(target.parent.parent, {str(target): str(target) + ".ready"},
+                                                   scratch, includes=(target,))
+            sys.stderr.write(result.stderr)
+            sys.exit(result.returncode)
+        elif len(sys.argv) == 3 and sys.argv[1] == "verify" and re.fullmatch(r"8\.[1-5]", sys.argv[2]):
+            slots = shared_worker_limit(POLICY)
+            if not shared_runtime_active(Path("/"), {sys.argv[2]}, slots):
+                raise ValueError("Shared PHP master or host worker ceiling could not be verified")
+            print(f"Verified managed PHP {sys.argv[2]} within the host budget of {slots} shared worker slots.")
+        else:
+            raise ValueError("Expected serve, prepare ROOT VERSION, validate-vhost TARGET or verify VERSION")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"Shared PHP: {error}")

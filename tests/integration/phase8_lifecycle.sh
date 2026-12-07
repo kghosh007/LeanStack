@@ -1088,8 +1088,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke) ;;
-    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|shared-checkout|soak-checkout|soak-smoke) ;;
+    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|shared-checkout|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -1117,6 +1117,30 @@ case "$action" in
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
     mixed-cache) mixed_cache_case ;;
+    shared-checkout)
+        site "$B"
+        test -S "/run/php/php${site_php}-${account}.sock"
+        test -f "/etc/php/${site_php}/fpm/leanstack-shared/pool.d/${account}.conf"
+        order_snapshot "$run/before.json"
+        [[ $(< "$run/before.json") == '[]' ]]
+        wp rewrite structure '/%postname%/'
+        install_mail_sink
+        seed_checkout
+        # WP-CLI and FPM have separate APCu segments. Expire the seeded shop's options in its serving pool.
+        python3 -I - "$root/scripts" "$B" <<'PYCODE'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from restore_tenant_dbs import MaintenanceLock, Restore, registered_site
+registry = Path('/var/lib/lsctl/sites.db')
+with MaintenanceLock() as lease:
+    tenant = Restore(registered_site(registry, sys.argv[2]), registry, lease, 'mariadb')
+    site, _ = tenant.cache_site()
+    tenant.check_apcu(site, clear=True)
+PYCODE
+        checkout
+        order_snapshot "$run/after.json"
+        check seed-order "$run/after.json" "$(< "$run/checkout-id")" ;;
     soak-checkout|soak-smoke) soak_checkout ;;
     health) health_case ;;
     rotate|rotate-fast) rotation ;;

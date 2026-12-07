@@ -425,6 +425,8 @@ def _running_masters(root: Path, directories: dict[str, Path]) -> None:
     Returns: None. Ambiguous masters raise ValueError. Vanished or unreadable process entries are skipped.
     """
     known = {(path / "fpm/php-fpm.conf").resolve() for path in directories.values()}
+    known.update(path.resolve() for directory in directories.values()
+                 if (path := directory / "fpm/leanstack-shared/php-fpm.conf").is_file())
     seen = set()
     for path in (root / "proc").glob("[0-9]*/cmdline"):
         try:
@@ -450,6 +452,7 @@ class RegisteredSite:
     mode: str
     memory_limit: int
     reserved_workers: int
+    managed_shared: bool
 
 
 def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
@@ -464,10 +467,11 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
         floor = "reserved_workers" if "reserved_workers" in columns else "0"
-        rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor} FROM sites")
+        managed = "pool_type='shared-master'" if "pool_type" in columns else "0"
+        rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor}, {managed} FROM sites")
         sites: dict[str, RegisteredSite] = {}
         users: set[str] = set()
-        for key, domain, user, version, mode, limit, workers in rows:
+        for key, domain, user, version, mode, limit, workers, managed_pool in rows:
             if (type(key) is not int or key < 1 or not isinstance(domain, str) or not domain or
                     not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) or
                     not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", version) or
@@ -476,7 +480,7 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
             if type(workers) is not int or not 0 <= workers <= 999_999_999:
                 raise ValueError(f"{registry}: invalid reserved worker floor for {domain}")
             sites[domain] = RegisteredSite(key, user, version, mode,
-                parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers)
+                parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers, bool(managed_pool))
             users.add(user)
     return sites
 
@@ -896,7 +900,16 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
             ini = _php_ini(root, fpm, changes)
             current.instances[version] = fpm_instance(ini, version)
             current.includes[version] = _pool_includes(root, fpm)
-            paths = _pool_files(fpm / "php-fpm.conf", current.includes[version])
+            paths = list(_pool_files(fpm / "php-fpm.conf", current.includes[version]))
+            shared = fpm / "leanstack-shared"
+            if any((shared / "pool.d").glob("*.conf.ready")):
+                current.errors.append(f"{shared}: resume the pending shared PHP activation before growing capacity")
+            if (shared / "php-fpm.conf").exists():
+                expected = shared / "pool.d/*.conf"
+                if _pool_includes(root, shared) != [expected]:
+                    raise ValueError(f"{shared}: unexpected managed PHP pool includes")
+                current.instances[version + "-shared"] = current.instances[version]
+                paths.extend(_pool_files(shared / "php-fpm.conf", [expected]))
         except (OSError, ValueError) as error:
             current.errors.append(str(error))
             continue
@@ -904,20 +917,25 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
         for path in paths:
             try:
                 resolved = _rooted(root, path).resolve()
-                pool = _read_pool(resolved, version, ini)
+                managed = path.parent == shared / "pool.d"
+                pool = _read_pool(resolved, version + "-shared" if managed else version, ini)
                 if pool.name in names or pool.listen in sockets or resolved in current.pools:
                     raise ValueError(f"{path}: duplicate FPM pool identity or socket {pool.listen}")
                 names.add(pool.name)
                 sockets.add(pool.listen)
                 current.pools[resolved] = pool
+                if managed and not any(site.owner == pool.user for site in sites.values()):
+                    current.errors.append(f"{path}: unregistered shared pool; resume its pending creation before growing capacity")
                 for domain, site in sites.items():
                     owner = site.owner
                     if owner not in (pool.name, pool.user, path.stem):
                         continue
                     if (owner, owner, site.version, site.mode, site.memory_limit) != (
                             pool.name, pool.user, version, pool.mode, pool.memory_limit) or (
-                            path != fpm / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
+                            path != (shared if managed else fpm) / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
                         raise ValueError(f"{path}: pool conflicts with registered site {domain}")
+                    if managed != site.managed_shared or (managed and (site.reserved_workers or pool.mode != "ondemand")):
+                        raise ValueError(f"{path}: incompatible shared pool reservation or mode")
                     if pool.children < site.reserved_workers:
                         current.errors.append(f"{domain}: configured cap {pool.children} is below reserved worker floor {site.reserved_workers}")
                     current.registered[domain] = resolved
@@ -1048,7 +1066,12 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
             _rooted(root, path)
             if path.exists() or path.is_symlink():
                 raise ValueError(f"{path}: proposed PHP allocation already exists")
-        if version in current.includes and not any(pool_path.match(str(pattern)) for pattern in current.includes[version]):
+        shared_dir = root / "etc/php" / version / "fpm/leanstack-shared/pool.d"
+        managed = pool_path.parent == shared_dir
+        included = any(pool_path.match(str(pattern)) for pattern in current.includes.get(version, ()))
+        if managed and included:
+            raise ValueError(f"{pool_path}: package master also includes the managed pool")
+        if version in current.includes and not managed and not included:
             raise ValueError(f"{pool_path}: proposed pool is outside configured PHP-FPM includes")
     return directories, sites, current, old_path, addition
 
@@ -1075,7 +1098,7 @@ def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, 
     instances = dict(current.instances)
     if root != Path("/"):
         for name in instances:
-            fpm = root / "etc/php" / name / "fpm"
+            fpm = root / "etc/php" / name.removesuffix("-shared") / "fpm"
             if not (fpm / "php.ini").exists() and not list((fpm / "conf.d").glob("*.ini")):
                 instances[name] = _reference_instance(profile)
     if version in instances:
@@ -1118,6 +1141,37 @@ def shared_worker_limit(path: Path) -> int:
     return _positive_count(settings[0].removeprefix("shared_workers="), str(path))
 
 
+def shared_runtime_active(root: Path, versions: set[str], slots: int) -> bool:
+    """Check the aggregate live kernel ceilings for managed PHP versions.
+    Why: A configured pool or unit file alone cannot guarantee a host worker limit.
+    Args: root selects the host, versions identifies required masters and slots is the operator budget.
+    How: Check each master title in its cgroup and sum the larger of actual occupancy and assigned capacity.
+    Returns: True for complete, bounded runtime coverage. Missing or changing runtime evidence returns False.
+    """
+    group_root = root / "sys/fs/cgroup/lsphp.slice"
+    found: set[str] = set()
+    total = 0
+    try:
+        for group in group_root.glob("ls-shared-fpm@*.service"):
+            version = group.name.removeprefix("ls-shared-fpm@").removesuffix(".service")
+            if not re.fullmatch(r"8\.[1-5]", version):
+                return False
+            config = f"/etc/php/{version}/fpm/leanstack-shared/php-fpm.conf"
+            title = f"php-fpm: master process ({config})".encode()
+            processes = (group / "cgroup.procs").read_text().split()
+            if not any((root / "proc" / pid / "cmdline").read_bytes().split(b"\0", 1)[0] == title for pid in processes):
+                return False
+            limit = int((group / "pids.max").read_text())
+            actual = int((group / "pids.current").read_text())
+            if min(limit, actual) < 1:
+                return False
+            total += max(limit, actual) - 1
+            found.add(version)
+    except (OSError, ValueError):
+        return False
+    return bool(versions) and versions <= found and total <= slots
+
+
 def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
     """Price the most expensive simultaneous combination of eligible shared workers.
     Why: Tenants can choose different PHP memory limits and different per-site worker caps.
@@ -1146,7 +1200,8 @@ def shared_php_summary(budget: SharedPhpBudget) -> str:
     """
     return (f"Shared PHP target: {budget['configured_workers']} workers across {budget['eligible_sites']} sites "
             f"(sum of site caps: {budget['site_worker_caps']}). Bounded model: "
-            f"{budget['bounded_worker_bytes'] / MIB:.2f} MiB. Current per-site enforcement charges "
+            f"{budget['bounded_worker_bytes'] / MIB:.2f} MiB. "
+            f"Live host limit verified: {'yes' if budget['enforced'] else 'no'}. Conservative admission charges "
             f"{budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers.")
 
 
@@ -1186,6 +1241,9 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     total = ram["total_bytes"]
     services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
+    if pool_path.parent.parent.name == "leanstack-shared":
+        proposed_instances[version + "-shared"] = proposed_instances[version]
+        addition = Pool(version + "-shared", addition.children, addition.memory_limit)
     cron = {site: _cron_limit(root, root / "etc/php" / row.version, row.owner, {}) for site, row in sites.items()}
     # An empty remapped master uses the reference settings in both the budget and its inventory.
     current.instances = {name: proposed_instances[name] for name in current.instances}
@@ -1214,7 +1272,11 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         eligible: list[Pool] = [current.pools[path] for name, path in current.registered.items()
                                 if sites[name].reserved_workers == 0]
         eligible.append(addition)
-        shared = shared_php_budget(shared_worker_limit(root / "etc/lsctl/shared-php.conf"), eligible)
+        slots = shared_worker_limit(root / "etc/lsctl/shared-php.conf")
+        shared = shared_php_budget(slots, eligible)
+        managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible}
+        shared["enforced"] = (all(pool.instance.endswith("-shared") for pool in eligible)
+                              and shared_runtime_active(root, managed_versions, slots))
     return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared)
 
 
@@ -1320,6 +1382,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str])
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]))
     pool = current.pools[current.registered[options.domain]]
+    if options.apply and pool.instance.endswith("-shared") and floor:
+        raise ValueError("A managed shared pool requires a placement migration before reserving dedicated workers")
     if floor > pool.children:
         raise ValueError(f"{options.domain}: site:pool must admit at least {floor} workers first (current cap {pool.children})")
     total, cores, profile = host_profile(root)

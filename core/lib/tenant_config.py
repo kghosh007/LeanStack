@@ -998,7 +998,11 @@ def _pool_identity(root: Path, site: Site) -> tuple[Path, Path, bytes, Path]:
     if not isinstance(site.php, str) or not re.fullmatch(r"8\.[1-5]", site.php):
         raise GateError("php_pool_unavailable")
     fpm = root / "etc/php" / site.php / "fpm"
-    pool = _trusted(root, fpm / "pool.d" / (site.user + ".conf"))
+    package = fpm / "pool.d" / (site.user + ".conf")
+    shared = fpm / "leanstack-shared/pool.d" / (site.user + ".conf")
+    if os.path.lexists(shared) and os.path.lexists(package):
+        raise GateError("php_pool_unavailable")
+    pool = _trusted(root, shared if os.path.lexists(shared) else package)
     body = pool.read_bytes()
     socket_path = root / "run/php" / f"php{site.php}-{site.user}.sock"
     accepted_sockets = {str(socket_path), str(Path("/") / socket_path.relative_to(root))}
@@ -1073,6 +1077,8 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: Maintenance
     before, directive = _disabled_functions(body)
     toggles = {"curl_multi_exec", "parse_ini_file"}
     expected = before | toggles if mode == "strict" else before - toggles
+    if before != expected and pool.parent.parent.name == "leanstack-shared":
+        raise GateError("managed_shared_php_update_unavailable")
     service = f"php{site.php}-fpm"
     operation_service = f'php-{site.id}'
     _check_outstanding(root, operation_service)

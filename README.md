@@ -283,7 +283,7 @@ exits 1 and gives the limiting resource. An unreadable or ambiguous inventory
 also exits 1 and writes the diagnostic to stderr. A preview allocates no tenant
 resources. Creation checks capacity again under the host maintenance lock.
 
-For shared sites, the host-wide planning target defaults to four PHP workers.
+New shared sites use one host-wide limit, defaulting to four PHP workers across PHP versions. Each site keeps its Unix identity, FPM pool, socket and Angie configuration.
 To change it, create `/etc/lsctl/shared-php.conf` as a root-owned file with mode
 `0600` in a protected directory. For example, this file selects eight workers.
 
@@ -294,9 +294,18 @@ shared_workers=8
 `site:capacity` and both create aliases report the target, the sum of the shared
 sites' worker caps and two RAM amounts. The bounded estimate fills the target
 with the most expensive workers each site can run. Current admission still
-charges the full per-site caps. Dedicated sites and package pools keep their
-separate commitments. In JSON, `shared_php.enforced` is `false` until the
-installed runtime can enforce one shared limit across all PHP versions.
+charges the full per-site caps and each additional FPM master. Dedicated sites and package pools keep their
+separate commitments. Linux counts tasks in each master’s cgroup. A PHP extension that starts threads or child
+processes uses the same slots and can reach the ceiling before all slots contain PHP workers.
+The allocator reads the policy while running. Reducing the limit lets current requests finish
+before released slots can move. In JSON, `shared_php.enforced` reports whether the proposed topology has live
+managed masters within the configured limit and covers all registered shared sites. A host with legacy shared
+pools reports false.
+
+This release step supports new on-demand shared pools. A domain-only create retry finishes an interrupted
+managed activation using its original identity and settings. Managed resize, version switching, conversion to
+dedicated placement, retirement and host upgrades still need lifecycle support. Use a disposable host for this
+milestone. Existing sites continue using their original pool configuration.
 [Native worker and queue tests](docs/implementation/evidence/PL-03.md#shared-php-worker-trials)
 
 LeanStack comes with declarative profiles:

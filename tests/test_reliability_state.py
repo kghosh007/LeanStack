@@ -63,12 +63,12 @@ class TestRegistrationState(unittest.TestCase):
 
     def registration(self) -> str:
         """Seed the account checkpoint for this domain and return the native registration command."""
-        self.env["RESERVED_WORKERS"] = "2"
+        self.env.update(RESERVED_WORKERS="2", MANAGED_SHARED="0", POOL_TYPE="dedicated")
         self.env["CREATE_ACCOUNT_TOKEN"] = "a" * 32
         with sqlite3.connect(self.env["DB_FILE"]) as conn:
             conn.execute("INSERT INTO pending_site_accounts(domain,user,token) VALUES (?,?,?)",
                          (self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"]))
-        return self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
+        return self.function("create_registration_fields") + self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
     def test_private_wordpress_config_publication(self):
         private = self.work / 'private'

@@ -1,0 +1,58 @@
+"""Worker lending and registration recovery at the kernel and SQLite boundaries."""
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "core/lib"))
+from db import shared_activation
+from shared_php import ceilings
+
+
+class SharedPhpTests(unittest.TestCase):
+    def test_live_donor_excess_cannot_be_spent_twice(self):
+        with tempfile.TemporaryDirectory() as folder:
+            groups = {v: Path(folder) / v for v in ("8.3", "8.4")}
+            for v, group in groups.items():
+                group.mkdir()
+                for name in ("pids.max", "pids.current"):
+                    (group / name).write_text("5" if v == "8.3" else "1")
+            self.assertEqual(ceilings(groups, ["8.4"], 4), {"8.3": 0, "8.4": 0})
+            self.assertEqual((groups["8.4"] / "pids.max").read_text(), "1")
+            (groups["8.3"] / "pids.current").write_text("3")
+            self.assertEqual(ceilings(groups, ["8.4"], 4)["8.4"], 2)
+            (groups["8.3"] / "pids.current").write_text("1")
+            self.assertEqual(ceilings(groups, ["8.4"], 4)["8.4"], 4)
+
+    def test_resume_verifies_files_and_commits_original_fields_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = str(root / "db")
+            paths = [root / (name + ".conf") for name in ("pool", "vhost", "zone")]
+            for path in paths:
+                path.write_text(path.name)
+                path.chmod(0o644)
+            ready = paths[0].with_suffix(".conf.ready")
+            paths[0].rename(ready)
+            columns = ("domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,"
+                       "site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix")
+            with sqlite3.connect(registry) as conn:
+                conn.execute(f"CREATE TABLE sites (id INTEGER PRIMARY KEY,{columns})")
+                conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation)")
+                conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL)")
+            args = ("site.test", "tenant", "token", paths)
+            fields = ["site.test", "tenant", *["retained"] * 16]
+            shared_activation(registry, "stage", *args, fields)
+            ready.rename(paths[0])
+            paths[1].write_text("changed")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                shared_activation(registry, "finish", *args, [])
+            paths[1].write_text(paths[1].name)
+            shared_activation(registry, "check", *args, [])
+            shared_activation(registry, "finish", *args, [])
+            with self.assertRaisesRegex(ValueError, "no matching"):
+                shared_activation(registry, "finish", *args, [])
+            with sqlite3.connect(registry) as conn:
+                self.assertEqual(list(conn.execute("SELECT domain, admin_pass FROM sites")), [("site.test", "retained")])

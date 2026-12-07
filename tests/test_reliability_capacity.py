@@ -175,6 +175,36 @@ class SiteAdmissionTests(unittest.TestCase):
     def create(self, domain, *args):
         return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
 
+    def test_installed_shared_creation_prices_both_masters_and_preserves_topology(self):
+        self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
+        unit = self.root / "etc/systemd/system/ls-shared-fpm@.service"
+        unit.parent.mkdir(parents=True)
+        unit.touch()
+        for php, domain, cap, memory in (("8.3", "normal.example", 4, "128M"),
+                                          ("8.4", "shop.example", 2, "256M")):
+            fpm = self.root / "etc/php" / php / "fpm"
+            (fpm / "pool.d").mkdir(parents=True)
+            for path in (fpm.parent.parent, fpm.parent, fpm):
+                path.chmod(0o755)
+            (fpm / "php.ini").write_text("opcache.enable=0\napc.enabled=0\n")
+            self.success(self.create(domain, f"--php={php}", f"--max-children={cap}", f"--memory-limit={memory}"))
+            self.assertEqual(len(list((fpm / "leanstack-shared/pool.d").glob("*.conf"))), 1)
+            self.assertEqual(list((fpm / "pool.d").glob("*.conf")), [])
+        view = self.invoke("site:capacity", "--domain=third.example", "--php=8.3", "--memory-limit=128M", "--json")
+        self.success(view)
+        result = json.loads(view.stdout)
+        self.assertEqual(set(result["current_fpm_masters"]), {"8.3", "8.4", "8.3-shared", "8.4-shared"})
+        self.assertFalse(result["shared_php"]["enforced"])
+        for args in (("site:pool", "normal.example", "--max-children=1"),
+                     ("site:php", "normal.example", "8.4"),
+                     ("site:placement", "normal.example", "--placement=dedicated", "--workers=1", "--expected-site-id=1", "--apply"),
+                     ("site:delete", "normal.example", "--force")):
+            failure = self.invoke(*args)
+            self.assertNotEqual(failure.returncode, 0, args)
+            self.assertIn("managed shared", failure.stderr.lower())
+        with sqlite3.connect(self.registry) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM sites").fetchone()[0], 2)
+
     def test_shared_worker_policy_prices_largest_eligible_slots_once(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
         self.success(self.create("normal.example", "--max-children=4", "--memory-limit=128M"))

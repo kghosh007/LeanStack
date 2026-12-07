@@ -19,13 +19,14 @@ if TYPE_CHECKING:
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py",
            "bridge_retirement.py", "tenant_file.py", "angie_tls.py", "tenant_grants.py", "php_extensions.py", "php_pool.py",
-           "tenant_permissions.py")
+           "tenant_permissions.py", "shared_php.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
                     "ls-watcher.timer", "ls-autoupdate.timer")
 REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
                   "ls-watcher.service", "ls-autoupdate.service")
+SHARED_MASTER_UNIT = "ls-shared-fpm@.service"
 UNIT_ALIASES = {"cp-gatekeeper.service": "ls-gatekeeper.service",
                 "ls-cron.service": "cp-cron.service", "ls-cron.timer": "cp-cron.timer"}
 
@@ -673,6 +674,10 @@ def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Pa
     Returns: Sorted distinct paths, including prospective missing destinations.
     """
     source, root = Path(source).resolve(), Path(root).resolve()
+    # The package-pool upgrader cannot restore the serving generation of a managed master.
+    # Stop before it publishes code or configuration. Standalone backup and restore keep their own paths.
+    if any((root / "etc/php").glob("*/fpm/leanstack-shared/pool.d/*.conf*")):
+        raise ValueError("Upgrade requires managed shared PHP lifecycle support before changing this host")
     paths: set[Path] = set()
     for directory in ("core", "installer", "systemd"):
         paths.update(path for path in (source / directory).rglob("*")
@@ -890,7 +895,7 @@ def verify_unit_record(record: "ConfigurationRecord") -> bool:
             return False
         parts = name.split('/')
         if len(parts) == 1:
-            return bool(re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name) and name not in UNIT_ALIASES)
+            return name == SHARED_MASTER_UNIT or bool(re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name) and name not in UNIT_ALIASES)
         return (len(parts) == 2 and parts[0].endswith('.service.d')
                 and re.fullmatch(r'[A-Za-z0-9_.-]+\.service', parts[0][:-2]) is not None
                 and parts[1] not in ('.', '..') and parts[1].endswith('.conf'))
@@ -968,7 +973,7 @@ def validate_unit_candidates(directory: Path | str, candidates: Mapping[str, str
     if restore and (directory.resolve() != directory or directory not in lookup):
         raise ValueError('Systemd restoration requires the original native lookup directory')
     units = list(units)
-    if not units or any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name)
+    if not units or any(not isinstance(name, str) or (name != SHARED_MASTER_UNIT and not re.fullmatch(r'[A-Za-z0-9_.-]+\.(service|timer)', name))
                         for name in units):
         raise ValueError('Systemd validation requires canonical service/timer basenames')
     units = sorted(set(units))

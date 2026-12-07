@@ -219,6 +219,10 @@ write_pool_file() {
         spare="pm.start_servers = ${SITE_START}"$'\n'"pm.min_spare_servers = ${SITE_MIN_SPARE}"$'\n'"pm.max_spare_servers = ${SITE_MAX_SPARE}"
     fi
     leanstack_maintenance_external python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("{{PM_DYNAMIC_SETTINGS}}", sys.argv[2]))' "$staged" "$spare"
+    if [[ "${MANAGED_SHARED:-0}" == 1 ]]; then
+        # Retire idle workers promptly so another tenant can claim a released slot.
+        sed -i 's/^pm.process_idle_timeout = 10s$/pm.process_idle_timeout = 1s/' "$staged"
+    fi
     mv "$staged" "$dest"
 }
 
@@ -257,6 +261,90 @@ stage_pool_revision() {
     cp -aT -- "$source" "$staged" || return $?
     leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" edit-stage "$staged" "${settings[@]}" ||
         { status=$?; rm -- "$staged"; return "$status"; }
+}
+
+# Preserve an installed managed pool until its lifecycle operation supports that topology.
+# Args: $1 is the version and $2 is the registered Unix identity.
+# Stdout: none.
+# Returns: nonzero before mutation if the operation needs a managed pool migration.
+require_package_pool() {
+    local file recorded
+    file="$(php_pool_root)/${1}/fpm/leanstack-shared/pool.d/${2}.conf"
+    recorded=$(db_query 'SELECT pool_type FROM sites WHERE domain=?;' "$DOMAIN") || return $?
+    if [[ "$recorded" == shared-master || -e "$file" || -L "$file" ]]; then
+        echo "ERROR: This operation requires managed shared PHP lifecycle support for $DOMAIN." >&2
+        return 1
+    fi
+}
+
+# Write the selected site's final registration to a private pipe for the SQLite owner.
+# Args: none. The create owner supplies the admitted settings and generated credentials.
+# Stdout: eighteen NUL-delimited fields.
+# Returns: the pipe write status.
+create_registration_fields() {
+    printf '%s\0' "$DOMAIN" "$USER_NAME" "$PHP_VER" "$POOL_TYPE" "$POOL_MODE" "$MEMORY_LIMIT" \
+        "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
+        "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT"
+}
+
+# Bind a checked shared activation to the pending account and its three root-owned files.
+# Args: $1 is stage, check or finish. Stage takes the NUL-delimited registration on stdin.
+# Stdout: none.
+# Returns: nonzero for changed config, a conflicting identity or a registry failure.
+shared_activation_record() {
+    leanstack_maintenance_external python3 "${LIB_DIR}/db.py" shared-activation "$DB_FILE" "$1" "$DOMAIN" \
+        "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" "$POOL_FILE" "$VHOST_FILE" "$ZONE_FILE"
+}
+
+# Probe the selected tenant's revision through its own FPM socket before exposing its route.
+# Args: none. Uses the resolved site, PHP socket and managed plugin.
+# Stdout: none.
+# Returns: nonzero on a missing or stale PHP response.
+verify_create_php() {
+    leanstack_maintenance_external python3 -c '
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deployment import verify_fpm_revision
+verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5]))
+' "$LIB_DIR" "$SOCKET_PATH" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php" "$DOMAIN" "${PROD_CUSTOM}/.leanstack-status"
+}
+
+# Activate a recoverable shared site under the host maintenance lease.
+# Args: none. Uses the bound registration, version and pool from the original creation.
+# Stdout: native service diagnostics.
+# Returns: nonzero and retains the checkpoint on uncertain activation.
+finish_shared_activation() {
+    local unit="ls-shared-fpm@${PHP_VER}.service" main="${POOL_FILE%/pool.d/*}/php-fpm.conf" attempt
+    create_check_account || return $?
+    [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || { echo "ERROR: Missing reserved PHP identity." >&2; return 1; }
+    shared_activation_record check || return $?
+    if [[ -f "${POOL_FILE}.ready" ]]; then
+        mv -nT -- "${POOL_FILE}.ready" "$POOL_FILE" && [[ ! -e "${POOL_FILE}.ready" ]] || return 1
+    fi
+    if ! leanstack_maintenance_external "/usr/sbin/php-fpm${PHP_VER}" -t -y "$main"; then
+        mv -T -- "$POOL_FILE" "${POOL_FILE}.ready"
+        return 1
+    fi
+    if systemctl is-active --quiet "$unit"; then
+        systemctl kill --kill-who=main --signal=USR2 "$unit" || return $?
+    else
+        systemctl enable --now "$unit" || return $?
+    fi
+    systemctl is-active --quiet ls-shared-php.service || return 1
+    for attempt in {1..48}; do
+        if [[ -S "$SOCKET_PATH" ]] && leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; then
+            break
+        fi
+        [[ "$attempt" != 48 ]] || { echo "ERROR: Shared PHP activation timed out." >&2; return 1; }
+        sleep 0.25
+    done
+    verify_create_php || return $?
+    if [[ -f "${VHOST_FILE}.ready" ]]; then
+        leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "$VHOST_FILE" || return $?
+        mv -nT -- "${VHOST_FILE}.ready" "$VHOST_FILE" && [[ ! -e "${VHOST_FILE}.ready" ]] || return 1
+    fi
+    angie -t && systemctl reload angie && shared_activation_record finish
 }
 
 # Validate the admitted PHP configuration and activate it gracefully under the host lease.
@@ -1879,6 +1967,7 @@ else:
         }
         site_resource_paths
         NEW_POOL="${PHP_ROOT}/${NEW_PHP}/fpm/pool.d/${USER_NAME}.conf"
+        require_package_pool "$OLD_PHP" "$USER_NAME"
         OLD_POOL="${PHP_ROOT}/${OLD_PHP}/fpm/pool.d/${USER_NAME}.conf"
         NEW_SOCKET="${RUN_PHP_DIR}/php${NEW_PHP}-${USER_NAME}.sock"
         OLD_SOCKET="${RUN_PHP_DIR}/php${OLD_PHP}-${USER_NAME}.sock"
@@ -2061,6 +2150,7 @@ else:
         }
         POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
+        require_package_pool "$PHP_VER" "$USER_NAME"
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         BACKUP="${POOL_FILE}.bak"
@@ -2185,6 +2275,7 @@ else:
             exit 1
         fi
 
+        require_package_pool "$PHP_VER" "$USER_NAME"
         # Preserve the registration needed to resolve an interrupted resize before any retirement step.
         PHP_ROOT=$(php_pool_root)
         for retained in "$PHP_ROOT"/8.[1-5]/fpm/pool.d/"${USER_NAME}.conf.bak"; do
@@ -2450,6 +2541,29 @@ EOF
         site_resource_paths
         SOCKET_PATH="${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
         POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf"
+        MANAGED_SHARED=0
+        POOL_TYPE=dedicated
+        original_pool=""
+        if [[ -n "$ACCOUNT_BINDING" ]]; then
+            original_pool=$(db_query "SELECT COALESCE(pool_type,'dedicated') FROM pending_site_accounts WHERE domain=?;" "$DOMAIN")
+        fi
+        if [[ "$PLACEMENT" == shared && "$original_pool" != dedicated && ( -z "${LEANSTACK_ROOT:-}" || -f "${LEANSTACK_ROOT}/etc/systemd/system/ls-shared-fpm@.service" ) ]]; then
+            MANAGED_SHARED=1
+            POOL_TYPE=shared-master
+            POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
+            [[ "$POOL_MODE" == ondemand ]] || { echo "ERROR: Managed shared PHP requires ondemand pools. Select dedicated placement for static or dynamic workers." >&2; exit 1; }
+            if [[ "$COMMAND" != site:capacity && -z "${LEANSTACK_ROOT:-}" && ! -f /etc/systemd/system/ls-shared-fpm@.service ]]; then
+                echo "ERROR: Install the managed shared PHP unit before creating a shared site." >&2
+                exit 1
+            fi
+            VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
+            PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
+            if [[ -n "$ACCOUNT_BINDING" && $(db_query 'SELECT activation IS NOT NULL FROM pending_site_accounts WHERE domain=?;' "$DOMAIN") == 1 ]]; then
+                finish_shared_activation
+                echo "Resumed shared PHP activation and registered $DOMAIN."
+                exit 0
+            fi
+        fi
         if [[ "$COMMAND" == site:capacity ]]; then
             exec python3 "${LIB_DIR}/capacity.py" preview "${LEANSTACK_ROOT:-/}" "$DB_FILE" "$DOMAIN" "$PHP_VER" \
                 "$MEMORY_LIMIT" "$CLI_MAX_CHILDREN" "$PLACEMENT" "$CAPACITY_FORMAT" "$POOL_FILE" "$SOCKET_PATH" \
@@ -2472,6 +2586,10 @@ EOF
             exit 1
         fi
         create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
+        if [[ "$MANAGED_SHARED" == 1 ]]; then
+            create_require_unused_paths "${POOL_FILE}.ready" "${POOL_FILE}.ready.staged"
+            leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" prepare "${LEANSTACK_ROOT:-/}" "$PHP_VER"
+        fi
         if [ -n "${LEANSTACK_ROOT:-}" ]; then
             CREATE_STAGE="PHP pool publication for $USER_NAME"
             [[ -z "$ACCOUNT_BINDING" ]] || { echo "ERROR: Pending Unix account requires native site creation." >&2; exit 1; }
@@ -2486,7 +2604,7 @@ EOF
             create_claim_file "$ZONE_FILE"
             leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
             CREATE_STAGE="registration for $DOMAIN"
-            db_exec "INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix, reserved_workers) VALUES ('${DOMAIN}', '${USER_NAME}', '${PHP_VER}', 'dedicated', '${POOL_MODE}', '${MEMORY_LIMIT}', 'wp_', ${IS_CF}, '${PROFILE}', '${WEB_ROOT}', '${USER_NAME}_db', '${USER_NAME}_u', 'fixture', '${ADMIN_USER}', 'fixture', '${ADMIN_EMAIL}', 'latest', '${CACHE_KEY_SALT:-ls_${USER_NAME}_}', ${RESERVED_WORKERS});"
+            db_exec "INSERT INTO sites (domain, user, php_version, pool_type, pool_mode, memory_limit, table_prefix, is_cf, profile_used, site_path, db_name, db_user, db_pass, admin_user, admin_pass, admin_email, wp_version, cache_prefix, reserved_workers) VALUES ('${DOMAIN}', '${USER_NAME}', '${PHP_VER}', '${POOL_TYPE}', '${POOL_MODE}', '${MEMORY_LIMIT}', 'wp_', ${IS_CF}, '${PROFILE}', '${WEB_ROOT}', '${USER_NAME}_db', '${USER_NAME}_u', 'fixture', '${ADMIN_USER}', 'fixture', '${ADMIN_EMAIL}', 'latest', '${CACHE_KEY_SALT:-ls_${USER_NAME}_}', ${RESERVED_WORKERS});"
             echo ">>> Pool: ${POOL_MODE} max_children=${SITE_MAX_CHILDREN}"
             exit 0
         fi
@@ -2516,6 +2634,10 @@ except (OSError, ValueError) as error:
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
         create_require_unused_paths "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
+        if [[ "$MANAGED_SHARED" == 1 ]]; then
+            VHOST_FILE="${VHOST_FILE}.ready"
+            create_require_unused_paths "$VHOST_FILE"
+        fi
         create_check_account
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             create_require_unused_paths "/home/${USER_NAME}"
@@ -2535,8 +2657,10 @@ except (OSError, ValueError) as error:
         groupadd -f valkey
         if [[ -z "$CREATE_ACCOUNT_TOKEN" ]]; then
             CREATE_ACCOUNT_TOKEN=$(openssl rand -hex 16)
+            topology=()
+            if [[ "$MANAGED_SHARED" == 1 ]]; then topology=(shared-master); fi
             for field in "${create_fields[@]}"; do printf '%s\0' "${!field}"; done |
-                leanstack_maintenance_external python3 "${LIB_DIR}/db.py" reserve-creation "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
+                leanstack_maintenance_external python3 "${LIB_DIR}/db.py" reserve-creation "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" "${topology[@]}"
         fi
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             CREATE_PENDING="system account and group for $USER_NAME"
@@ -2591,16 +2715,20 @@ EOF
         # PHP-FPM pool from the host budget and this site's memory_limit.
         CREATE_STAGE="PHP pool publication for $USER_NAME"
         mkdir -p "$(dirname "$POOL_FILE")"
-        create_claim_file "$POOL_FILE"
-        create_claim_file "${POOL_FILE}.staged"
-        write_pool_file "$POOL_FILE" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+        pool_destination="$POOL_FILE"
+        if [[ "$MANAGED_SHARED" == 1 ]]; then pool_destination="${POOL_FILE}.ready"; fi
+        create_claim_file "$pool_destination"
+        create_claim_file "${pool_destination}.staged"
+        write_pool_file "$pool_destination" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
 
         CREATE_STAGE="PHP-FPM validation for $USER_NAME"
-        activate_fpm_pool "$PHP_VER" || {
-            status=$?
-            [[ -z "$FPM_RELOAD_UNIT" ]] || CREATE_STAGE="PHP-FPM reload for $USER_NAME"
-            exit "$status"
-        }
+        if [[ "$MANAGED_SHARED" == 0 ]]; then
+            activate_fpm_pool "$PHP_VER" || {
+                status=$?
+                [[ -z "$FPM_RELOAD_UNIT" ]] || CREATE_STAGE="PHP-FPM reload for $USER_NAME"
+                exit "$status"
+            }
+        fi
         TARGET_SOCKET="unix:${SOCKET_PATH}"
 
         # Cryptographic Salts
@@ -2835,14 +2963,8 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
 
         # Angie Virtual Host Generation
         CREATE_STAGE="managed PHP runtime verification for $DOMAIN"
-        if [[ -z "${LEANSTACK_ROOT:-}" || -S "$SOCKET_PATH" ]]; then
-            leanstack_maintenance_external python3 -c '
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from deployment import verify_fpm_revision
-verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5]))
-' "$LIB_DIR" "$SOCKET_PATH" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php" "$DOMAIN" "${PROD_CUSTOM}/.leanstack-status"
+        if [[ "$MANAGED_SHARED" == 0 && ( -z "${LEANSTACK_ROOT:-}" || -S "$SOCKET_PATH" ) ]]; then
+            verify_create_php
         fi
         CREATE_STAGE="Angie vhost publication for $DOMAIN"
         ensure_ssl_fallback
@@ -2887,23 +3009,39 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
             CREATE_STAGE="Angie validation for $DOMAIN"
             # Keep the trailing diagnostic without buffering warnings from every configured site.
             ANGIE_STATUS=0
-            ANGIE_DIAGNOSTIC=$(angie -t 2>&1 | tail -c 16384) || ANGIE_STATUS=$?
+            if [[ "$MANAGED_SHARED" == 1 ]]; then
+                ANGIE_DIAGNOSTIC=$(leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "${VHOST_FILE%.ready}" 2>&1) || ANGIE_STATUS=$?
+            else
+                ANGIE_DIAGNOSTIC=$(angie -t 2>&1 | tail -c 16384) || ANGIE_STATUS=$?
+            fi
             printf '%s\n' "$ANGIE_DIAGNOSTIC" >&2
             if (( ANGIE_STATUS != 0 )); then
                 # Retry only the supported fallback for this vhost's optional purge module.
                 if [[ "$PURGE_DIRECTIVE" == "return 204;" ||
-                      "$ANGIE_DIAGNOSTIC" != *"unknown directive \"fastcgi_cache_purge\" in ${VHOST_FILE}:"* ]]; then
+                      "$ANGIE_DIAGNOSTIC" != *"unknown directive \"fastcgi_cache_purge\" in ${VHOST_FILE%.ready}:"* ]]; then
                     exit "$ANGIE_STATUS"
                 fi
                 sed -i "s|^\([[:space:]]*\)fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";[[:space:]]*\$|\1return 204;|" "$VHOST_FILE"
                 angie -t
             fi
             CREATE_STAGE="Angie reload for $DOMAIN"
-            CREATE_ANGIE_RELOADED=1
-            systemctl reload angie
+            if [[ "$MANAGED_SHARED" == 0 ]]; then
+                CREATE_ANGIE_RELOADED=1
+                systemctl reload angie
+            fi
         else
             echo "ERROR: Required Angie validator unavailable." >&2
             exit 1
+        fi
+
+        if [[ "$MANAGED_SHARED" == 1 ]]; then
+            CREATE_STAGE="shared activation checkpoint for $DOMAIN"
+            chmod go-w -- "$VHOST_FILE" "$ZONE_FILE"
+            VHOST_FILE=${VHOST_FILE%.ready}
+            create_registration_fields | shared_activation_record stage
+            # The private registry now owns every input needed to resume after SIGKILL.
+            trap leanstack_maintenance_release EXIT
+            finish_shared_activation
         fi
 
         # ACME creates its directory before issuance. Verify what this origin serves for the site's SNI.
@@ -2922,10 +3060,10 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 
         # Register in SQLite
         CREATE_STAGE="registration for $DOMAIN"
-        printf '%s\0' "$DOMAIN" "$USER_NAME" "$PHP_VER" "dedicated" "$POOL_MODE" "$MEMORY_LIMIT" \
-            "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
-            "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT" |
-            leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN" "$RESERVED_WORKERS"
+        if [[ "$MANAGED_SHARED" == 0 ]]; then
+            create_registration_fields |
+                leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN" "$RESERVED_WORKERS"
+        fi
 
         trap leanstack_maintenance_release EXIT
 

@@ -1088,8 +1088,8 @@ rotation() {
 }
 
 case "$action" in
-    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|shared-checkout|soak-checkout|soak-smoke) ;;
-    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|shared-checkout|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|dedicated-checkout|shared-checkout|soak-checkout|soak-smoke) ;;
+    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|dedicated-checkout|shared-checkout|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -1117,6 +1117,20 @@ case "$action" in
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
     mixed-cache) mixed_cache_case ;;
+    dedicated-checkout)
+        B=queue-shop.example.test
+        site "$B"
+        [[ $(sqlite3 -readonly /var/lib/lsctl/sites.db "SELECT reserved_workers FROM sites WHERE domain='$B'") -ge 1 ]]
+        test -f "/etc/php/${site_php}/fpm/pool.d/${account}.conf"
+        wp eval 'if (!has_filter("pre_wp_mail")) exit(1);'
+        order_snapshot "$run/before.json"
+        checkout
+        order_snapshot "$run/after.json"
+        if [[ $(< "$run/before.json") == '[]' ]]; then
+            check seed-order "$run/after.json" "$(< "$run/checkout-id")"
+        else
+            check orders "$run/before.json" "$run/after.json" "$(< "$run/checkout-id")"
+        fi ;;
     shared-checkout)
         site "$B"
         test -S "/run/php/php${site_php}-${account}.sock"

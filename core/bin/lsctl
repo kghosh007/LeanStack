@@ -1070,34 +1070,17 @@ withdraw_site_services() {
     php_root=$(php_pool_root)
     for version in 8.1 8.2 8.3 8.4 8.5; do
         pool="$php_root/$version/fpm/pool.d/${USER_NAME}.conf"
-        retiring="$pool.retiring"
         socket="${RUN_PHP_DIR}/php${version}-${USER_NAME}.sock"
-        if [[ -L "$pool" || -L "$retiring" || ( -e "$pool" && ! -f "$pool" ) ||
-              ( -e "$retiring" && ! -f "$retiring" ) || ( -e "$pool" && -e "$retiring" ) ]]; then
-            echo "ERROR: Conflicting pool files for $DOMAIN at $pool. Reconcile the pool before retrying." >&2
-            return 1
+        if [[ "${MANAGED_RETIRE_POOL:-}" && "$version" == "$PHP_VER" ]]; then
+            pool="$MANAGED_RETIRE_POOL"
+            command python3 "${LIB_DIR}/php_pool.py" withdraw-shared "$pool" "$socket" || return $?
+        else
+            withdraw_package_site_pool "$pool" "$socket" "$version" || return $?
         fi
-        if [[ -f "$pool" ]]; then
-            # Same-directory rename records the service and withdraws its include in one operation.
-            mv -T -- "$pool" "$retiring"
-        elif [[ ! -f "$retiring" ]]; then
-            listener=$(site_fpm_listener "$socket")
-            if [[ -z "$listener" ]]; then
-                rm -f -- "$socket"
-                continue
-            fi
-            # A legacy CLI could remove both paths while FPM still owned the listening descriptor.
-            touch -- "$retiring"
-        fi
-        sync "${pool%/*}"
-        systemctl reload "php${version}-fpm" || {
-            status=$?
-            echo "ERROR: PHP $version reload failed during retirement of $DOMAIN. Retained $retiring for retry." >&2
-            return "$status"
-        }
-        # systemctl can acknowledge the signal before the FPM master has released the socket.
+        retiring="$pool.retiring"
+        # A systemd acknowledgement can precede the release of the kernel listener.
         for attempt in {0..8}; do
-            listener=$(site_fpm_listener "$socket")
+            listener=$(site_fpm_listener "$socket") || return $?
             [[ -n "$listener" && "$attempt" != 8 ]] || break
             sleep 0.5
         done
@@ -1105,8 +1088,38 @@ withdraw_site_services() {
             echo "ERROR: PHP $version still accepts connections for $DOMAIN. Retained $retiring for retry." >&2
             return 1
         fi
-        rm -f -- "$socket" "$retiring"
+        rm -f -- "$socket" "$retiring" || return $?
     done
+}
+
+# Withdraw a package-managed include while the deletion checkpoint retains the tenant identity.
+# Args: $1 is the pool, $2 its registered socket, and $3 the PHP version.
+# Stdout: service diagnostics.
+# Returns: zero after the reload acknowledgement or an already absent listener. Failure retains evidence.
+withdraw_package_site_pool() {
+    local pool="$1" socket="$2" version="$3" retiring="${1}.retiring" listener status
+    if [[ -L "$pool" || -L "$retiring" || ( -e "$pool" && ! -f "$pool" ) ||
+          ( -e "$retiring" && ! -f "$retiring" ) || ( -e "$pool" && -e "$retiring" ) ]]; then
+        echo "ERROR: Conflicting pool files for $DOMAIN at $pool. Reconcile the pool before retrying." >&2
+        return 1
+    fi
+    if [[ -f "$pool" ]]; then
+        # Same-directory rename records the service and withdraws its include in one operation.
+        mv -T -- "$pool" "$retiring" || return $?
+    elif [[ ! -f "$retiring" ]]; then
+        listener=$(site_fpm_listener "$socket") || return $?
+        if [[ -z "$listener" ]]; then
+            return 0
+        fi
+        # A legacy CLI could remove both paths while FPM still owned the listening descriptor.
+        touch -- "$retiring" || return $?
+    fi
+    sync "${pool%/*}" || return $?
+    systemctl reload "php${version}-fpm" || {
+        status=$?
+        echo "ERROR: PHP $version reload failed during retirement of $DOMAIN. Retained $retiring for retry." >&2
+        return "$status"
+    }
 }
 
 # Initialize the private control registry and reconcile columns used by the local CLI.
@@ -2246,7 +2259,7 @@ else:
             shift
         done
         init_db
-        SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path, id FROM sites WHERE domain='$DOMAIN';")
+        SITE_ROW=$(db_query "SELECT user, php_version, db_name, db_user, cache_prefix, site_path, id, pool_type FROM sites WHERE domain='$DOMAIN';")
         if [[ -z "$SITE_ROW" ]]; then
             if [[ -n "$EXPECTED_SITE_ID" ]]; then
                 # Registries created before completion receipts cannot confirm an absent site.
@@ -2288,9 +2301,25 @@ else:
             exit 1
         fi
 
-        require_package_pool "$PHP_VER" "$USER_NAME"
         # Preserve the registration needed to resolve an interrupted resize before any retirement step.
+        site_resource_paths
         PHP_ROOT=$(php_pool_root)
+        [[ "$PHP_VER" =~ ^8\.[1-5]$ ]] || { echo "ERROR: Invalid registered PHP version." >&2; exit 1; }
+        MANAGED_RETIRE_POOL=""
+        if [[ "${SITE_ROW##*|}" == shared-master ]]; then
+            MANAGED_RETIRE_POOL="$PHP_ROOT/$PHP_VER/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
+            command python3 "${LIB_DIR}/php_pool.py" check-withdraw-shared "$MANAGED_RETIRE_POOL" "${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
+            if [[ ! -f "$MANAGED_RETIRE_POOL" && ! -f "$MANAGED_RETIRE_POOL.retiring" ]] && {
+                [[ $(db_query "SELECT name FROM sqlite_master WHERE type='table' AND name='pending_site_deletions';") != pending_site_deletions ]] ||
+                    [[ $(db_query 'SELECT 1 FROM pending_site_deletions WHERE site_id=? AND domain=? AND user=?;' "$SITE_ID" "$DOMAIN" "$USER_NAME") != 1 ]]
+            }; then
+                echo "ERROR: Missing managed pool without a matching retirement checkpoint for $DOMAIN." >&2
+                exit 1
+            fi
+            [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Managed shared pool retirement requires the installed runtime." >&2; exit 1; }
+        else
+            require_package_pool "$PHP_VER" "$USER_NAME"
+        fi
         for retained in "$PHP_ROOT"/8.[1-5]/fpm/pool.d/"${USER_NAME}.conf.bak"; do
             if [[ -e "$retained" || -L "$retained" ]]; then
                 echo "ERROR: Resolve the retained PHP pool publication at $retained before retiring $DOMAIN." >&2
@@ -2317,7 +2346,6 @@ else:
 
         echo ">>> Executing deep multi-tier teardown for: ${DOMAIN}..."
 
-        site_resource_paths
         if [ -n "${LEANSTACK_ROOT:-}" ] && [ "$MANAGE_VALKEY" -eq 0 ]; then
             rm -f "$(php_pool_root)/${PHP_VER}/fpm/pool.d/${USER_NAME}.conf" "$ZONE_FILE" \
                 "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"

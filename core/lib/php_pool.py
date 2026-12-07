@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from backup import sync_directory
-from capacity import angie_statements, shared_runtime_active, shared_worker_limit
+from capacity import angie_statements, read_configured_pool, shared_runtime_active, shared_worker_limit
 from deployment import verify_fpm_revision
 from maintenance import MaintenanceLock
 from recovery import ConfigTransaction, content_metadata, signature, write_operation
-from shared_php import SharedPoolBusy, park_master
+from shared_php import SharedPoolBusy, park_master, prepare
 from tenant_config import validate_fpm_candidates
 
 
@@ -71,6 +71,20 @@ def validate_resize(pool: Path, candidates: Mapping[str, str], expected: bytes) 
                                        master_config=master / "php-fpm.conf")
 
 
+def managed_master_process(master: Path, unit: str) -> Path:
+    """Bind a systemd service to the PHP master running the expected configuration.
+    Why: A local unit override can point at a different master.
+    Args: master identifies the managed configuration directory and unit names its version-specific service.
+    How: Resolve MainPID and compare its kernel process title with the exact master configuration path.
+    Returns: The verified proc directory. Missing, stopped or unexpected processes raise before any signal.
+    """
+    pid = int(subprocess.check_output(["systemctl", "show", "--value", "-p", "MainPID", unit], timeout=10))
+    proc = Path("/proc") / str(pid)
+    if (proc / "cmdline").read_bytes().split(b"\0", 1)[0] != os.fsencode(f"php-fpm: master process ({master}/php-fpm.conf)"):
+        raise ValueError(f"{unit}: expected managed PHP master")
+    return proc
+
+
 def reload_shared_master(master: Path, publish: Callable[[], None] | None = None) -> None:
     """Drain a managed PHP version and confirm its master loaded the proposed generation.
     Why: An early USR2 can reset a neighbor's accepted FastCGI request.
@@ -80,11 +94,8 @@ def reload_shared_master(master: Path, publish: Callable[[], None] | None = None
     """
     version = master.parent.parent.name
     unit = f"ls-shared-fpm@{version}.service"
-    pid = int(subprocess.check_output(["systemctl", "show", "--value", "-p", "MainPID", unit], timeout=10))
-    proc = Path("/proc") / str(pid)
-    with park_master(version), (proc / "maps").open("rb", buffering=0) as previous:
-        title = (proc / "cmdline").read_bytes().split(b"\0", 1)[0]
-        if title != os.fsencode(f"php-fpm: master process ({master}/php-fpm.conf)") or not previous.read(1):
+    with park_master(version), (managed_master_process(master, unit) / "maps").open("rb", buffering=0) as previous:
+        if not previous.read(1):
             raise ValueError(f"{unit}: expected managed PHP master")
         if publish is not None:
             publish()
@@ -137,6 +148,94 @@ def activate_shared_create(pool: Path) -> None:
         subprocess.run(["systemctl", "enable", "--now", unit], check=True, timeout=60)
     else:
         raise SharedPoolBusy(f"{unit}: service is transitioning. Retry shared PHP activation.")
+
+
+def shared_withdrawal_source(pool: Path, socket: Path) -> Path | None:
+    """Identify the registered pool or its retained withdrawal record.
+    Why: Retirement must never withdraw another tenant's listener or overlook an interrupted resize or version switch.
+    Args: pool is the absolute managed target derived from the registration; socket is its expected Unix listener.
+    How: Check the trusted directory and every pool file for this account across versions. Match the selected declaration's section, owner and socket.
+    Returns: The live or retiring pool, or None after completed withdrawal. Conflicting or unsafe paths raise ValueError before teardown.
+    """
+    master = pool.parent.parent
+    version = master.parent.parent.name
+    php = master.parents[2]
+    retiring = pool.with_suffix(".conf.retiring")
+    if (pool.resolve() != pool or pool != php / version / "fpm/leanstack-shared/pool.d" / pool.name
+            or not re.fullmatch(r"8\.[1-5]", version) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}\.conf", pool.name)):
+        raise ValueError("Invalid managed withdrawal path.")
+    for directory in (php, pool.parent):
+        info = directory.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError(f"Unsafe PHP configuration directory {directory}")
+    found = [p for pattern in ("*/fpm/pool.d/", "*/fpm/leanstack-shared/pool.d/")
+             for p in php.glob(pattern + pool.name + "*")]
+    if not found:
+        return None
+    if len(found) != 1 or found[0] not in (pool, retiring):
+        raise ValueError(f"Review conflicting or pending PHP configuration for {pool.stem}")
+    source = found[0]
+    info = source.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022 or info.st_uid != os.geteuid():
+        raise ValueError(f"Unsafe managed PHP pool at {source}")
+    declared = read_configured_pool(source, version, {})
+    if (declared.name, declared.user, declared.listen) != (pool.stem, pool.stem, str(socket)):
+        raise ValueError(f"PHP pool {source} does not match the registered account and socket")
+    return source
+
+
+def withdraw_shared_pool(pool: Path, socket: Path) -> None:
+    """Withdraw one managed include while retaining the retirement checkpoint for the caller.
+    Why: Another tenant may share the same master, while an empty master must stay stopped across boot.
+    Args: pool and socket identify the checked registration under the host lease. The CLI has already withdrawn the site's route.
+    How: Drain and reload when peers remain. For the last pool, disable and stop its unit. Retain the renamed file until the CLI confirms kernel listener retirement.
+    Returns: None once FPM releases its configuration. Busy or uncertain activation raises and preserves the target or its replay record.
+    """
+    source = shared_withdrawal_source(pool, socket)
+    if source is None:
+        return
+    master = pool.parent.parent
+    main = master / "php-fpm.conf"
+    version = master.parent.parent.name
+    unit = f"ls-shared-fpm@{version}.service"
+    peers = any(path != pool for path in pool.parent.glob("*.conf"))
+    if main.exists():
+        prepare(master.parents[4], version)
+    elif peers or source == pool:
+        raise ValueError(f"Missing managed master configuration at {main}")
+
+    def withdraw() -> None:
+        """Record the selected include's withdrawal before signaling FPM.
+        Why: The next CLI must recognize an interrupted reload independently of the service's current state.
+        Args: None. The enclosing operation owns the checked include and its retained name.
+        How: Rename only the verified live file. Flush its directory on a fresh operation and on replay.
+        Returns: None after durable withdrawal. A filesystem failure leaves retirement pending.
+        """
+        if source == pool:
+            pool.rename(pool.with_suffix(".conf.retiring"))
+        sync_directory(pool.parent)
+
+    if peers:
+        with tempfile.TemporaryDirectory() as scratch:
+            empty = Path(scratch) / "withdrawn"
+            empty.touch()
+            if not validate_resize(pool, {str(pool): str(empty)}, b""):
+                raise ValueError(f"PHP {version}: the remaining shared pools failed validation")
+        reload_shared_master(master, withdraw)
+        return
+    state = subprocess.check_output(["systemctl", "show", "--value", "-p", "ActiveState", unit], timeout=10).strip()
+    if state == b"active":
+        managed_master_process(master, unit)
+    elif state not in (b"inactive", b"failed"):
+        raise SharedPoolBusy(f"{unit}: retry withdrawal after the current transition")
+    withdraw()
+    subprocess.run(["systemctl", "disable", "--now", unit], check=True, timeout=60)
+    for field, expected in (("ActiveState", b"inactive"), ("UnitFileState", b"disabled")):
+        if subprocess.check_output(["systemctl", "show", "--value", "-p", field, unit], timeout=10).strip() != expected:
+            raise RuntimeError(f"{unit}: could not confirm {field} after withdrawing its last pool")
+    if not any(pool.parent.glob("*.conf.ready")):
+        main.unlink(missing_ok=True)
+        sync_directory(master)
 
 
 def reload_shared_pool(pool: Path, domain: str, pending: ConfigTransaction | None = None) -> None:
@@ -306,6 +405,13 @@ def main(args: Sequence[str]) -> int:
         elif action == "activate-create" and not fields:
             with MaintenanceLock():
                 activate_shared_create(pool)
+        elif action in ("check-withdraw-shared", "withdraw-shared"):
+            socket, = fields
+            with MaintenanceLock():
+                if action == "withdraw-shared":
+                    withdraw_shared_pool(pool, Path(socket))
+                else:
+                    shared_withdrawal_source(pool, Path(socket))
         else:
             database, site_id, domain, mode, *settings = fields
             with MaintenanceLock() as lock:

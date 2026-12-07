@@ -347,7 +347,7 @@ def fpm_instance(settings: IniSettings, version: str) -> FpmInstance:
     return FpmInstance(opcode_bytes, jit_bytes, apcu_bytes * segments)
 
 
-def _read_pool(path: Path, version: str, ini: IniSettings) -> ConfiguredPool:
+def read_configured_pool(path: Path, version: str, ini: IniSettings) -> ConfiguredPool:
     """Read one bounded FPM pool declaration.
     Why: Admission must identify the Unix owner, socket, worker cap and maximum PHP allocation.
     Args: path is the resolved pool file, version selects its master and ini contains effective SAPI defaults.
@@ -918,7 +918,7 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
             try:
                 resolved = _rooted(root, path).resolve()
                 managed = path.parent == shared / "pool.d"
-                pool = _read_pool(resolved, version + "-shared" if managed else version, ini)
+                pool = read_configured_pool(resolved, version + "-shared" if managed else version, ini)
                 if pool.name in names or pool.listen in sockets or resolved in current.pools:
                     raise ValueError(f"{path}: duplicate FPM pool identity or socket {pool.listen}")
                 names.add(pool.name)

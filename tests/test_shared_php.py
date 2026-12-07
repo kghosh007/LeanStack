@@ -15,6 +15,49 @@ import php_pool
 
 
 class SharedPhpTests(unittest.TestCase):
+    def test_shared_retirement_checks_identity_and_replays_last_pool(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            fpm = root / "etc/php/8.3/fpm"
+            fpm.mkdir(parents=True)
+            for directory in (fpm, fpm.parent, fpm.parent.parent):
+                directory.chmod(0o755)
+            shared_php.prepare(root, "8.3")
+            master = fpm / "leanstack-shared"
+            pool = master / "pool.d/tenant.conf"
+            retired = pool.with_suffix(".conf.retiring")
+            socket = Path("/run/php/php8.3-tenant.sock")
+            pool.write_text(f"[tenant]\nuser = tenant\nlisten = {socket}\npm = ondemand\npm.max_children = 2\n")
+            pool.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "registered account and socket"):
+                php_pool.shared_withdrawal_source(pool, Path("/run/php/other.sock"))
+            other = fpm / "pool.d/tenant.conf"
+            other.parent.mkdir()
+            other.touch()
+            with self.assertRaisesRegex(ValueError, "conflicting"):
+                php_pool.shared_withdrawal_source(pool, socket)
+            other.unlink()
+            peer = pool.with_name("neighbor.conf")
+            peer.write_text("preserve")
+            def interrupt(_master, publish):
+                publish()
+                raise RuntimeError("interrupted reload")
+            with patch.object(php_pool, "validate_resize", return_value=True), \
+                 patch.object(php_pool, "reload_shared_master", side_effect=interrupt):
+                with self.assertRaisesRegex(RuntimeError, "interrupted reload"):
+                    php_pool.withdraw_shared_pool(pool, socket)
+            self.assertTrue(retired.is_file())
+            self.assertFalse(pool.exists())
+            self.assertEqual(peer.read_text(), "preserve")
+            peer.unlink()
+            with patch.object(php_pool.subprocess, "check_output", side_effect=[b"inactive", b"inactive", b"disabled"] * 2), \
+                 patch.object(php_pool.subprocess, "run") as stop:
+                php_pool.withdraw_shared_pool(pool, socket)
+                php_pool.withdraw_shared_pool(pool, socket)
+                self.assertEqual(stop.call_count, 2)
+            self.assertFalse((master / "php-fpm.conf").exists())
+            self.assertTrue(retired.is_file())
+
     def test_hot_create_leaves_staged_pool_on_busy_and_resumes_after_publication(self):
         with tempfile.TemporaryDirectory() as folder:
             master = Path(folder) / "8.3/fpm/leanstack-shared"

@@ -128,7 +128,7 @@ New security integrations need a named protection, a scoped owner and an enforce
 
 ### Shared placement acceptance checklist
 
-Gate 5 has **6 passed checks and 4 remaining**, including one dependency check. PL-03 also requires PL-02 to qualify the tenant jail. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
+Gate 5 has **7 passed checks and 3 remaining**, including one dependency check. PL-03 also requires PL-02 to qualify the tenant jail. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
 
 | Gate 5 check | Status | Evidence or remaining acceptance |
 | --- | --- | --- |
@@ -139,7 +139,7 @@ Gate 5 has **6 passed checks and 4 remaining**, including one dependency check. 
 | Retire a managed shared pool | Passed | [Interrupted peer and last-pool withdrawal](evidence/PL-03.md#managed-shared-pool-retirement) |
 | Migrate an existing site's pool | Open | Preview the change, apply the reviewed plan, read back the serving site and roll it back. Preserve its registration and private identity. |
 | Serve queued tenants under sustained contention (#0330) | Passed on the qualified mixed host | Three queued tenants completed 408 requests over 45 seconds, with four shared workers at peak. A dedicated shop completed checkout and persisted one order. [Installed workload](evidence/PL-03.md#sustained-contention-on-the-installed-mixed-host) |
-| Recover the worker budget across reload and restart | Partial | Clean restarts served traffic. Exercise overlapping reloads and restart under load. Read back the live cap, queues, dedicated floor and each site's serving pool. [Installed creation](evidence/PL-03.md#installed-shared-php-creation) |
+| Recover the worker budget across reload and restart | Passed on the qualified mixed host | Queued PHP 8.3 requests survived allocator restart during master re-exec. A cold start waited for native readiness. Both workloads retained the four-worker ceiling, dedicated floors and durable checkout. [Restart qualification](evidence/PL-03.md#allocator-restart-and-php-master-recovery) |
 | Verify inputs for pooled RAM admission | Partial | Reconcile the capacity inventory from gate 2, the effective PHP inventory from gate 3 and the enforceable host RAM controls from gate 4. The installed preview still charges full per-site caps. [Gate dependencies](../../plan.md#alignment-work-in-execution-order) |
 | Admit from the verified shared RAM budget | Open | On identical settings, show the exact dedicated shortfall and admit shared placement when it fits. When neither fits, refuse both before allocation. Test simultaneous creates and verify commitments, isolation and serving neighbors on the mixed host. |
 

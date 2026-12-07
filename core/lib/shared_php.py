@@ -6,6 +6,7 @@ import fcntl
 from pathlib import Path
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -139,6 +140,48 @@ def ceilings(groups: dict[str, Path], order: list[str], slots: int) -> dict[str,
     return {v: max(0, limits[v] - used[v]) for v in groups}
 
 
+def drain_excess(groups: dict[str, Path], parked: str | None, retiring: set[int]) -> set[int]:
+    """Gracefully release workers above a donor's reduced kernel ceiling.
+    Why: A continuously busy worker can accept new requests indefinitely after pids.max is lowered.
+    Args: groups contains managed version cgroups, parked is the version owned by a reload or None, and retiring tracks signaled workers.
+    How: Select only excess child workers from the named managed service. Pin each PID before checking membership and signaling it once.
+    Returns: Still-present signaled PIDs for the next scan. Existing requests keep their worker until completion.
+    """
+    active: set[int] = set()
+    for version, group in groups.items():
+        if version == parked:
+            continue
+        try:
+            members = {int(pid) for pid in (group / "cgroup.procs").read_text().split()}
+            limit = int((group / "pids.max").read_text())
+        except FileNotFoundError:
+            continue
+        pending = members & retiring
+        active.update(pending)
+        excess = len(members) - limit - len(pending)
+        if excess <= 0:
+            continue
+        for pid in sorted(members - pending):
+            try:
+                fd = os.pidfd_open(pid)
+                try:
+                    process = Path("/proc") / str(pid)
+                    expected = f"0::/lsphp.slice/{group.name}"
+                    if ((process / "cgroup").read_text().strip() != expected
+                            or not (process / "cmdline").read_bytes().startswith(b"php-fpm: pool ")):
+                        continue
+                    signal.pidfd_send_signal(fd, signal.SIGQUIT)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            active.add(pid)
+            excess -= 1
+            if not excess:
+                break
+    return active
+
+
 def waiting(groups: dict[str, Path]) -> dict[str, str]:
     """Identify pending connections on managed tenant listeners.
     Why: A parked FPM master can miss the original listen event while another master holds its slots.
@@ -173,6 +216,7 @@ def serve() -> None:
     spare: dict[str, int] = {}
     next_idle_scan = 0.0
     policy_error = ""
+    retiring: set[int] = set()
     while True:
         groups = {m[1]: path for path in GROUPS.glob("ls-shared-fpm@*.service")
                   if (m := UNIT.fullmatch(path.name)) and (path / "pids.max").is_file()}
@@ -202,6 +246,8 @@ def serve() -> None:
             if parked is not None:
                 order = [version for version in order if version != parked] or sorted(groups.keys() - {parked})
             spare = ceilings(groups, order, slots)
+            if pending:
+                retiring = drain_excess(groups, parked, retiring)
             for path in tuple(queue):
                 version = pending[path]
                 if spare[version] == 0:

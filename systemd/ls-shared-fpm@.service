@@ -1,10 +1,11 @@
 [Unit]
 Description=LeanStack shared PHP %i master
-Requires=ls-shared-php.service
+# Kernel ceilings persist while the allocator restarts. Keep serving the existing sockets.
+Wants=ls-shared-php.service
 After=ls-shared-php.service
 
 [Service]
-Type=simple
+Type=notify
 Slice=lsphp.slice
 TasksAccounting=yes
 # Start parked. Only the allocator grants additional tasks after kernel readback.

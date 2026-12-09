@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 22 open tasks, 15 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 21 open tasks, 14 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -18,18 +18,7 @@ The installed candidate passed all six isolation checks on 10 December 2026. Fou
 
 ### Alignment work in execution order
 
-**Shared PHP capacity.** Installed shared creation and worker-cap resizing now use the operator's host budget. The default is four workers. Resize waits for the affected PHP version to drain, validates the admitted cap and confirms the serving generation. Both installed CLI names passed interruption and busy-host checks. Continue charging full per-site caps during admission. [Shared creation](docs/implementation/evidence/PL-03.md#installed-shared-php-creation) · [Shared resize](docs/implementation/evidence/PL-03.md#managed-shared-pool-resize)
-
-**Next Gate 5 work.** Gate 5 has nine of ten checks. Local CLI is 5/20, overall is 31/53 and alignment is 0/7. Check 9 reconciled two installed tenant masters, protected jobs and their host allowance under contention and tenant pressure. Next, qualify resize, PHP switch, placement, rollback and retirement on this layout. Enable pooled pricing for verified registrations and repeat shared-fit, dedicated-deficit and concurrent-create cases. [Input qualification](docs/implementation/evidence/PL-03.md#gate-5-check-9--verify-the-inputs-to-pooled-admission)
-
-#### Remaining Gate 5 commits and acceptance
-
-Starting point is eight of ten checks on the mixed Ubuntu 24.04 amd64 guest. The following four stages close the two remaining checks.
-
-1. Fund cold PHP startup. Keep each listener open while its tenant has no FPM process. Verify simultaneous WordPress and shop requests across a funding delay and allocator interruption. Publish the listener, tenant slice and priced master through the existing create lease. Retry with the original registration and settings.
-2. Transfer RAM and worker slots. Include master caches, native worker RAM, cron and provisioning. Keep idle masters warm within host policy. Read the donor's released capacity from the kernel before funding a recipient. Verify policy reduction and restart, then exercise the CLI, database and Valkey under tenant pressure. Close check nine once the installed configuration and kernel limits reconcile.
-3. Verify the installed lifecycle. Exercise resize, PHP switch, shared/dedicated migration, rollback and retirement alongside older layouts. Check an in-flight request, tenant identity, isolation, and peer service. Repeat affected PL-02 checks.
-4. Enable pooled admission for verified capacity. Compare identical proposals through both installed CLI names. Verify a shared fit, the exact dedicated deficit, both-mode refusal, and two competing creates. Close check ten and reconcile PL-03 with its own acceptance evidence.
+**Gate 5 and local CLI outcome PL-03 passed on Ubuntu 24.04 amd64.** All ten shared-placement checks passed. Private shared sites borrow from the admitted host RAM allowance. Legacy and dedicated pools retain individual charges. The final workload verified four shared slots, five serving origins and a persistent WooCommerce checkout under contention. Local CLI is 6/20, overall delivery is 32/53, and alignment is 1/7. [Acceptance receipt](docs/implementation/evidence/PL-03.md#gate-5-acceptance)
 
 #### Implementation sequence for HO-03 and shared placement
 
@@ -66,7 +55,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 | 2. Explain current capacity · capacity, PHP and storage owners | Start read-only inspection alongside gate 1 (#0312, #0313, #0316). Commit effective host inventory and the before-create CLI table/JSON. Consume gate 1 for configurable floors. Itemize per-version masters and private pools, package or operator pools, service and cron costs, physical usage, filesystem bytes and inodes. Record source, age and units. | Reconcile exact totals on the saved 6 GiB fixture. Trace the five-worker package pool's effective PHP limit, UID, socket, owner and fallback consumers. Quantify reclaimable space where proven. Show current, proposed, protected, available and missing capacity. Distinguish unknown data from zero. Preview causes zero allocations. Retain operator pools on upgrade. |
 | 3. Deliver one installer and runtime selection · bootstrap, provisioner, DB and PHP owners | After gate 1, route prompts, flags and a protected config file through the same planner. In a separate commit centralize PHP package/version resolution across install, create, switch and upgrade. Next qualify selection of one MariaDB or MySQL engine and version, including unit, config, grants, dump and recovery tools. | An equivalent input in each public mode gives the same dry run and installed state. Multiple PHP versions serve distinct sites. Unsupported selections fail before package mutation. Interrupted installation resumes the reviewed plan. Each advertised engine passes fresh install, two-tenant authentication, backup/restore and its declared upgrade paths. Existing engine/data survive an incompatible request. |
 | 4. Protect the host under pressure · capacity, systemd, storage and watcher | After gate 2 and the host policy from gate 1. Commit enforceable RAM limits for tenant work and protected service/control capacity. Commit per-filesystem byte/inode reserves, supported write limits and preflights for operations needing staging space. Then reuse the existing timer for bounded measurements and drift reporting. | Under controlled tenant pressure, observe native limits, DB and Valkey operations, successful CLI status, control-state write and recovery within measured time. Cover FPM, WP-CLI and cron. Exercise upload/log/DB growth, backup/restore overlap, full tenant volume and inode exhaustion without losing last-good state. Report unsupported backing filesystems or controls. Measure watcher idle, peak and polling costs. |
-| 5. Pool shared capacity while preserving dedicated floors · PHP runtime, placement, lifecycle | Build on gate 2, the effective PHP inventory from gate 3 and RAM controls from gate 4. Commit a native bounded-concurrency trial before changing admission accounting. Then commit shared/dedicated creation and resize. Migrate existing sites through explicit preview, apply, readback and rollback. | With identical site settings, dedicated refuses with the exact shortfall and shared succeeds when its envelope fits. Saturate shared sites with different memory limits on two PHP versions. Observe worker counts, queue time, tenant UIDs/sockets, a dedicated site's reserved slots and neighbor checkout. When no shared request can fit, both choices refuse before allocation. Check simultaneous creates, reload overlap and restart. |
+| 5. Pool shared capacity while preserving dedicated floors · PHP runtime, placement, lifecycle | Passed on Ubuntu 24.04 amd64 for the installed local CLI. | All ten checks have receipts, including concurrent admission, recovery, isolation and checkout. [Gate 5 checklist](docs/implementation/DELIVERY-TRACKER.md#shared-placement-acceptance-checklist) |
 | 6. Provision the agency's complete site plan · profiles, WordPress, lifecycle | After gates 1, 3 and 5. Commit pinned core fetch/cache verification and generated identities. Commit PHP and both WordPress memory limits, independently effective cache policies and safe debug/log settings. Commit named tenant-scoped post-install actions with bounded inputs, timeouts, receipts and a declared retry policy. | Two distinct templates give two distinct observed sites through both CLI names. Record installed core, plugins, theme, runtime, placement, permissions, cache readbacks and logs. Reject reserved default identifiers for new sites. Verify unique secrets without exposing them. Fail a required component/action before readiness. Interrupt after a non-repeatable action and reconcile its result before retrying. Keep the neighbor serving. |
 | 7. Requalify old and new behavior together · release and module owners | After gates 1–6, close remaining lifecycle, queue, isolation, security and recovery outcomes through their existing individual commits. Then run fresh and populated upgrade independently, followed by the platform matrix, matched performance runs and verified release documentation. | Re-run the unchanged stock profiles on the measured host size. Report an explicitly downsized lifecycle fixture separately. Exercise shared-only, dedicated-only and mixed placements, plus offline CLI access under RAM and disk pressure. Keep the eight OS/CPU journeys, approved 24-hour-per-build performance gate and candidate-specific quality evidence. |
 
@@ -78,7 +67,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Code quality is a per-commit prerequisite.** Apply LeanStack Engineering 1.1.0 to each touched owner before building its next caller. Prioritize installer recovery and provisioning for gate 1, DB policy for gate 3, and runtime, watcher and storage writers for gates 4–5. Require source-level types, callable contracts, native validation and public failure/retry coverage. Retain one commit per original outcome, with smaller prerequisite commits as needed. Follow the existing AR-05 cumulative gate and full-repository audit. [Current source measurements](docs/audits/2026-12-06/PRODUCT-ALIGNMENT.md#source-quality-baseline)
 
-### 1. Make tenant retirement and runtime changes recoverable · 4 remaining · target 33/53
+### 1. Make tenant retirement and runtime changes recoverable · 3 remaining · target 35/53
 
 **HO-01 on 6 December 2026.** New reservations retain the effective settings. The marked VPS resumed with the original UID, PHP version and document root after the profile disappeared. Next, verify recovery after WordPress files, database grants and runtime configuration are published. [Recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation)
 
@@ -89,7 +78,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 | HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
 | AR-05 | Repair cumulative Ruff, mypy and callable findings against the adoption base. Run all three local jobs on the same candidate before recording hosted CI. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |
 
-### 2. Route host entry points through their owners · 2 remaining · target 35/53
+### 2. Route host entry points through their owners · 2 remaining · target 37/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -98,7 +87,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 | HO-04 | `refactor(deploy): reuse resource owners on install and upgrade`. Migrate bootstrap/reinstall, manual/nightly upgrade, and rollback/uninstall in reviewable commits. Include #0203, where recovery after a failed WP-CLI download encounters package-owned PHP module links. | Observe package failure, retry, artifact identity, repeat install, supported transitions and a tenant-preserving uninstall. Existing sites and package-owned links must survive recovery. |
 | QA-01 | `test(release): qualify fresh and populated Ubuntu 24.04 amd64 journeys` | Run the shipped entry points on two independent fixtures. Verify named HTTPS checkout, durable orders, reboot, scheduled cron and timer-driven log rotation. If the historical image cannot be seeded, record its exact blocker and keep the fresh result. [Pilot procedure](docs/implementation/phase-8-validation.md) |
 
-### 3. Deliver site-scoped WordPress changes and caching · 3 remaining · target 38/53
+### 3. Deliver site-scoped WordPress changes and caching · 3 remaining · target 40/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -107,15 +96,15 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 | WP-03 | `feat(audit): record and reconcile site configuration changes` | Correlate actor, site, operation, requested and observed revisions. Interrupt publication, reload and receipt writing separately. Reject conflicting replay and confirm a neighbor can complete checkout during activation. |
 | WP-05 | Completed for two origins. [Candidate and verification](docs/implementation/evidence/WP-05.md) | Exercise HIT, MISS, TTL change, targeted edit/purge and fresh dynamic fragments. Check action-specific nonces, private cart and checkout, and a warm neighbor. Run on origins. Each public CDN/custom cutover retains its individual gate. |
 
-### 4. Qualify placement, isolation and edge protection · 3 remaining · target 41/53
+### 4. Qualify placement, isolation and edge protection · 1 remaining · target 41/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants and Valkey scope across PHP-FPM, site-scoped WP-CLI and cron. Managed SFTP is deferred. |
-| PL-03 | `test(placement): exercise reservations on a mixed host` | Exercise concurrent admission, exhausted capacity and single-site changes under contention. Verify refusal precedes allocation, reservations reconcile once and the neighboring tenant continues serving. Publish only the capacity demonstrated. |
+| PL-03 | Completed on the qualified mixed host. | [Shared admission, lifecycle and checkout](docs/implementation/evidence/PL-03.md#gate-5-acceptance) |
 | SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
 
-SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 retain their isolation and contention checks.
+SC-03 still depends on HO-02. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 passed their isolation and contention checks on Ubuntu 24.04 amd64.
 
 ### 5. Prove operations and recovery · 2 remaining · target 43/53
 

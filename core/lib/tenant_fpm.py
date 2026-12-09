@@ -47,6 +47,38 @@ def publish_exact(path: Path, body: str) -> None:
         raise ValueError(f"Conflicting registration-owned PHP configuration: {path}")
 
 
+def serving_units(number: int, version: str, user: str, stamp: str, fpm_bytes: int,
+                  worker_bytes: int, children: int, dedicated: bool) -> dict[str, str]:
+    """Render the registration-owned PHP units for a checked pool.
+    Why: Creation, promotion and rollback must agree on the exact files they own.
+    Args: number identifies the site, version and user select its PHP pool, stamp binds its receipt, fpm_bytes and worker_bytes are page-aligned limits, children is the worker cap and dedicated selects fixed funding.
+    How: Keep the same service and listener names in both placements. Only shared grants belong to the lender.
+    Returns: Unit filenames and complete contents. The caller publishes and verifies the generation.
+    """
+    branch = f"lstenant-{number}-{'dedicated' if dedicated else 'fpm'}.slice"
+    service = f"ls-tenant-fpm@{number}"
+    park = f"ls-tenant-park@{number}.service"
+    socket = f"/run/php/php{version}-{user}.sock"
+    config = Path("/etc/php") / version / "fpm/leanstack-tenants" / user / "php-fpm.conf"
+    memory = fpm_bytes if dedicated else os.sysconf("SC_PAGE_SIZE")
+    tasks = children + 1 if dedicated else 1
+    units = {branch: stamp + f"[Slice]\nMemoryMax={memory}\nMemorySwapMax=0\nTasksMax={tasks}\n"}
+    units[park] = stamp + "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n"
+    units[service + ".service"] = (stamp +
+                  f"[Service]\nType=notify\nSlice={branch}\nSockets={service}.socket\n"
+                  f"Environment=FPM_SOCKETS={socket}=3 LS_FPM_WORKER_BYTES={worker_bytes}\n"
+                  f"MemoryMax={fpm_bytes}\nMemorySwapMax=0\nTasksMax={children + 1}\n"
+                  f"ReadOnlyPaths=/run/php\nExecStart=/usr/sbin/php-fpm{version} -F -y {config}\nKillSignal=SIGQUIT\n"
+                  + ("Restart=on-failure\n" if dedicated else ""))
+    wants = service + ".service" if dedicated else "ls-shared-php.service"
+    after = branch if dedicated else branch + " ls-shared-php.service"
+    units[service + ".socket"] = (stamp +
+                  f"[Unit]\nRequires={branch}\nWants={wants}\nAfter={after}\n"
+                  f"[Socket]\nService={park}\nListenStream={socket}\nSocketUser=www-data\nSocketGroup={user}\n"
+                  "SocketMode=0660\nRemoveOnStop=yes\n[Install]\nWantedBy=sockets.target\n")
+    return units
+
+
 def configure(registry: Path, domain: str, user: str, version: str, phase: str, lock: MaintenanceLock) -> None:
     """Prepare the tenant job boundary or activate the serving socket of a pending registration.
     Why: The first provisioning command and the first web request must spend the original site's admitted resources.
@@ -78,9 +110,7 @@ def configure(registry: Path, domain: str, user: str, version: str, phase: str, 
     stamp = f"# LeanStack registration {number} ({mark})\n"
     system = Path("/etc/systemd/system")
     parent = f"lstenant-{number}.slice"
-    branch = f"lstenant-{number}-{'dedicated' if dedicated else 'fpm'}.slice"
     service = f"ls-tenant-fpm@{number}"
-    park = f"ls-tenant-park@{number}.service"
     socket = f"/run/php/php{version}-{user}.sock"
     base = Path("/etc/php") / version / "fpm/leanstack-tenants"
     master = base / user
@@ -109,22 +139,9 @@ def configure(registry: Path, domain: str, user: str, version: str, phase: str, 
     worker_bytes = kernel_job_ceiling(candidate.memory_limit + NATIVE_WORKER_BYTES)
     publish_exact(config, stamp.replace("#", ";", 1) + f"[global]\nerror_log=syslog\ninclude={pool}\n")
     subprocess.run([f"/usr/sbin/php-fpm{version}", "-t", "-y", str(config)], check=True, timeout=10)
-    memory = fpm_bytes if dedicated else os.sysconf("SC_PAGE_SIZE")
-    tasks = candidate.children + 1 if dedicated else 1
-    publish_exact(system / branch, stamp + f"[Slice]\nMemoryMax={memory}\nMemorySwapMax=0\nTasksMax={tasks}\n")
-    publish_exact(system / park, stamp + "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n")
-    publish_exact(system / (service + ".service"), stamp +
-                  f"[Service]\nType=notify\nSlice={branch}\nSockets={service}.socket\n"
-                  f"Environment=FPM_SOCKETS={socket}=3 LS_FPM_WORKER_BYTES={worker_bytes}\n"
-                  f"MemoryMax={fpm_bytes}\nMemorySwapMax=0\nTasksMax={candidate.children + 1}\n"
-                  f"ReadOnlyPaths=/run/php\nExecStart=/usr/sbin/php-fpm{version} -F -y {config}\nKillSignal=SIGQUIT\n"
-                  + ("Restart=on-failure\n" if dedicated else ""))
-    wants = service + ".service" if dedicated else "ls-shared-php.service"
-    after = branch if dedicated else branch + " ls-shared-php.service"
-    publish_exact(system / (service + ".socket"), stamp +
-                  f"[Unit]\nRequires={branch}\nWants={wants}\nAfter={after}\n"
-                  f"[Socket]\nService={park}\nListenStream={socket}\nSocketUser=www-data\nSocketGroup={user}\n"
-                  "SocketMode=0660\nRemoveOnStop=yes\n[Install]\nWantedBy=sockets.target\n")
+    for name, body in serving_units(number, version, user, stamp, fpm_bytes, worker_bytes,
+                                    candidate.children, dedicated).items():
+        publish_exact(system / name, body)
     subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=15)
     subprocess.run(["systemctl", "enable", "--now", service + ".socket"], check=True, timeout=15)
     if dedicated:

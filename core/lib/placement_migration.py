@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import select
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
 
 from backup import sync_directory
-from capacity import RegisteredSite, angie_statements
+from capacity import NATIVE_WORKER_BYTES, RegisteredSite, angie_statements, kernel_job_ceiling, read_configured_pool
 from db import _valid_domain, set_reserved_workers
 from deployment import verify_fpm_revision
 from maintenance import MaintenanceLock
@@ -20,7 +23,8 @@ from package_drain import master, reload_package
 from php_pool import activate_shared_create, managed_master_process, site_route, validate_resize, verify_shared_pool, withdraw_shared_pool
 from php_switch import metadata
 from recovery import read_private_file, replace_file, validate_angie_candidates, write_operation
-from shared_php import prepare
+from shared_php import drain_excess, loaded_tenant_masters, prepare, release_cold_master
+from tenant_fpm import publish_exact, serving_units
 from tenant_config import _old_angie_workers, _worker_title
 
 
@@ -50,7 +54,11 @@ def paths(site: RegisteredSite, domain: str, registry: Path) -> Handoff:
         raise ValueError("Invalid placement identity")
     fpm = Path("/etc/php") / site.version / "fpm"
     name = site.owner + ".conf"
-    h = Handoff(site, domain, registry, fpm / "pool.d" / name, fpm / "leanstack-shared/pool.d" / name,
+    package = fpm / "pool.d" / name
+    shared = fpm / "leanstack-shared/pool.d" / name
+    if site.tenant_master:
+        package = shared = fpm / "leanstack-tenants" / site.owner / "pool.d" / name
+    h = Handoff(site, domain, registry, package, shared,
                 Path("/etc/angie/http.d") / (domain + ".conf"), Path("/run/php") / f"php{site.version}-{site.owner}.sock",
                 registry.parent / f"placement-{site.site_id}")
     if any(p.resolve() != p for p in (registry, h.pool, h.shared, h.route, h.socket, h.journal)):
@@ -82,9 +90,162 @@ def binding(h: Handoff, floor: int) -> dict[str, object]:
     """
     status = h.registry.stat()
     source = h.shared if h.site.managed_shared else h.pool
-    return {"db": [status.st_dev, status.st_ino], "site_id": h.site.site_id, "domain": h.domain,
-            "user": h.site.owner, "php": h.site.version, "old_shared": h.site.managed_shared,
+    private = {"tenant_units": private_units(h, shared=h.site.reserved_workers == 0)} if h.site.tenant_master else {}
+    return {**private, "db": [status.st_dev, status.st_ino], "site_id": h.site.site_id, "domain": h.domain,
+            "user": h.site.owner, "php": h.site.version, "old_shared": h.site.reserved_workers == 0 if h.site.tenant_master else h.site.managed_shared,
             "old_floor": h.site.reserved_workers, "floor": floor, "pool": metadata(source), "route": metadata(h.route)}
+
+
+def private_units(h: Handoff, *, shared: bool) -> dict[str, str]:
+    """Rebuild the reviewed unit generation from the tenant's registered limits.
+    Why: A placement retry must recognize both generations without adopting an operator's unit edits.
+    Args: h binds the registry and pool to one site and shared selects loaned or reserved workers.
+    How: Read the existing admission receipt and parse the private pool before rendering the installation's unit files.
+    Returns: Canonical units for this placement. Missing, malformed or conflicting inputs raise.
+    """
+    with closing(sqlite3.connect(h.registry.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT tenant_limits FROM sites WHERE id=? AND domain=? AND pool_type='tenant-master'",
+                         (h.site.site_id, h.domain)).fetchone()
+    sizes = json.loads(row[0]) if row and isinstance(row[0], str) else None
+    if (not isinstance(sizes, list) or len(sizes) != 3 or
+            any(type(n) is not int or not 0 < n < 2**60 or n % os.sysconf("SC_PAGE_SIZE") for n in sizes[:2])
+            or not isinstance(sizes[2], str) or not re.fullmatch(r"[0-9a-f]{64}", sizes[2])):
+        raise ValueError("Missing private PHP admission receipt")
+    pool = read_configured_pool(h.pool, h.site.version, {})
+    if (pool.name, pool.user, pool.listen) != (h.site.owner, h.site.owner, str(h.socket)):
+        raise ValueError("Private PHP pool identity changed")
+    stamp = f"# LeanStack registration {h.site.site_id} ({sizes[2]})\n"
+    return serving_units(h.site.site_id, h.site.version, h.site.owner, stamp, sizes[0],
+                         kernel_job_ceiling(pool.memory_limit + NATIVE_WORKER_BYTES), pool.children, not shared)
+
+
+def unit_body(path: Path) -> str | None:
+    """Read one physical root-owned unit before changing its placement.
+    Why: A symlink, local override or unknown generation must survive a failed review.
+    Args: path names a generated unit in the system unit directory.
+    How: Inspect the entry before reading bounded regular-file contents.
+    Returns: The file text or None for absence. Unsafe entries raise.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022
+            or info.st_size > 16384 or path.parent.resolve() != path.parent):
+        raise ValueError(f"Unsafe private PHP unit {path}")
+    return path.read_text()
+
+
+def drain_private(h: Handoff, service: str) -> None:
+    """Drain accepted requests before retiring one registered master process.
+    Why: Signaling the vendor master while children are busy can truncate their responses.
+    Args: h binds the pool and registration and service names its private FPM unit.
+    How: Pin the master, close forks on its service cgroup and ask each worker to finish. Signal only the lone master. The socket continues to queue new work.
+    Returns: None after the process exits or if already cold. A timeout restores the fork ceiling and retains the journal.
+    """
+    pid = int(subprocess.check_output(["systemctl", "show", "--value", "-p", "MainPID", service], timeout=5))
+    if pid == 0:
+        return
+    proc = Path("/proc") / str(pid)
+    fd = os.pidfd_open(pid)
+    try:
+        group = (proc / "cgroup").read_text().strip()
+        prefix = f"0::/lstenant.slice/lstenant-{h.site.site_id}.slice/lstenant-{h.site.site_id}-"
+        config = h.pool.parent.parent / "php-fpm.conf"
+        if (group not in {prefix + suffix + ".slice/" + service for suffix in ("dedicated", "fpm")} or
+                (proc / "cmdline").read_bytes().split(b"\0", 1)[0] != f"php-fpm: master process ({config})".encode()):
+            raise ValueError("Unexpected private PHP master or service cgroup")
+        branch = Path("/sys/fs/cgroup") / group.removeprefix("0::/")
+        limit = branch / "pids.max"
+        identity = limit.stat()
+        maximum = read_configured_pool(h.pool, h.site.version, {}).children + 1
+        if int(limit.read_text()) not in (1, maximum):
+            raise ValueError("Private PHP service fork ceiling changed before drain")
+        try:
+            limit.write_text("1")
+            deadline = time.monotonic() + 30
+            retiring: set[int] = set()
+            while int((branch / "pids.current").read_text()) > 1:
+                retiring = drain_excess({branch: 1}, retiring)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Private PHP still has accepted requests. Retry after they finish.")
+                time.sleep(0.1)
+            signal.pidfd_send_signal(fd, signal.SIGQUIT)
+            exited = select.poll()
+            exited.register(fd, select.POLLIN)
+            while not exited.poll(50):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("The drained private PHP master is still running")
+                time.sleep(0.05)
+        finally:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(identity, limit.stat()) and limit.read_text().strip() == "1":
+                    limit.write_text(str(maximum))
+    finally:
+        os.close(fd)
+
+
+def move_private(h: Handoff, shared: bool, original: dict[str, str]) -> None:
+    """Transfer one private PHP service between loaned and reserved capacity.
+    Why: The systemd listener and tenant parent must survive a graceful change of FPM funding.
+    Args: h binds the site, shared selects the destination, and original is the reviewed source generation.
+    How: Check both possible file generations, stop the drained master, publish the target and verify its PHP response. The listener stays active throughout.
+    Returns: None after serving readback. A failure preserves the journal for retry or rollback.
+    """
+    target = private_units(h, shared=shared)
+    opposite = private_units(h, shared=not shared)
+    if original not in (target, opposite):
+        raise ValueError("Registered private PHP settings changed during placement")
+    system = Path("/etc/systemd/system")
+    for name in target.keys() | opposite.keys():
+        if unit_body(system / name) not in (target.get(name), opposite.get(name)):
+            raise ValueError(f"Unrecognized private PHP unit {name}")
+    service = f"ls-tenant-fpm@{h.site.site_id}.service"
+    branch = next(name for name in target if name.endswith(".slice"))
+    retired = next(name for name in opposite if name.endswith(".slice"))
+    parent = Path("/sys/fs/cgroup/lstenant.slice") / f"lstenant-{h.site.site_id}.slice"
+    node = h.socket.stat()
+    if not stat.S_ISSOCK(node.st_mode):
+        raise ValueError("Missing private PHP listener")
+    if any(unit_body(system / name) != body for name, body in target.items()) or (system / retired).exists():
+        drain_private(h, service)
+        if retired.endswith("-fpm.slice") and (parent / retired).is_dir():
+            # systemd retains runtime properties after a stop. A later demotion must start parked.
+            release_cold_master(parent / retired)
+        # An active socket retains the listening FD while its unit dependencies change.
+        with tempfile.TemporaryDirectory() as scratch:
+            for name, body in target.items():
+                path = system / name
+                if not path.exists():
+                    publish_exact(path, body)
+                elif unit_body(path) != body:
+                    candidate = Path(scratch) / name
+                    candidate.write_text(body)
+                    candidate.chmod(0o644)
+                    replace_file(candidate, path, (0, 0))
+        subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=20)
+        subprocess.run(["systemctl", "start", branch], check=True, timeout=15)
+        subprocess.run(["systemctl", "stop", retired], check=True, timeout=15)
+        (system / retired).unlink(missing_ok=True)
+        sync_directory(system)
+    subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=20)
+    subprocess.run(["systemctl", "start", branch], check=True, timeout=15)
+    if shared:
+        subprocess.run(["systemctl", "start", "ls-shared-php.service"], check=True, timeout=15)
+    else:
+        subprocess.run(["systemctl", "start", service], check=True, timeout=20)
+    master, = loaded_tenant_masters({h.site.site_id: parent / branch})
+    task_limit = master.group / master.unit / "pids.max"
+    if task_limit.exists() and task_limit.read_text().strip() == "1":
+        # Recovery after controller death while the private service was draining.
+        task_limit.write_text(str(master.tasks))
+    if not shared and (int((master.group / "pids.max").read_text()) != master.tasks or
+                       int((master.group / "memory.max").read_text()) != master.memory):
+        raise ValueError("Could not verify the dedicated worker and RAM reservation")
+    if not os.path.samestat(node, h.socket.stat()):
+        raise ValueError("Private PHP listener changed during placement")
+    verify_fpm_revision(h.socket, Path("/home") / h.site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",
+                        h.domain, Path("/etc/angie/tenant-custom") / h.domain / ".leanstack-status")
 
 
 def review(h: Handoff, floor: int) -> str:
@@ -94,6 +255,20 @@ def review(h: Handoff, floor: int) -> str:
     How: Inspect the package service, the two route blocks, the original socket and both pool directories.
     Returns: A stable review token. Capacity is rechecked separately under the lease at apply time.
     """
+    if h.site.tenant_master:
+        units = private_units(h, shared=h.site.reserved_workers == 0)
+        other = private_units(h, shared=h.site.reserved_workers != 0)
+        for name in other.keys() - units.keys():
+            if unit_body(Path("/etc/systemd/system") / name) is not None:
+                raise ValueError(f"Conflicting destination unit before private PHP placement: {name}")
+        for name, body in units.items():
+            if unit_body(Path("/etc/systemd/system") / name) != body:
+                raise ValueError(f"Private PHP unit changed before placement: {name}")
+        if not h.socket.is_socket() or not listening(h.socket):
+            raise ValueError("Missing private PHP listener before placement")
+        site_route(h.route, str(h.socket), None)
+        paused_route(h.route.read_bytes(), h.domain)
+        return hashlib.sha256(json.dumps(binding(h, floor), sort_keys=True).encode()).hexdigest()
     _, group = master(h.site.version)
     if (group / "pids.max").read_text().strip() == "1" or not os.access(group / "pids.max", os.W_OK):
         raise ValueError("The package master cannot grant and recover worker slots. Refused before maintenance.")
@@ -182,8 +357,10 @@ def show_route(h: Handoff, saved: Path, pause: bool) -> None:
             if time.monotonic() >= deadline:
                 raise ValueError(f"Could not confirm {'maintenance' if pause else 'restored route'} on {scheme} for {h.domain}")
             time.sleep(0.2)
-    if pause:
-        while any(_worker_title(pid) not in (b"",) for pid in old[0]):
+    # Only package handoffs withdraw the listener. For a private handoff, old Angie workers
+    # keep the same live socket, and move_private drains the selected FPM master with SIGQUIT.
+    if pause and not h.site.tenant_master:
+        while any(_worker_title(pid) != b"" for pid in old[0]):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Prior Angie workers still have accepted requests. Retry the placement after they finish.")
             time.sleep(0.1)
@@ -270,7 +447,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
             write_operation(stage, "placement.json", {"review": fields, "paused": metadata(stage / "paused")}, lock)
             stage.rename(h.journal)
             sync_directory(h.registry.parent)
-    record = json.loads(read_private_file(h.journal / "placement.json", 8192))
+    record = json.loads(read_private_file(h.journal / "placement.json", 32768))
     if not isinstance(record, dict) or not isinstance(record.get("review"), dict):
         raise ValueError("Invalid placement journal")
     original = record["review"]
@@ -283,8 +460,9 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
         raise ValueError("Placement registration or requested reservation changed")
     old_shared, old_floor = original["old_shared"], original["old_floor"]
     target_shared = floor == 0
-    committed = h.site.managed_shared == target_shared and h.site.reserved_workers == floor
-    if not committed and (h.site.managed_shared, h.site.reserved_workers) != (old_shared, old_floor):
+    current_shared = h.site.reserved_workers == 0 if h.site.tenant_master else h.site.managed_shared
+    committed = current_shared == target_shared and h.site.reserved_workers == floor
+    if not committed and (current_shared, h.site.reserved_workers) != (old_shared, old_floor):
         raise ValueError("Unrecognized placement registration")
     if rollback and committed:
         raise ValueError("Placement already committed. Finish recovery and preview a reverse migration.")
@@ -299,7 +477,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
     desired = old_shared if rollback else target_shared
     if not committed:
         show_route(h, paused, True)
-        if rollback:
+        if rollback and not h.site.tenant_master:
             # Discard only the verified, unpublished destination. Restore a withdrawn source on retry.
             abandoned = h.pool if desired else h.shared
             abandoned.with_suffix(".conf.ready").unlink(missing_ok=True)
@@ -310,24 +488,31 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
                     raise ValueError("Conflicting source and retained placement pool")
                 previous.rename(restored)
                 sync_directory(restored.parent)
-        move_socket(h, desired, pool, lock)
+        if h.site.tenant_master:
+            reviewed = original.get("tenant_units")
+            if not isinstance(reviewed, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in reviewed.items()):
+                raise ValueError("Private PHP unit review missing")
+            move_private(h, desired, reviewed)
+        else:
+            move_socket(h, desired, pool, lock)
         if not rollback:
             with closing(sqlite3.connect(h.registry.as_uri() + "?mode=rw", uri=True, timeout=3)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                kind = "shared-master" if desired else "dedicated"
+                kind = "tenant-master" if h.site.tenant_master else ("shared-master" if desired else "dedicated")
                 result = db.execute("UPDATE sites SET pool_type=? WHERE id=? AND domain=? AND user=? AND php_version=? "
-                                    "AND (pool_type='shared-master')=? AND reserved_workers=?",
-                                    (kind, h.site.site_id, h.domain, h.site.owner, h.site.version, old_shared, old_floor))
+                                    "AND pool_type=? AND reserved_workers=?",
+                                    (kind, h.site.site_id, h.domain, h.site.owner, h.site.version,
+                                     "tenant-master" if h.site.tenant_master else ("shared-master" if old_shared else "dedicated"), old_floor))
                 if result.rowcount != 1:
                     raise ValueError("The reviewed registration changed during placement")
                 set_reserved_workers(db, h.site.site_id, h.domain, floor)
                 if db.execute("SELECT pool_type,reserved_workers FROM sites WHERE id=?", (h.site.site_id,)).fetchone() != (kind, floor):
                     raise ValueError("Could not verify the committed placement")
     serving = h.shared if desired else h.pool
-    if metadata(serving) != original["pool"] or not owns_socket(h, desired):
+    if metadata(serving) != original["pool"] or not (listening(h.socket) if h.site.tenant_master else owns_socket(h, desired)):
         raise ValueError("Cannot confirm the selected placement before reopening")
     if committed:
-        if desired:
+        if desired and not h.site.tenant_master:
             verify_shared_pool(serving, h.domain)
         else:
             verify_fpm_revision(h.socket, Path("/home") / h.site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",

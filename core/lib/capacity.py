@@ -1690,8 +1690,6 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     site = sites.get(options.domain)
     if site is None or options.expected_site_id is not None and site.site_id != options.expected_site_id:
         raise ValueError("Selected site registration is absent or changed")
-    if site.tenant_master and options.apply:
-        raise ValueError("Placement changes require a registration-owned PHP handoff")
     if os.path.lexists(registry.parent / f"php-switch-{site.site_id}"):
         raise ValueError("Resume the pending PHP version switch before changing placement")
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
@@ -1725,7 +1723,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
         raise ValueError("; ".join(current.errors[:3]))
     pool = current.pools[current.registered[options.domain]]
     supports_shared = site.managed_shared or (root / "etc/systemd/system/ls-shared-fpm@.service").is_file()
-    handoff = supports_shared and options.placement is not None and (floor == 0) != site.managed_shared
+    currently_shared = site.reserved_workers == 0 if site.tenant_master else site.managed_shared
+    handoff = supports_shared and options.placement is not None and (floor == 0) != currently_shared
     if handoff and not floor and pool.mode != "ondemand":
         raise ValueError(f"{options.domain}: select an ondemand pool with site:pool before migrating to shared PHP")
     token = None
@@ -1743,7 +1742,24 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     cron = [_cron_limit(root, directories[row.version], row.owner, {}) for row in sites.values()]
     state = MemoryState(services, instances, list(current.pools.values()), cron)
     proposed = None
-    if handoff and not floor and site.version + "-shared" not in instances:
+    if site.tenant_master:
+        tenant_ram_inventory(root, registry, sites, current, services["tenant_fpm_allowance"])
+    if handoff and site.tenant_master:
+        # The service can run up to its configured cap, even when the promised floor is smaller.
+        # Reprice the entire master and all its workers when it leaves the shared allowance.
+        destination = site.version + ("-dedicated-" if floor else "-tenant-") + site.owner
+        changed_instances = dict(instances)
+        changed_instances[destination] = changed_instances.pop(pool.instance)
+        changed_pools = [Pool(destination, pool.children, pool.memory_limit) if item == pool else item for item in state.pools]
+        proposed = MemoryState(services, changed_instances, changed_pools, cron)
+        if not floor:
+            peers = sum(row.tenant_master and not row.reserved_workers for row in sites.values())
+            cache = instances[pool.instance]
+            minimum = (FPM_MASTER_BYTES + cache.opcache + cache.jit + cache.apcu + pool.memory_limit
+                       + NATIVE_WORKER_BYTES + peers * os.sysconf("SC_PAGE_SIZE"))
+            if services["tenant_fpm_allowance"] < minimum:
+                raise ValueError(f"Shared PHP startup requires {minimum} bytes, allowance {services['tenant_fpm_allowance']} bytes")
+    elif handoff and not floor and site.version + "-shared" not in instances:
         # The worker cap is unchanged, but the first shared pool needs an additional FPM master and caches.
         proposed = MemoryState(services, {**instances, site.version + "-shared": instances[site.version]}, state.pools, cron)
     budget = calculate_memory(total, state, pool.memory_limit, proposed)
@@ -1773,8 +1789,10 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
                       "worker_bytes": budget["requested_worker_bytes"], "reserved_bytes": floor * budget["requested_worker_bytes"],
                       "additional_bytes": budget["proposed_usage_bytes"] - budget["current_usage_bytes"],
                       "runtime_handoff": {
-                          "from": "managed shared" if site.managed_shared else "package",
-                          "to": "package" if floor else "managed shared",
+                          "from": ("private shared" if currently_shared else "private dedicated") if site.tenant_master
+                          else ("managed shared" if site.managed_shared else "package"),
+                          "to": ("private dedicated" if floor else "private shared") if site.tenant_master
+                          else ("package" if floor else "managed shared"),
                           "maintenance_scope": options.domain, "maintenance_http_status": 503,
                           "retry_after_seconds": 5, "drain_supported": token is not None, "review": token,
                           "reason": "Accepted requests must drain before the socket changes master. Busy sites can defer the change.",

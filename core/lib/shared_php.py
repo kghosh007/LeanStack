@@ -229,10 +229,10 @@ class TenantMaster:
         return self.memory - (self.tasks - 1 - workers) * self.worker_bytes
 
 
-def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
+def loaded_tenant_masters(branches: dict[int, Path], *, scheduling: bool = False) -> list[TenantMaster]:
     """Resolve the loaded PHP service for each registration-owned FPM slice.
     Why: Only a correctly bound service may spend a tenant's memory and worker credit.
-    Args: branches maps positive registration IDs to their active FPM-only slices.
+    Args: branches maps registration IDs to their active FPM slices. scheduling skips transitioning services while their branch still counts against the host grant.
     How: Ask systemd for loaded service properties in bounded batches. Match the inherited listener, unit, slice and finite no-swap ceiling before accepting the service.
     Returns: Serving identities and current systemd state. Incomplete or inconsistent inventory raises before lending.
     """
@@ -241,6 +241,7 @@ def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
     result: list[TenantMaster] = []
     seen: set[str] = set()
     fields = "Id,LoadState,ActiveState,Job,Slice,MemoryMax,MemorySwapMax,TasksMax,Environment,NeedDaemonReload"
+    departing: set[str] = set()
     for offset in range(0, len(units), 64):
         output = subprocess.check_output(["/usr/bin/systemctl", "show", "--all", "-p", fields,
                                           *units[offset:offset + 64]], text=True, timeout=5)
@@ -250,6 +251,13 @@ def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
             branch = by_unit.get(unit)
             environment = props.get("Environment", "").split()
             descriptor = re.fullmatch(r"FPM_SOCKETS=(/run/php/[^ =]+\.sock)=3", environment[0]) if environment else None
+            if scheduling and branch is not None and branch.name.endswith("-fpm.slice"):
+                fixed = branch.name.removesuffix("-fpm.slice") + "-dedicated.slice"
+                # The private listener survives daemon-reload. Do not lend to a changing service.
+                # Its entire old branch still counts against every other worker and RAM grant.
+                if props.get("Slice") == fixed or props.get("NeedDaemonReload") == "yes":
+                    departing.add(unit)
+                    continue
             if (branch is None or descriptor is None or not LISTENER.fullmatch(descriptor[1]) or
                     props.get("LoadState") != "loaded" or props.get("NeedDaemonReload") != "no" or
                     props.get("Slice") != branch.name or props.get("MemorySwapMax") != "0" or
@@ -269,20 +277,21 @@ def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
             if worker_bytes % os.sysconf("SC_PAGE_SIZE") or memory <= worker_bytes * (tasks - 1):
                 raise ValueError(f"{unit}: invalid worker price for the service ceiling")
             result.append(TenantMaster(unit, descriptor[1], branch, memory, tasks, worker_bytes, props["ActiveState"], props["Job"]))
-    if {master.unit for master in result} != set(units):
+    if {master.unit for master in result} != set(units) - departing:
         raise ValueError("Incomplete tenant FPM service inventory")
     return result
 
 
 def dispatch_tenant_master(masters: list[TenantMaster], demand: deque[str], legacy: Collection[Path],
-                           policy: SharedPhpPolicy, protected_until: dict[str, float], legacy_waits: bool) -> None:
+                           policy: SharedPhpPolicy, protected_until: dict[str, float], legacy_waits: bool,
+                          *, accounting: Collection[Path] | None = None) -> None:
     """Start one funded listener or release one idle donor per scheduling pass.
     Why: Cold clients need their original socket and a complete grant. The allocator must reconstruct both after restart.
-    Args: masters contains the loaded tenant services, demand orders waiting listeners, legacy contains version cgroups and policy bounds workers and bytes. protected_until tracks the earliest rotation time after a grant. legacy_waits identifies a version listener waiting for a tenant slot.
+    Args: masters contains the loaded tenant services, demand orders waiting listeners, legacy contains version cgroups and policy bounds workers and bytes. protected_until tracks the earliest rotation time after a grant. legacy_waits identifies a version listener waiting for a slot. accounting includes transitional branches that still hold credit.
     How: Fund a waiting listener, then move it to the back. On contention close a donor's fork gate and let its accepted work drain. Reprice the warm master after its workers exit.
     Returns: None. The kernel continues charging each donor until its grant and actual usage fall. Uncertain accounting raises before transfer.
     """
-    branches = [master.group for master in masters]
+    branches = list(accounting) if accounting is not None else [master.group for master in masters]
     by_socket = {master.socket: master for master in masters}
     page = os.sysconf("SC_PAGE_SIZE")
     now = time.monotonic()
@@ -468,7 +477,7 @@ def serve() -> None:
             tenants: list[TenantMaster] = []
             if scan and branches and policy:
                 try:
-                    tenants = loaded_tenant_masters(branches)
+                    tenants = loaded_tenant_masters(branches, scheduling=True)
                     tenant_error = ""
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     # A half-loaded tenant unit cannot receive credit. Continue serving existing version pools.
@@ -492,7 +501,7 @@ def serve() -> None:
             if tenants and policy:
                 protected_until = {path: until for path, until in protected_until.items() if until > now}
                 legacy_waits = held >= slots and any(target in groups for target in pending.values())
-                dispatch_tenant_master(tenants, queue, groups.values(), policy, protected_until, legacy_waits)
+                dispatch_tenant_master(tenants, queue, groups.values(), policy, protected_until, legacy_waits, accounting=branches.values())
             if pending or parked is not None:
                 limits = {group: int((group / "pids.max").read_text()) for group in groups.values()}
                 limits.update({m.group / m.unit: int((m.group / "pids.max").read_text()) for m in tenants})

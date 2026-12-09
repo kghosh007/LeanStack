@@ -8,16 +8,20 @@ import pwd
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 
-def run():
+def run(private=False):
     subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")),
                     os.environ["LEANSTACK_EXPECTED_MACHINE_ID"], os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
-    domain = "dedicated.example.test"
+    domain = "g5-dedicated.example.test" if private else "dedicated.example.test"
     peers = ("resize-neighbor.example.test", "fixture-b.example.test", "queue-shop.example.test")
+    if private:
+        peers = ("g5-wordpress.example.test", "g5-retry.example.test", "dedicated.example.test")
+
     def cli(alias, *args, env=None):
         for _ in range(15):
             result = subprocess.run([alias, "site:placement", domain, *args], env=env,
@@ -35,12 +39,15 @@ def run():
         return json.loads(result.stdout)
     with closing(sqlite3.connect("file:/var/lib/lsctl/sites.db?mode=ro", uri=True)) as db, ExitStack() as cleanup:
         site_id, user, kind, floor = db.execute("SELECT id,user,pool_type,reserved_workers FROM sites WHERE domain=?", (domain,)).fetchone()
-        assert (kind, floor) == ("dedicated", 1)
+        assert (kind, floor) == ("tenant-master" if private else "dedicated", 1)
         uid = pwd.getpwnam(user).pw_uid
         journal = Path("/var/lib/lsctl") / f"placement-{site_id}"
         socket = Path("/run/php") / f"php8.3-{user}.sock"
         package = Path("/etc/php/8.3/fpm/pool.d") / (user + ".conf")
         shared = package.parent.parent / "leanstack-shared/pool.d" / package.name
+        if private:
+            shared = package = package.parent.parent / "leanstack-tenants" / user / "pool.d" / package.name
+        original_socket = socket.stat().st_ino
         vhost = Path("/etc/angie/http.d") / (domain + ".conf")
         old_route, old_pool = vhost.read_bytes(), package.read_bytes()
         tenant = ["runuser", "-u", user, "--"]
@@ -85,7 +92,7 @@ def run():
                 result = moving.result()
                 assert result.returncode == 0, result.stderr[-1800:]
                 assert saw_pause and held.result() == b"8.3"
-                assert shared.read_bytes() == old_pool and not package.exists() and socket.is_socket()
+                assert shared.read_bytes() == old_pool and (private or not package.exists()) and socket.is_socket()
                 assert request(domain, probe.name + "?migrated=1") == b"8.3" and vhost.read_bytes() == old_route
 
                 reverse = ["--placement=dedicated", "--workers=1"]
@@ -96,25 +103,45 @@ def run():
                     scratch = Path(tmp)
                     shim = scratch / "systemctl"
                     sent = scratch / "sent"
-                    shim.write_text('#!/bin/sh\nif [ "$*" = "reload angie" ]; then /usr/bin/systemctl "$@" || exit $?; '
+                    trigger = f"start lstenant-{site_id}-dedicated.slice" if private else "reload angie"
+                    shim.write_text('#!/bin/sh\nif [ "$*" = "$PLACEMENT_TRIGGER" ]; then /usr/bin/systemctl "$@" || exit $?; '
                                     'touch "$PLACEMENT_SENT"; exec sleep 90; fi\nexec /usr/bin/systemctl "$@"\n')
                     shim.chmod(0o700)
-                    env = {**os.environ, "PATH": tmp + ":" + os.environ["PATH"], "PLACEMENT_SENT": str(sent)}
-                    with subprocess.Popen(args, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as child:
-                        try:
-                            deadline = time.monotonic() + 35
-                            while not sent.exists():
-                                assert child.poll() is None and time.monotonic() < deadline
-                                time.sleep(0.05)
-                        finally:
-                            if child.poll() is None:
-                                os.killpg(child.pid, signal.SIGKILL)
+                    env = {**os.environ, "PATH": tmp + ":" + os.environ["PATH"], "PLACEMENT_SENT": str(sent), "PLACEMENT_TRIGGER": trigger}
+                    for _ in range(15):
+                        with subprocess.Popen(args, env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as child:
+                            try:
+                                deadline = time.monotonic() + 35
+                                while not sent.exists():
+                                    if child.poll() is not None:
+                                        error = child.stderr.read().decode()
+                                        if child.returncode == 75 and '"status": "busy"' in error:
+                                            break
+                                        raise AssertionError(error[-1200:])
+                                    assert time.monotonic() < deadline, "Placement did not reach the interruption point"
+                                    time.sleep(0.05)
+                                if sent.exists() and private:
+                                    # Keep systemd between generations while another pooled origin needs PHP.
+                                    assert json.loads(request("g5-retry.example.test", "?rest_route=/wp/v2/types/post"))["slug"] == "post"
+                            finally:
+                                if child.poll() is None:
+                                    os.killpg(child.pid, signal.SIGKILL)
+                        if sent.exists():
+                            break
+                        time.sleep(0.5)
+                    assert sent.exists(), "Could not acquire the lease for the interrupted promotion"
                     assert journal.exists()
                     invoke("cpctl", *reverse, *binding, "--review=" + generation, "--rollback")
                     assert not journal.exists() and shared.read_bytes() == old_pool and request(domain, probe.name) == b"8.3"
                 invoke("lsctl", *reverse, *binding, "--review=" + generation)
                 assert vhost.read_bytes() == old_route and package.read_bytes() == old_pool
-                assert not shared.exists() and socket.is_socket() and pwd.getpwnam(user).pw_uid == uid
+                assert (private or not shared.exists()) and socket.is_socket() and pwd.getpwnam(user).pw_uid == uid
+                if private:
+                    assert socket.stat().st_ino == original_socket
+                    group = Path(f"/sys/fs/cgroup/lstenant.slice/lstenant-{site_id}.slice/lstenant-{site_id}-dedicated.slice")
+                    assert int((group / "pids.max").read_text()) == 2
+                    assert int((group / "memory.max").read_text()) > 160 * 1024**2
+                    assert int((group / "memory.swap.max").read_text()) == 0
                 assert db.execute("SELECT id,user,pool_type,reserved_workers FROM sites WHERE domain=?", (domain,)).fetchone() == (site_id, user, kind, floor)
                 assert request(domain, probe.name + "?final=1") == b"8.3" and not journal.exists()
             finally:
@@ -126,4 +153,4 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    run("--tenant-master" in sys.argv[1:])

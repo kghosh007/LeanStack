@@ -484,7 +484,14 @@ def shared_activation(db_path: str, action: str, domain: str, user: str, token: 
                 or not all(isinstance(v, str) for v in values) or values[:2] != [domain, user]):
             raise ValueError("Shared activation files or registration changed")
     if action == "finish":
-        finish_site_creation(db_path, token, values)
+        reserved = 0
+        if values[3] == "tenant-master":
+            saved = dict(zip(CREATE_FIELDS, original_creation(db_path, domain, []), strict=True))
+            if saved["placement"] == "dedicated":
+                if not re.fullmatch(r"[1-9][0-9]{0,8}", saved["max-children"]):
+                    raise ValueError("Missing original dedicated worker reservation")
+                reserved = int(saved["max-children"])
+        finish_site_creation(db_path, token, values, reserved)
 
 
 def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserved_workers: int = 0) -> None:

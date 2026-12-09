@@ -221,7 +221,7 @@ write_pool_file() {
         spare="pm.start_servers = ${SITE_START}"$'\n'"pm.min_spare_servers = ${SITE_MIN_SPARE}"$'\n'"pm.max_spare_servers = ${SITE_MAX_SPARE}"
     fi
     leanstack_maintenance_external python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("{{PM_DYNAMIC_SETTINGS}}", sys.argv[2]))' "$staged" "$spare"
-    if [[ "${MANAGED_SHARED:-0}" == 1 ]]; then
+    if [[ "${MANAGED_SHARED:-0}" == 1 && "${PLACEMENT:-shared}" == shared ]]; then
         # Retire idle workers promptly so another tenant can claim a released slot.
         sed -i 's/^pm.process_idle_timeout = 10s$/pm.process_idle_timeout = 1s/' "$staged"
     fi
@@ -326,7 +326,7 @@ finish_shared_activation() {
     else
         command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
     fi
-    systemctl is-active --quiet ls-shared-php.service || return 1
+    if [[ "$PLACEMENT" == shared ]]; then systemctl is-active --quiet ls-shared-php.service || return 1; fi
     for attempt in {1..48}; do
         if [[ -S "$SOCKET_PATH" ]] && { [[ "$POOL_TYPE" == tenant-master ]] || leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; }; then
             break
@@ -2766,24 +2766,22 @@ EOF
         if [[ -n "$ACCOUNT_BINDING" ]]; then
             original_pool=$(db_query "SELECT COALESCE(pool_type,'dedicated') FROM pending_site_accounts WHERE domain=?;" "$DOMAIN")
         fi
-        if [[ "$PLACEMENT" == shared && "$original_pool" != dedicated && ( -z "${LEANSTACK_ROOT:-}" || -f "${LEANSTACK_ROOT}/etc/systemd/system/ls-shared-fpm@.service" ) ]]; then
+        if [[ -n "$original_pool" ]]; then
+            POOL_TYPE=$original_pool
+            case "$POOL_TYPE" in dedicated|tenant-master|shared-master) ;; *) echo "ERROR: Unknown pending PHP layout for $DOMAIN." >&2; exit 1 ;; esac
+        elif [[ -z "${LEANSTACK_ROOT:-}" || -f "${LEANSTACK_ROOT}/etc/systemd/system/ls-shared-fpm@.service" ]]; then
+            layout_action=shared-layout
+            if [[ "$COMMAND" != site:capacity ]]; then layout_action=apply-shared-layout; fi
+            POOL_TYPE=$(command python3 "${LIB_DIR}/capacity.py" "$layout_action" "${LEANSTACK_ROOT:-/}" "$PLACEMENT")
+        fi
+        if [[ "$POOL_TYPE" == tenant-master || "$POOL_TYPE" == shared-master ]]; then
             MANAGED_SHARED=1
-            POOL_TYPE=shared-master
-            POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
-            if [[ -n "$original_pool" ]]; then
-                POOL_TYPE=$original_pool
-            elif [[ "$COMMAND" != site:capacity ]]; then
-                POOL_TYPE=$(command python3 "${LIB_DIR}/capacity.py" apply-shared-layout "${LEANSTACK_ROOT:-/}")
-            else
-                POOL_TYPE=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" shared-layout "${LEANSTACK_ROOT:-/}")
-            fi
             if [[ "$POOL_TYPE" == tenant-master ]]; then
                 POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-tenants/${USER_NAME}/pool.d/${USER_NAME}.conf"
-            elif [[ "$POOL_TYPE" != shared-master ]]; then
-                echo "ERROR: Unrecognized pending PHP topology for $DOMAIN." >&2
-                exit 1
+            else
+                POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
             fi
-            [[ "$POOL_MODE" == ondemand ]] || { echo "ERROR: Managed shared PHP requires ondemand pools. Select dedicated placement for static or dynamic workers." >&2; exit 1; }
+            [[ "$PLACEMENT" == dedicated || "$POOL_MODE" == ondemand ]] || { echo "ERROR: Managed shared PHP requires ondemand pools. Select dedicated placement for static or dynamic workers." >&2; exit 1; }
             if [[ "$COMMAND" != site:capacity && -z "${LEANSTACK_ROOT:-}" && ! -f /etc/systemd/system/ls-shared-fpm@.service ]]; then
                 echo "ERROR: Install the managed shared PHP unit before creating a shared site." >&2
                 exit 1

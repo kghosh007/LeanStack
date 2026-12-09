@@ -156,9 +156,9 @@ def _itemize(state: MemoryState) -> dict[str, int]:
     if allowance:
         # Full site caps are still charged. Reserve only the unused part of the host allowance.
         charged = sum(FPM_MASTER_BYTES + instance.opcache + instance.jit + instance.apcu
-                      for name, instance in state.instances.items() if "-tenant-" in name)
+                      for name, instance in state.instances.items() if name.partition("-")[2].startswith("tenant-"))
         charged += sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
-                       for pool in state.pools if "-tenant-" in pool.instance)
+                       for pool in state.pools if pool.instance.partition("-")[2].startswith("tenant-"))
         services["unallocated_tenant_fpm"] = max(0, allowance - charged)
     return {
         **services,
@@ -954,7 +954,8 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
                 expected = master / "pool.d" / (master.name + ".conf")
                 if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", master.name) or _pool_includes(root, master) != [expected]:
                     raise ValueError(f"{config}: unexpected tenant PHP pool include")
-                instance = version + "-tenant-" + master.name
+                dedicated = any(site.owner == master.name and site.reserved_workers for site in sites.values())
+                instance = version + ("-dedicated-" if dedicated else "-tenant-") + master.name
                 current.instances[instance] = current.instances[version]
                 if expected.is_file():
                     tenant_pools[expected] = instance
@@ -989,7 +990,8 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
                             path != base / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
                         raise ValueError(f"{path}: pool conflicts with registered site {domain}")
                     if ((managed, tenant) != (site.managed_shared, site.tenant_master)
-                            or (managed or tenant) and (site.reserved_workers or pool.mode != "ondemand")):
+                            or managed and (site.reserved_workers or pool.mode != "ondemand")
+                            or tenant and not site.reserved_workers and pool.mode != "ondemand"):
                         raise ValueError(f"{path}: incompatible shared pool reservation or mode")
                     if pool.children < site.reserved_workers:
                         current.errors.append(f"{domain}: configured cap {pool.children} is below reserved worker floor {site.reserved_workers}")
@@ -1295,7 +1297,7 @@ def reconcile_shared_bytes(root: Path, registry: Path, lock: Optional["Maintenan
     if requested > previous and budget["surplus_bytes"] < 0:
         raise ValueError(f"Shared PHP increase refused. Deficit {-budget['surplus_bytes']} bytes. "
                          f"Retained {previous} bytes.\n{memory_table(budget)}")
-    tenants = [pool for pool in current.pools.values() if "-tenant-" in pool.instance]
+    tenants = [pool for pool in current.pools.values() if pool.instance.partition("-")[2].startswith("tenant-")]
     for pool in tenants:
         instance = current.instances[pool.instance]
         minimum = (FPM_MASTER_BYTES + instance.opcache + instance.jit + instance.apcu +
@@ -1321,17 +1323,18 @@ def shared_worker_limit(path: Path) -> int:
     return shared_php_policy(path).workers
 
 
-def tenant_fpm_slices(root: Path) -> dict[int, Path]:
+def tenant_fpm_slices(root: Path, *, dedicated: bool = False) -> dict[int, Path]:
     """Locate persistent FPM slices belonging to individual registrations.
     Why: A cold reservation remains charged even while the serving process is absent.
-    Args: root selects the live host or a remapped cgroup fixture.
+    Args: root selects the live host or a remapped cgroup fixture. dedicated selects branches with permanent reservations outside the shared lender.
     How: Match each FPM child slice to its numeric tenant parent.
     Returns: Registration IDs and kernel directories, empty on older layouts. An unexpected parent raises.
     """
     found: dict[int, Path] = {}
     parent = root / "sys/fs/cgroup/lstenant.slice"
-    for branch in parent.glob("lstenant-*.slice/lstenant-*-fpm.slice"):
-        match = re.fullmatch(r"lstenant-([1-9][0-9]{0,18})-fpm\.slice", branch.name)
+    suffix = "dedicated" if dedicated else "fpm"
+    for branch in parent.glob(f"lstenant-*.slice/lstenant-*-{suffix}.slice"):
+        match = re.fullmatch(r"lstenant-([1-9][0-9]{0,18})-" + suffix + r"\.slice", branch.name)
         if not match or branch.parent.name != f"lstenant-{match[1]}.slice":
             raise ValueError(f"{branch}: unrecognized tenant FPM cgroup")
         found[int(match[1])] = branch
@@ -1401,6 +1404,10 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
 
     selected = {row.site_id: domain for domain, row in sites.items() if row.tenant_master}
     branches = tenant_fpm_slices(root)
+    fixed = tenant_fpm_slices(root, dedicated=True)
+    if set(branches) & set(fixed) or set(fixed) != {n for n, d in selected.items() if sites[d].reserved_workers}:
+        raise ValueError("Dedicated PHP branches do not match registered reservations")
+    branches.update(fixed)
     if set(branches) != set(selected):
         raise ValueError("Registered tenant PHP masters do not match the active FPM slice inventory")
     if not selected:
@@ -1435,11 +1442,13 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
         if (not 0 < limit <= full or not 0 < tasks <= master.tasks or
                 tasks > 1 and limit < master.grant_bytes(tasks - 1) or int((branch / "memory.swap.max").read_text())):
             raise ValueError(f"{domain}: conflicting kernel grant for tenant PHP")
+        if number in fixed and (limit != full or tasks != master.tasks):
+            raise ValueError(f"{domain}: missing dedicated PHP worker or RAM reservation")
         output[domain] = TenantRam(site_id=number, service_bytes=full, grant_bytes=limit,
                                    charged_bytes=max(limit, int((branch / "memory.current").read_text())),
                                    worker_slots=max(tasks, int((branch / "pids.current").read_text())) - 1,
                                    parent_bytes=parent_bytes, job_bytes=job)
-    if sum(entry["charged_bytes"] for entry in output.values()) > allowance:
+    if sum(entry["charged_bytes"] for entry in output.values() if entry["site_id"] not in fixed) > allowance:
         raise ValueError("Existing tenant PHP grants exceed the admitted host allowance")
     return output
 
@@ -1532,7 +1541,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
     tenant_bytes = 0
     if pool_path.parent.parent.parent.name == "leanstack-tenants":
-        instance = version + "-tenant-" + pool_path.stem
+        instance = version + ("-dedicated-" if placement_mode == "dedicated" else "-tenant-") + pool_path.stem
         tenant_cache = proposed_instances[version]
         proposed_instances[instance] = tenant_cache
         addition = Pool(instance, addition.children, addition.memory_limit)
@@ -1584,7 +1593,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         slots = policy.workers
         first_grant = tenant_bytes - (addition.children - 1) * kernel_job_ceiling(addition.memory_limit + NATIVE_WORKER_BYTES)
         allowance = next_services["tenant_fpm_allowance"]
-        first_grant += sum(site.tenant_master for site in sites.values()) * os.sysconf("SC_PAGE_SIZE")
+        first_grant += sum(site.tenant_master and not site.reserved_workers for site in sites.values()) * os.sysconf("SC_PAGE_SIZE")
         if tenant_bytes and first_grant > allowance:
             reason = reason or (f"Tenant FPM startup needs {first_grant} bytes and its host allowance is "
                                 f"{allowance} bytes. Deficit {first_grant - allowance} bytes.")
@@ -1893,10 +1902,13 @@ def main(args: Sequence[str]) -> int:
             except MaintenanceBusy as error:
                 print(str(error), file=sys.stderr)
                 return 75
-        elif action in {"shared-layout", "apply-shared-layout", "apply-shared-policy"} and len(values) == 1:
+        elif action in {"shared-layout", "apply-shared-layout", "apply-shared-policy"} and len(values) in (1, 2):
             from db import registry_path
             from maintenance import MaintenanceBusy, MaintenanceLock
             root_path = Path(values[0])
+            placement_mode = values[1] if len(values) == 2 else "shared"
+            if placement_mode not in {"shared", "dedicated"}:
+                raise ValueError("Invalid PHP placement")
             policy = shared_php_policy(root_path / "etc/lsctl/shared-php.conf")
             if action != "shared-layout" and policy.tenant_bytes != admitted_shared_bytes(root_path):
                 try:
@@ -1912,7 +1924,8 @@ def main(args: Sequence[str]) -> int:
             if action == "apply-shared-policy":
                 print(f"Admitted shared PHP RAM: {admitted_shared_bytes(root_path)} bytes")
             else:
-                print("tenant-master" if policy.tenant_bytes else "shared-master")
+                layout = "shared-master" if placement_mode == "shared" else "dedicated"
+                print("tenant-master" if policy.tenant_bytes else layout)
         elif action == "preview":
             root, registry, domain, version, memory, cap, placement_mode, output, *paths = values
             plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap,

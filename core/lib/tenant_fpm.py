@@ -63,7 +63,10 @@ def configure(registry: Path, domain: str, user: str, version: str, phase: str, 
     if row is None or type(row[0]) is not int or not 0 < row[0] < 2**63 or not isinstance(row[1], str):
         raise ValueError("No bound tenant PHP registration")
     saved = dict(zip(CREATE_FIELDS, original_creation(str(registry), domain, []), strict=True))
-    if saved["php"] != version or saved["placement"] != "shared" or saved["pool-mode"] != "ondemand":
+    dedicated = saved["placement"] == "dedicated"
+    if (saved["php"] != version or saved["placement"] not in {"shared", "dedicated"}
+            or saved["pool-mode"] not in {"ondemand", "static", "dynamic"}
+            or not dedicated and saved["pool-mode"] != "ondemand"):
         raise ValueError("PHP runtime conflicts with the original site settings")
     number = row[0]
     limits = json.loads(row[1])
@@ -75,7 +78,7 @@ def configure(registry: Path, domain: str, user: str, version: str, phase: str, 
     stamp = f"# LeanStack registration {number} ({mark})\n"
     system = Path("/etc/systemd/system")
     parent = f"lstenant-{number}.slice"
-    branch = f"lstenant-{number}-fpm.slice"
+    branch = f"lstenant-{number}-{'dedicated' if dedicated else 'fpm'}.slice"
     service = f"ls-tenant-fpm@{number}"
     park = f"ls-tenant-park@{number}.service"
     socket = f"/run/php/php{version}-{user}.sock"
@@ -100,24 +103,32 @@ def configure(registry: Path, domain: str, user: str, version: str, phase: str, 
         sync_directory(pools)
     config = master / "php-fpm.conf"
     candidate = read_configured_pool(pool, version, {})
-    if (candidate.name, candidate.user, candidate.listen, candidate.mode) != (user, user, socket, "ondemand"):
+    if ((candidate.name, candidate.user, candidate.listen, candidate.mode) != (user, user, socket, saved["pool-mode"])
+            or str(candidate.children) != saved["max-children"]):
         raise ValueError("Serving pool does not match the pending registration")
     worker_bytes = kernel_job_ceiling(candidate.memory_limit + NATIVE_WORKER_BYTES)
     publish_exact(config, stamp.replace("#", ";", 1) + f"[global]\nerror_log=syslog\ninclude={pool}\n")
     subprocess.run([f"/usr/sbin/php-fpm{version}", "-t", "-y", str(config)], check=True, timeout=10)
-    publish_exact(system / branch, stamp + f"[Slice]\nMemoryMax={os.sysconf('SC_PAGE_SIZE')}\nMemorySwapMax=0\nTasksMax=1\n")
+    memory = fpm_bytes if dedicated else os.sysconf("SC_PAGE_SIZE")
+    tasks = candidate.children + 1 if dedicated else 1
+    publish_exact(system / branch, stamp + f"[Slice]\nMemoryMax={memory}\nMemorySwapMax=0\nTasksMax={tasks}\n")
     publish_exact(system / park, stamp + "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n")
     publish_exact(system / (service + ".service"), stamp +
                   f"[Service]\nType=notify\nSlice={branch}\nSockets={service}.socket\n"
                   f"Environment=FPM_SOCKETS={socket}=3 LS_FPM_WORKER_BYTES={worker_bytes}\n"
                   f"MemoryMax={fpm_bytes}\nMemorySwapMax=0\nTasksMax={candidate.children + 1}\n"
-                  f"ReadOnlyPaths=/run/php\nExecStart=/usr/sbin/php-fpm{version} -F -y {config}\nKillSignal=SIGQUIT\n")
+                  f"ReadOnlyPaths=/run/php\nExecStart=/usr/sbin/php-fpm{version} -F -y {config}\nKillSignal=SIGQUIT\n"
+                  + ("Restart=on-failure\n" if dedicated else ""))
+    wants = service + ".service" if dedicated else "ls-shared-php.service"
+    after = branch if dedicated else branch + " ls-shared-php.service"
     publish_exact(system / (service + ".socket"), stamp +
-                  f"[Unit]\nRequires={branch}\nWants=ls-shared-php.service\nAfter={branch} ls-shared-php.service\n"
+                  f"[Unit]\nRequires={branch}\nWants={wants}\nAfter={after}\n"
                   f"[Socket]\nService={park}\nListenStream={socket}\nSocketUser=www-data\nSocketGroup={user}\n"
                   "SocketMode=0660\nRemoveOnStop=yes\n[Install]\nWantedBy=sockets.target\n")
     subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=15)
     subprocess.run(["systemctl", "enable", "--now", service + ".socket"], check=True, timeout=15)
+    if dedicated:
+        subprocess.run(["systemctl", "start", service + ".service"], check=True, timeout=15)
 
 
 if __name__ == "__main__":

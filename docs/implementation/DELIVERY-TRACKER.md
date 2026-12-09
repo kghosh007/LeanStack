@@ -1,12 +1,12 @@
 # LeanStack feature and delivery tracker
 
-**Next counted outcome.** PL-02 has six closing checks open. Acceptance moves local CLI to 5/20 and overall to 31/53. [Live checklist](#pl-02-acceptance-checklist)
+**PL-02 accepted on 10 December 2026.** Tenant isolation passed all six closing checks on the shipped shared and dedicated layouts. This earns one outcome in both release totals. PL-03 can now proceed with tenant-master publication and pooled RAM admission. [PL-02 receipt](evidence/PL-02.md#installed-shared-and-dedicated-sites)
 
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 7 December 2026.** 30 of 53 tasks are complete within their recorded scope. Of the remaining 23 tasks, 13 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
+**Progress on 10 December 2026.** 31 of 53 tasks are complete within their recorded scope. Of the remaining 22 tasks, 12 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **4/20**. The additional acceptance gates for the clarified product model are **0/7**. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Gate 1 covers secure configuration, 2 capacity preview, 3 installer/runtime choice, 4 host protection, 5 shared execution, 6 agency templates and 7 integrated qualification. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **5/20**. The additional acceptance gates for the clarified product model are **0/7**. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Gate 1 covers secure configuration, 2 capacity preview, 3 installer/runtime choice, 4 host protection, 5 shared execution, 6 agency templates and 7 integrated qualification. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
 Gate 1 now has a public bootstrap settings reader. The version 1 file, flags and interactive PHP choice reach the same installer child. A failed fixture deploy preserved its PHP selection after the input file disappeared and refused a conflicting retry. Preview also ran without Python or a checkout. The real checkout completed a PHP 8.4 dry run. The installer also saves the resolved service tuning before its host audit. Failure fixtures interrupt both the audit and provisioning, then verify that the provisioner receives the original bytes on retry. Host database selection, complete agency profiles and native qualification remain open. [Installer usage](../../README.md) · [Bootstrap regressions](../../tests/test_bootstrap_reliability.py)
 
@@ -120,8 +120,8 @@ The settings queue and the VPS cron scheduler have different replay rules. A set
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
 | PL-01 | Done for local placement | Registry and placement | AR-02, FX-04 | Dedicated worker floors and estimated RAM persist under the registration. Both CLI spellings passed zero-cost conversion, refusal, retry, retirement and domain reuse on the marked VPS. CPU scheduling stays shared. [Placement qualification](evidence/PL-01.md) |
-| PL-02 | Partial | Tenant isolation | PL-01, HO-03, HO-05, WP-06 | PHP CLI session readback passed for two tenant-owned temporary directories. Qualify the OS filesystem boundary for PHP-FPM, site-scoped WP-CLI and host cron with two ordinary tenants. Verify private files, sockets, per-site PHP and Angie configuration, DB grants and Valkey scope. Managed SFTP is deferred. [Filesystem evidence](evidence/PL-02.md) |
-| PL-03 | Partial | Admission and lifecycle | PL-02 | Installed creation enforced host caps of 2, 4, 8 and 12 workers. Installed resize enforced site caps of 1 and 2, recovered an interrupted reload and deferred busy changes with active requests intact. Interrupted managed retirement passed. Pooled RAM admission and final jail qualification remain open. [Creation](evidence/PL-03.md#installed-shared-php-creation) · [Resize](evidence/PL-03.md#managed-shared-pool-resize) |
+| PL-02 | Done for the installed local CLI | Tenant isolation | PL-01, HO-03, HO-05, WP-06 | Four WordPress sites verified private filesystem access, PHP and Angie ownership, scoped WP-CLI and cron, MariaDB grants and Valkey namespaces. Requalify the affected paths when the serving topology changes. Managed SFTP remains deferred. [Installed isolation evidence](evidence/PL-02.md#installed-shared-and-dedicated-sites) |
+| PL-03 | Partial | Admission and lifecycle | PL-02 | Installed creation enforced host caps of 2, 4, 8 and 12 workers. Installed resize enforced site caps of 1 and 2, recovered an interrupted reload and deferred busy changes with active requests intact. Interrupted managed retirement passed. Pooled RAM admission and isolation checks on the future tenant-master layout remain open. [Creation](evidence/PL-03.md#installed-shared-php-creation) · [Resize](evidence/PL-03.md#managed-shared-pool-resize) |
 | SC-01 | Done for named staging issuance | Angie and certificates | HO-02 | Let's Encrypt staging issued and renewed a named certificate. A failed renewal retained the active leaf and both shops. The CLI reported UTC expiry, fingerprint and system trust. Retirement removed proven site-owned state. [Certificate qualification](evidence/SC-01.md) |
 | SC-02 | Done for vendor packages and local origin reporting | Angie and TLS | SC-01 | The stock Ubuntu 24.04 amd64 origin negotiated X25519. The same Angie executable with OpenSSL 3.5.5 negotiated hybrid and conventional groups. The installer reports unavailable group listings as unknown. The CLI reports the observed origin group. [Runtime policy, handshakes and tests](evidence/SC-02.md) |
 | SC-03 | Partial | Host security | HO-02 | The marked VPS has no running engine or bouncer. Close #0199 by verifying optional installation, WordPress log acquisition, detection, enforcement and expiry while preserving operator access, rate limits and existing rules. [Host inventory and acceptance checks](evidence/SC-03.md) |
@@ -130,22 +130,22 @@ New security integrations need a named protection, a scoped owner and an enforce
 
 ### PL-02 acceptance checklist
 
-**Next counted target, 10 December 2026.** PL-02 is partial. At planning baseline `eb8a82a`, **0/6 closing checks have final-candidate evidence and 6 remain**. Earlier PHP CLI session and watcher tests cover narrower cases. Use two ordinary tenants in shared placement and two in dedicated placement on Ubuntu 24.04 amd64. Check both directions within each pair. On a mixed host include a peer in the other placement. Managed SFTP remains deferred. [Existing evidence](evidence/PL-02.md) · [Execution plan](../../plan.md#next-counted-outcome-for-pl-02)
+All six checks passed on Ubuntu 24.04 amd64. Each placement used two newly created WordPress sites. The four sites shared the host with three existing controls. [Candidate, measurements and reproduction](evidence/PL-02.md#installed-shared-and-dedicated-sites)
 
-| Check | State | Required observation |
+| Check | State | Observed outcome |
 | --- | --- | --- |
-| 1. Establish the installed baseline | Open | Record candidate and service versions, registrations, actual placement, account and group IDs, private roots and healthy named origins. Set up observations before public creation. |
-| 2. Serving PHP-FPM and Angie | Open | Named requests reach each site's expected pool, socket and worker UID. Verify own writable paths and private sessions, peer file and socket restrictions, and host ownership of each site's active PHP and Angie configurations. Verify Unix permissions independently of PHP path restrictions. |
-| 3. Site-scoped WP-CLI | Open | Observe the job that loads WordPress during installed site creation. Verify its UID, groups and working directory, successful own-site work, and denial of peer private fixture access in both placements. |
-| 4. WordPress cron | Open | Drive a due callback through scheduled and targeted entry points. Verify the tenant identity, successful own-site work, denied peer access and successful peer dispatch. |
-| 5. MariaDB and Valkey | Open | Each tenant can read and write its own synthetic records. Verify peer schema and cache namespace restrictions, different values for the same logical cache key, and intact peer records. Record grants and applicable key/channel ACLs without credentials. |
-| 6. Recovery and acceptance | Open | Verify peer service and data through refusal and retry. Re-run affected matrix cells after any repair. Record native evidence, cleanup, source checks, full test results and skips on the closing candidate. Mark PL-02 done when all six checks pass. |
+| 1. Installed baseline | Passed | Registrations 8–11 served named HTTPS requests. Each had a distinct UID, private group, private root and the selected placement. |
+| 2. Serving PHP-FPM and Angie | Passed | The registered workers served through the expected master and socket. Each wrote an upload and reopened a session. Unix permissions denied peer file access and socket writes. Root owned the active route and pool configuration. |
+| 3. Site-scoped WP-CLI | Passed | All four installed creates recorded WordPress loading with tenant credentials and working directory. The same launcher repeated the complete peer matrix after creation. |
+| 4. WordPress cron | Passed | Targeted runs and a real systemd timer activation dispatched the four due callbacks with the registered identities and denied peer access. |
+| 5. MariaDB and Valkey | Passed | Each login saw its own test schema. Four exact grants, distinct cache prefixes and empty channel scopes matched live policy. Each site read its own synthetic values. |
+| 6. Recovery and acceptance | Passed | A held lease refused resize with exit 75. The retry changed one pool, all four origins and data survived, and the original pool bytes were restored. Each fixture retired by registration ID. |
 
-**Scoring.** Before acceptance, local CLI is **4/20** (16 left), overall **30/53** (23 left), full alignment **0/7** (7 left), and Gate 5 **8/10** (2 checks left). Checks 1–5 earn zero release points. Acceptance earns one outcome counted in both totals, taking local CLI to **5/20** (15 left) and overall to **31/53** (22 left). Full alignment and Gate 5 keep their starting counts. Update the checklist and link evidence as each check passes.
+**Score.** PL-02 advanced local CLI from 4/20 to **5/20** (15 left) and overall from 30/53 to **31/53** (22 left). Gate 5 remains **8/10** (2 checks left) and full alignment remains **0/7** (7 left).
 
 ### Shared placement acceptance checklist
 
-Gate 5 has **8 passed checks and 2 remaining**, including one dependency check. PL-03 also requires PL-02 to qualify the tenant jail. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
+Gate 5 has **8 passed checks and 2 remaining**, including one dependency check. PL-02 qualified isolation on the shipped runtime. PL-03 must repeat affected checks when the serving layout changes. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
 
 | Gate 5 check | Status | Evidence or remaining acceptance |
 | --- | --- | --- |
@@ -170,7 +170,7 @@ The two remaining Gate 5 checks have these delivery steps. A component trial cou
 | Qualify lifecycle on the new topology | Open | Use installed create, resize, version switch, placement, rollback and retirement. Include existing package and shared tenants. |
 | Admit and refuse through installed CLI on the qualified host | Open | Compare identical shared and dedicated proposals. Verify exact deficit, concurrent creates, both-mode refusal and durable mixed-origin service. |
 
-PL-03 already has original mixed-placement and exhausted-capacity evidence. After PL-02 qualifies FPM, WP-CLI and cron isolation, verify those contention results on the final topology and record any change in memory cost. [Mixed-host evidence](evidence/PL-03.md#admission-under-contention) · [Isolation evidence](evidence/PL-02.md)
+PL-03 already has original mixed-placement and exhausted-capacity evidence. Verify those contention results and repeat the affected PL-02 checks on the final topology. Record any change in memory cost. [Mixed-host evidence](evidence/PL-03.md#admission-under-contention) · [Isolation evidence](evidence/PL-02.md)
 
 ## 6. Qualify operations, recovery and release
 

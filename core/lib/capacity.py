@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional, Sequence, TypedDict
+from typing import TYPE_CHECKING, Iterable, Iterator, Literal, Mapping, Optional, Sequence, TypedDict
 
 if TYPE_CHECKING:
     from maintenance import MaintenanceLock
@@ -430,6 +430,8 @@ def _running_masters(root: Path, directories: dict[str, Path]) -> None:
     known = {(path / "fpm/php-fpm.conf").resolve() for path in directories.values()}
     known.update(path.resolve() for directory in directories.values()
                  if (path := directory / "fpm/leanstack-shared/php-fpm.conf").is_file())
+    known.update(path.resolve() for directory in directories.values()
+                 for path in (directory / "fpm/leanstack-tenants").glob("*/php-fpm.conf"))
     seen = set()
     for path in (root / "proc").glob("[0-9]*/cmdline"):
         try:
@@ -456,6 +458,7 @@ class RegisteredSite:
     memory_limit: int
     reserved_workers: int
     managed_shared: bool
+    tenant_master: bool = False
 
 
 def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
@@ -470,7 +473,7 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
         floor = "reserved_workers" if "reserved_workers" in columns else "0"
-        managed = "pool_type='shared-master'" if "pool_type" in columns else "0"
+        managed = "pool_type" if "pool_type" in columns else "NULL"
         rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor}, {managed} FROM sites")
         sites: dict[str, RegisteredSite] = {}
         users: set[str] = set()
@@ -483,7 +486,8 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
             if type(workers) is not int or not 0 <= workers <= 999_999_999:
                 raise ValueError(f"{registry}: invalid reserved worker floor for {domain}")
             sites[domain] = RegisteredSite(key, user, version, mode,
-                parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers, bool(managed_pool))
+                                           parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers,
+                                           managed_pool == "shared-master", managed_pool == "tenant-master")
             users.add(user)
     return sites
 
@@ -935,6 +939,19 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
                     raise ValueError(f"{shared}: unexpected managed PHP pool includes")
                 current.instances[version + "-shared"] = current.instances[version]
                 paths.extend(_pool_files(shared / "php-fpm.conf", [expected]))
+            tenant_pools: dict[Path, str] = {}
+            for config in sorted((fpm / "leanstack-tenants").glob("*/php-fpm.conf")):
+                master = config.parent
+                expected = master / "pool.d" / (master.name + ".conf")
+                if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", master.name) or _pool_includes(root, master) != [expected]:
+                    raise ValueError(f"{config}: unexpected tenant PHP pool include")
+                instance = version + "-" + master.name
+                current.instances[instance] = current.instances[version]
+                if expected.is_file():
+                    tenant_pools[expected] = instance
+                    paths.append(expected)
+                else:
+                    current.errors.append(f"{master}: resume the pending tenant PHP publication before growing capacity")
         except (OSError, ValueError) as error:
             current.errors.append(str(error))
             continue
@@ -943,23 +960,27 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
             try:
                 resolved = _rooted(root, path).resolve()
                 managed = path.parent == shared / "pool.d"
-                pool = read_configured_pool(resolved, version + "-shared" if managed else version, ini)
+                tenant = path in tenant_pools
+                instance = tenant_pools.get(path, version + "-shared" if managed else version)
+                pool = read_configured_pool(resolved, instance, ini)
                 if pool.name in names or pool.listen in sockets or resolved in current.pools:
                     raise ValueError(f"{path}: duplicate FPM pool identity or socket {pool.listen}")
                 names.add(pool.name)
                 sockets.add(pool.listen)
                 current.pools[resolved] = pool
-                if managed and not any(site.owner == pool.user for site in sites.values()):
+                if (managed or tenant) and not any(site.owner == pool.user for site in sites.values()):
                     current.errors.append(f"{path}: unregistered shared pool; resume its pending creation before growing capacity")
                 for domain, site in sites.items():
                     owner = site.owner
                     if owner not in (pool.name, pool.user, path.stem):
                         continue
+                    base = fpm / "leanstack-tenants" / owner if tenant else shared if managed else fpm
                     if (owner, owner, site.version, site.mode, site.memory_limit) != (
                             pool.name, pool.user, version, pool.mode, pool.memory_limit) or (
-                            path != (shared if managed else fpm) / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
+                            path != base / "pool.d" / f"{owner}.conf" or Path(pool.listen).name != f"php{version}-{owner}.sock"):
                         raise ValueError(f"{path}: pool conflicts with registered site {domain}")
-                    if managed != site.managed_shared or (managed and (site.reserved_workers or pool.mode != "ondemand")):
+                    if ((managed, tenant) != (site.managed_shared, site.tenant_master)
+                            or (managed or tenant) and (site.reserved_workers or pool.mode != "ondemand")):
                         raise ValueError(f"{path}: incompatible shared pool reservation or mode")
                     if pool.children < site.reserved_workers:
                         current.errors.append(f"{domain}: configured cap {pool.children} is below reserved worker floor {site.reserved_workers}")
@@ -1094,7 +1115,8 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
             if path.exists() or path.is_symlink():
                 raise ValueError(f"{path}: proposed PHP allocation already exists")
         shared_dir = root / "etc/php" / version / "fpm/leanstack-shared/pool.d"
-        managed = pool_path.parent == shared_dir
+        tenant_dir = root / "etc/php" / version / "fpm/leanstack-tenants" / pool_path.stem / "pool.d"
+        managed = pool_path.parent in (shared_dir, tenant_dir)
         included = any(pool_path.match(str(pattern)) for pattern in current.includes.get(version, ()))
         if managed and included:
             raise ValueError(f"{pool_path}: package master also includes the managed pool")
@@ -1125,7 +1147,7 @@ def _proposed_fpm(root: Path, action: str, version: str, current: PhpInventory, 
     instances = dict(current.instances)
     if root != Path("/"):
         for name in instances:
-            fpm = root / "etc/php" / name.removesuffix("-shared") / "fpm"
+            fpm = root / "etc/php" / name.split("-", 1)[0] / "fpm"
             if not (fpm / "php.ini").exists() and not list((fpm / "conf.d").glob("*.ini")):
                 instances[name] = _reference_instance(profile)
     if version in instances:
@@ -1149,24 +1171,85 @@ class SharedPhpBudget(TypedDict):
     ram_admission: Literal["full_site_caps"]
 
 
-def shared_worker_limit(path: Path) -> int:
-    """Read the operator's host-wide shared PHP worker target.
-    Why: Site profiles cannot make independent promises about one host-wide resource.
+@dataclass(frozen=True)
+class SharedPhpPolicy:
+    """Host worker count, tenant FPM allowance and its warm retention limit, in bytes."""
+
+    workers: int = 4
+    tenant_bytes: int = 0
+    warm_bytes: int = 0
+
+
+def shared_php_policy(path: Path) -> SharedPhpPolicy:
+    """Read host-wide worker and tenant FPM limits from one protected file.
+    Why: All placements compete for one worker budget. Warm masters must fit inside the tenant FPM allowance.
     Args: path is the selected host's protected shared PHP policy file.
-    How: Read the private settings file through pinned directories. Accept one positive count and comment lines.
-    Returns: The configured worker count or four for an absent file. Unsafe or malformed files raise an error.
+    How: Require the existing worker count and validate optional whole-MiB budgets. Reject duplicate, unknown and conflicting settings.
+    Returns: The effective policy. An absent file selects four shared workers. An absent RAM allowance disables funded starts.
     """
     from recovery import read_private_file
 
     try:
         path.lstat()
     except FileNotFoundError:
-        return 4
+        return SharedPhpPolicy()
     body = read_private_file(path, 4096).decode("ascii")
     settings = [line.strip() for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    if len(settings) != 1 or not settings[0].startswith("shared_workers="):
+    values: dict[str, int] = {}
+    for line in settings:
+        key, separator, raw = line.partition("=")
+        if separator != "=" or key not in {"shared_workers", "tenant_fpm_mib", "warm_master_mib"} or key in values:
+            raise ValueError(f"{path}: expected unique shared PHP settings")
+        values[key] = 0 if raw == "0" and key != "shared_workers" else _positive_count(raw, str(path))
+    if "shared_workers" not in values:
         raise ValueError(f"{path}: expected one shared_workers=<positive integer> setting")
-    return _positive_count(settings[0].removeprefix("shared_workers="), str(path))
+    total, warm = values.get("tenant_fpm_mib", 0), values.get("warm_master_mib", 0)
+    if warm > total:
+        raise ValueError(f"{path}: warm_master_mib exceeds tenant_fpm_mib")
+    return SharedPhpPolicy(values["shared_workers"], total * MIB, warm * MIB)
+
+
+def shared_worker_limit(path: Path) -> int:
+    """Return the shared worker count for capacity planning and legacy masters.
+    Why: Existing callers need the worker limit from the same validated policy as tenant FPM.
+    Args: path selects the host's protected shared PHP configuration.
+    How: Read the complete policy and extract its worker count.
+    Returns: A positive count, default four. Invalid host settings raise an error.
+    """
+    return shared_php_policy(path).workers
+
+
+def tenant_fpm_slices(root: Path) -> dict[int, Path]:
+    """Locate persistent FPM slices belonging to individual registrations.
+    Why: A cold reservation remains charged even while the serving process is absent.
+    Args: root selects the live host or a remapped cgroup fixture.
+    How: Match each FPM child slice to its numeric tenant parent.
+    Returns: Registration IDs and kernel directories, empty on older layouts. An unexpected parent raises.
+    """
+    found: dict[int, Path] = {}
+    parent = root / "sys/fs/cgroup/lstenant.slice"
+    for branch in parent.glob("lstenant-*.slice/lstenant-*-fpm.slice"):
+        match = re.fullmatch(r"lstenant-([1-9][0-9]{0,18})-fpm\.slice", branch.name)
+        if not match or branch.parent.name != f"lstenant-{match[1]}.slice":
+            raise ValueError(f"{branch}: unrecognized tenant FPM cgroup")
+        found[int(match[1])] = branch
+    return found
+
+
+def held_workers(groups: Iterable[Path]) -> int:
+    """Count fork capacity already assigned to PHP masters.
+    Why: A prepaid cold start and a draining worker both draw from the host limit.
+    Args: groups contains FPM-only kernel branches with one non-lendable master task each.
+    How: Charge the larger of task limit and live occupancy for each branch.
+    Returns: Occupied or prepaid worker slots. Missing or unbounded accounting raises.
+    """
+    total = 0
+    for group in groups:
+        limit = int((group / "pids.max").read_text())
+        if limit < 1:
+            raise ValueError(f"{group}: invalid PHP task limit")
+        total += max(limit, int((group / "pids.current").read_text())) - 1
+    return total
 
 
 def shared_runtime_active(root: Path, versions: set[str], slots: int) -> bool:
@@ -1178,8 +1261,8 @@ def shared_runtime_active(root: Path, versions: set[str], slots: int) -> bool:
     """
     group_root = root / "sys/fs/cgroup/lsphp.slice"
     found: set[str] = set()
-    total = 0
     try:
+        total = held_workers(tenant_fpm_slices(root).values())
         for group in group_root.glob("ls-shared-fpm@*.service"):
             version = group.name.removeprefix("ls-shared-fpm@").removesuffix(".service")
             if not re.fullmatch(r"8\.[1-5]", version):
@@ -1245,6 +1328,7 @@ class SiteCapacity:
     refusal: str = ""
     ram: Optional["RamInfo"] = None
     shared_php: SharedPhpBudget | None = None
+    tenant_fpm_bytes: int = 0
 
     def admitted_workers(self) -> int:
         """Check the proposal before using any reservation from it.
@@ -1284,6 +1368,14 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     total = ram["total_bytes"]
     services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
+    tenant_bytes = 0
+    if pool_path.parent.parent.parent.name == "leanstack-tenants":
+        instance = version + "-" + pool_path.stem
+        tenant_cache = proposed_instances[version]
+        proposed_instances[instance] = tenant_cache
+        addition = Pool(instance, addition.children, addition.memory_limit)
+        tenant_bytes = kernel_job_ceiling(FPM_MASTER_BYTES + tenant_cache.opcache + tenant_cache.jit + tenant_cache.apcu
+                                          + addition.children * (addition.memory_limit + NATIVE_WORKER_BYTES))
     if pool_path.parent.parent.name == "leanstack-shared":
         proposed_instances[version + "-shared"] = proposed_instances[version]
         addition = Pool(version + "-shared", addition.children, addition.memory_limit)
@@ -1318,12 +1410,17 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         eligible: list[Pool] = [current.pools[path] for name, path in current.registered.items()
                                 if sites[name].reserved_workers == 0]
         eligible.append(addition)
-        slots = shared_worker_limit(root / "etc/lsctl/shared-php.conf")
+        policy = shared_php_policy(root / "etc/lsctl/shared-php.conf")
+        slots = policy.workers
+        first_grant = tenant_bytes - (addition.children - 1) * kernel_job_ceiling(addition.memory_limit + NATIVE_WORKER_BYTES)
+        if tenant_bytes and first_grant > policy.tenant_bytes:
+            reason = reason or (f"Tenant FPM startup needs {first_grant} bytes and its host allowance is "
+                                f"{policy.tenant_bytes} bytes. Deficit {first_grant - policy.tenant_bytes} bytes.")
         shared = shared_php_budget(slots, eligible)
         managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible}
         shared["enforced"] = (all(pool.instance.endswith("-shared") for pool in eligible)
                               and shared_runtime_active(root, managed_versions, slots))
-    return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared)
+    return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared, tenant_bytes)
 
 
 def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
@@ -1362,6 +1459,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
                    for name, instance in plan.inventory.instances.items()}
         print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
                           "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal, "shared_php": plan.shared_php,
+                          "tenant_fpm_bytes": plan.tenant_fpm_bytes,
                           "memory": plan.memory, "ram_source": plan.ram["source"],
                           "available_memory_bytes": plan.ram["available_bytes"],
                           "cache_storage": plan.storage, "current_pools": pools, "current_fpm_masters": masters}))
@@ -1411,6 +1509,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     site = sites.get(options.domain)
     if site is None or options.expected_site_id is not None and site.site_id != options.expected_site_id:
         raise ValueError("Selected site registration is absent or changed")
+    if site.tenant_master and options.apply:
+        raise ValueError("Placement changes require a registration-owned PHP handoff")
     if os.path.lexists(registry.parent / f"php-switch-{site.site_id}"):
         raise ValueError("Resume the pending PHP version switch before changing placement")
     with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
@@ -1620,6 +1720,9 @@ def main(args: Sequence[str]) -> int:
             except MaintenanceBusy as error:
                 print(str(error), file=sys.stderr)
                 return 75
+        elif action == "shared-layout" and len(values) == 1:
+            policy = shared_php_policy(Path(values[0]) / "etc/lsctl/shared-php.conf")
+            print("tenant-master" if policy.tenant_bytes else "shared-master")
         elif action == "preview":
             root, registry, domain, version, memory, cap, placement_mode, output, *paths = values
             plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap,
@@ -1635,7 +1738,10 @@ def main(args: Sequence[str]) -> int:
             if plan.memory is None:
                 raise ValueError("Missing memory budget for site creation")
             limit = plan.memory["reservations_bytes"]["cli_provisioning"]
-            print(workers, kernel_job_ceiling(limit))
+            receipt = [workers, kernel_job_ceiling(limit)]
+            if plan.tenant_fpm_bytes:
+                receipt.append(plan.tenant_fpm_bytes)
+            print(*receipt)
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
             placement_mode = paths.pop() if len(paths) == 6 else "shared"

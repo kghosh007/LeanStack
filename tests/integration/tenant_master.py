@@ -1,5 +1,5 @@
 """Qualify vendor socket activation, worker lending and per-tenant memory containment on a guarded guest."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, closing
 import argparse
 import json
@@ -22,7 +22,7 @@ from cron import Site, _result, _tenant_command, host_lock
 from valkey import ADMIN_CREDENTIAL, command as valkey_command, load_admin
 
 
-def run(opcache_mib, funded_start=False):
+def run(opcache_mib, funded_start=False, allocator=False):
     subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")), os.environ["LEANSTACK_EXPECTED_MACHINE_ID"],
                     os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
     memory = {line.split(":")[0]: line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()}
@@ -50,6 +50,7 @@ def run(opcache_mib, funded_start=False):
         public.mkdir(mode=0o755)
         cold_ms, warm_ms, resident = [], [], []
         files = []
+        parent_units = []
         def cleanup():
             if sockets:
                 subprocess.run(["systemctl", "stop", *(p.name for p in sockets)], check=True)
@@ -59,6 +60,8 @@ def run(opcache_mib, funded_start=False):
                 subprocess.run(["systemctl", "stop", *parking], check=True)
             if slices:
                 subprocess.run(["systemctl", "stop", *slices], check=False)
+            if parent_units:
+                subprocess.run(["systemctl", "stop", *parent_units], check=True)
             if funded_start:
                 for unit in slices:
                     overrides = Path("/run/systemd/system.control") / (unit + ".d")
@@ -108,6 +111,16 @@ echo json_encode($out);
             # Fixed, disposable caps make the overrun comparable across cache sizes.
             budget = (436, 692)[i]
             socket = public / (tenant + ".sock")
+            if allocator:
+                number = 100000 + site_id
+                tenant = f"ls-tenant-fpm@{number}"
+                tenant_slice = f"lstenant-{number}-fpm.slice"
+                parent_file = system / f"lstenant-{number}.slice"
+                with parent_file.open("x") as stream:
+                    stream.write(f"[Slice]\nMemoryMax={budget + 576}M\nMemorySwapMax=0\n")
+                parent_units.append(parent_file.name)
+                files.append(parent_file)
+                socket = Path(f"/run/php/php{version}-{name}{i}.sock")
             socket_paths.append(socket)
             config = private / (tenant + ".conf")
             original = Path(f"/run/php/php{version}-{user}.sock")
@@ -118,8 +131,12 @@ echo json_encode($out);
             assert re.findall(r"(?m)^php_admin_value\[memory_limit\]\s*=\s*(\w+)\s*$", pool) == [f"{limit}M"]
             pool, changed = re.subn(r"(?m)^pm\.max_children\s*=\s*\d+\s*$", "pm.max_children = 2", pool)
             assert changed == 1
+            if allocator:
+                pool, changed = re.subn(r"(?m)^pm\.process_idle_timeout\s*=\s*\d+s\s*$", "pm.process_idle_timeout = 1s", pool)
+                assert changed == 1
             config.write_text(f"[global]\nerror_log={private}/{tenant}.log\n" + pool.replace(str(original), str(socket), 1))
             socket_unit, service, slice_file = [system / (tenant + ext) for ext in (".socket", ".service", ".slice")]
+            slice_file = system / tenant_slice
             assert not any(p.exists() for p in (socket_unit, service, slice_file))
             trigger = ""
             inherited = ""
@@ -132,8 +149,10 @@ echo json_encode($out);
                 trigger = f"Service={parked.name}\n"
                 inherited = f"Sockets={socket_unit.name}\n"
             socket_unit.write_text(f"[Socket]\nListenStream={socket}\nSocketMode=0600\n{trigger}")
-            service.write_text(f"[Service]\nType=notify\nSlice={tenant_slice}\nReadOnlyPaths={public}\n"
-                               f"{inherited}TasksMax={2 if funded_start else 1}\nEnvironment=FPM_SOCKETS={socket}=3\n"
+            hard_limit = f"MemoryMax={budget}M\nMemorySwapMax=0\n" if allocator else ""
+            worker_env = f" LS_FPM_WORKER_BYTES={(limit + 32) * 1024**2}" if allocator else ""
+            service.write_text(f"[Service]\nType=notify\nSlice={tenant_slice}\nReadOnlyPaths={socket.parent}\n{hard_limit}"
+                               f"{inherited}TasksMax={2 if funded_start else 1}\nEnvironment=FPM_SOCKETS={socket}=3{worker_env}\n"
                                f"ExecStart=/usr/sbin/php-fpm{version} -F -d opcache.memory_consumption={opcache_mib[i]} "
                                f"-d opcache.interned_strings_buffer=4 -d opcache.jit_buffer_size=0 -d apc.shm_size=4M -y {config}\n"
                                "KillSignal=SIGQUIT\n")
@@ -143,6 +162,8 @@ echo json_encode($out);
             slices.append(tenant_slice)
             files.extend([socket_unit, service, slice_file])
             groups[version] = Path("/sys/fs/cgroup") / (name + ".slice") / tenant_slice / service.name
+            if allocator:
+                groups[version] = Path("/sys/fs/cgroup/lstenant.slice") / parent_file.name / tenant_slice / service.name
 
         subprocess.run(["systemctl", "daemon-reload"], check=True)
         subprocess.run(["systemctl", "start", *(u.name for u in sockets)], check=True)
@@ -167,6 +188,34 @@ echo json_encode($out);
             subprocess.run(["systemctl", "start", *slices], check=True, timeout=5)
             for branch in branches:
                 release_cold_master(branch)
+            if allocator:
+                daemon = "ls-shared-php.service"
+                subprocess.run(["systemctl", "stop", daemon], check=True)
+                clean.callback(subprocess.run, ["systemctl", "start", daemon], check=True)
+                first = {wordpress(sock, i): i for i, sock in enumerate(socket_paths)}
+                deadline = time.monotonic() + 3
+                while True:
+                    rows = subprocess.check_output(["ss", "-xlnH"], text=True).splitlines()
+                    pending = {fields[4] for row in rows if len(fields := row.split()) >= 5 and
+                               fields[1] == "LISTEN" and int(fields[2])}
+                    if all(str(sock) in pending for sock in socket_paths):
+                        break
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+                assert not any(path.exists() for path in groups.values())
+                subprocess.run(["systemctl", "start", daemon], check=True)
+                for future in as_completed(first, timeout=15):
+                    i = first[future]
+                    app, = check(future, i)
+                    assert domains[i] in app[0] and bool(app[2]) == bool(i)
+                    print(json.dumps({"allocator_served": domains[i], "php": identities[i][0]}), flush=True)
+                subprocess.run(["systemctl", "restart", daemon], check=True)
+                for i, sock in enumerate(socket_paths):
+                    app, = check(wordpress(sock, i), i)
+                    assert domains[i] in app[0]
+                assert [sock.stat().st_ino for sock in socket_paths] == born
+                print("Both registrations served after allocator restart.", flush=True)
+                return
             grants = [mib * 1024**2 for mib in (436, 692)]
             budget = 720 * 1024**2
             # Both clients submit once. PID 1 keeps the listener even while no tenant PHP exists.
@@ -395,5 +444,6 @@ if __name__ == "__main__":
     parser.add_argument("--opcache-mib", nargs=2, type=int, choices=(16, 32, 48, 64, 96, 128), default=(64, 128),
                         metavar=("WORDPRESS", "WOOCOMMERCE"))
     parser.add_argument("--funded-start", action="store_true", help="Queue real PHP requests before starting either master.")
+    parser.add_argument("--allocator", action="store_true", help="Exercise funded requests through the installed allocator.")
     options = parser.parse_args()
-    run(options.opcache_mib, options.funded_start)
+    run(options.opcache_mib, options.funded_start or options.allocator, options.allocator)

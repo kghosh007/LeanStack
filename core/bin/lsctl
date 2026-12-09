@@ -273,7 +273,7 @@ require_package_pool() {
     local file recorded
     file="$(php_pool_root)/${1}/fpm/leanstack-shared/pool.d/${2}.conf"
     recorded=$(db_query 'SELECT pool_type FROM sites WHERE domain=?;' "$DOMAIN") || return $?
-    if [[ "$recorded" == shared-master || -e "$file" || -L "$file" ]]; then
+    if [[ "$recorded" == shared-master || "$recorded" == tenant-master || -e "$file" || -L "$file" ]]; then
         echo "ERROR: This operation requires managed shared PHP lifecycle support for $DOMAIN." >&2
         return 1
     fi
@@ -321,10 +321,14 @@ finish_shared_activation() {
     create_check_account || return $?
     [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || { echo "ERROR: Missing reserved PHP identity." >&2; return 1; }
     shared_activation_record check || return $?
-    command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
+    if [[ "$POOL_TYPE" == tenant-master ]]; then
+        command python3 -I "${LIB_DIR}/tenant_fpm.py" activate "$DB_FILE" "$DOMAIN" "$USER_NAME" "$PHP_VER" || return $?
+    else
+        command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
+    fi
     systemctl is-active --quiet ls-shared-php.service || return 1
     for attempt in {1..48}; do
-        if [[ -S "$SOCKET_PATH" ]] && leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; then
+        if [[ -S "$SOCKET_PATH" ]] && { [[ "$POOL_TYPE" == tenant-master ]] || leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; }; then
             break
         fi
         [[ "$attempt" != 48 ]] || { echo "ERROR: Shared PHP activation timed out." >&2; return 1; }
@@ -2766,6 +2770,17 @@ EOF
             MANAGED_SHARED=1
             POOL_TYPE=shared-master
             POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
+            if [[ -n "$original_pool" ]]; then
+                POOL_TYPE=$original_pool
+            else
+                POOL_TYPE=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" shared-layout "${LEANSTACK_ROOT:-/}")
+            fi
+            if [[ "$POOL_TYPE" == tenant-master ]]; then
+                POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-tenants/${USER_NAME}/pool.d/${USER_NAME}.conf"
+            elif [[ "$POOL_TYPE" != shared-master ]]; then
+                echo "ERROR: Unrecognized pending PHP topology for $DOMAIN." >&2
+                exit 1
+            fi
             [[ "$POOL_MODE" == ondemand ]] || { echo "ERROR: Managed shared PHP requires ondemand pools. Select dedicated placement for static or dynamic workers." >&2; exit 1; }
             if [[ "$COMMAND" != site:capacity && -z "${LEANSTACK_ROOT:-}" && ! -f /etc/systemd/system/ls-shared-fpm@.service ]]; then
                 echo "ERROR: Install the managed shared PHP unit before creating a shared site." >&2
@@ -2785,11 +2800,15 @@ EOF
                 "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
         fi
         admission=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
-        if [[ ! "$admission" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)$ ]]; then
+        if [[ ! "$admission" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)(\ ([1-9][0-9]*))?$ ]]; then
             echo "ERROR: Site admission did not return worker and WP-CLI limits." >&2
             exit 1
         fi
-        SITE_MAX_CHILDREN=${BASH_REMATCH[1]} PROVISIONING_BYTES=${BASH_REMATCH[2]}
+        SITE_MAX_CHILDREN=${BASH_REMATCH[1]} PROVISIONING_BYTES=${BASH_REMATCH[2]} TENANT_FPM_BYTES=${BASH_REMATCH[4]:-}
+        if [[ "$POOL_TYPE" == tenant-master && -z "$TENANT_FPM_BYTES" || "$POOL_TYPE" != tenant-master && -n "$TENANT_FPM_BYTES" ]]; then
+            echo "ERROR: PHP admission does not match the selected placement." >&2
+            exit 1
+        fi
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"
@@ -2808,7 +2827,9 @@ EOF
         create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
         if [[ "$MANAGED_SHARED" == 1 ]]; then
             create_require_unused_paths "${POOL_FILE}.ready" "${POOL_FILE}.ready.staged"
-            leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" prepare "${LEANSTACK_ROOT:-/}" "$PHP_VER"
+            if [[ "$POOL_TYPE" == shared-master ]]; then
+                leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" prepare "${LEANSTACK_ROOT:-/}" "$PHP_VER"
+            fi
         fi
         if [ -n "${LEANSTACK_ROOT:-}" ]; then
             CREATE_STAGE="PHP pool publication for $USER_NAME"
@@ -2879,10 +2900,14 @@ except (OSError, ValueError) as error:
             CREATE_ACCOUNT_TOKEN=$(openssl rand -hex 16)
             topology=()
             if [[ "$MANAGED_SHARED" == 1 ]]; then topology=(shared-master); fi
+            if [[ "$POOL_TYPE" == tenant-master ]]; then topology=(tenant-master "$TENANT_FPM_BYTES" "$PROVISIONING_BYTES"); fi
             for field in "${create_fields[@]}"; do printf '%s\0' "${!field}"; done |
                 leanstack_maintenance_external python3 "${LIB_DIR}/db.py" reserve-creation "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" "${topology[@]}"
         fi
         SITE_ID=$(leanstack_maintenance_external python3 "${LIB_DIR}/db.py" creation-id "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN")
+        if [[ "$POOL_TYPE" == tenant-master ]]; then
+            command python3 -I "${LIB_DIR}/tenant_fpm.py" prepare "$DB_FILE" "$DOMAIN" "$USER_NAME" "$PHP_VER"
+        fi
         slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
         read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then

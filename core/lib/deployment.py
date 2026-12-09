@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py",
            "bridge_retirement.py", "tenant_file.py", "angie_tls.py", "tenant_grants.py", "php_extensions.py", "php_pool.py",
-           "tenant_permissions.py", "shared_php.py", "php_switch.py", "package_drain.py", "placement_migration.py")
+           "tenant_permissions.py", "shared_php.py", "tenant_fpm.py", "php_switch.py", "package_drain.py", "placement_migration.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",
@@ -676,7 +676,8 @@ def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Pa
     source, root = Path(source).resolve(), Path(root).resolve()
     # The package-pool upgrader cannot restore the serving generation of a managed master.
     # Stop before it publishes code or configuration. Standalone backup and restore keep their own paths.
-    if any((root / "etc/php").glob("*/fpm/leanstack-shared/pool.d/*.conf*")):
+    if (any((root / "etc/php").glob("*/fpm/leanstack-shared/pool.d/*.conf*"))
+            or any((root / "etc/php").glob("*/fpm/leanstack-tenants/*/pool.d/*.conf*"))):
         raise ValueError("Upgrade requires managed shared PHP lifecycle support before changing this host")
     paths: set[Path] = set()
     for directory in ("core", "installer", "systemd"):

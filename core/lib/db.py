@@ -298,6 +298,8 @@ def ensure_site_columns(conn: sqlite3.Connection) -> None:
     Returns: None. SQLite errors propagate to the owning transaction.
     """
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
+    if "tenant_limits" not in columns:
+        conn.execute("ALTER TABLE sites ADD COLUMN tenant_limits TEXT")
     if "cache_prefix" not in columns:
         conn.execute("ALTER TABLE sites ADD COLUMN cache_prefix TEXT DEFAULT ''")
     if "reserved_workers" not in columns:
@@ -326,10 +328,11 @@ def create_input() -> list[str]:
     return data[:-1].decode().split("\0")
 
 
-def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: list[str], *, managed_shared: bool = False) -> None:
+def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: list[str], *, managed_shared: bool = False,
+                     tenant_limits: tuple[int, int] | None = None) -> None:
     """Reserve a Unix identity and its original site configuration together.
     Why: A process can stop as soon as useradd publishes the new identity.
-    Args: db_path is the private registry, domain and user are validated tenant names, token is its nonce, fields are resolved settings in CREATE_FIELDS order and managed_shared selects the new master topology.
+    Args: db_path is the private registry, domain and user are validated tenant names, token is its nonce, fields are resolved settings in CREATE_FIELDS order, managed_shared selects a version master and tenant_limits supplies the admitted FPM and job byte ceilings for a registration-owned master.
     How: Store one versioned settings blob in the same INSERT as the account reservation under the caller's host lease.
     Returns: None after commit. A duplicate reservation or invalid field count fails before resource allocation.
     """
@@ -342,6 +345,12 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
         if managed_shared:
             conn.execute("UPDATE pending_site_accounts SET pool_type='shared-master' WHERE domain=? AND token=?",
                          (domain, token))
+        if tenant_limits is not None:
+            if managed_shared or any(type(limit) is not int or not 0 < limit < 2**60 or
+                                     limit % os.sysconf("SC_PAGE_SIZE") for limit in tenant_limits):
+                raise ValueError("Invalid tenant FPM or job ceiling")
+            conn.execute("UPDATE pending_site_accounts SET pool_type='tenant-master',tenant_limits=? "
+                         "WHERE domain=? AND token=?", (json.dumps([*tenant_limits, hashlib.sha256(token.encode()).hexdigest()]), domain, token))
 
 
 def creation_id(db_path: str, domain: str, user: str, token: str) -> int:
@@ -490,7 +499,8 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
     if len(fields) != 18:
         raise ValueError("Expected all 18 site registration fields")
     with closing(get_connection(db_path)) as conn, conn:
-        claim = conn.execute("DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=? RETURNING site_id",
+        returning = "site_id,tenant_limits" if fields[3] == "tenant-master" else "site_id"
+        claim = conn.execute(f"DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=? RETURNING {returning}",
                              (fields[0], fields[1], token)).fetchone()
         if claim is None:
             raise ValueError("Pending Unix account changed before registration")
@@ -498,6 +508,10 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
             (id,domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
              site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (claim[0], *fields)).lastrowid
+        if fields[3] == "tenant-master":
+            if claim[0] is None or not claim[1]:
+                raise ValueError("Missing admitted tenant runtime")
+            conn.execute("UPDATE sites SET tenant_limits=? WHERE id=?", (claim[1], site_id))
         if reserved_workers:
             if site_id is None:
                 raise ValueError("Missing new registration ID")
@@ -558,6 +572,8 @@ def main() -> None:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_site_accounts)")}
             if columns and "pool_type" not in columns:
                 conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN pool_type TEXT")
+            if columns and "tenant_limits" not in columns:
+                conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN tenant_limits TEXT")
             if columns and "activation" not in columns:
                 conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN activation TEXT")
             if columns and "settings" not in columns:
@@ -577,6 +593,9 @@ def main() -> None:
             if cmd == "reserve-creation" and (len(sys.argv) == 6 or sys.argv[6:] == ["shared-master"]):
                 reserve_creation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], create_input(),
                                  managed_shared=len(sys.argv) == 7)
+            elif cmd == "reserve-creation" and len(sys.argv) == 9 and sys.argv[6] == "tenant-master":
+                reserve_creation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], create_input(),
+                                 tenant_limits=(int(sys.argv[7]), int(sys.argv[8])))
             elif cmd == "original-creation" and len(sys.argv) == 4:
                 original = original_creation(db_path, sys.argv[3], create_input())
                 # The trailing record proves the producer finished before the shell consumes any values.

@@ -2,6 +2,7 @@
 from collections import deque
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import fcntl
 from pathlib import Path
 import os
@@ -15,7 +16,7 @@ import time
 
 # Isolated mode excludes the script directory. Import only our installed helpers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capacity import shared_runtime_active, shared_worker_limit
+from capacity import SharedPhpPolicy, held_workers, shared_php_policy, shared_runtime_active, shared_worker_limit, tenant_fpm_slices
 from recovery import validate_angie_candidates
 
 POLICY = Path("/etc/lsctl/shared-php.conf")
@@ -155,15 +156,16 @@ def set_start_credit(group: Path, memory: int, tasks: int) -> None:
 
 
 def fund_cold_master(group: Path, slices: Collection[Path], legacy: Collection[Path],
-                     memory: int, budget: int, slots: int) -> bool:
-    """Reserve a cold FPM master's hard byte limit and first worker before starting PHP.
+                     memory: int, budget: int, slots: int, *, workers: int = 1) -> bool:
+    """Fund a serving slice before starting its master or allowing another worker.
     Why: A parked listener can receive a request before there is room for either its master or its first worker.
-    Args: group is the target FPM-only slice, slices includes every funded or parked FPM slice, legacy contains separately RAM-priced version cgroups, memory is the required page-aligned byte grant, budget is the host FPM byte allowance and slots is its shared worker count.
+    Args: group is the target FPM-only slice, slices includes every funded or parked FPM slice, legacy contains separately RAM-priced version cgroups, memory is the required page-aligned byte grant, budget is the host FPM byte allowance, slots is its shared worker count and workers is the requested site count.
     How: The sole allocator keeps all participating slices active. Charge the greater of each live limit and occupancy, including residual pages and concurrent legacy workers. Publish only a grant which fits both budgets.
     Returns: True for a verified reservation, including replay. False leaves a request queued. Missing, conflicting or unbounded controls raise before startup.
     """
     if (group not in slices or type(memory) is not int or memory <= 0 or memory % os.sysconf("SC_PAGE_SIZE")
-            or type(budget) is not int or budget < 0 or type(slots) is not int or slots < 1):
+            or type(budget) is not int or budget < 0 or type(slots) is not int or slots < 1
+            or type(workers) is not int or workers < 1):
         raise ValueError("Invalid PHP startup grant or incomplete slice inventory")
     charged_bytes = charged_workers = 0
     target_limit = target_tasks = 0
@@ -173,18 +175,18 @@ def fund_cold_master(group: Path, slices: Collection[Path], legacy: Collection[P
         if int((branch / "memory.swap.max").read_text()) != 0 or tasks < 1 or limit < 0:
             raise ValueError(f"{branch.name}: expected a bounded PHP slice with zero swap")
         if branch == group:
-            if limit not in (os.sysconf("SC_PAGE_SIZE"), memory) or tasks not in (1, 2):
-                raise ValueError(f"{branch.name}: conflicting PHP startup grant")
             target_limit, target_tasks = limit, tasks
-            limit, tasks = memory, 2
+            limit, tasks = max(limit, memory), max(tasks, workers + 1)
         charged_bytes += max(limit, int((branch / "memory.current").read_text()))
         charged_workers += max(tasks, int((branch / "pids.current").read_text())) - 1
-    for version in legacy:
-        charged_workers += max(int((version / "pids.max").read_text()), int((version / "pids.current").read_text())) - 1
+    charged_workers += held_workers(legacy)
     if charged_bytes > budget or charged_workers > slots:
         return False
-    if (target_limit, target_tasks) != (memory, 2):
-        set_start_credit(group, memory, 2)
+    if target_limit < memory or target_tasks < workers + 1:
+        # A crash between properties leaves the byte grant charged but no new fork permission.
+        if target_limit < memory and target_tasks < workers + 1:
+            set_start_credit(group, memory, target_tasks)
+        set_start_credit(group, max(memory, target_limit), max(workers + 1, target_tasks))
     return True
 
 
@@ -200,6 +202,141 @@ def release_cold_master(group: Path) -> None:
         raise ValueError(f"{group.name}: PHP still occupies its serving slice")
     # systemd rejects MemoryMax=0. The lender charges this page even when the slice is empty.
     set_start_credit(group, os.sysconf("SC_PAGE_SIZE"), 1)
+
+
+@dataclass(frozen=True)
+class TenantMaster:
+    """Loaded serving service, persistent listener, FPM-only slice and per-service byte ceiling."""
+
+    unit: str
+    socket: str
+    group: Path
+    memory: int
+    tasks: int
+    worker_bytes: int
+    state: str
+    job: str
+
+    def grant_bytes(self, workers: int) -> int:
+        """Price the tenant master and the workers allowed to coexist with it.
+        Why: A warm idle master retains its caches while a cold request also needs one worker.
+        Args: workers is between zero and the site's loaded worker cap inclusive.
+        How: Subtract unused, page-aligned worker reservations from the full service limit.
+        Returns: The required hard serving-slice grant in bytes. Out-of-range counts raise.
+        """
+        if not 0 <= workers < self.tasks:
+            raise ValueError(f"{self.unit}: worker count exceeds the loaded service cap")
+        return self.memory - (self.tasks - 1 - workers) * self.worker_bytes
+
+
+def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
+    """Resolve the loaded PHP service for each registration-owned FPM slice.
+    Why: Only a correctly bound service may spend a tenant's memory and worker credit.
+    Args: branches maps positive registration IDs to their active FPM-only slices.
+    How: Ask systemd for loaded service properties in bounded batches. Match the inherited listener, unit, slice and finite no-swap ceiling before accepting the service.
+    Returns: Serving identities and current systemd state. Incomplete or inconsistent inventory raises before lending.
+    """
+    by_unit = {f"ls-tenant-fpm@{number}.service": branch for number, branch in branches.items()}
+    units = sorted(by_unit)
+    result: list[TenantMaster] = []
+    seen: set[str] = set()
+    fields = "Id,LoadState,ActiveState,Job,Slice,MemoryMax,MemorySwapMax,TasksMax,Environment,NeedDaemonReload"
+    for offset in range(0, len(units), 64):
+        output = subprocess.check_output(["/usr/bin/systemctl", "show", "--all", "-p", fields,
+                                          *units[offset:offset + 64]], text=True, timeout=5)
+        for block in output.strip().split("\n\n"):
+            props = dict(row.split("=", 1) for row in block.splitlines())
+            unit = props.get("Id", "")
+            branch = by_unit.get(unit)
+            environment = props.get("Environment", "").split()
+            descriptor = re.fullmatch(r"FPM_SOCKETS=(/run/php/[^ =]+\.sock)=3", environment[0]) if environment else None
+            if (branch is None or descriptor is None or not LISTENER.fullmatch(descriptor[1]) or
+                    props.get("LoadState") != "loaded" or props.get("NeedDaemonReload") != "no" or
+                    props.get("Slice") != branch.name or props.get("MemorySwapMax") != "0" or
+                    descriptor[1] in seen):
+                raise ValueError(f"{unit}: inconsistent tenant FPM service or listener")
+            memory = int(props.get("MemoryMax", ""))
+            if memory <= 0 or memory % os.sysconf("SC_PAGE_SIZE"):
+                raise ValueError(f"{unit}: expected a finite page-aligned service RAM limit")
+            if int((branch.parent / "memory.max").read_text()) < memory or int((branch.parent / "memory.swap.max").read_text()):
+                raise ValueError(f"{unit}: expected the admitted parent memory boundary")
+            seen.add(descriptor[1])
+            tasks = int(props["TasksMax"])
+            worker = re.fullmatch(r"LS_FPM_WORKER_BYTES=([1-9][0-9]{0,15})", environment[1]) if len(environment) == 2 else None
+            if not worker or tasks < 2:
+                raise ValueError(f"{unit}: expected a priced master and at least one worker")
+            worker_bytes = int(worker[1])
+            if worker_bytes % os.sysconf("SC_PAGE_SIZE") or memory <= worker_bytes * (tasks - 1):
+                raise ValueError(f"{unit}: invalid worker price for the service ceiling")
+            result.append(TenantMaster(unit, descriptor[1], branch, memory, tasks, worker_bytes, props["ActiveState"], props["Job"]))
+    if {master.unit for master in result} != set(units):
+        raise ValueError("Incomplete tenant FPM service inventory")
+    return result
+
+
+def dispatch_tenant_master(masters: list[TenantMaster], demand: Collection[str], legacy: Collection[Path],
+                           policy: SharedPhpPolicy) -> None:
+    """Start one funded listener or release one idle donor per scheduling pass.
+    Why: Cold clients need their original socket and a complete grant. The allocator must reconstruct both after restart.
+    Args: masters contains every loaded tenant service, demand orders the nonempty listeners, legacy contains separately priced version cgroups and policy bounds workers and bytes.
+    How: Replay a cold grant before starting PHP. Keep idle grants inside the warm allowance. On shortage stop an idle donor gracefully, then withdraw its credit while preserving its listener.
+    Returns: None. Busy services retain their grants. Uncertain service or kernel state raises without reassigning the affected credit.
+    """
+    branches = [master.group for master in masters]
+    by_socket = {master.socket: master for master in masters}
+    page = os.sysconf("SC_PAGE_SIZE")
+    cold = next((master for path in demand if (master := by_socket.get(path))
+                 and master.grant_bytes(1) + (len(branches) - 1) * page <= policy.tenant_bytes and not master.job
+                 and (master.state in {"inactive", "failed"} or master.state == "active" and
+                      int((master.group / "pids.max").read_text()) == 1)), None)
+    if cold and fund_cold_master(cold.group, branches, legacy, cold.grant_bytes(1), policy.tenant_bytes, policy.workers):
+        if cold.state == "active":
+            # A previous allocator may have stopped after closing this master's fork gate.
+            with socket.socket(socket.AF_UNIX) as wake:
+                wake.settimeout(0.25)
+                wake.connect(cold.socket)
+        else:
+            subprocess.run(["/usr/bin/systemctl", "start", "--no-block", cold.unit], timeout=5, check=True)
+        return
+    active = [by_socket[path] for path in demand if path in by_socket and by_socket[path].state == "active"]
+    for master in active:
+        limit = int((master.group / "pids.max").read_text())
+        if (1 < limit < master.tasks and
+                fund_cold_master(master.group, branches, legacy, master.grant_bytes(limit),
+                                 policy.tenant_bytes, policy.workers, workers=limit)):
+            with socket.socket(socket.AF_UNIX) as wake:
+                wake.settimeout(0.25)
+                wake.connect(master.socket)
+            return
+    retained = 0
+    for master in masters:
+        if master.job or master.socket in demand:
+            continue
+        if master.state in {"inactive", "failed"}:
+            if int((master.group / "pids.max").read_text()) != 1 or int((master.group / "memory.max").read_text()) != page:
+                release_cold_master(master.group)
+            continue
+        if master.state != "active" or int((master.group / "pids.current").read_text()) != 1:
+            continue
+        # Close the fork race before stopping. A worker accepted during the check keeps its existing grant.
+        current_limit = int((master.group / "memory.max").read_text())
+        released_slots = int((master.group / "pids.max").read_text()) > 1
+        if released_slots:
+            set_start_credit(master.group, current_limit, 1)
+        if int((master.group / "pids.current").read_text()) != 1:
+            continue
+        usage = int((master.group / "memory.current").read_text())
+        warm = max(master.grant_bytes(0), ((usage + page - 1) // page) * page)
+        retained += warm
+        if retained <= policy.warm_bytes:
+            if warm < current_limit:
+                set_start_credit(master.group, warm, 1)
+            # Reprice the waiting site before discarding caches that may now fit beside it.
+            if not cold or released_slots or warm < current_limit:
+                continue
+        subprocess.run(["/usr/bin/systemctl", "stop", master.unit], check=True, timeout=8)
+        release_cold_master(master.group)
+        return
 
 
 def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:
@@ -242,18 +379,22 @@ def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:
     return active
 
 
-def waiting(groups: dict[str, Path]) -> dict[str, str]:
+def waiting(groups: dict[str, Path], tenants: Collection[TenantMaster] = ()) -> dict[str, str]:
     """Identify pending connections on managed tenant listeners.
     Why: A parked FPM master can miss the original listen event while another master holds its slots.
-    Args: groups contains active managed PHP versions.
-    How: Read kernel Unix listen queues and bind each nonempty socket to its root-controlled pool file.
-    Returns: Socket paths mapped to versions. A failed kernel inventory raises an error.
+    Args: groups contains active managed PHP versions and tenants contains loaded registration-bound listeners.
+    How: Read kernel Unix listen queues once. Match each socket against its serving unit or root-controlled per-version pool.
+    Returns: Socket paths mapped to tenant unit names or PHP versions. A failed kernel inventory raises an error.
     """
     rows = subprocess.check_output(["/usr/bin/ss", "-xlnH"], text=True, timeout=3)
     result: dict[str, str] = {}
+    by_socket = {tenant.socket: tenant.unit for tenant in tenants}
     for line in rows.splitlines():
         fields = line.split()
         if len(fields) < 5 or fields[1] != "LISTEN" or fields[2] == "0":
+            continue
+        if fields[4] in by_socket:
+            result[fields[4]] = by_socket[fields[4]]
             continue
         match = LISTENER.fullmatch(fields[4])
         if match and match[1] in groups:
@@ -276,13 +417,17 @@ def serve() -> None:
     spare: dict[str, int] = {}
     next_idle_scan = 0.0
     policy_error = ""
+    tenant_error = ""
     retiring: set[int] = set()
     while True:
         groups = {m[1]: path for path in GROUPS.glob("ls-shared-fpm@*.service")
                   if (m := UNIT.fullmatch(path.name)) and (path / "pids.max").is_file()}
-        if groups:
+        branches = tenant_fpm_slices(Path("/"))
+        if groups or branches:
+            policy = None
             try:
-                slots = shared_worker_limit(POLICY)
+                policy = shared_php_policy(POLICY)
+                slots = policy.workers
                 policy_error = ""
             except (OSError, ValueError) as error:
                 if str(error) != policy_error:
@@ -295,21 +440,38 @@ def serve() -> None:
             # An idle host needs an occasional queue scan to catch a missed listen event.
             now = time.monotonic()
             scan = bool(queue) or now >= next_idle_scan or any(value == 0 for value in spare.values())
-            pending = waiting(groups) if scan else {}
+            tenants: list[TenantMaster] = []
+            if scan and branches and policy:
+                try:
+                    tenants = loaded_tenant_masters(branches)
+                    tenant_error = ""
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # A half-loaded tenant unit cannot receive credit. Continue serving existing version pools.
+                    if str(error) != tenant_error:
+                        tenant_error = str(error)
+                        print(f"Tenant PHP inventory: {error}", file=sys.stderr, flush=True)
+            pending = waiting(groups, tenants) if scan else {}
             if scan:
                 next_idle_scan = now + 1
             queue = deque(path for path in queue if path in pending)
             queue.extend(path for path in pending if path not in queue)
             pulses = {path: pulses.get(path, 0) for path in queue}
-            order = list(dict.fromkeys(pending[path] for path in queue)) or sorted(groups)
+            order = list(dict.fromkeys(pending[path] for path in queue if pending[path] in groups)) or sorted(groups)
             parked = requested_park(groups)
             if parked is not None:
                 order = [version for version in order if version != parked] or sorted(groups.keys() - {parked})
-            spare = ceilings(groups, order, slots)
+            held = held_workers(branches.values())
+            needs_slot = any(master.socket in pending and int((master.group / "pids.max").read_text()) < master.tasks
+                             and policy and master.grant_bytes(1) <= policy.tenant_bytes for master in tenants)
+            spare = ceilings(groups, order, max(0, slots - held - int(needs_slot)))
             if pending or parked is not None:
                 retiring = drain_excess(groups, retiring)
+            if tenants and policy:
+                dispatch_tenant_master(tenants, queue, groups.values(), policy)
             for path in tuple(queue):
                 version = pending[path]
+                if version not in groups:
+                    continue
                 if spare[version] == 0:
                     pulses[path] = 0
                 elif pulses[path] < 3:

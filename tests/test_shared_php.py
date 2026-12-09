@@ -15,6 +15,19 @@ import php_pool
 
 
 class SharedPhpTests(unittest.TestCase):
+    def test_operator_budget_rejects_duplicate_limits_and_excess_retention(self):
+        from capacity import MIB, SharedPhpPolicy, shared_php_policy
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "shared-php.conf"
+            self.assertEqual(shared_php_policy(path), SharedPhpPolicy(4, 0, 0))
+            path.touch(mode=0o600)
+            path.write_text("shared_workers=8\ntenant_fpm_mib=720\nwarm_master_mib=400\n")
+            self.assertEqual(shared_php_policy(path), SharedPhpPolicy(8, 720 * MIB, 400 * MIB))
+            for extra in ("warm_master_mib=721", "tenant_fpm_mib=-1", "unknown=1", "shared_workers=1"):
+                path.write_text("shared_workers=8\ntenant_fpm_mib=720\n" + extra + "\n")
+                with self.assertRaises(ValueError):
+                    shared_php_policy(path)
+
     def test_start_credit_prices_donor_residue_and_legacy_workers_before_writing(self):
         page = shared_php.os.sysconf("SC_PAGE_SIZE")
         with tempfile.TemporaryDirectory() as scratch:
@@ -33,14 +46,15 @@ class SharedPhpTests(unittest.TestCase):
                 self.assertFalse(admit(25 * page, 2))
                 publish.assert_not_called()
                 self.assertTrue(admit(25 * page, 3))
-                publish.assert_called_once_with(cold, 20 * page, 2)
+                self.assertEqual([entry.args for entry in publish.call_args_list],
+                                 [(cold, 20 * page, 1), (cold, 20 * page, 2)])
                 (donor / "memory.swap.max").write_text("max")
                 with self.assertRaises(ValueError):
                     admit(25 * page, 3)
                 (donor / "cgroup.events").write_text("populated 1\n")
                 with self.assertRaisesRegex(ValueError, "still occupies"):
                     shared_php.release_cold_master(donor)
-                publish.assert_called_once()
+                self.assertEqual(publish.call_count, 2)
 
     def test_shared_retirement_checks_identity_and_replays_last_pool(self):
         with tempfile.TemporaryDirectory() as scratch:

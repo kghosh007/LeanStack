@@ -48,16 +48,16 @@ def publish_exact(path: Path, body: str) -> None:
 
 
 def serving_units(number: int, version: str, user: str, stamp: str, fpm_bytes: int,
-                  worker_bytes: int, children: int, dedicated: bool) -> dict[str, str]:
+                  worker_bytes: int, children: int, dedicated: bool, tag: str = "") -> dict[str, str]:
     """Render the registration-owned PHP units for a checked pool.
     Why: Creation, promotion and rollback must agree on the exact files they own.
-    Args: number identifies the site, version and user select its PHP pool, stamp binds its receipt, fpm_bytes and worker_bytes are page-aligned limits, children is the worker cap and dedicated selects fixed funding.
+    Args: number identifies the site, version and user select its PHP pool, stamp binds its receipt, fpm_bytes and worker_bytes are page-aligned limits, children is the worker cap dedicated selects fixed funding and tag distinguishes an overlapping PHP generation.
     How: Keep the same service and listener names in both placements. Only shared grants belong to the lender.
     Returns: Unit filenames and complete contents. The caller publishes and verifies the generation.
     """
-    branch = f"lstenant-{number}-{'dedicated' if dedicated else 'fpm'}.slice"
-    service = f"ls-tenant-fpm@{number}"
-    park = f"ls-tenant-park@{number}.service"
+    branch = f"lstenant-{number}-{tag}{'dedicated' if dedicated else 'fpm'}.slice"
+    service = f"ls-tenant-fpm@{number}{tag}"
+    park = f"ls-tenant-park@{number}{tag}.service"
     socket = f"/run/php/php{version}-{user}.sock"
     config = Path("/etc/php") / version / "fpm/leanstack-tenants" / user / "php-fpm.conf"
     memory = fpm_bytes if dedicated else os.sysconf("SC_PAGE_SIZE")

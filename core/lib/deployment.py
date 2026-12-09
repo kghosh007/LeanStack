@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "cron.py", "tenant_config.py", "log_rotation.py",
            "bridge_retirement.py", "tenant_file.py", "angie_tls.py", "tenant_grants.py", "php_extensions.py", "php_pool.py",
-           "tenant_permissions.py", "shared_php.py", "tenant_fpm.py", "tenant_retirement.py", "tenant_resize.py", "php_switch.py", "package_drain.py", "placement_migration.py")
+           "tenant_permissions.py", "shared_php.py", "tenant_fpm.py", "tenant_retirement.py", "tenant_resize.py", "tenant_switch.py", "php_switch.py", "package_drain.py", "placement_migration.py")
 COMMANDS = ("lsctl", "ls-upgrade", "ls-gatekeeper", "ls-nginx-linter", "ls-cron-queue",
             "ls-cf-sync", "ls-watcher", "ls-autoupdate", "ls-db-tune", "ls-valkey-sockets")
 BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service",

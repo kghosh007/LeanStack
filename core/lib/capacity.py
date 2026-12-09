@@ -478,6 +478,27 @@ class RegisteredSite:
     managed_shared: bool
     tenant_master: bool = False
 
+    tag: str = ""  # Version-scoped units allow both PHP masters to serve during a switch.
+
+    @property
+    def unit_key(self) -> str:
+        """Return the systemd instance for the registered serving generation.
+        Why: Concurrent PHP versions need distinct services under the same tenant.
+        Args: None.
+        How: Append the validated PHP generation tag to the stable registration ID.
+        Returns: The systemd instance string, including the original numeric-only layout.
+        """
+        return f"{self.site_id}{self.tag}"
+
+    def fpm_slice(self, dedicated: bool) -> str:
+        """Name the serving slice below this registration's shared job boundary.
+        Why: Each running PHP generation needs separate worker and memory accounting.
+        Args: dedicated selects permanently funded workers or the shared lender.
+        How: Bind the branch suffix to the registered PHP generation.
+        Returns: The systemd slice unit name.
+        """
+        return f"lstenant-{self.site_id}-{self.tag}{'dedicated' if dedicated else 'fpm'}.slice"
+
 
 def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
     """Read registered PHP policy from a current or legacy registry.
@@ -492,20 +513,23 @@ def _registered_sites(registry: Path) -> dict[str, RegisteredSite]:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
         floor = "reserved_workers" if "reserved_workers" in columns else "0"
         managed = "pool_type" if "pool_type" in columns else "NULL"
-        rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor}, {managed} FROM sites")
+        tag = "tenant_php_tag" if "tenant_php_tag" in columns else "''"
+        rows = conn.execute(f"SELECT id, domain, user, php_version, pool_mode, memory_limit, {floor}, {managed}, {tag} FROM sites")
         sites: dict[str, RegisteredSite] = {}
         users: set[str] = set()
-        for key, domain, user, version, mode, limit, workers, managed_pool in rows:
+        for key, domain, user, version, mode, limit, workers, managed_pool, suffix in rows:
             if (type(key) is not int or key < 1 or not isinstance(domain, str) or not domain or
                     not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) or
                     not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", version) or
                     mode not in {"ondemand", "dynamic", "static"} or domain in sites or user in users):
                 raise ValueError(f"{registry}: ambiguous registered PHP identity for {domain}")
+            if not isinstance(suffix, str) or suffix not in ("", "v" + version.replace(".", "")):
+                raise ValueError(f"{registry}: invalid PHP generation for {domain}")
             if type(workers) is not int or not 0 <= workers <= 999_999_999:
                 raise ValueError(f"{registry}: invalid reserved worker floor for {domain}")
             sites[domain] = RegisteredSite(key, user, version, mode,
                                            parse_memory_limit(limit, f"{registry}: {domain} memory_limit"), workers,
-                                           managed_pool == "shared-master", managed_pool == "tenant-master")
+                                           managed_pool == "shared-master", managed_pool == "tenant-master", suffix)
             users.add(user)
     return sites
 
@@ -1130,6 +1154,8 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
                     and db.execute("SELECT 1 FROM pending_site_accounts WHERE tenant_limits IS NOT NULL "
                                    "AND domain<>? LIMIT 1", (domain,)).fetchone()):
                 raise ValueError("Resume the pending private PHP creation before admitting another allocation")
+    if next(registry.parent.glob("php-switch-*/private.json"), None) is not None:
+        raise ValueError("Resume the pending private PHP version switch before changing capacity")
     limit = parse_memory_limit(raw_limit, f"{domain}: memory_limit")
     if not re.fullmatch(r"8\.[1-5]", version):
         raise ValueError(f"{domain}: unsupported PHP version {version!r}")
@@ -1343,21 +1369,21 @@ def shared_worker_limit(path: Path) -> int:
     return shared_php_policy(path).workers
 
 
-def tenant_fpm_slices(root: Path, *, dedicated: bool = False) -> dict[int, Path]:
+def tenant_fpm_slices(root: Path, *, dedicated: bool = False) -> dict[str, Path]:
     """Locate persistent FPM slices belonging to individual registrations.
     Why: A cold reservation remains charged even while the serving process is absent.
     Args: root selects the live host or a remapped cgroup fixture. dedicated selects branches with permanent reservations outside the shared lender.
     How: Match each FPM child slice to its numeric tenant parent.
     Returns: Registration IDs and kernel directories, empty on older layouts. An unexpected parent raises.
     """
-    found: dict[int, Path] = {}
+    found: dict[str, Path] = {}
     parent = root / "sys/fs/cgroup/lstenant.slice"
     suffix = "dedicated" if dedicated else "fpm"
-    for branch in parent.glob(f"lstenant-*.slice/lstenant-*-{suffix}.slice"):
-        match = re.fullmatch(r"lstenant-([1-9][0-9]{0,18})-" + suffix + r"\.slice", branch.name)
+    for branch in parent.glob(f"lstenant-*.slice/lstenant-*-*{suffix}.slice"):
+        match = re.fullmatch(r"lstenant-([1-9][0-9]{0,18})-(v8[1-5])?" + suffix + r"\.slice", branch.name)
         if not match or branch.parent.name != f"lstenant-{match[1]}.slice":
             raise ValueError(f"{branch}: unrecognized tenant FPM cgroup")
-        found[int(match[1])] = branch
+        found[match[1] + (match[2] or "")] = branch
     return found
 
 
@@ -1422,7 +1448,7 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
     """
     from shared_php import loaded_tenant_masters
 
-    selected = {row.site_id: domain for domain, row in sites.items() if row.tenant_master}
+    selected = {row.unit_key: domain for domain, row in sites.items() if row.tenant_master}
     branches = tenant_fpm_slices(root)
     fixed = tenant_fpm_slices(root, dedicated=True)
     if set(branches) & set(fixed) or set(fixed) != {n for n, d in selected.items() if sites[d].reserved_workers}:
@@ -1436,8 +1462,9 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
         receipts = dict(db.execute("SELECT id,tenant_limits FROM sites WHERE pool_type='tenant-master'"))
     masters = {master.group: master for master in loaded_tenant_masters(branches)}
     output: dict[str, TenantRam] = {}
-    for number, domain in selected.items():
-        branch = branches[number]
+    for key, domain in selected.items():
+        number = sites[domain].site_id
+        branch = branches[key]
         master = masters[branch]
         row = sites[domain]
         pool = inventory.pools[inventory.registered[domain]]
@@ -1462,13 +1489,13 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
         if (not 0 < limit <= full or not 0 < tasks <= master.tasks or
                 tasks > 1 and limit < master.grant_bytes(tasks - 1) or int((branch / "memory.swap.max").read_text())):
             raise ValueError(f"{domain}: conflicting kernel grant for tenant PHP")
-        if number in fixed and (limit != full or tasks != master.tasks):
+        if key in fixed and (limit != full or tasks != master.tasks):
             raise ValueError(f"{domain}: missing dedicated PHP worker or RAM reservation")
         output[domain] = TenantRam(site_id=number, service_bytes=full, grant_bytes=limit,
                                    charged_bytes=max(limit, int((branch / "memory.current").read_text())),
                                    worker_slots=max(tasks, int((branch / "pids.current").read_text())) - 1,
                                    parent_bytes=parent_bytes, job_bytes=job)
-    if sum(entry["charged_bytes"] for entry in output.values() if entry["site_id"] not in fixed) > allowance:
+    if sum(entry["charged_bytes"] for domain, entry in output.items() if not sites[domain].reserved_workers) > allowance:
         raise ValueError("Existing tenant PHP grants exceed the admitted host allowance")
     return output
 
@@ -1752,6 +1779,8 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
             retiring = conn.execute("SELECT 1 FROM pending_site_deletions WHERE site_id=? OR domain=?", (site.site_id, options.domain))
             if retiring.fetchone():
                 raise ValueError("Site retirement is pending for the selected registration")
+    if next(registry.parent.glob("php-switch-*/private.json"), None) is not None:
+        raise ValueError("Resume the pending private PHP switch before another placement")
     floor = site.reserved_workers if options.placement is None else 0
     if options.workers is not None:
         floor = _positive_count(options.workers, "--workers")
@@ -1867,6 +1896,8 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
     sites = _registered_sites(registry)
     if not sites and not admitted_shared_bytes(root):
         return False
+    if next(registry.parent.glob("php-switch-*/private.json"), None) is not None:
+        raise ValueError("Resume the private PHP switch before changing host commitments")
     total, cores, profile = host_profile(root)
     services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
     directories = _version_directories(root / "etc/php")

@@ -129,7 +129,7 @@ def baseline(rows):
         print(row["domain"], row["id"], row["user"], uid, command("id", "-G", row["user"]), row["pool_type"], file.parent)
 
 
-def serving(rows):
+def serving(rows, *, private_tags=None):
     for row in rows:
         file, sock = paths(row)
         tenant(row, "rm", "-f", file.with_name("pl02-fpm.json"))
@@ -139,10 +139,14 @@ def serving(rows):
         assert (pid / "cmdline").read_bytes().rstrip(b"\0").strip() == b"php-fpm: pool " + row["user"].encode()
         version = row["php_version"]
         unit = f"ls-shared-fpm@{version}.service" if row["pool_type"] == "shared-master" else f"php{version}-fpm.service"
+        if row["pool_type"] == "tenant-master":
+            unit = f"ls-tenant-fpm@{row['id']}{private_tags[row['domain']]}.service"
         group = command("systemctl", "show", "-p", "ControlGroup", "--value", unit)
         assert group and (pid / "cgroup").read_text().strip() == "0::" + group
         root = Path("/etc/php") / version / "fpm"
         pool = root / ("leanstack-shared" if row["pool_type"] == "shared-master" else "") / "pool.d" / (row["user"] + ".conf")
+        if row["pool_type"] == "tenant-master":
+            pool = root / "leanstack-tenants" / row["user"] / "pool.d" / (row["user"] + ".conf")
         route = Path("/etc/angie/http.d") / (row["domain"] + ".conf")
         assert f"listen = {sock}" in pool.read_text().splitlines() and f"fastcgi_pass unix:{sock};" in route.read_text()
         assert all(item.stat().st_uid == 0 and not item.stat().st_mode & 0o022 for item in (pool, pool.parent, route, route.parent))
@@ -217,13 +221,14 @@ def services(rows, *, seed=True):
                   '"pl02_fixture")),$r->get($key)]);') == json.dumps([row["db_name"]] * 3, separators=(",", ":"))
 
 
-def wp_isolation(rows):
+def wp_isolation(rows, *, check_create=True):
     from capacity import cron_job_ceiling, tenant_job_slice
     from provisioning_wp import provisioning_command
 
     for row in rows:
         # Retain the actual creation receipt. The second launch adds peers created later.
-        receipt(row, "provision")
+        if check_create:
+            receipt(row, "provision")
         directory = row["site_path"]
         version = row["php_version"]
         parent, limit = tenant_job_slice(Path("/"), row["id"])

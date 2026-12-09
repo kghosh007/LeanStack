@@ -26,22 +26,21 @@ def runtime_files(h: Handoff) -> dict[str, Path]:
     """
     system = Path("/etc/systemd/system")
     number = h.site.site_id
-    service = f"ls-tenant-fpm@{number}"
-    suffix = "dedicated" if h.site.reserved_workers else "fpm"
-    names = (service + ".socket", service + ".service", f"ls-tenant-park@{number}.service",
-             f"lstenant-{number}-{suffix}.slice", f"lstenant-{number}.slice")
+    service = f"ls-tenant-fpm@{h.site.unit_key}"
+    names = (service + ".socket", service + ".service", f"ls-tenant-park@{h.site.unit_key}.service",
+             h.site.fpm_slice(bool(h.site.reserved_workers)), f"lstenant-{number}.slice")
     return {**{name: system / name for name in names},
             "php-fpm.conf": h.pool.parent.parent / "php-fpm.conf", h.pool.name: h.pool}
 
 
-def clean_grants(number: int, *, remove: bool) -> None:
+def clean_grants(number: int, *, remove: bool, tag: str = "") -> None:
     """Identify systemd's two runtime grant overrides for one shared PHP slice.
     Why: Runtime properties can survive the unit and cause a retired registration to remain loaded.
-    Args: number is the verified registration and remove is true only after stopping the owning services and slices.
+    Args: number is the verified registration tag selects its PHP generation and remove is true only after stopping the owning services and slices.
     How: Check root-owned physical paths and systemd-generated property text. Delete only the known two files, retaining unrelated overrides for operator review.
     Returns: None for absent or verified grants. Unknown content raises before touching it.
     """
-    directory = Path("/run/systemd/system.control") / f"lstenant-{number}-fpm.slice.d"
+    directory = Path("/run/systemd/system.control") / f"lstenant-{number}-{tag}fpm.slice.d"
     if not os.path.lexists(directory):
         return
     if directory.resolve() != directory or not directory.is_dir() or directory.stat().st_uid or directory.stat().st_mode & 0o022:
@@ -77,7 +76,7 @@ def retirement(registry: Path, domain: str, number: int, *, withdraw: bool, lock
     if os.path.lexists(h.pool.with_suffix(".conf.bak")):
         raise ValueError("Resume the private PHP resize before retirement")
     files = runtime_files(h)
-    clean_grants(number, remove=False)
+    clean_grants(number, remove=False, tag=site.tag)
     with closing(sqlite3.connect(registry.as_uri() + "?mode=rw", uri=True)) as db, db:
         cols = {entry[1] for entry in db.execute("PRAGMA table_info(pending_site_deletions)")}
         row = None
@@ -114,14 +113,14 @@ def retirement(registry: Path, domain: str, number: int, *, withdraw: bool, lock
             raise ValueError(f"Private PHP retirement ownership changed: {path}")
     if not withdraw:
         return
-    prefix = f"ls-tenant-fpm@{number}"
+    prefix = f"ls-tenant-fpm@{site.unit_key}"
     listener = prefix + ".socket"
     if files[listener].exists():
         subprocess.run(["systemctl", "disable", "--now", listener], check=True, timeout=30)
     for name, path in files.items():
         if path.exists() and path.suffix in (".service", ".slice"):
             subprocess.run(["systemctl", "stop", name], check=True, timeout=90)
-    clean_grants(number, remove=True)
+    clean_grants(number, remove=True, tag=site.tag)
     if listening(h.socket) or os.path.lexists(h.socket):
         raise ValueError("Private PHP listener survived withdrawal")
     for name, path in files.items():

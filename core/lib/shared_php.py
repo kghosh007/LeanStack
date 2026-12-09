@@ -229,7 +229,7 @@ class TenantMaster:
         return self.memory - (self.tasks - 1 - workers) * self.worker_bytes
 
 
-def loaded_tenant_masters(branches: dict[int, Path], *, scheduling: bool = False) -> list[TenantMaster]:
+def loaded_tenant_masters(branches: dict[str, Path], *, scheduling: bool = False) -> list[TenantMaster]:
     """Resolve the loaded PHP service for each registration-owned FPM slice.
     Why: Only a correctly bound service may spend a tenant's memory and worker credit.
     Args: branches maps registration IDs to their active FPM slices. scheduling skips transitioning services while their branch still counts against the host grant.
@@ -251,8 +251,8 @@ def loaded_tenant_masters(branches: dict[int, Path], *, scheduling: bool = False
             branch = by_unit.get(unit)
             environment = props.get("Environment", "").split()
             descriptor = re.fullmatch(r"FPM_SOCKETS=(/run/php/[^ =]+\.sock)=3", environment[0]) if environment else None
-            if scheduling and branch is not None and branch.name.endswith("-fpm.slice"):
-                fixed = branch.name.removesuffix("-fpm.slice") + "-dedicated.slice"
+            if scheduling and branch is not None and branch.name.endswith("fpm.slice"):
+                fixed = branch.name.removesuffix("fpm.slice") + "dedicated.slice"
                 # The private listener survives daemon-reload. Do not lend to a changing service.
                 # Its entire old branch still counts against every other worker and RAM grant.
                 if (props.get("Slice") == fixed or props.get("NeedDaemonReload") == "yes" or

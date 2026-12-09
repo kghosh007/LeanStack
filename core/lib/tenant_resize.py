@@ -53,7 +53,7 @@ def prepare(h: Handoff, journal: Path, mode: str, count: str, lock: MaintenanceL
     cache = plan.inventory.instances[pool.instance]
     size = kernel_job_ceiling(FPM_MASTER_BYTES + cache.opcache + cache.apcu + cache.jit + cap * (pool.memory_limit + NATIVE_WORKER_BYTES))
     stamp = f"# LeanStack registration {site.site_id} ({mark})\n"
-    units = serving_units(site.site_id, site.version, site.owner, stamp, size, worker, cap, dedicated)
+    units = serving_units(site.site_id, site.version, site.owner, stamp, size, worker, cap, dedicated, site.tag)
     parent = f"lstenant-{site.site_id}.slice"
     for generated, amount in ((units, size), (old_units, previous)):
         generated[parent] = stamp + f"[Slice]\nMemoryMax={amount + 2 * job}\nMemorySwapMax=0\n"
@@ -114,9 +114,9 @@ def resize(registry: Path, domain: str, mode: str, count: str, lock: Maintenance
     if ([record[key] for key in ("id", "domain", "user", "php")] != [site.site_id, domain, site.owner, site.version]
             or mode and mode != record["mode"] or count and int(count) != record["count"]):
         raise ValueError("Resume the pending private PHP resize with its original settings")
-    service = f"ls-tenant-fpm@{site.site_id}.service"
+    service = f"ls-tenant-fpm@{site.unit_key}.service"
     parent = f"lstenant-{site.site_id}.slice"
-    branch = f"lstenant-{site.site_id}-{'dedicated' if site.reserved_workers else 'fpm'}.slice"
+    branch = site.fpm_slice(bool(site.reserved_workers))
     system = Path("/etc/systemd/system")
     allowed = {h.pool.name: h.pool, **{name: system / name for name in (parent, branch, service)}}
     for name, pair in record["files"].items():
@@ -150,7 +150,7 @@ def resize(registry: Path, domain: str, mode: str, count: str, lock: Maintenance
                 subprocess.run(["systemctl", "start", service], check=True, timeout=20)
             verify_fpm_revision(h.socket, Path("/home") / site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",
                                 domain, Path("/etc/angie/tenant-custom") / domain / ".leanstack-status")
-            loaded, = loaded_tenant_masters({site.site_id: group})
+            loaded, = loaded_tenant_masters({site.unit_key: group})
             size, job, _ = json.loads(record["new"])
             if (loaded.memory != size or loaded.tasks != record["count"] + 1 or
                     int((group.parent / "memory.max").read_text()) != size + 2 * job or

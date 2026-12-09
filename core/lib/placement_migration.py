@@ -116,7 +116,7 @@ def private_units(h: Handoff, *, shared: bool) -> dict[str, str]:
         raise ValueError("Private PHP pool identity changed")
     stamp = f"# LeanStack registration {h.site.site_id} ({sizes[2]})\n"
     return serving_units(h.site.site_id, h.site.version, h.site.owner, stamp, sizes[0],
-                         kernel_job_ceiling(pool.memory_limit + NATIVE_WORKER_BYTES), pool.children, not shared)
+                         kernel_job_ceiling(pool.memory_limit + NATIVE_WORKER_BYTES), pool.children, not shared, h.site.tag)
 
 
 def unit_body(path: Path) -> str | None:
@@ -150,7 +150,7 @@ def drain_private(h: Handoff, service: str) -> None:
     fd = os.pidfd_open(pid)
     try:
         group = (proc / "cgroup").read_text().strip()
-        prefix = f"0::/lstenant.slice/lstenant-{h.site.site_id}.slice/lstenant-{h.site.site_id}-"
+        prefix = f"0::/lstenant.slice/lstenant-{h.site.site_id}.slice/lstenant-{h.site.site_id}-{h.site.tag}"
         config = h.pool.parent.parent / "php-fpm.conf"
         if (group not in {prefix + suffix + ".slice/" + service for suffix in ("dedicated", "fpm")} or
                 (proc / "cmdline").read_bytes().split(b"\0", 1)[0] != f"php-fpm: master process ({config})".encode()):
@@ -200,7 +200,7 @@ def move_private(h: Handoff, shared: bool, original: dict[str, str]) -> None:
     for name in target.keys() | opposite.keys():
         if unit_body(system / name) not in (target.get(name), opposite.get(name)):
             raise ValueError(f"Unrecognized private PHP unit {name}")
-    service = f"ls-tenant-fpm@{h.site.site_id}.service"
+    service = f"ls-tenant-fpm@{h.site.unit_key}.service"
     branch = next(name for name in target if name.endswith(".slice"))
     retired = next(name for name in opposite if name.endswith(".slice"))
     parent = Path("/sys/fs/cgroup/lstenant.slice") / f"lstenant-{h.site.site_id}.slice"
@@ -209,7 +209,7 @@ def move_private(h: Handoff, shared: bool, original: dict[str, str]) -> None:
         raise ValueError("Missing private PHP listener")
     if any(unit_body(system / name) != body for name, body in target.items()) or (system / retired).exists():
         drain_private(h, service)
-        if retired.endswith("-fpm.slice") and (parent / retired).is_dir():
+        if retired.endswith("fpm.slice") and (parent / retired).is_dir():
             # systemd retains runtime properties after a stop. A later demotion must start parked.
             release_cold_master(parent / retired)
         # An active socket retains the listening FD while its unit dependencies change.
@@ -234,7 +234,7 @@ def move_private(h: Handoff, shared: bool, original: dict[str, str]) -> None:
         subprocess.run(["systemctl", "start", "ls-shared-php.service"], check=True, timeout=15)
     else:
         subprocess.run(["systemctl", "start", service], check=True, timeout=20)
-    master, = loaded_tenant_masters({h.site.site_id: parent / branch})
+    master, = loaded_tenant_masters({h.site.unit_key: parent / branch})
     task_limit = master.group / master.unit / "pids.max"
     if task_limit.exists() and task_limit.read_text().strip() == "1":
         # Recovery after controller death while the private service was draining.

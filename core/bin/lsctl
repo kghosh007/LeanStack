@@ -2118,6 +2118,11 @@ else:
             echo "ERROR: Resume the pending placement before changing this tenant." >&2
             exit 1
         fi
+        if [[ "$POOL_TYPE" == tenant-master ]]; then
+            [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Private PHP switching requires the installed runtime." >&2; exit 1; }
+            leanstack_maintenance_external python3 "${LIB_DIR}/php_extensions.py" "$NEW_PHP"
+            exec python3 -I "${LIB_DIR}/tenant_switch.py" "$DB_FILE" "$DOMAIN" "$NEW_PHP"
+        fi
         SWITCH_RECORD="$DB_DIR/php-switch-$SITE_ID"
         if [[ -e "$SWITCH_RECORD" || -L "$SWITCH_RECORD" ]]; then
             OLD_PHP=$(switch_record inspect "$REGISTERED_PHP")

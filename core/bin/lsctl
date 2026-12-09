@@ -132,10 +132,12 @@ site_resource_paths() {
 
 # Check capacity under the current maintenance lease before changing a tenant.
 # Args: operation, PHP version, requested worker cap, pool file, socket and optional create placement.
-# Stdout: Admitted per-site worker count. Creation also reports host planning details on stderr.
+# Stdout: Admitted worker count, followed on create by the WP-CLI kernel ceiling in bytes. Diagnostics use stderr.
 # Returns: Nonzero for an invalid or unfunded proposal.
 admit_site_capacity() {
-    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" admit \
+    local operation=admit
+    if [[ "$1" == create ]]; then operation=admit-create-job; fi
+    leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" "$operation" \
         "${LEANSTACK_ROOT:-/}" "$DB_FILE" "$1" "$DOMAIN" "$2" "$MEMORY_LIMIT" "$3" \
         "$4" "$5" "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR" "${@:6}"
 }
@@ -877,6 +879,10 @@ create_cleanup_user() {
 # Returns: zero after attempted services release the route and tenant processes drain, otherwise nonzero.
 create_withdraw_services() {
     local path attempt status
+    if [[ -d "${LEANSTACK_ROOT:-}/sys/fs/cgroup/system.slice/ls-wp-provision.service" ]]; then
+        echo "ERROR: Provisioning WP-CLI still owns a live cgroup. Retry after the service exits." >&2
+        return 75
+    fi
     if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
         create_require_unused_paths "${VHOST_FILE}.retiring" "${ZONE_FILE}.retiring" || return $?
         for path in "$VHOST_FILE" "$ZONE_FILE"; do
@@ -975,6 +981,35 @@ create_publish_wp_config() (
         ln -T -- "$pending" "$2" && sync -f "${2%/*}"
 )
 
+# Run one creation or notification command under the tenant's credentials and admitted RAM ceiling.
+# Args: $1 is the Unix account. Remaining arguments pass literally to the selected version of WP-CLI.
+# Stdout: WP-CLI output. Standard input carries prompts, credentials or PHP source directly to the process.
+# Returns: WP-CLI's exit status, or nonzero if systemd cannot establish the kernel boundary.
+run_provisioning_wp() {
+    local user="$1"
+    shift
+    local -a payload=(/bin/sh -ec '
+        IFS= read -r membership < /proc/self/cgroup
+        group=/system.slice/ls-wp-provision.service
+        IFS= read -r ram < "/sys/fs/cgroup${group}/memory.max"
+        IFS= read -r swap < "/sys/fs/cgroup${group}/memory.swap.max"
+        if [ "$membership" != "0::${group}" ] || [ "$ram" != "$1" ] || [ "$swap" != 0 ]; then
+            echo "ERROR: Kernel did not apply the admitted WP-CLI memory limit." >&2
+            exit 1
+        fi
+        shift
+        exec "$@"
+    ' sh "$PROVISIONING_BYTES" "$PHP_BIN" "$WP_BIN" "$@")
+    # PID 1 checks the creating shell's lease after the unit cgroup exists. If the shell dies later,
+    # the next maintenance owner sees that cgroup until systemd has finished all tenant processes.
+    # systemd expands dollars in service arguments. Escape once to preserve PHP and operator text literally.
+    leanstack_maintenance_external systemd-run --quiet --wait --collect --pipe --service-type=exec \
+        --unit=ls-wp-provision.service --slice=system.slice --uid="$user" --working-directory="$WEB_ROOT" \
+        -p "ExecStartPre=+/usr/bin/test /proc/$CREATE_OWNER/fd/${_LEANSTACK_MAINTENANCE_OWNED_FD:?} -ef /run/ls-maintenance.lock" \
+        -p "MemoryMax=$PROVISIONING_BYTES" -p MemorySwapMax=0 -p OOMPolicy=kill -p NoNewPrivileges=yes \
+        -- "${payload[@]//\$/\$\$}"
+}
+
 # Notify the validated administrator after the registration commits.
 # Args: $1 is the domain, $2 the administrator email, $3 the Unix user and $4 the site root.
 # Stdout: none. Delivery failures are advisory and reported on stderr.
@@ -995,7 +1030,7 @@ EOF
         return 0
     fi
     if [[ -x "$PHP_BIN" && -x "$WP_BIN" ]] &&
-        sudo -u "$user" "$PHP_BIN" "$WP_BIN" eval-file - "$address" "$subject" "$body" --path="$site_root" >/dev/null 2>&1 <<'PHP'
+        run_provisioning_wp "$user" eval-file - "$address" "$subject" "$body" --path="$site_root" >/dev/null 2>&1 <<'PHP'
 <?php
 exit(wp_mail($args[0], $args[1], $args[2]) ? 0 : 1);
 PHP
@@ -2742,7 +2777,12 @@ EOF
                 "$MEMORY_LIMIT" "$CLI_MAX_CHILDREN" "$PLACEMENT" "$CAPACITY_FORMAT" "$POOL_FILE" "$SOCKET_PATH" \
                 "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
         fi
-        SITE_MAX_CHILDREN=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
+        admission=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
+        if [[ ! "$admission" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)$ ]]; then
+            echo "ERROR: Site admission did not return worker and WP-CLI limits." >&2
+            exit 1
+        fi
+        SITE_MAX_CHILDREN=${BASH_REMATCH[1]} PROVISIONING_BYTES=${BASH_REMATCH[2]}
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"
@@ -3062,7 +3102,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
 
         # WP-CLI Core Installation
         CREATE_STAGE="WordPress installation for $DOMAIN"
-        sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" core install \
+        run_provisioning_wp "$USER_NAME" core install \
             --path="${WEB_ROOT}" \
             --url="https://${DOMAIN}" \
             --title="${SITE_TITLE}" \
@@ -3076,7 +3116,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         # the credential from stdin and verify the actual login before registration.
         CREATE_STAGE="WordPress administrator verification for $DOMAIN"
         printf '%s\0%s' "$ADMIN_USER" "$ADMIN_PASS" |
-            sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" --path="${WEB_ROOT}" eval '
+            run_provisioning_wp "$USER_NAME" --path="${WEB_ROOT}" eval '
                 $fields = explode(chr(0), (string) stream_get_contents(STDIN), 2);
                 $user = get_user_by("login", $fields[0]);
                 if (count($fields) !== 2 || $fields[1] === "" || !$user || !user_can($user, "manage_options")) {
@@ -3092,15 +3132,15 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             '
 
         # Set Timezone
-        sudo -u "${USER_NAME}" "$PHP_BIN" "$WP_BIN" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}" 2>/dev/null || true
+        run_provisioning_wp "$USER_NAME" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}" 2>/dev/null || true
 
         # A fresh WP-CLI process must see each required activation before registration.
         while IFS=$'\t' read -r kind slug required; do
             [[ -n "$kind" ]] || continue
             CREATE_STAGE="profile $kind $slug for $DOMAIN"
             # The second command also handles an already installed, inactive package.
-            sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" install "$slug" --activate --path="$WEB_ROOT" ||
-                sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" activate "$slug" --path="$WEB_ROOT" || {
+            run_provisioning_wp "$USER_NAME" "$kind" install "$slug" --activate --path="$WEB_ROOT" ||
+                run_provisioning_wp "$USER_NAME" "$kind" activate "$slug" --path="$WEB_ROOT" || {
                     status=$?
                     if [[ "$required" == 1 ]]; then exit "$status"; fi
                     echo "WARNING: Optional $kind $slug could not be activated for $DOMAIN." >&2
@@ -3108,7 +3148,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 }
             if [[ "$required" == 1 ]]; then
                 CREATE_STAGE="required profile $kind $slug for $DOMAIN"
-                sudo -u "$USER_NAME" "$PHP_BIN" "$WP_BIN" "$kind" is-active "$slug" --path="$WEB_ROOT"
+                run_provisioning_wp "$USER_NAME" "$kind" is-active "$slug" --path="$WEB_ROOT"
             fi
             if [[ "$kind" == plugin && "$slug" == redis-cache ]]; then
                 leanstack_maintenance_external python3 -I "${LIB_DIR}/tenant_file.py" --object-cache "$USER_NAME" "$WEB_ROOT"

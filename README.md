@@ -178,6 +178,8 @@ sudo lsctl wp:create \
   --cf
 ```
 
+During creation, systemd runs tenant WP-CLI commands with a cgroup v2 RAM ceiling and zero swap. The ceiling uses the selected PHP version's host CLI memory limit, with a 256 MiB floor and a 32 MiB native allowance. `site:capacity` includes this job alongside scheduled cron. If the creator is interrupted, `systemctl status ls-wp-provision.service` shows any surviving job. Retry after it exits.
+
 ### 2. Atomic Zero-Downtime PHP Version Switching
 ```bash
 sudo lsctl site:php shop.example.com 8.3

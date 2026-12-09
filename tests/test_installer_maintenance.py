@@ -233,6 +233,7 @@ def bootstrap_fixture(test):
     source = source.replace('while [[ -n "$parent" ]]; do',
                             'while [[ -n "$parent" && "$parent" != "$FIXTURE" ]]; do')
     source = re.sub(r'/(?:etc|var|run|opt)/', lambda match: str(root) + match[0], source)
+    source = source.replace('/sys/fs/cgroup/', str(root / 'sys/fs/cgroup') + '/')
     source = source.replace('/dev/tty', str(root / 'no-controlling-tty'))
     script = root / 'install.sh'
     script.write_text(source)
@@ -299,6 +300,14 @@ class BootstrapMaintenanceTests(unittest.TestCase):
                                     text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 75, result.stderr)
             self.assertFalse((root / 'commands').exists())
+        job = root / 'sys/fs/cgroup/system.slice/ls-wp-provision.service'
+        job.mkdir(parents=True)
+        result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn('provisioning WP-CLI job', result.stderr)
+        self.assertFalse((root / 'commands').exists())
+        job.rmdir()
         result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 23, result.stderr)

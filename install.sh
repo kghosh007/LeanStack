@@ -288,8 +288,10 @@ fi
 
 echo -e "${GREEN}✔ Probed Resources:${NC} ${TOTAL_CORES} vCPUs, ${TOTAL_RAM_MB} MB RAM (~$(( (TOTAL_RAM_MB + 512) / 1024 )) GB), Storage: ${DISK_TYPE}"
 
-# Python may not exist yet. Acquire the same native flock before bootstrap writes;
-# the Python installer subsequently validates and adopts this actual descriptor.
+# Acquire host maintenance before bootstrap writes, including on hosts without Python.
+# Args: none. A nested installer may supply the inherited LEANSTACK_MAINTENANCE_FD.
+# Stdout: none. Contention and descriptor validation failures are reported on stderr.
+# Returns: zero with an owned descriptor, 75 for a busy owner or provisioning job, otherwise nonzero.
 bootstrap_maintenance_acquire() {
     local lock="/run/ls-maintenance.lock" identity opened result probe inherited=0
     if ! command -v flock >/dev/null || ! command -v stat >/dev/null; then
@@ -332,6 +334,10 @@ bootstrap_maintenance_acquire() {
         fi
     fi
     if flock -x -n -E 75 "$LEANSTACK_MAINTENANCE_FD"; then
+        if [[ -d /sys/fs/cgroup/system.slice/ls-wp-provision.service ]]; then
+            echo "BUSY: A provisioning WP-CLI job is still running." >&2
+            return 75
+        fi
         export LEANSTACK_MAINTENANCE_FD
     else
         result=$?

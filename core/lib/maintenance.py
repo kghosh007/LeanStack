@@ -29,9 +29,9 @@ class ChildOptions(TypedDict):
 
 class MaintenanceBusy(Exception):
     def __init__(self, path: Path) -> None:
-        """Report contention for a specific maintenance file.
+        """Identify the resource still owned by a host mutation.
         Why: CLI callers need the busy path and a distinct retryable exit status.
-        Args: path identifies the canonical lock file.
+        Args: path identifies the canonical lock file or the surviving provisioning service cgroup.
         How: Store the path and initialize the exception message.
         Returns: None.
         """
@@ -101,7 +101,7 @@ class MaintenanceLock:
         """Acquire or adopt the maintenance lease.
         Why: Host writers must share one exclusive lease across nested processes.
         Args: wait_seconds is a finite nonnegative timeout, test_root selects a fixture and inherited_fd optionally borrows an explicit descriptor.
-        How: Validate the identity, open or duplicate a descriptor and attempt flock until the monotonic deadline. Consume an environment descriptor only on success.
+        How: Validate the descriptor, acquire flock and wait for any interrupted provisioning service to finish within the same deadline.
         Returns: None with an owned descriptor. Contention raises MaintenanceBusy and errors close the acquired copy.
         """
         wait_seconds = float(wait_seconds)
@@ -125,17 +125,25 @@ class MaintenanceLock:
             else:
                 self.fd = _open(self.path)
             deadline = time.monotonic() + wait_seconds
+            job = self.path.parent.parent / "sys/fs/cgroup/system.slice/ls-wp-provision.service"
             while True:
                 try:
                     fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
                 except OSError as error:
                     if error.errno not in (errno.EACCES, errno.EAGAIN):
                         raise
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise MaintenanceBusy(self.path) from error
-                    time.sleep(min(0.05, remaining))
+                    busy = self.path
+                else:
+                    # PID 1 can still be running a WP-CLI job after its creating shell lost the lease.
+                    try:
+                        job.stat()
+                    except FileNotFoundError:
+                        break
+                    busy = job
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MaintenanceBusy(busy)
+                time.sleep(min(0.05, remaining))
             _validate(self.fd, self.path)
             if incoming is not None:
                 if inherited_fd is None:

@@ -847,15 +847,17 @@ def host_profile(root: Path) -> tuple[int, int, HostProfile]:
     return ram["total_bytes"], cores, profile
 
 
-def _cron_limit(root: Path, php_dir: Path, user: str, changes: Mapping[Path, str]) -> int:
+def _cron_limit(root: Path, php_dir: Path, user: str | None, changes: Mapping[Path, str]) -> int:
     """Bound the PHP memory of one tenant cron job.
     Why: Concurrent cron runs share RAM with FPM workers.
-    Args: root selects the host, php_dir is its PHP version, user owns the site and changes supplies proposed INI files.
-    How: Combine CLI defaults, active CLI configuration and literal WordPress memory constants.
+    Args: root selects the host, php_dir is its PHP version, user owns an existing site or is None for creation, and changes supplies proposed INI files.
+    How: Combine the host CLI limits with existing sites' literal WordPress constants for cron estimates. Only host settings can authorize new provisioning jobs.
     Returns: Maximum applicable limit in bytes. Unbounded WordPress values raise ValueError.
     """
     settings = _php_ini(root, php_dir / "cli", changes)
     limit = max(DEFAULT_CLI_LIMIT, _ini_memory(settings, "memory_limit", "256M"))
+    if user is None:
+        return limit
     config = root / "home" / user / "htdocs/wp-config.php"
     if config.is_file():
         body = _rooted(root, config).read_text(encoding="utf-8")
@@ -1224,6 +1226,20 @@ class SiteCapacity:
     ram: Optional["RamInfo"] = None
     shared_php: SharedPhpBudget | None = None
 
+    def admitted_workers(self) -> int:
+        """Check the proposal before using any reservation from it.
+        Why: Both admission output formats must reject the same RAM or storage deficit.
+        Args: None.
+        How: Report shared planning details and reject the first shortage with its itemized costs.
+        Returns: Admitted worker count, or raises ValueError on refusal.
+        """
+        if self.shared_php is not None:
+            print(shared_php_summary(self.shared_php), file=sys.stderr)
+        if self.refusal:
+            table = "\n" + memory_table(self.memory) if self.memory else ""
+            raise ValueError(self.refusal + table)
+        return self.workers
+
 
 def site_capacity(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
@@ -1266,7 +1282,8 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         storage = cache_storage_budget(caches, cache)
         next_services["angie_shared_zones"] += cache.zone_bytes
     if action in {"create", "php"}:
-        cron[domain] = max(cron.get(domain, 0), _cron_limit(root, root / "etc/php" / version, pool_path.stem, {}))
+        owner = None if action == "create" else pool_path.stem
+        cron[domain] = max(cron.get(domain, 0), _cron_limit(root, root / "etc/php" / version, owner, {}))
     pools = [pool for path, pool in current.pools.items() if action != "pool" or path != old_path]
     # Creation invokes WP-CLI sequentially. Cron uses a separate lock and can run throughout the create.
     proposed = MemoryState(next_services, proposed_instances, [*pools, addition], list(cron.values()),
@@ -1300,12 +1317,7 @@ def admit_site(root: Path, registry: Path, action: str, domain: str, version: st
     """
     plan = site_capacity(root, registry, action, domain, version, raw_limit, requested, pool_path, socket,
                          angie, zone_path, cache_path, placement_mode=placement_mode)
-    if plan.shared_php is not None:
-        print(shared_php_summary(plan.shared_php), file=sys.stderr)
-    if plan.refusal:
-        table = "\n" + memory_table(plan.memory) if plan.memory else ""
-        raise ValueError(plan.refusal + table)
-    return plan.workers
+    return plan.admitted_workers()
 
 
 def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, output: str) -> int:
@@ -1557,6 +1569,18 @@ def main(args: Sequence[str]) -> int:
             plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap,
                                  *map(Path, paths), placement_mode=placement_mode)
             return show_site_capacity(plan, domain, placement_mode, output)
+        elif action == "admit-create-job":
+            root, registry, mutation, domain, version, memory, cap, *paths, placement_mode = values
+            if mutation != "create":
+                raise ValueError("A provisioning job requires a site creation")
+            plan = site_capacity(Path(root), Path(registry), mutation, domain, version, memory, cap,
+                                 *map(Path, paths), placement_mode=placement_mode)
+            workers = plan.admitted_workers()
+            if plan.memory is None:
+                raise ValueError("Missing memory budget for site creation")
+            limit = plan.memory["reservations_bytes"]["cli_provisioning"]
+            # memory.max rounds partial pages up. Never grant more than admission charged.
+            print(workers, limit - limit % os.sysconf("SC_PAGE_SIZE"))
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
             placement_mode = paths.pop() if len(paths) == 6 else "shared"

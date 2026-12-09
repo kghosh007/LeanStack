@@ -115,8 +115,8 @@ create_publish_wp_config template wp-config.php private
         passwords = ["normal'password", "semi;colon", 'double"quote',
                      r"back\slash", "päss_密码", " \tpassword \t", "-starts-with-dash"]
         wp_install = self.source.split("# WP-CLI Core Installation\n", 1)[1].split("# Set Timezone", 1)[0]
-        sudo_stub = """
-sudo() {
+        job_stub = """
+run_provisioning_wp() {
     python3 -c 'import json,sys; print(json.dumps({"argv":sys.argv[1:],"stdin":sys.stdin.read()}))' "$@"
 }
 """
@@ -157,7 +157,7 @@ sudo() {
                     expected = password if reveal == "1" else "[REDACTED]"
                     self.assertEqual(data["admin_pass"], expected)
                     self.assertEqual(data["db_pass"], expected)
-                prompt = self.bash(sudo_stub + wp_install)
+                prompt = self.bash(job_stub + wp_install)
                 self.assertEqual(prompt.returncode, 0, prompt.stderr)
                 received, verification = map(json.loads, prompt.stdout.splitlines())
                 self.assertEqual(received["stdin"], password + "\n")

@@ -20,6 +20,8 @@ first. Do not acquire maintenance while holding a subsidiary mutation lock.
 Read-only status/list/health and per-site cron execution do not acquire this
 global lock. Gatekeeper's indefinite event wait must remain outside it.
 
+Tenant WP-CLI runs in the transient `ls-wp-provision.service` during site creation and the optional registration email. Before starting tenant code, systemd checks that the creating shell still holds the canonical descriptor. PHP receives only its standard streams. If the shell dies, the service can finish under its original memory ceiling. The maintenance helper returns busy with the service's cgroup path until systemd collects it. An interrupted rollback retains tenant resources while this job is live.
+
 New lock files use mode 0600. Existing modes are preserved; the helpers do not
 change permissions, provide a `/tmp` production fallback, or repair existing
 control commands' locks. File opens do not truncate. Validation rejects

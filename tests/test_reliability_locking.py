@@ -74,6 +74,15 @@ class LockProcessFixture(unittest.TestCase):
 
 class MaintenanceLockTests(LockProcessFixture):
 
+    def test_provisioning_job_survives_creator_until_systemd_collects_it(self):
+        group = self.root / "sys/fs/cgroup/system.slice/ls-wp-provision.service"
+        group.mkdir(parents=True)
+        blocked = self.contender()
+        self.assertEqual(blocked.returncode, 75, blocked.stdout)
+        self.assertEqual(json.loads(blocked.stdout)["path"], str(group))
+        group.rmdir()
+        self.assert_ok(self.contender())
+
     def test_exclusive_busy_and_stable_inode(self):
         owner = self.holder('with MaintenanceLock() as lock:\n print("ready", flush=True)\n input()')
         self.ready(owner)

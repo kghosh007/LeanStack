@@ -39,7 +39,7 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.user_added = self.root / 'user-added'
         self.services = self.root / 'services'
         self.fixture.stub('systemctl', 'printf "%s\\n" "$*" >> ' + shlex.quote(str(self.services)))
-        for name in ('groupadd', 'php', 'php-fpm8.5', 'sudo', 'sleep'):
+        for name in ('groupadd', 'php', 'php-fpm8.5', 'systemd-run', 'sleep'):
             self.fixture.stub(name, 'exit 0')
         self.fixture.stub('openssl', '''if [[ "$1" == s_client ]]; then
     [[ -n "${FIXTURE_TLS_ENDPOINT:-}" ]] || exit 1
@@ -426,7 +426,7 @@ exec /usr/bin/cp "$@"''')
         """A failed WordPress credential check must reach the public create command."""
         captured = self.root / "verification-input"
         password = "quote-'é-backslash-\\-fixture"
-        self.fixture.stub("sudo", f"""if [[ "$*" == *'Fresh WordPress administrator password readback failed.'* ]]; then
+        self.fixture.stub("systemd-run", f"""if [[ "$*" == *'Fresh WordPress administrator password readback failed.'* ]]; then
     cat > {shlex.quote(str(captured))}
     exit 27
 fi
@@ -438,6 +438,44 @@ exit 0""")
         self.assertEqual(captured.read_bytes(), b"owner\0" + password.encode())
         self.assertNotIn(password, result.stderr + result.stdout)
         self.assertIn("administrator verification", result.stderr)
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_create_requires_the_admitted_kernel_limit_for_wp_cli(self):
+        cli = self.host / "etc/php/8.5/cli"
+        cli.mkdir(parents=True, exist_ok=True)
+        # The kernel rounds up. The launcher must round down to stay inside the admitted bytes.
+        (cli / "php.ini").write_text("memory_limit=402653185\n")
+        called = self.root / "bounded-wp"
+        self.fixture.stub("systemd-run", f"""
+case " $* " in
+  *" core install "*) ;;
+  *) exit 83 ;;
+esac
+[[ " $* " == *" MemoryMax=436207616 "* &&
+   " $* " == *" MemorySwapMax=0 "* &&
+   " $* " == *" --unit=ls-wp-provision.service "* &&
+   " $* " == *" --uid="* ]] || exit 84
+cat > {shlex.quote(str(called))}
+exit 42""")
+        result = self.fixture.control("lsctl", "site:create", "--domain=bounded.example.test",
+                                      "--admin-user=owner", "--admin-pass-stdin", input_text="fixture-pass\n")
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertEqual(called.read_bytes(), b"fixture-pass\n")
+        self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_wp_cli_rejects_a_launcher_that_skips_the_kernel_boundary(self):
+        self.fixture.stub("systemd-run", r'''
+while [[ "$1" != -- ]]; do shift; done
+shift
+exec "${@//\$\$/\$}"''')
+        invoked = self.root / "unbounded-install"
+        self.fixture.stub("php", f'[[ " $* " != *" core install "* ]] || touch {shlex.quote(str(invoked))}')
+        result = self.fixture.create("unbounded.example.test")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(invoked.exists())
+        self.assertIn("WordPress installation", result.stderr)
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
 
@@ -693,14 +731,14 @@ fi''')
         """Reject a successful installer whose WooCommerce activation did not persist."""
         create = ('lsctl', 'site:create', '--domain=shop.example.test', '--profile=agency_woocommerce',
                   '--memory-limit=256M', '--max-children=1')
-        self.fixture.stub('sudo', '[[ "$*" != *"plugin is-active woocommerce"* ]] || exit 43')
+        self.fixture.stub('systemd-run', '[[ "$*" != *"plugin is-active woocommerce"* ]] || exit 43')
         failed = self.fixture.control(*create)
         self.assertEqual(failed.returncode, 43, failed.stderr)
         self.assertIn('woocommerce', failed.stderr)
         self.assertEqual(self.rows(), [])
         self.unchanged_other()
         # Old profiles treat unmarked themes and plugins as optional.
-        self.fixture.stub('sudo', 'case "$*" in *" storefront "*|*" redis-cache "*) exit 37;; esac')
+        self.fixture.stub('systemd-run', 'case "$*" in *" storefront "*|*" redis-cache "*) exit 37;; esac')
         repaired = self.fixture.control(*create)
         self.fixture.assert_ok(repaired)
         self.assertIn('Optional theme storefront', repaired.stderr)
@@ -714,7 +752,7 @@ fi''')
         profile.write_text('studio:\n  theme: storefront\n  require_theme: true\n')
         assignment = 'PROFILES_FILE="${SCRIPT_DIR}/../config/profiles.yaml"\n    TEMPLATE_DIR='
         self.fixture.edit('lsctl', assignment, 'PROFILES_FILE=' + shlex.quote(str(profile)) + '\n    TEMPLATE_DIR=')
-        self.fixture.stub('sudo', '[[ "$*" != *"theme is-active storefront"* ]] || exit 36')
+        self.fixture.stub('systemd-run', '[[ "$*" != *"theme is-active storefront"* ]] || exit 36')
         result = self.fixture.control('lsctl', 'wp:create', '--domain=studio.example.test', '--profile=studio',
                                       '--max-children=1', '--memory-limit=256M')
         self.assertEqual(result.returncode, 36, result.stderr)

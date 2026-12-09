@@ -15,6 +15,33 @@ import php_pool
 
 
 class SharedPhpTests(unittest.TestCase):
+    def test_start_credit_prices_donor_residue_and_legacy_workers_before_writing(self):
+        page = shared_php.os.sysconf("SC_PAGE_SIZE")
+        with tempfile.TemporaryDirectory() as scratch:
+            donor, cold, legacy = (Path(scratch) / name for name in ("old.slice", "new.slice", "legacy.service"))
+            for branch in (donor, cold, legacy):
+                branch.mkdir()
+                for name, value in (("memory.max", page), ("memory.current", 0), ("memory.swap.max", 0),
+                                    ("pids.current", 0), ("pids.max", 1)):
+                    (branch / name).write_text(str(value))
+            (donor / "memory.current").write_text(str(5 * page))
+            (legacy / "pids.current").write_text("3")
+            with patch.object(shared_php, "set_start_credit") as publish:
+                def admit(budget, slots):
+                    return shared_php.fund_cold_master(cold, (cold, donor), (legacy,), 20 * page, budget, slots)
+                self.assertFalse(admit(25 * page - 1, 3))
+                self.assertFalse(admit(25 * page, 2))
+                publish.assert_not_called()
+                self.assertTrue(admit(25 * page, 3))
+                publish.assert_called_once_with(cold, 20 * page, 2)
+                (donor / "memory.swap.max").write_text("max")
+                with self.assertRaises(ValueError):
+                    admit(25 * page, 3)
+                (donor / "cgroup.events").write_text("populated 1\n")
+                with self.assertRaisesRegex(ValueError, "still occupies"):
+                    shared_php.release_cold_master(donor)
+                publish.assert_called_once()
+
     def test_shared_retirement_checks_identity_and_replays_last_pool(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

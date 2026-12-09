@@ -1,6 +1,6 @@
 """Assign a single host budget to the managed on-demand PHP-FPM masters."""
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 import fcntl
 from pathlib import Path
@@ -138,6 +138,68 @@ def ceilings(groups: dict[str, Path], order: list[str], slots: int) -> dict[str,
             free -= max(0, target - max(limits[v], used[v]))
             limits[v] = target
     return {v: max(0, limits[v] - used[v]) for v in groups}
+
+
+def set_start_credit(group: Path, memory: int, tasks: int) -> None:
+    """Set a serving slice's credit and verify what Linux will enforce.
+    Why: The limit must survive allocator restart and a systemd daemon reload.
+    Args: group is the allocator-owned FPM-only slice. memory is a page-aligned ceiling in bytes. tasks includes the master.
+    How: Set both runtime properties through systemd and check both controller files and disabled swap before returning.
+    Returns: None on exact readback. A failed or partial update raises and remains visible to the next inventory.
+    """
+    subprocess.run(["/usr/bin/systemctl", "set-property", "--runtime", group.name,
+                    f"MemoryMax={memory}", f"TasksMax={tasks}"], check=True, timeout=5)
+    if (int((group / "memory.max").read_text()) != memory or int((group / "pids.max").read_text()) != tasks
+            or int((group / "memory.swap.max").read_text()) != 0):
+        raise ValueError(f"{group.name}: could not confirm PHP startup credit")
+
+
+def fund_cold_master(group: Path, slices: Collection[Path], legacy: Collection[Path],
+                     memory: int, budget: int, slots: int) -> bool:
+    """Reserve a cold FPM master's hard byte limit and first worker before starting PHP.
+    Why: A parked listener can receive a request before there is room for either its master or its first worker.
+    Args: group is the target FPM-only slice, slices includes every funded or parked FPM slice, legacy contains separately RAM-priced version cgroups, memory is the required page-aligned byte grant, budget is the host FPM byte allowance and slots is its shared worker count.
+    How: The sole allocator keeps all participating slices active. Charge the greater of each live limit and occupancy, including residual pages and concurrent legacy workers. Publish only a grant which fits both budgets.
+    Returns: True for a verified reservation, including replay. False leaves a request queued. Missing, conflicting or unbounded controls raise before startup.
+    """
+    if (group not in slices or type(memory) is not int or memory <= 0 or memory % os.sysconf("SC_PAGE_SIZE")
+            or type(budget) is not int or budget < 0 or type(slots) is not int or slots < 1):
+        raise ValueError("Invalid PHP startup grant or incomplete slice inventory")
+    charged_bytes = charged_workers = 0
+    target_limit = target_tasks = 0
+    for branch in slices:
+        limit = int((branch / "memory.max").read_text())
+        tasks = int((branch / "pids.max").read_text())
+        if int((branch / "memory.swap.max").read_text()) != 0 or tasks < 1 or limit < 0:
+            raise ValueError(f"{branch.name}: expected a bounded PHP slice with zero swap")
+        if branch == group:
+            if limit not in (os.sysconf("SC_PAGE_SIZE"), memory) or tasks not in (1, 2):
+                raise ValueError(f"{branch.name}: conflicting PHP startup grant")
+            target_limit, target_tasks = limit, tasks
+            limit, tasks = memory, 2
+        charged_bytes += max(limit, int((branch / "memory.current").read_text()))
+        charged_workers += max(tasks, int((branch / "pids.current").read_text())) - 1
+    for version in legacy:
+        charged_workers += max(int((version / "pids.max").read_text()), int((version / "pids.current").read_text())) - 1
+    if charged_bytes > budget or charged_workers > slots:
+        return False
+    if (target_limit, target_tasks) != (memory, 2):
+        set_start_credit(group, memory, 2)
+    return True
+
+
+def release_cold_master(group: Path) -> None:
+    """Withdraw startup credit after the serving service has stopped.
+    Why: A vanishing service cgroup can leave charged memory in its persistent slice.
+    Args: group is the allocator-owned FPM-only slice, held active by the listener across donor withdrawal.
+    How: Require an empty subtree before reducing the ceiling. Subsequent grants continue charging its memory.current.
+    Returns: None after verified withdrawal. Running tasks or incomplete kernel accounting raise and prevent transfer.
+    """
+    events = dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())
+    if events.get("populated") != "0":
+        raise ValueError(f"{group.name}: PHP still occupies its serving slice")
+    # systemd rejects MemoryMax=0. The lender charges this page even when the slice is empty.
+    set_start_credit(group, os.sysconf("SC_PAGE_SIZE"), 1)
 
 
 def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:

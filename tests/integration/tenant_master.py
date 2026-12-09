@@ -59,6 +59,13 @@ def run(opcache_mib, funded_start=False):
                 subprocess.run(["systemctl", "stop", *parking], check=True)
             if slices:
                 subprocess.run(["systemctl", "stop", *slices], check=False)
+            if funded_start:
+                for unit in slices:
+                    overrides = Path("/run/systemd/system.control") / (unit + ".d")
+                    if overrides.exists():
+                        for property_name in ("MemoryMax", "TasksMax"):
+                            (overrides / ("50-" + property_name + ".conf")).unlink(missing_ok=True)
+                        overrides.rmdir()
             # systemd keeps the implicitly created parent active even after the two child slices stop.
             parent = Path("/sys/fs/cgroup") / (name + ".slice")
             if parent.exists():
@@ -154,6 +161,14 @@ echo json_encode($out);
                       "REQUEST_URI": "/", "WORDPRESS": "1"}
             return clients.submit(read_fpm_response, sock, probes[i], parameters=params, timeout=12)
         if funded_start:
+            from shared_php import fund_cold_master, release_cold_master
+            branches = [group.parent for group in groups.values()]
+            # The grant has its own persistent slice. This workload runs only FPM in each slice.
+            subprocess.run(["systemctl", "start", *slices], check=True, timeout=5)
+            for branch in branches:
+                release_cold_master(branch)
+            grants = [mib * 1024**2 for mib in (436, 692)]
+            budget = 720 * 1024**2
             # Both clients submit once. PID 1 keeps the listener even while no tenant PHP exists.
             for cycle in range(2):
                 first = [wordpress(sock, i) for i, sock in enumerate(socket_paths)]
@@ -170,15 +185,23 @@ echo json_encode($out);
                 assert not any(path.exists() for path in groups.values())
                 for i in (cycle, 1 - cycle):
                     group = groups[identities[i][0]]
-                    subprocess.run(["systemctl", "start", slices[i]], check=True, timeout=5)
-                    assert int((group.parent / "memory.max").read_text()) == (436, 692)[i] * 1024**2
-                    assert int((group.parent / "memory.swap.max").read_text()) == 0
+                    assert fund_cold_master(group.parent, branches, (), grants[i], budget, 1)
+                    # Lose all allocator process state after reserving the first slot and before exec.
+                    retry = ("from pathlib import Path; from shared_php import fund_cold_master; "
+                             "import sys; groups=list(map(Path,sys.argv[1:3])); "
+                             "assert fund_cold_master(groups[int(sys.argv[3])],groups,(),int(sys.argv[4]),int(sys.argv[5]),1)")
+                    subprocess.run([sys.executable, "-c", 'import sys; sys.path.insert(0,"/etc/lsctl/lib"); ' + retry,
+                                    *map(str, branches), str(i), str(grants[i]), str(budget)], check=True, timeout=3)
+                    assert not fund_cold_master(branches[1-i], branches, (), grants[1-i], budget, 4)
+                    assert not fund_cold_master(branches[1-i], branches, (), grants[1-i], sum(grants), 1)
+                    assert not groups[identities[1-i][0]].exists()
                     subprocess.run(["systemctl", "start", units[i]], check=True, timeout=5)
                     assert int((group / "pids.max").read_text()) == 2
                     app, = check(first[i], i)
                     assert domains[i] in app[0] and app[1] and bool(app[2]) == bool(i)
                     subprocess.run(["systemctl", "stop", units[i]], check=True, timeout=6)
                     assert not group.exists()
+                    release_cold_master(group.parent)
                     assert [sock.stat().st_ino for sock in socket_paths] == born
                     print(json.dumps({"cycle": cycle + 1, "php": identities[i][0],
                                       "served_original_request": True, "site": app[0],

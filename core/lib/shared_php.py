@@ -274,17 +274,21 @@ def loaded_tenant_masters(branches: dict[int, Path]) -> list[TenantMaster]:
     return result
 
 
-def dispatch_tenant_master(masters: list[TenantMaster], demand: Collection[str], legacy: Collection[Path],
-                           policy: SharedPhpPolicy) -> None:
+def dispatch_tenant_master(masters: list[TenantMaster], demand: deque[str], legacy: Collection[Path],
+                           policy: SharedPhpPolicy, protected_until: dict[str, float], legacy_waits: bool) -> None:
     """Start one funded listener or release one idle donor per scheduling pass.
     Why: Cold clients need their original socket and a complete grant. The allocator must reconstruct both after restart.
-    Args: masters contains every loaded tenant service, demand orders the nonempty listeners, legacy contains separately priced version cgroups and policy bounds workers and bytes.
-    How: Replay a cold grant before starting PHP. Keep idle grants inside the warm allowance. On shortage stop an idle donor gracefully, then withdraw its credit while preserving its listener.
-    Returns: None. Busy services retain their grants. Uncertain service or kernel state raises without reassigning the affected credit.
+    Args: masters contains the loaded tenant services, demand orders waiting listeners, legacy contains version cgroups and policy bounds workers and bytes. protected_until tracks the earliest rotation time after a grant. legacy_waits identifies a version listener waiting for a tenant slot.
+    How: Fund a waiting listener, then move it to the back. On contention close a donor's fork gate and let its accepted work drain. Reprice the warm master after its workers exit.
+    Returns: None. The kernel continues charging each donor until its grant and actual usage fall. Uncertain accounting raises before transfer.
     """
     branches = [master.group for master in masters]
     by_socket = {master.socket: master for master in masters}
     page = os.sysconf("SC_PAGE_SIZE")
+    now = time.monotonic()
+    excess = (held_workers(branches) > policy.workers or
+              sum(max(int((group / "memory.max").read_text()), int((group / "memory.current").read_text()))
+                  for group in branches) > policy.tenant_bytes)
     cold = next((master for path in demand if (master := by_socket.get(path))
                  and master.grant_bytes(1) + (len(branches) - 1) * page <= policy.tenant_bytes and not master.job
                  and (master.state in {"inactive", "failed"} or master.state == "active" and
@@ -297,11 +301,15 @@ def dispatch_tenant_master(masters: list[TenantMaster], demand: Collection[str],
                 wake.connect(cold.socket)
         else:
             subprocess.run(["/usr/bin/systemctl", "start", "--no-block", cold.unit], timeout=5, check=True)
+        demand.remove(cold.socket)
+        demand.append(cold.socket)
+        # Give the vendor master time to accept queued work before rotating its grant again.
+        protected_until[cold.socket] = now + 2
         return
     active = [by_socket[path] for path in demand if path in by_socket and by_socket[path].state == "active"]
     for master in active:
         limit = int((master.group / "pids.max").read_text())
-        if (1 < limit < master.tasks and
+        if (not cold and not legacy_waits and 1 < limit < master.tasks and
                 fund_cold_master(master.group, branches, legacy, master.grant_bytes(limit),
                                  policy.tenant_bytes, policy.workers, workers=limit)):
             with socket.socket(socket.AF_UNIX) as wake:
@@ -310,19 +318,27 @@ def dispatch_tenant_master(masters: list[TenantMaster], demand: Collection[str],
             return
     retained = 0
     for master in masters:
-        if master.job or master.socket in demand:
+        if master.job or master == cold:
             continue
         if master.state in {"inactive", "failed"}:
             if int((master.group / "pids.max").read_text()) != 1 or int((master.group / "memory.max").read_text()) != page:
                 release_cold_master(master.group)
             continue
-        if master.state != "active" or int((master.group / "pids.current").read_text()) != 1:
+        if master.state != "active":
+            continue
+        reclaim = cold is not None or legacy_waits or excess
+        if master.socket in demand and (not reclaim or now < protected_until.get(master.socket, 0)):
+            continue
+        if not reclaim and int((master.group / "pids.current").read_text()) != 1:
             continue
         # Close the fork race before stopping. A worker accepted during the check keeps its existing grant.
         current_limit = int((master.group / "memory.max").read_text())
         released_slots = int((master.group / "pids.max").read_text()) > 1
         if released_slots:
             set_start_credit(master.group, current_limit, 1)
+            if master.socket in demand:
+                demand.remove(master.socket)
+                demand.append(master.socket)
         if int((master.group / "pids.current").read_text()) != 1:
             continue
         usage = int((master.group / "memory.current").read_text())
@@ -332,25 +348,24 @@ def dispatch_tenant_master(masters: list[TenantMaster], demand: Collection[str],
             if warm < current_limit:
                 set_start_credit(master.group, warm, 1)
             # Reprice the waiting site before discarding caches that may now fit beside it.
-            if not cold or released_slots or warm < current_limit:
+            if not (cold or excess) or released_slots or warm < current_limit:
                 continue
         subprocess.run(["/usr/bin/systemctl", "stop", master.unit], check=True, timeout=8)
         release_cold_master(master.group)
         return
 
 
-def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:
+def drain_excess(groups: dict[Path, int], retiring: set[int]) -> set[int]:
     """Gracefully release workers above a donor's reduced kernel ceiling.
     Why: A continuously busy worker can accept new requests indefinitely after pids.max is lowered.
-    Args: groups contains managed version cgroups and retiring tracks workers already asked to finish their accepted requests.
+    Args: groups maps managed service cgroups to effective task ceilings and retiring tracks workers already asked to finish their accepted requests.
     How: Select only excess child workers from the named managed service. Pin each PID before checking membership and signaling it once.
     Returns: Still-present signaled PIDs for the next scan. Existing requests keep their worker until completion.
     """
     active: set[int] = set()
-    for group in groups.values():
+    for group, limit in groups.items():
         try:
             members = {int(pid) for pid in (group / "cgroup.procs").read_text().split()}
-            limit = int((group / "pids.max").read_text())
         except FileNotFoundError:
             continue
         pending = members & retiring
@@ -363,7 +378,7 @@ def drain_excess(groups: dict[str, Path], retiring: set[int]) -> set[int]:
                 fd = os.pidfd_open(pid)
                 try:
                     process = Path("/proc") / str(pid)
-                    expected = f"0::/lsphp.slice/{group.name}"
+                    expected = f"0::/{group.relative_to(GROUPS.parent)}"
                     if ((process / "cgroup").read_text().strip() != expected
                             or not (process / "cmdline").read_bytes().startswith(b"php-fpm: pool ")):
                         continue
@@ -420,6 +435,7 @@ def serve() -> None:
     policy_error = ""
     tenant_error = ""
     retiring: set[int] = set()
+    protected_until: dict[str, float] = {}
     while True:
         groups = {m[1]: path for path in GROUPS.glob("ls-shared-fpm@*.service")
                   if (m := UNIT.fullmatch(path.name)) and (path / "pids.max").is_file()}
@@ -473,10 +489,14 @@ def serve() -> None:
             needs_slot = any(master.socket in pending and int((master.group / "pids.max").read_text()) < master.tasks
                              and policy and master.grant_bytes(1) <= policy.tenant_bytes for master in tenants)
             spare = ceilings(groups, order, max(0, slots - held - int(needs_slot)))
-            if pending or parked is not None:
-                retiring = drain_excess(groups, retiring)
             if tenants and policy:
-                dispatch_tenant_master(tenants, queue, groups.values(), policy)
+                protected_until = {path: until for path, until in protected_until.items() if until > now}
+                legacy_waits = held >= slots and any(target in groups for target in pending.values())
+                dispatch_tenant_master(tenants, queue, groups.values(), policy, protected_until, legacy_waits)
+            if pending or parked is not None:
+                limits = {group: int((group / "pids.max").read_text()) for group in groups.values()}
+                limits.update({m.group / m.unit: int((m.group / "pids.max").read_text()) for m in tenants})
+                retiring = drain_excess(limits, retiring)
             for path in tuple(queue):
                 version = pending[path]
                 if version not in groups:

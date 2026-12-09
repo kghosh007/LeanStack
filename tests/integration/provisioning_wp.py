@@ -15,7 +15,7 @@ from contextlib import closing
 ROOT = Path(__file__).resolve().parents[2]
 LIB = ROOT / "core/lib"
 sys.path.insert(0, str(LIB))
-from capacity import NATIVE_WORKER_BYTES, _cron_limit
+from capacity import NATIVE_WORKER_BYTES, _cron_limit, tenant_job_slice
 from valkey import ADMIN_CREDENTIAL, command, load_admin
 
 
@@ -30,13 +30,19 @@ def provisioning_command(directory, cli=ROOT / "core/bin/lsctl", helpers=LIB):
     return ["bash", "-c", shell, "probe", "--path=" + directory, "eval"]
 
 
-def run():
+def run(tenant_master=False):
     subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")), os.environ["LEANSTACK_EXPECTED_MACHINE_ID"],
                     os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
     with closing(sqlite3.connect("file:/var/lib/lsctl/sites.db?mode=ro", uri=True)) as db:
-        rows = db.execute("SELECT domain,user,php_version,site_path FROM sites ORDER BY id").fetchall()
-    _, user, version, directory = next(row for row in rows if row[0] == "fixture-a.example.test")
-    neighbor = "fixture-b.example.test"
+        rows = db.execute("SELECT domain,user,php_version,site_path,id,pool_type FROM sites ORDER BY id").fetchall()
+    domain = "g5-wordpress.example.test" if tenant_master else "fixture-a.example.test"
+    _, user, version, directory, number, kind = next(row for row in rows if row[0] == domain)
+    parent, ceiling = tenant_job_slice(Path("/"), number)
+    if tenant_master:
+        assert kind == "tenant-master" and str(parent) == f"lstenant.slice/lstenant-{number}.slice"
+    else:
+        assert parent == Path("system.slice")
+    neighbor = "g5-retry.example.test" if tenant_master else "fixture-b.example.test"
     assert any(row[0] == neighbor for row in rows)
     uid = pwd.getpwnam(user).pw_uid
     limit = _cron_limit(Path("/"), Path("/etc/php") / version, None, {}) + NATIVE_WORKER_BYTES
@@ -44,11 +50,11 @@ def run():
     available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
                      if line.startswith("MemAvailable:"))
     assert available * 1024 >= 2 * limit
-    group = Path("/sys/fs/cgroup/system.slice/ls-wp-provision.service")
+    group = Path("/sys/fs/cgroup") / parent / "ls-wp-provision.service"
     limit -= limit % os.sysconf("SC_PAGE_SIZE")
     env = dict(os.environ, USER_NAME=user, WEB_ROOT=directory, PHP_BIN="/usr/bin/php" + version,
-               WP_BIN="/usr/local/bin/wp", PROVISIONING_BYTES=str(limit), PROVISIONING_SLICE="system.slice", TENANT_SLICE_BYTES="0")
-    wp = provisioning_command(directory)
+               WP_BIN="/usr/local/bin/wp", PROVISIONING_BYTES=str(limit), PROVISIONING_SLICE=str(parent), TENANT_SLICE_BYTES=str(ceiling))
+    wp = provisioning_command(directory, Path("/usr/local/bin/lsctl"), Path("/etc/lsctl/lib"))
     message = b"fixture $HOME\0stdin"
     verify = wp + ['echo posix_geteuid()."|".stream_get_contents(STDIN);']
     assert subprocess.check_output(verify, env=env, input=message, timeout=10) == str(uid).encode() + b"|" + message
@@ -69,7 +75,7 @@ def run():
         deadline = time.monotonic() + 20
         while group.exists() and time.monotonic() < deadline:
             response = subprocess.check_output(["curl", "--noproxy", "*", "-ksSf", "--max-time", "4", "--resolve",
-                neighbor + ":443:127.0.0.1", "https://" + neighbor + "/wp-json/", "-o", "/dev/null", "-w", "%{http_code}"])
+                neighbor + ":443:127.0.0.1", "https://" + neighbor + "/?rest_route=/wp/v2/types/post", "-o", "/dev/null", "-w", "%{http_code}"])
             assert response == b"200"
             served += 1
             time.sleep(0.05)
@@ -82,4 +88,5 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    assert sys.argv[1:] in ([], ["--tenant-master"])
+    run(bool(sys.argv[1:]))

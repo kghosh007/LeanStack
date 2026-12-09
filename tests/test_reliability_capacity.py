@@ -334,6 +334,45 @@ class SiteAdmissionTests(unittest.TestCase):
         create = self.invoke("wp:create", *args[1:], "--admin-email=ops@example.net")
         self.assertIn(f'deficit {-projection["memory"]["surplus_bytes"]} bytes', create.stderr)
 
+    def test_create_prices_one_provisioning_job_beside_four_cron_jobs(self):
+        self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
+        for version in ("8.3", "8.4"):
+            fpm = self.root / f"etc/php/{version}/fpm"
+            (fpm / "pool.d").mkdir(parents=True)
+            (fpm / "php.ini").write_text("opcache.enable=0\napc.enabled=0\n")
+        for index in range(4):
+            self.success(self.create(f"cron{index}.example", "--php=8.3", "--max-children=1", "--memory-limit=128M"))
+        cli = self.root / "etc/php/8.4/cli"
+        cli.mkdir(parents=True, exist_ok=True)
+        (cli / "php.ini").write_text("memory_limit=384M\n")
+        flags = ("--domain=new.example", "--php=8.4", "--memory-limit=128M")
+        for placement in ("shared", "dedicated"):
+            with self.subTest(placement=placement):
+                proposal = self.invoke("site:capacity", *flags, "--max-children=1", f"--placement={placement}", "--json")
+                self.success(proposal)
+                memory = json.loads(proposal.stdout)["memory"]
+                previous, peak = memory["current_reservations_bytes"], memory["reservations_bytes"]
+                self.assertEqual(previous.get("cli_provisioning", 0), 0)
+                self.assertEqual(previous["cli_cron"], 4 * 288 * MIB)
+                self.assertEqual(peak["cli_cron"], (3 * 288 + 416) * MIB)
+                self.assertEqual(peak["cli_provisioning"], 416 * MIB)
+                # This many workers would fit if admission omitted the transient WP-CLI process.
+                cap = 2 + memory["surplus_bytes"] // memory["requested_worker_bytes"]
+                larger = (*flags, f"--max-children={cap}", f"--placement={placement}")
+                refused = self.invoke("site:capacity", *larger, "--json")
+                self.assertNotEqual(refused.returncode, 0)
+                deficit = -json.loads(refused.stdout)["memory"]["surplus_bytes"]
+                self.assertGreater(deficit, 0)
+                self.assertLess(deficit, peak["cli_provisioning"])
+                created = self.invoke("wp:create", *larger, "--admin-email=ops@example.net")
+                self.assertNotEqual(created.returncode, 0)
+                self.assertIn(f"deficit {deficit} bytes", created.stderr)
+        self.success(self.invoke("wp:create", *flags, "--max-children=1", "--admin-email=ops@example.net"))
+        later = self.invoke("site:capacity", "--domain=next.example", "--php=8.3", "--max-children=1", "--json")
+        self.success(later)
+        current = json.loads(later.stdout)["memory"]["current_reservations_bytes"]
+        self.assertEqual(current.get("cli_provisioning", 0), 0)
+
     def test_capacity_inventory_identifies_a_neighbor_and_accepts_agency_file(self):
         self.success(self.create("neighbor.example", "--memory-limit=128M", "--max-children=1"))
         policy = self.root / "agency.yaml"
@@ -650,6 +689,10 @@ class SiteAdmissionTests(unittest.TestCase):
 
     def test_real_site_create_refusal_reduction_delete_and_recreate(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "3800"
+        denied = self.create("one.example", "--memory-limit=262144k")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("Largest safe cap: 1", denied.stderr)
+        self.env["LEANSTACK_SIMULATE_RAM"] = "5632"
         self.success(self.create("one.example", "--memory-limit=262144k"))
         pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
         zone = self.root / "etc/angie/cache-zones/one.example.conf"
@@ -682,7 +725,8 @@ class SiteAdmissionTests(unittest.TestCase):
 
     def test_concurrent_creates_cannot_spend_the_last_worker_twice(self):
         """Race the public aliases on a mixed host and retry the refused request."""
-        self.env["LEANSTACK_SIMULATE_RAM"] = "5632"
+        # This host funds the neighbor and one new site, including provisioning alongside cron.
+        self.env["LEANSTACK_SIMULATE_RAM"] = "6656"
         options = ("--max-children=1", "--memory-limit=256M", "--admin-email=ops@example.test")
         self.success(self.create("neighbor.example", *options[:2]))
         zone = self.root / "etc/angie/cache-zones/neighbor.example.conf"

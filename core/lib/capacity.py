@@ -118,6 +118,7 @@ class MemoryState:
     instances: Mapping[str, FpmInstance] = field(default_factory=dict)
     pools: Sequence[Pool] = ()
     cron_limits: Sequence[int] = ()
+    provisioning_limit: int = 0  # PHP CLI bytes for the single create holding the maintenance lock.
 
 
 def service_reservations(total_bytes: int, cores: int, database: Mapping[str, int],
@@ -143,8 +144,8 @@ def service_reservations(total_bytes: int, cores: int, database: Mapping[str, in
 def _itemize(state: MemoryState) -> dict[str, int]:
     """Itemize all costs in a memory snapshot.
     Why: Each configured worker consumes the PHP limit and a native allowance.
-    Args: state contains host services, FPM masters, pools and CLI cron limits.
-    How: Count each master once and admit the largest concurrently runnable cron tasks.
+    Args: state contains host services, FPM masters, pools and PHP limits for cron and the optional provisioning job.
+    How: Count each master once. The provisioning CLI can overlap all cron slots, including notification after registration.
     Returns: Byte totals by category. Unknown masters raise ValueError.
     """
     for pool in state.pools:
@@ -160,6 +161,7 @@ def _itemize(state: MemoryState) -> dict[str, int]:
         "fpm_worker_native": sum(pool.children * NATIVE_WORKER_BYTES for pool in state.pools),
         "cli_cron": sum(limit + NATIVE_WORKER_BYTES
                         for limit in sorted(state.cron_limits, reverse=True)[:CRON_CONCURRENCY]),
+        "cli_provisioning": state.provisioning_limit + NATIVE_WORKER_BYTES if state.provisioning_limit else 0,
     }
 
 
@@ -986,7 +988,7 @@ def memory_table(budget: MemoryBudget) -> str:
     current = budget["current_reservations_bytes"]
     proposed = budget["reservations_bytes"]
     total = budget["total_bytes"]
-    labels = {"os_and_control": "OS and control", "cli_cron": "CLI cron",
+    labels = {"os_and_control": "OS and control", "cli_cron": "CLI cron", "cli_provisioning": "Provisioning WP-CLI",
               "fpm_masters": "FPM masters", "fpm_opcache": "FPM OPcache", "fpm_jit": "FPM JIT",
               "fpm_apcu": "FPM APCu", "fpm_pool_limits": "FPM pool limits", "fpm_worker_native": "FPM worker native",
               "innodb_buffer_pool": "InnoDB buffer pool", "innodb_log_buffer": "InnoDB log buffer",
@@ -1266,7 +1268,9 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     if action in {"create", "php"}:
         cron[domain] = max(cron.get(domain, 0), _cron_limit(root, root / "etc/php" / version, pool_path.stem, {}))
     pools = [pool for path, pool in current.pools.items() if action != "pool" or path != old_path]
-    proposed = MemoryState(next_services, proposed_instances, [*pools, addition], list(cron.values()))
+    # Creation invokes WP-CLI sequentially. Cron uses a separate lock and can run throughout the create.
+    proposed = MemoryState(next_services, proposed_instances, [*pools, addition], list(cron.values()),
+                           provisioning_limit=cron[domain] if action == "create" else 0)
     memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
     reason = storage_refusal(storage) if storage else ""
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)

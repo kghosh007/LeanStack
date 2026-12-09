@@ -76,6 +76,8 @@ The standalone [update script](../../update.sh) delegates source selection, back
 
 The installed shared PHP allocator enforces a host worker count across managed masters. In `lsctl site:capacity --json`, `shared_php.enforced` reports whether the running kernel task ceilings verify that count. The separate `ram_admission` field names the RAM pricing rule. With `full_site_caps`, creation charges `admitted_worker_bytes` across all eligible pools. The simultaneous-worker estimate in `bounded_worker_bytes` is available for comparison. [Target resource boundaries](../audits/2026-12-06/PRODUCT-ALIGNMENT.md#target-boundaries-and-operator-behavior)
 
+A creation preview includes `cli_provisioning` in its proposed RAM costs. This covers one WP-CLI process at the proposed site's effective CLI memory allowance plus 32 MiB of native overhead. Provisioning can overlap the four largest eligible cron jobs. Only one create holds the maintenance lock, so the charge applies once and ends when creation finishes. Both placement modes use this calculation.
+
 Shared and dedicated sites both use a private PHP-FPM pool, socket and Angie configuration. Dedicated placement reserves a minimum worker count and its estimated RAM budget for one registration. CPU scheduling stays shared. MariaDB and Valkey remain host services. Operators can mix placements on one host, independently of the WordPress profile and FPM mode.
 
 - Create a dedicated site with `lsctl site:create --domain=shop.example --placement=dedicated --max-children=4 --memory-limit=128M`. The cap and reservation commit with the registration. New sites default to shared.

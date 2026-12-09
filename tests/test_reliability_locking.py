@@ -638,7 +638,8 @@ esac''')
                 self.assertIn("busy", result.stdout + result.stderr)
 
     def test_two_creates_cannot_admit_same_capacity(self):
-        self.env['LEANSTACK_SIMULATE_RAM'] = '3800'
+        # The first two-worker site fits with its temporary provisioning process. A second one cannot fit.
+        self.env['LEANSTACK_SIMULATE_RAM'] = '5632'
         entered = self.root / 'pool-admission-complete'
         self.edit('lsctl', 'write_pool_file() {', '_fixture_write_pool_file() {')
         wrapper = f'''write_pool_file() {{

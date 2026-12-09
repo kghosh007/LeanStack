@@ -151,8 +151,17 @@ def _itemize(state: MemoryState) -> dict[str, int]:
     for pool in state.pools:
         if pool.instance not in state.instances:
             raise ValueError(f"Pool references unknown FPM instance {pool.instance}")
+    services = dict(state.services)
+    allowance = services.pop("tenant_fpm_allowance", 0)
+    if allowance:
+        # Full site caps are still charged. Reserve only the unused part of the host allowance.
+        charged = sum(FPM_MASTER_BYTES + instance.opcache + instance.jit + instance.apcu
+                      for name, instance in state.instances.items() if "-tenant-" in name)
+        charged += sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
+                       for pool in state.pools if "-tenant-" in pool.instance)
+        services["unallocated_tenant_fpm"] = max(0, allowance - charged)
     return {
-        **state.services,
+        **services,
         "fpm_masters": len(state.instances) * FPM_MASTER_BYTES,
         "fpm_opcache": sum(instance.opcache for instance in state.instances.values()),
         "fpm_jit": sum(instance.jit for instance in state.instances.values()),
@@ -945,7 +954,7 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
                 expected = master / "pool.d" / (master.name + ".conf")
                 if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", master.name) or _pool_includes(root, master) != [expected]:
                     raise ValueError(f"{config}: unexpected tenant PHP pool include")
-                instance = version + "-" + master.name
+                instance = version + "-tenant-" + master.name
                 current.instances[instance] = current.instances[version]
                 if expected.is_file():
                     tenant_pools[expected] = instance
@@ -1018,6 +1027,7 @@ def _host_services(root: Path, total: int, cores: int, profile: HostProfile, ang
     database = _mariadb_reservations(root, profile["mariadb"])
     valkey_bytes = _valkey_reservation(root, _positive_count(str(profile["valkey"]["maxmemory_mb"]), "Valkey maxmemory MiB") * MIB)
     services = service_reservations(total, cores, database, valkey_bytes, sum(zone[0] for zone in zones.values()))
+    services["tenant_fpm_allowance"] = admitted_shared_bytes(root)
     return services, zones, caches, includes
 
 
@@ -1209,6 +1219,86 @@ def shared_php_policy(path: Path) -> SharedPhpPolicy:
     return SharedPhpPolicy(values["shared_workers"], total * MIB, warm * MIB)
 
 
+SHARED_RECEIPT = Path("var/lib/ls-shared-php/allowance.json")
+
+
+def admitted_shared_bytes(root: Path) -> int:
+    """Read the last host-approved tenant FPM allowance.
+    Why: Editing the requested limit cannot grant RAM already committed elsewhere.
+    Args: root selects the live host or a temporary fixture.
+    How: Read a bounded private receipt and require one whole-MiB byte count.
+    Returns: The committed bytes, or zero before the first successful admission. An invalid receipt raises.
+    """
+    from recovery import read_private_file
+
+    try:
+        (root / SHARED_RECEIPT).lstat()
+    except FileNotFoundError:
+        return 0
+    data = json.loads(read_private_file(root / SHARED_RECEIPT, 128))
+    if not isinstance(data, dict) or set(data) != {"bytes"}:
+        raise ValueError("Invalid shared PHP allowance receipt")
+    size = data["bytes"]
+    if type(size) is not int or not 0 <= size <= 999999999 * MIB or size % MIB:
+        raise ValueError("Invalid admitted shared PHP byte count")
+    return size
+
+
+def reconcile_shared_bytes(root: Path, registry: Path, lock: Optional["MaintenanceLock"]) -> int:
+    """Apply a host RAM policy change after reconciling other commitments.
+    Why: Shared PHP, dedicated workers, jobs and host services compete for physical RAM.
+    Args: root selects the host, registry names its SQLite database and lock owns its maintenance lease. None selects a read-only preview.
+    How: Verify pending work, inventory and one-worker startup costs. On apply, check under the lease and publish a fitting allowance by durable replacement.
+    Returns: The proposed or admitted bytes. Refusal retains the previous receipt and names the shortfall or conflicting state.
+    """
+    from recovery import write_operation
+
+    if lock is not None:
+        lock.require_held()
+    requested = shared_php_policy(root / "etc/lsctl/shared-php.conf").tenant_bytes
+    previous = admitted_shared_bytes(root)
+    if requested == previous:
+        return previous
+    if registry.exists():
+        with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            for table in ("pending_site_accounts", "pending_site_deletions"):
+                if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                        and db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()):
+                    raise ValueError("Finish pending site creation or retirement before changing shared PHP RAM")
+    if any(registry.parent.glob("php-switch-[0-9]*")) or any(registry.parent.glob("placement-[0-9]*")):
+        raise ValueError("Finish the pending PHP handoff before changing shared PHP RAM")
+    sites = _registered_sites(registry)
+    directories = _version_directories(root / "etc/php")
+    _running_masters(root, directories)
+    current = _inventory_pools(root, directories, sites, {})
+    if current.errors:
+        raise ValueError("; ".join(current.errors[:3]))
+    total, cores, profile = host_profile(root)
+    services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
+    limits = [_cron_limit(root, directories[site.version], site.owner, {}) for site in sites.values()]
+    pools = list(current.pools.values())
+    baseline = MemoryState(services, current.instances, pools, limits)
+    proposed = MemoryState({**services, "tenant_fpm_allowance": requested}, current.instances, pools, limits)
+    budget = calculate_memory(total, baseline, DEFAULT_CLI_LIMIT, proposed)
+    if requested > previous and budget["surplus_bytes"] < 0:
+        raise ValueError(f"Shared PHP increase refused. Deficit {-budget['surplus_bytes']} bytes. "
+                         f"Retained {previous} bytes.\n{memory_table(budget)}")
+    tenants = [pool for pool in current.pools.values() if "-tenant-" in pool.instance]
+    for pool in tenants:
+        instance = current.instances[pool.instance]
+        minimum = (FPM_MASTER_BYTES + instance.opcache + instance.jit + instance.apcu +
+                   pool.memory_limit + NATIVE_WORKER_BYTES + (len(tenants) - 1) * os.sysconf("SC_PAGE_SIZE"))
+        if minimum > requested:
+            raise ValueError(f"{pool.name} requires {minimum} bytes for cold startup. Retained {previous} bytes.")
+    if lock is not None:
+        receipt = root / SHARED_RECEIPT
+        if receipt.parent.resolve() != receipt.parent:
+            raise ValueError(f"Redirected shared PHP state directory: {receipt.parent}")
+        receipt.parent.mkdir(mode=0o700, exist_ok=True)
+        write_operation(receipt.parent, receipt.name, {"bytes": requested}, lock)
+    return requested
+
+
 def shared_worker_limit(path: Path) -> int:
     """Return the shared worker count for capacity planning and legacy masters.
     Why: Existing callers need the worker limit from the same validated policy as tenant FPM.
@@ -1347,10 +1437,10 @@ class SiteCapacity:
 
 def site_capacity(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
                requested: str, pool_path: Path, socket: Path, angie: Path, zone_path: Path,
-               cache_path: Path, *, placement_mode: str = "shared") -> SiteCapacity:
+               cache_path: Path, *, placement_mode: str = "shared", preview_policy: bool = False) -> SiteCapacity:
     """Price a site create, resize or PHP migration without allocating resources.
     Why: Mutations must preserve existing reservations and budget both sides of a PHP switch.
-    Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources. placement_mode selects shared or dedicated creation.
+    Args: root and registry select the host, action, domain and version identify the proposal, raw_limit and requested bound workers, pool_path, socket, angie, zone_path and cache_path identify its resources. placement_mode selects the capacity class. preview_policy prices an uncommitted config edit for a read-only proposal.
     How: Verify the inventory and worker floor, then compare current and proposed host costs including any overlap.
     Returns: Worker count, inventory, budgets and any shortage. Ambiguous inventory raises ValueError.
     """
@@ -1370,7 +1460,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
     tenant_bytes = 0
     if pool_path.parent.parent.parent.name == "leanstack-tenants":
-        instance = version + "-" + pool_path.stem
+        instance = version + "-tenant-" + pool_path.stem
         tenant_cache = proposed_instances[version]
         proposed_instances[instance] = tenant_cache
         addition = Pool(instance, addition.children, addition.memory_limit)
@@ -1385,6 +1475,13 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     baseline = MemoryState(services, current.instances, list(current.pools.values()), list(cron.values()))
     next_services = dict(services)
     storage = None
+    if tenant_bytes and action == "create" and preview_policy:
+        try:
+            next_services["tenant_fpm_allowance"] = reconcile_shared_bytes(root, registry, None)
+        except ValueError as error:
+            if not services["tenant_fpm_allowance"]:
+                raise
+            print(error, file=sys.stderr)
     if action == "create":
         if not any(zone_path.match(str(pattern)) for pattern in includes):
             raise ValueError(f"{zone_path}: proposed cache zone is outside configured Angie includes")
@@ -1413,9 +1510,11 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         policy = shared_php_policy(root / "etc/lsctl/shared-php.conf")
         slots = policy.workers
         first_grant = tenant_bytes - (addition.children - 1) * kernel_job_ceiling(addition.memory_limit + NATIVE_WORKER_BYTES)
-        if tenant_bytes and first_grant > policy.tenant_bytes:
+        allowance = next_services["tenant_fpm_allowance"]
+        first_grant += sum(site.tenant_master for site in sites.values()) * os.sysconf("SC_PAGE_SIZE")
+        if tenant_bytes and first_grant > allowance:
             reason = reason or (f"Tenant FPM startup needs {first_grant} bytes and its host allowance is "
-                                f"{policy.tenant_bytes} bytes. Deficit {first_grant - policy.tenant_bytes} bytes.")
+                                f"{allowance} bytes. Deficit {first_grant - allowance} bytes.")
         shared = shared_php_budget(slots, eligible)
         managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible}
         shared["enforced"] = (all(pool.instance.endswith("-shared") for pool in eligible)
@@ -1612,7 +1711,7 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
     """
     root = root.resolve(strict=True)
     sites = _registered_sites(registry)
-    if not sites:
+    if not sites and not admitted_shared_bytes(root):
         return False
     total, cores, profile = host_profile(root)
     services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
@@ -1658,8 +1757,9 @@ def _tuning_services(total: int, cores: int, services: dict[str, int], database:
         for key, field_name in MARIADB_BUFFERS.items():
             if field_name in settings:
                 buffers[key] = proposed[key]
-    return service_reservations(total, cores, buffers,
-        services["valkey_maxmemory"] if valkey_cap is None else valkey_cap, services["angie_shared_zones"])
+    return {**service_reservations(total, cores, buffers,
+            services["valkey_maxmemory"] if valkey_cap is None else valkey_cap, services["angie_shared_zones"]),
+            "tenant_fpm_allowance": services.get("tenant_fpm_allowance", 0)}
 
 
 def tenant_job_slice(root: Path, site_id: int) -> tuple[Path, int]:
@@ -1720,13 +1820,30 @@ def main(args: Sequence[str]) -> int:
             except MaintenanceBusy as error:
                 print(str(error), file=sys.stderr)
                 return 75
-        elif action == "shared-layout" and len(values) == 1:
-            policy = shared_php_policy(Path(values[0]) / "etc/lsctl/shared-php.conf")
-            print("tenant-master" if policy.tenant_bytes else "shared-master")
+        elif action in {"shared-layout", "apply-shared-layout", "apply-shared-policy"} and len(values) == 1:
+            from db import registry_path
+            from maintenance import MaintenanceBusy, MaintenanceLock
+            root_path = Path(values[0])
+            policy = shared_php_policy(root_path / "etc/lsctl/shared-php.conf")
+            if action != "shared-layout" and policy.tenant_bytes != admitted_shared_bytes(root_path):
+                try:
+                    with MaintenanceLock(test_root=None if root_path == Path("/") else root_path) as lease:
+                        reconcile_shared_bytes(root_path, registry_path(root_path), lease)
+                except MaintenanceBusy as error:
+                    print(error, file=sys.stderr)
+                    return 75
+                except ValueError as error:
+                    if action == "apply-shared-policy" or not admitted_shared_bytes(root_path):
+                        raise
+                    print(error, file=sys.stderr)
+            if action == "apply-shared-policy":
+                print(f"Admitted shared PHP RAM: {admitted_shared_bytes(root_path)} bytes")
+            else:
+                print("tenant-master" if policy.tenant_bytes else "shared-master")
         elif action == "preview":
             root, registry, domain, version, memory, cap, placement_mode, output, *paths = values
             plan = site_capacity(Path(root), Path(registry), "create", domain, version, memory, cap,
-                                 *map(Path, paths), placement_mode=placement_mode)
+                                 *map(Path, paths), placement_mode=placement_mode, preview_policy=True)
             return show_site_capacity(plan, domain, placement_mode, output)
         elif action == "admit-create-job":
             root, registry, mutation, domain, version, memory, cap, *paths, placement_mode = values

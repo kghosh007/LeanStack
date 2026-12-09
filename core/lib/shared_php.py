@@ -16,7 +16,7 @@ import time
 
 # Isolated mode excludes the script directory. Import only our installed helpers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capacity import SharedPhpPolicy, held_workers, shared_php_policy, shared_runtime_active, shared_worker_limit, tenant_fpm_slices
+from capacity import SharedPhpPolicy, admitted_shared_bytes, held_workers, shared_php_policy, shared_runtime_active, shared_worker_limit, tenant_fpm_slices
 from recovery import validate_angie_candidates
 
 POLICY = Path("/etc/lsctl/shared-php.conf")
@@ -416,6 +416,7 @@ def serve() -> None:
     slots: int | None = None
     spare: dict[str, int] = {}
     next_idle_scan = 0.0
+    next_policy_check = 0.0
     policy_error = ""
     tenant_error = ""
     retiring: set[int] = set()
@@ -426,7 +427,15 @@ def serve() -> None:
         if groups or branches:
             policy = None
             try:
-                policy = shared_php_policy(POLICY)
+                desired = shared_php_policy(POLICY)
+                allowance = admitted_shared_bytes(Path("/"))
+                if desired.tenant_bytes != allowance and time.monotonic() >= next_policy_check:
+                    # The oneshot can inspect site files hidden by this allocator's ProtectHome.
+                    # It takes the same lease as create. Queued requests keep the last admitted grant.
+                    next_policy_check = time.monotonic() + 30
+                    subprocess.run(["/usr/bin/systemctl", "start", "--no-block", "ls-shared-php-policy.service"],
+                                   check=True, timeout=5)
+                policy = SharedPhpPolicy(desired.workers, allowance, min(desired.warm_bytes, allowance))
                 slots = policy.workers
                 policy_error = ""
             except (OSError, ValueError) as error:

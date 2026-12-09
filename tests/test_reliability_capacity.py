@@ -55,6 +55,15 @@ class MemoryCapacityTests(unittest.TestCase):
         self.assertEqual(budget["ram_admission"], "full_site_caps")
         self.assertIn("Live worker count verified: yes", capacity.shared_php_summary(budget))
 
+    def test_unallocated_shared_ram_excludes_dedicated_and_legacy_pools(self):
+        instances = {"8.3": FpmInstance(), "8.3-shared": FpmInstance(),
+                     "8.3-tenant-wp": FpmInstance(opcache=64 * MIB)}
+        pools = [Pool(name, 2, 128 * MIB) for name in instances]
+        state = MemoryState({"tenant_fpm_allowance": 720 * MIB}, instances, pools)
+        result = calculate_memory(8192 * MIB, state, 128 * MIB)["reservations_bytes"]
+        self.assertEqual(result["unallocated_tenant_fpm"], (720 - 32 - 64 - 320) * MIB)
+        self.assertEqual(result["fpm_pool_limits"], 6 * 128 * MIB)
+
     def test_native_admission_needs_measured_total_and_distinguishes_missing_available(self):
         from installer.probe import HardwareProbe
         with tempfile.TemporaryDirectory() as directory:
@@ -203,6 +212,36 @@ class SiteAdmissionTests(unittest.TestCase):
 
     def create(self, domain, *args):
         return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
+
+    def test_accepted_ram_policy_survives_refusal_and_lease_contention(self):
+        from maintenance import MaintenanceLock
+
+        self.success(self.create("dedicated.example", "--placement=dedicated", "--max-children=1"))
+        config = self.root / "etc/lsctl/shared-php.conf"
+        config.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        for parent in (config.parent, self.root / "etc", self.root / "var", self.root / "var/lib"):
+            parent.chmod(0o755)
+        config.write_text("shared_workers=4\ntenant_fpm_mib=64\n")
+        config.chmod(0o600)
+        cmd = [sys.executable, str(ROOT / "core/lib/capacity.py"), "apply-shared-policy", str(self.root)]
+        with MaintenanceLock(test_root=self.root):
+            self.assertEqual(subprocess.run(cmd, env=self.env, capture_output=True).returncode, 75)
+        receipt = self.root / capacity.SHARED_RECEIPT
+        self.assertFalse(receipt.exists())
+        self.success(subprocess.run(cmd, env=self.env, text=True, capture_output=True))
+        self.assertEqual(json.loads(receipt.read_bytes()), {"bytes": 64 * MIB})
+        config.write_text("shared_workers=4\ntenant_fpm_mib=128\n")
+        self.success(subprocess.run(cmd, env=self.env, text=True, capture_output=True))
+        old = receipt.stat().st_ino
+        config.write_text("shared_workers=4\ntenant_fpm_mib=8192\n")
+        refused = subprocess.run(cmd, env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Shared PHP increase refused. Deficit", refused.stderr)
+        self.assertEqual(receipt.stat().st_ino, old)
+        self.assertEqual(json.loads(receipt.read_bytes()), {"bytes": 128 * MIB})
+        preview = self.invoke("site:capacity", "--domain=another.example", "--placement=dedicated", "--max-children=1", "--json")
+        self.success(preview)
+        self.assertEqual(json.loads(preview.stdout)["memory"]["reservations_bytes"]["unallocated_tenant_fpm"], 128 * MIB)
 
     def test_installed_shared_creation_prices_both_masters_and_preserves_topology(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "16384"

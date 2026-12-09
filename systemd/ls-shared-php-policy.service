@@ -1,0 +1,11 @@
+[Unit]
+Description=Check host commitments before applying the shared PHP RAM allowance
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -Es /etc/lsctl/lib/capacity.py apply-shared-policy /
+NoNewPrivileges=yes
+ProtectHome=read-only
+ProtectSystem=full
+PrivateTmp=yes
+UMask=0077

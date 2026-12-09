@@ -2772,6 +2772,8 @@ EOF
             POOL_FILE="$(php_pool_root)/${PHP_VER}/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
             if [[ -n "$original_pool" ]]; then
                 POOL_TYPE=$original_pool
+            elif [[ "$COMMAND" != site:capacity ]]; then
+                POOL_TYPE=$(command python3 "${LIB_DIR}/capacity.py" apply-shared-layout "${LEANSTACK_ROOT:-/}")
             else
                 POOL_TYPE=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" shared-layout "${LEANSTACK_ROOT:-/}")
             fi

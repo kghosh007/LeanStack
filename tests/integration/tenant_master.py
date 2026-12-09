@@ -22,7 +22,7 @@ from cron import Site, _result, _tenant_command, host_lock
 from valkey import ADMIN_CREDENTIAL, command as valkey_command, load_admin
 
 
-def run(opcache_mib):
+def run(opcache_mib, funded_start=False):
     subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")), os.environ["LEANSTACK_EXPECTED_MACHINE_ID"],
                     os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
     memory = {line.split(":")[0]: line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()}
@@ -39,6 +39,7 @@ def run(opcache_mib):
         name = root.name
         sockets = []
         units = []
+        parking = []
         slices = []
         groups = {}
         identities = []
@@ -54,6 +55,8 @@ def run(opcache_mib):
                 subprocess.run(["systemctl", "stop", *(p.name for p in sockets)], check=True)
             if units:
                 subprocess.run(["systemctl", "stop", *units], check=False)
+            if parking:
+                subprocess.run(["systemctl", "stop", *parking], check=True)
             if slices:
                 subprocess.run(["systemctl", "stop", *slices], check=False)
             # systemd keeps the implicitly created parent active even after the two child slices stop.
@@ -111,9 +114,19 @@ echo json_encode($out);
             config.write_text(f"[global]\nerror_log={private}/{tenant}.log\n" + pool.replace(str(original), str(socket), 1))
             socket_unit, service, slice_file = [system / (tenant + ext) for ext in (".socket", ".service", ".slice")]
             assert not any(p.exists() for p in (socket_unit, service, slice_file))
-            socket_unit.write_text(f"[Socket]\nListenStream={socket}\nSocketMode=0600\n")
+            trigger = ""
+            inherited = ""
+            if funded_start:
+                parked = system / (tenant + "-park.service")
+                with parked.open("x") as stream:
+                    stream.write("[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/bin/true\n")
+                parking.append(parked.name)
+                files.append(parked)
+                trigger = f"Service={parked.name}\n"
+                inherited = f"Sockets={socket_unit.name}\n"
+            socket_unit.write_text(f"[Socket]\nListenStream={socket}\nSocketMode=0600\n{trigger}")
             service.write_text(f"[Service]\nType=notify\nSlice={tenant_slice}\nReadOnlyPaths={public}\n"
-                               f"TasksMax=1\nEnvironment=FPM_SOCKETS={socket}=3\n"
+                               f"{inherited}TasksMax={2 if funded_start else 1}\nEnvironment=FPM_SOCKETS={socket}=3\n"
                                f"ExecStart=/usr/sbin/php-fpm{version} -F -d opcache.memory_consumption={opcache_mib[i]} "
                                f"-d opcache.interned_strings_buffer=4 -d opcache.jit_buffer_size=0 -d apc.shm_size=4M -y {config}\n"
                                "KillSignal=SIGQUIT\n")
@@ -140,6 +153,38 @@ echo json_encode($out);
             params = {"HTTP_HOST": domains[i], "SERVER_NAME": domains[i], "HTTPS": "on",
                       "REQUEST_URI": "/", "WORDPRESS": "1"}
             return clients.submit(read_fpm_response, sock, probes[i], parameters=params, timeout=12)
+        if funded_start:
+            # Both clients submit once. PID 1 keeps the listener even while no tenant PHP exists.
+            for cycle in range(2):
+                first = [wordpress(sock, i) for i, sock in enumerate(socket_paths)]
+                deadline = time.monotonic() + 4
+                while True:
+                    rows = subprocess.check_output(["ss", "-xlnH"], text=True).splitlines()
+                    queued = {cells[4] for row in rows if len(cells := row.split()) >= 5 and
+                              cells[1] == "LISTEN" and int(cells[2]) > 0}
+                    if all(str(sock) in queued for sock in socket_paths):
+                        break
+                    assert time.monotonic() < deadline, "Original requests did not reach both listeners"
+                    time.sleep(0.05)
+                assert not any(f.done() for f in first)
+                assert not any(path.exists() for path in groups.values())
+                for i in (cycle, 1 - cycle):
+                    group = groups[identities[i][0]]
+                    subprocess.run(["systemctl", "start", slices[i]], check=True, timeout=5)
+                    assert int((group.parent / "memory.max").read_text()) == (436, 692)[i] * 1024**2
+                    assert int((group.parent / "memory.swap.max").read_text()) == 0
+                    subprocess.run(["systemctl", "start", units[i]], check=True, timeout=5)
+                    assert int((group / "pids.max").read_text()) == 2
+                    app, = check(first[i], i)
+                    assert domains[i] in app[0] and app[1] and bool(app[2]) == bool(i)
+                    subprocess.run(["systemctl", "stop", units[i]], check=True, timeout=6)
+                    assert not group.exists()
+                    assert [sock.stat().st_ino for sock in socket_paths] == born
+                    print(json.dumps({"cycle": cycle + 1, "php": identities[i][0],
+                                      "served_original_request": True, "site": app[0],
+                                      "remaining_parent_bytes": int((group.parent / "memory.current").read_text())}),
+                          flush=True)
+            return
         comparisons = []
         for cycle in range(2):
             start = time.monotonic()
@@ -326,4 +371,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--opcache-mib", nargs=2, type=int, choices=(16, 32, 48, 64, 96, 128), default=(64, 128),
                         metavar=("WORDPRESS", "WOOCOMMERCE"))
-    run(parser.parse_args().opcache_mib)
+    parser.add_argument("--funded-start", action="store_true", help="Queue real PHP requests before starting either master.")
+    options = parser.parse_args()
+    run(options.opcache_mib, options.funded_start)

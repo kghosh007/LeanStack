@@ -12,6 +12,16 @@ Keep one lifecycle operation in charge of sequencing and one resource owner in c
 
 **Local CLI release scope.** The original release batch contains 20 rows in phases 1 through 6 below. WP-05 has passed on the origin, HO-06 has passed on the installed offline CLI, and HO-05 has passed for the qualified MariaDB patch. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 46/53. Phase 7 is outside this implementation. Ubuntu 22.04 on amd64 and arm64 and Ubuntu 24.04 on arm64 remain pending until test runners are available.
 
+### Next counted outcome for PL-02
+
+Selected on 10 December 2026 at `eb8a82a`. PL-02 qualifies tenant isolation on the shipped local CLI. Its prerequisites PL-01, HO-03, HO-05 and WP-06 have accepted evidence. PL-03 depends on PL-02. The remaining question is whether FPM, provisioning WP-CLI and cron enforce the filesystem and service boundaries on the same installed candidate in both placements.
+
+1. **Prepare the native qualification.** Extend the existing guarded fixtures for installed creation, FastCGI and cron. Use two ordinary tenants per placement. Reuse sites or run pairs sequentially if host admission requires it. Prefer the marked 16 GiB host or its guest for the mixed layout. Capture the real WP-CLI job during creation and use synthetic files, rows and keys.
+2. **Verify the three execution paths and backing services.** Run checks 2–5 in the tracker. For a failure, record the first failed observation, repair the existing owner in a focused commit, and repeat the failed check and peer control. Record a capacity refusal separately from an isolation failure.
+3. **Close PL-02 on one candidate.** Repeat affected checks after repairs. Run the LeanStack Engineering source gate, full test discovery and ten shell checks. Commit the qualification receipt and tracker update together. Revalidate affected paths when production adopts the tenant-master topology.
+
+Before implementation, report the target, starting counters and six open checks. After each check, report the observation, checks passed and left, release delta and next check. If blocked, record the failed observation and what would unblock it. At closure, report the revision, native evidence, counters earned and remaining work. The next Gate 5 implementation follows this milestone. [PL-02 acceptance checklist](docs/implementation/DELIVERY-TRACKER.md#pl-02-acceptance-checklist)
+
 ### Alignment work in execution order
 
 **Shared PHP capacity.** Installed shared creation and worker-cap resizing now use the operator's host budget. The default is four workers. Resize waits for the affected PHP version to drain, validates the admitted cap and confirms the serving generation. Both installed CLI names passed interruption and busy-host checks. Continue charging full per-site caps during admission. [Shared creation](docs/implementation/evidence/PL-03.md#installed-shared-php-creation) · [Shared resize](docs/implementation/evidence/PL-03.md#managed-shared-pool-resize)

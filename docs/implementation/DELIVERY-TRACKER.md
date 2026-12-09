@@ -1,5 +1,7 @@
 # LeanStack feature and delivery tracker
 
+**Next counted outcome.** PL-02 has six closing checks open. Acceptance moves local CLI to 5/20 and overall to 31/53. [Live checklist](#pl-02-acceptance-checklist)
+
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
 **Progress on 7 December 2026.** 30 of 53 tasks are complete within their recorded scope. Of the remaining 23 tasks, 13 are partial, three are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
@@ -125,6 +127,21 @@ The settings queue and the VPS cron scheduler have different replay rules. A set
 | SC-03 | Partial | Host security | HO-02 | The marked VPS has no running engine or bouncer. Close #0199 by verifying optional installation, WordPress log acquisition, detection, enforcement and expiry while preserving operator access, rate limits and existing rules. [Host inventory and acceptance checks](evidence/SC-03.md) |
 
 New security integrations need a named protection, a scoped owner and an enforcement observation before inclusion. A package, whitelist, TLS probe or PHP restriction alone supplies narrower evidence. [Current security and isolation evidence](../audits/2026-12-04/SYSTEM-AUDIT.md#what-works-what-is-partial-and-where-evidence-ends)
+
+### PL-02 acceptance checklist
+
+**Next counted target, 10 December 2026.** PL-02 is partial. At planning baseline `eb8a82a`, **0/6 closing checks have final-candidate evidence and 6 remain**. Earlier PHP CLI session and watcher tests cover narrower cases. Use two ordinary tenants in shared placement and two in dedicated placement on Ubuntu 24.04 amd64. Check both directions within each pair. On a mixed host include a peer in the other placement. Managed SFTP remains deferred. [Existing evidence](evidence/PL-02.md) · [Execution plan](../../plan.md#next-counted-outcome-for-pl-02)
+
+| Check | State | Required observation |
+| --- | --- | --- |
+| 1. Establish the installed baseline | Open | Record candidate and service versions, registrations, actual placement, account and group IDs, private roots and healthy named origins. Set up observations before public creation. |
+| 2. Serving PHP-FPM and Angie | Open | Named requests reach each site's expected pool, socket and worker UID. Verify own writable paths and private sessions, peer file and socket restrictions, and host ownership of each site's active PHP and Angie configurations. Verify Unix permissions independently of PHP path restrictions. |
+| 3. Site-scoped WP-CLI | Open | Observe the job that loads WordPress during installed site creation. Verify its UID, groups and working directory, successful own-site work, and denial of peer private fixture access in both placements. |
+| 4. WordPress cron | Open | Drive a due callback through scheduled and targeted entry points. Verify the tenant identity, successful own-site work, denied peer access and successful peer dispatch. |
+| 5. MariaDB and Valkey | Open | Each tenant can read and write its own synthetic records. Verify peer schema and cache namespace restrictions, different values for the same logical cache key, and intact peer records. Record grants and applicable key/channel ACLs without credentials. |
+| 6. Recovery and acceptance | Open | Verify peer service and data through refusal and retry. Re-run affected matrix cells after any repair. Record native evidence, cleanup, source checks, full test results and skips on the closing candidate. Mark PL-02 done when all six checks pass. |
+
+**Scoring.** Before acceptance, local CLI is **4/20** (16 left), overall **30/53** (23 left), full alignment **0/7** (7 left), and Gate 5 **8/10** (2 checks left). Checks 1–5 earn zero release points. Acceptance earns one outcome counted in both totals, taking local CLI to **5/20** (15 left) and overall to **31/53** (22 left). Full alignment and Gate 5 keep their starting counts. Update the checklist and link evidence as each check passes.
 
 ### Shared placement acceptance checklist
 

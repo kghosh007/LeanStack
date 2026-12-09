@@ -1207,6 +1207,9 @@ withdraw_site_services() {
         echo "ERROR: Angie reload failed during retirement of $DOMAIN. Registration retained for retry." >&2
         return "$status"
     }
+    if [[ "${SITE_ROW##*|}" == tenant-master ]]; then
+        command python3 -I "${LIB_DIR}/tenant_retirement.py" withdraw "$DB_FILE" "$DOMAIN" "$SITE_ID" || return $?
+    fi
     pkill -u "$USER_NAME" 2>/dev/null || true
     php_root=$(php_pool_root)
     for version in 8.1 8.2 8.3 8.4 8.5; do
@@ -2484,7 +2487,10 @@ else:
         PHP_ROOT=$(php_pool_root)
         [[ "$PHP_VER" =~ ^8\.[1-5]$ ]] || { echo "ERROR: Invalid registered PHP version." >&2; exit 1; }
         MANAGED_RETIRE_POOL=""
-        if [[ "${SITE_ROW##*|}" == shared-master ]]; then
+        if [[ "${SITE_ROW##*|}" == tenant-master ]]; then
+            [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Private PHP retirement requires the installed runtime." >&2; exit 1; }
+            command python3 -I "${LIB_DIR}/tenant_retirement.py" check "$DB_FILE" "$DOMAIN" "$SITE_ID"
+        elif [[ "${SITE_ROW##*|}" == shared-master ]]; then
             MANAGED_RETIRE_POOL="$PHP_ROOT/$PHP_VER/fpm/leanstack-shared/pool.d/${USER_NAME}.conf"
             command python3 "${LIB_DIR}/php_pool.py" check-withdraw-shared "$MANAGED_RETIRE_POOL" "${RUN_PHP_DIR}/php${PHP_VER}-${USER_NAME}.sock"
             if [[ ! -f "$MANAGED_RETIRE_POOL" && ! -f "$MANAGED_RETIRE_POOL.retiring" ]] && {

@@ -25,6 +25,9 @@ def run(mode="steady"):
         domains = ("g5-wordpress.example.test", "g5-retry.example.test", "fixture-b.example.test", "dedicated.example.test")
         roles = (("8.3", "tenant-master"), ("8.4", "tenant-master"), ("8.4", "shared-master"), ("8.3", "dedicated"))
         assert json.loads(Path("/var/lib/ls-shared-php/allowance.json").read_bytes()) == {"bytes": 600 * 1024**2}
+    if mode == "private-release":
+        domains = ("g5-budget-b.example.test", "g5-retry.example.test", "fixture-a.example.test", "g5-wordpress.example.test")
+        roles = (("8.3", "tenant-master"), ("8.4", "tenant-master"), ("8.3", "shared-master"), ("8.3", "tenant-master"))
     with closing(sqlite3.connect("file:/var/lib/lsctl/sites.db?mode=ro", uri=True)) as db, ExitStack() as cleanup:
         listeners = []
         for domain, role in zip(domains, roles):
@@ -39,7 +42,7 @@ def run(mode="steady"):
             listeners.append((Path(f"/run/php/php{version}-{user}.sock"), Path(script)))
         gate = threading.Event()
         same_version = threading.Event()
-        if mode in {"steady", "tenant-ram"}:
+        if mode in {"steady", "tenant-ram", "private-release"}:
             same_version.set()
         end = time.monotonic() + 45
         def requests(index):
@@ -63,8 +66,8 @@ def run(mode="steady"):
             while time.monotonic() < end:
                 groups = list(Path("/sys/fs/cgroup/lsphp.slice").glob("ls-shared-fpm@*.service/pids.current"))
                 assert len(groups) == 2
-                if mode == "tenant-ram":
-                    tenants = list(Path("/sys/fs/cgroup/lstenant.slice").glob("lstenant-*.slice/*-fpm.slice/pids.current"))
+                if mode in {"tenant-ram", "private-release"}:
+                    tenants = list(Path("/sys/fs/cgroup/lstenant.slice").glob("lstenant-*.slice/*fpm.slice/pids.current"))
                     assert len(tenants) == 2
                     groups.extend(tenants)
                 peak = max(peak, sum(max(0, int(group.read_text()) - 1) for group in groups))
@@ -115,10 +118,11 @@ def run(mode="steady"):
             else:
                 with tempfile.TemporaryDirectory() as checkout:
                     time.sleep(2)
-                    subprocess.run(["bash", str(Path(__file__).with_name("phase8_lifecycle.sh")), "dedicated-checkout",
+                    action = "qualified-checkout" if mode == "private-release" else "dedicated-checkout"
+                    subprocess.run(["bash", str(Path(__file__).with_name("phase8_lifecycle.sh")), action,
                                     checkout + "/result"], check=True, timeout=36)
                     assert time.monotonic() < end, "Checkout must finish while the load is still running"
-                    print("Dedicated checkout persisted", (Path(checkout) / "result/checkout-id").read_text().strip(), flush=True)
+                    print("Neighbor checkout persisted", (Path(checkout) / "result/checkout-id").read_text().strip(), flush=True)
             rows = {}
             for domain, batch in zip(domains, batches):
                 results = sorted(item for future in batch for item in future.result())
@@ -132,5 +136,5 @@ def run(mode="steady"):
 
 
 if __name__ == "__main__":
-    assert sys.argv[1:] in ([], ["restart"], ["cold"], ["tenant-ram"])
+    assert sys.argv[1:] in ([], ["restart"], ["cold"], ["tenant-ram"], ["private-release"])
     run(sys.argv[1] if len(sys.argv) == 2 else "steady")

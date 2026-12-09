@@ -56,6 +56,22 @@ class SharedPhpTests(unittest.TestCase):
                     shared_php.release_cold_master(donor)
                 self.assertEqual(publish.call_count, 2)
 
+    def test_version_pool_keeps_slot_when_next_private_worker_cannot_fit(self):
+        mib = 1024**2
+        with tempfile.TemporaryDirectory() as folder:
+            groups = [Path(folder) / name for name in ("shop", "blog")]
+            for group, amount in zip(groups, (400, 272)):
+                group.mkdir()
+                (group / "pids.max").write_text("2")
+                (group / "memory.current").write_text("0")
+                (group / "memory.max").write_text(str(amount * mib))
+            blog = shared_php.TenantMaster("blog.service", "/blog.sock", groups[1], 592 * mib, 4, 160 * mib, "active", "")
+            pending = {blog.socket: blog.unit}
+            self.assertFalse(shared_php.needs_worker_slot([blog], pending, groups, 720 * mib))
+            self.assertTrue(shared_php.needs_worker_slot([blog], pending, groups, 832 * mib))
+            (groups[0] / "memory.current").write_text(str(401 * mib))
+            self.assertFalse(shared_php.needs_worker_slot([blog], pending, groups, 832 * mib))
+
     def test_shared_retirement_checks_identity_and_replays_last_pool(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

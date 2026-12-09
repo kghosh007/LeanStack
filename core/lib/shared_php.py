@@ -283,6 +283,28 @@ def loaded_tenant_masters(branches: dict[str, Path], *, scheduling: bool = False
     return result
 
 
+def needs_worker_slot(masters: Collection[TenantMaster], pending: dict[str, str], branches: Collection[Path],
+                      budget: int) -> bool:
+    """Check whether a queued private master can use one more shared worker slot.
+    Why: Withholding a slot for an unaffordable private worker can starve a queued version pool.
+    Args: masters contains the loaded private masters, pending maps queued sockets to owners, branches includes all charged PHP slices and budget is their admitted byte allowance.
+    How: Charge live usage or the existing grant, whichever is greater. Price each candidate's next worker against the remaining headroom.
+    Returns: True if a grant fits. This check writes nothing. The allocator rechecks RAM and occupied slots before granting the worker.
+    """
+    waiting_masters = [master for master in masters if master.socket in pending and not master.job]
+    if not waiting_masters:
+        return False
+    charged = {group: max(int((group / "memory.max").read_text()), int((group / "memory.current").read_text()))
+               for group in branches}
+    free = budget - sum(charged.values())
+    for master in waiting_masters:
+        tasks = int((master.group / "pids.max").read_text())
+        # One task runs the master, so the next worker count equals the current task limit.
+        if 1 <= tasks < master.tasks and max(0, master.grant_bytes(tasks) - charged[master.group]) <= free:
+            return True
+    return False
+
+
 def dispatch_tenant_master(masters: list[TenantMaster], demand: deque[str], legacy: Collection[Path],
                            policy: SharedPhpPolicy, protected_until: dict[str, float], legacy_waits: bool,
                           *, accounting: Collection[Path] | None = None) -> None:
@@ -496,8 +518,7 @@ def serve() -> None:
             if parked is not None:
                 order = [version for version in order if version != parked] or sorted(groups.keys() - {parked})
             held = held_workers(branches.values())
-            needs_slot = any(master.socket in pending and int((master.group / "pids.max").read_text()) < master.tasks
-                             and policy and master.grant_bytes(1) <= policy.tenant_bytes for master in tenants)
+            needs_slot = policy is not None and needs_worker_slot(tenants, pending, branches.values(), policy.tenant_bytes)
             spare = ceilings(groups, order, max(0, slots - held - int(needs_slot)))
             if tenants and policy:
                 protected_until = {path: until for path, until in protected_until.items() if until > now}

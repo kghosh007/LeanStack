@@ -142,10 +142,10 @@ def switch_parent(h: Handoff, mark: str, amount: int, allowed: set[int]) -> None
         raise ValueError("Private PHP switch parent ceiling failed kernel readback")
 
 
-def serve_generation(h: Handoff, units: dict[str, str], pool: Path) -> None:
+def serve_generation(h: Handoff, units: dict[str, str], pool: Path, expected_bytes: int) -> None:
     """Start or confirm one reviewed PHP generation without disturbing its peer.
     Why: The live route can change only after the destination processes a real FastCGI request.
-    Args: h binds the registration and version, units contains the reviewed unit texts and pool is the protected pool snapshot.
+    Args: h binds the registration and version, units contains the reviewed unit texts pool is the protected pool snapshot and expected_bytes is its admitted full service ceiling.
     How: Publish the exact private pool and service files. Verify with vendor PHP, enable its listener, and probe the managed WordPress revision.
     Returns: None after a valid FastCGI response. Incomplete publication and native failures retain the switch record.
     """
@@ -168,7 +168,10 @@ def serve_generation(h: Handoff, units: dict[str, str], pool: Path) -> None:
         subprocess.run(["systemctl", "start", service + ".service"], check=True, timeout=20)
     group = Path("/sys/fs/cgroup/lstenant.slice") / f"lstenant-{h.site.site_id}.slice" / h.site.fpm_slice(bool(h.site.reserved_workers))
     loaded, = loaded_tenant_masters({h.site.unit_key: group})
-    if (loaded.socket != str(h.socket) or h.site.reserved_workers and
+    settings = read_configured_pool(h.pool, h.site.version, {})
+    expected_worker = kernel_job_ceiling(settings.memory_limit + NATIVE_WORKER_BYTES)
+    if ((loaded.socket, loaded.memory, loaded.tasks, loaded.worker_bytes) !=
+            (str(h.socket), expected_bytes, settings.children + 1, expected_worker) or h.site.reserved_workers and
             (int((group / "memory.max").read_text()) != loaded.memory or int((group / "pids.max").read_text()) != loaded.tasks)):
         raise ValueError("Destination private PHP limits failed kernel readback")
     verify_fpm_revision(h.socket, Path("/home") / h.site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",
@@ -264,7 +267,7 @@ def switch(registry: Path, domain: str, requested: str, lock: MaintenanceLock) -
         if row not in ((old, record["old"]), (new, record["new"])):
             raise ValueError("Registered PHP version or limits conflict with the switch")
         switch_parent(h, mark, overlap, ceilings)
-        serve_generation(kept, record["new_units" if forward else "old_units"], journal / ("pool." + suffix))
+        serve_generation(kept, record["new_units" if forward else "old_units"], journal / ("pool." + suffix), target if forward else source)
         workers = _old_angie_workers(include_udp=True)
         if not workers:
             raise ValueError("Cannot identify the Angie workers before continuous PHP cutover")

@@ -618,6 +618,26 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertIn("before maintenance", refused.stderr)
         self.assertEqual((pool.read_bytes(), self.registry.read_bytes()), before)
 
+    def test_unreserved_package_site_prices_its_own_private_master_on_promotion(self):
+        self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
+        self.success(self.create("legacy.example", "--max-children=1", "--memory-limit=128M"))
+        policy = self.root / "etc/lsctl/shared-php.conf"
+        policy.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        (self.root / "etc").chmod(0o755)
+        policy.parent.chmod(0o755)
+        policy.write_text("shared_workers=4\ntenant_fpm_mib=720\n")
+        policy.chmod(0o600)
+        options = ("site:placement", "legacy.example", "--placement=dedicated", "--workers=1")
+        before = self.registry.read_bytes()
+        preview = self.invoke(*options)
+        self.success(preview)
+        report = json.loads(preview.stdout)
+        self.assertEqual(report["runtime_handoff"]["from"], "package")
+        self.assertEqual(report["runtime_handoff"]["to"], "private dedicated")
+        self.assertGreater(report["additional_bytes"], 0)
+        self.assertNotEqual(self.invoke(*options, "--apply", "--expected-site-id=1").returncode, 0)
+        self.assertEqual(self.registry.read_bytes(), before)
+
     def test_dedicated_capacity_refuses_unfunded_or_inconsistent_promises(self):
         self.assertNotEqual(self.create("shop.example", "--placement=dedicated").returncode, 0)
         self.success(self.create("shop.example", "--placement=dedicated", "--max-children=2"))

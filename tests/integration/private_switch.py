@@ -25,7 +25,7 @@ def cli(alias, domain, version):
     raise AssertionError("Unable to acquire private switch lease")
 
 
-def interrupt(domain, version, trigger):
+def interrupt(arguments, trigger):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         sent = work / "sent"
@@ -35,7 +35,7 @@ def interrupt(domain, version, trigger):
         shim.chmod(0o700)
         env = {**os.environ, "PATH": tmp + ":" + os.environ["PATH"], "SWITCH_ACTION": trigger, "SWITCH_SENT": str(sent)}
         for _ in range(15):
-            with subprocess.Popen(["lsctl", "site:php", domain, version], env=env, start_new_session=True,
+            with subprocess.Popen(["lsctl", *arguments], env=env, start_new_session=True,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as child:
                 try:
                     deadline = time.monotonic() + 60
@@ -76,7 +76,7 @@ def main():
         assert fetch() == before
         key = f"{number}v{target.replace('.', '')}"
         # Before the route changes, the original version is an explicit rollback request.
-        interrupt(domain, target, f"enable --now ls-tenant-fpm@{key}.socket")
+        interrupt(["site:php", domain, target], f"enable --now ls-tenant-fpm@{key}.socket")
         assert fetch() == before
         origin(rows["dedicated.example.test"])
         cli("cpctl", domain, before)
@@ -101,7 +101,7 @@ def main():
                     assert not held.done() and time.monotonic() < deadline
                     time.sleep(0.05)
                 old_tag = db.execute("SELECT tenant_php_tag FROM sites WHERE id=?", (number,)).fetchone()[0]
-                interrupt(domain, target, f"disable --now ls-tenant-fpm@{number}{old_tag}.socket")
+                interrupt(["site:php", domain, target], f"disable --now ls-tenant-fpm@{number}{old_tag}.socket")
                 assert held.result() == before and fetch() == target
                 assert site_rows(db)[domain]["php_version"] == target
                 cli("cpctl", domain, target)

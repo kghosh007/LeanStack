@@ -180,7 +180,7 @@ sudo lsctl wp:create \
 
 During creation, systemd runs tenant WP-CLI commands with a cgroup v2 RAM ceiling and zero swap. The ceiling uses the selected PHP version's host CLI memory limit, with a 256 MiB floor and a 32 MiB native allowance. `site:capacity` includes this job alongside scheduled cron. If the creator is interrupted, `systemctl status ls-wp-provision.service` shows any surviving job. Retry after it exits.
 
-Cron and provisioning also honor a registration-specific systemd slice at `/etc/systemd/system/lstenant-<site-id>.slice`. The unit must be root-owned and writable only by root. Set a positive, page-aligned `MemoryMax` and `MemorySwapMax=0`, then reload systemd. Both jobs check the loaded limits and their kernel cgroup before running PHP. Hosts using the standard layout retain the individual job limits. Serving PHP-FPM currently requires separate placement in that slice. [Runtime qualification](docs/implementation/evidence/PL-03.md#registration-owned-tenant-memory)
+Cron and provisioning also honor a registration-specific systemd slice at `/etc/systemd/system/lstenant-<site-id>.slice`. With the private PHP runtime enabled, LeanStack creates this root-owned slice and places the site's FPM service beneath it. Cron and provisioning verify their loaded limits and kernel cgroup before running PHP. Legacy sites without a parent slice retain their individual job limits. [Runtime qualification](docs/implementation/evidence/PL-03.md#registration-owned-tenant-memory)
 
 ### 2. Atomic Zero-Downtime PHP Version Switching
 ```bash
@@ -273,7 +273,7 @@ versions and the `cache` values `"on"` and `"off"`. Other version 1 fields are
 `require_theme`. The `cache` field controls the WordPress `WP_CACHE` constant.
 Omit administrator credentials to generate them, or supply a password through
 `--admin-pass-stdin`. A dedicated profile needs an explicit worker count in the
-file or the command. Both placements currently charge the full pool cap.
+file or the command. Dedicated placement reserves the full pool cost. Verified private shared sites draw from the host allowance described below.
 
 `site:capacity` reports current and proposed RAM commitments in MiB and the
 cache filesystem's byte and inode budget. Each configured PHP pool lists its worker
@@ -299,7 +299,7 @@ warm_master_mib=700
 
 `site:capacity --json` reports `shared_php.ram_admission`, the host allowance, per-site kernel grants and the itemized host budget. Verified private shared sites draw from one allowance. Dedicated workers, older PHP layouts, MariaDB, Valkey, cron, provisioning WP-CLI and control services carry separate charges. A PHP extension that starts threads or subprocesses consumes task slots in its site's limit.
 
-With private masters enabled, new dedicated sites reserve their worker and RAM budget in their own PHP service. `site:placement` previews a shared/dedicated change and provides its review token. Applying the review drains the selected site under brief HTTP 503 maintenance. Its Unix identity and listening socket survive the change. Existing package and version-shared sites retain their recorded layouts until individually migrated.
+With private masters enabled, new dedicated sites reserve their worker and RAM budget in their own PHP service. `site:placement` previews a shared/dedicated change and provides its review token. Applying the review drains the selected site under brief HTTP 503 maintenance. A private site keeps its listening socket through promotion and demotion. Promoting a legacy shared site moves its existing socket path to a private dedicated master and preserves its UID. Existing dedicated sites retain their recorded layout.
 
 `site:php` keeps the origin serving while two PHP versions overlap. It checks both budgets before publishing either change. A shortage reports the limiting resource. An interrupted switch retains its journal. Repeat the target version to finish, or request the source version to roll back before the registry commit. `site:pool` resumes a pending private resize with its original settings. [Placement qualification](docs/implementation/evidence/PL-03.md)
 

@@ -81,16 +81,18 @@ def paused_route(body: bytes, domain: str) -> bytes:
     return marker.sub(lambda match: match[0] + b"    add_header Retry-After 5 always;\n    return 503;\n", body)
 
 
-def binding(h: Handoff, floor: int) -> dict[str, object]:
+def binding(h: Handoff, floor: int, promotion: tuple[int, int] | None = None) -> dict[str, object]:
     """Fingerprint the reviewed registration, direction and original configuration.
     Why: Old previews must not apply after domain reuse, a policy edit or another placement change.
-    Args: h identifies the registered site and its files, floor is the proposed worker reservation.
+    Args: h identifies the registered site and its files, floor is the proposed worker reservation and promotion contains the admitted private FPM and job bytes when converting a legacy pool.
     How: Bind SQLite identity, both reservation states and metadata for the live route and pool.
     Returns: The review fields. Missing or conflicting sources raise before publication.
     """
     status = h.registry.stat()
     source = h.shared if h.site.managed_shared else h.pool
-    private = {"tenant_units": private_units(h, shared=h.site.reserved_workers == 0)} if h.site.tenant_master else {}
+    private: dict[str, object] = {"tenant_units": private_units(h, shared=h.site.reserved_workers == 0)} if h.site.tenant_master else {}
+    if promotion is not None:
+        private["promotion"] = list(promotion)
     return {**private, "db": [status.st_dev, status.st_ino], "site_id": h.site.site_id, "domain": h.domain,
             "user": h.site.owner, "php": h.site.version, "old_shared": h.site.reserved_workers == 0 if h.site.tenant_master else h.site.managed_shared,
             "old_floor": h.site.reserved_workers, "floor": floor, "pool": metadata(source), "route": metadata(h.route)}
@@ -248,10 +250,10 @@ def move_private(h: Handoff, shared: bool, original: dict[str, str]) -> None:
                         h.domain, Path("/etc/angie/tenant-custom") / h.domain / ".leanstack-status")
 
 
-def review(h: Handoff, floor: int) -> str:
+def review(h: Handoff, floor: int, promotion: tuple[int, int] | None = None) -> str:
     """Check that a reviewed handoff has a draining package master and a private route.
     Why: Missing unit support or ambiguous files must refuse the change before site maintenance.
-    Args: h selects the registered runtime and floor selects the intended reservation.
+    Args: h selects the registered runtime and floor selects the intended reservation and promotion holds private runtime budgets for a legacy conversion.
     How: Inspect the package service, the two route blocks, the original socket and both pool directories.
     Returns: A stable review token. Capacity is rechecked separately under the lease at apply time.
     """
@@ -268,10 +270,14 @@ def review(h: Handoff, floor: int) -> str:
             raise ValueError("Missing private PHP listener before placement")
         site_route(h.route, str(h.socket), None)
         paused_route(h.route.read_bytes(), h.domain)
-        return hashlib.sha256(json.dumps(binding(h, floor), sort_keys=True).encode()).hexdigest()
-    _, group = master(h.site.version)
-    if (group / "pids.max").read_text().strip() == "1" or not os.access(group / "pids.max", os.W_OK):
-        raise ValueError("The package master cannot grant and recover worker slots. Refused before maintenance.")
+        return hashlib.sha256(json.dumps(binding(h, floor, promotion), sort_keys=True).encode()).hexdigest()
+    if promotion is not None:
+        from tenant_promotion import check_destination
+        check_destination(h, floor)
+    if promotion is None or not h.site.managed_shared:
+        _, group = master(h.site.version)
+        if (group / "pids.max").read_text().strip() == "1" or not os.access(group / "pids.max", os.W_OK):
+            raise ValueError("The package master cannot grant and recover worker slots. Refused before maintenance.")
     source, target = (h.shared, h.pool) if h.site.managed_shared else (h.pool, h.shared)
     for directory in (h.pool.parent, h.shared.parent):
         if any(p != source for p in directory.glob(h.pool.name + "*")):
@@ -280,7 +286,7 @@ def review(h: Handoff, floor: int) -> str:
         raise ValueError("Cannot confirm a unique serving source for placement")
     site_route(h.route, str(h.socket), None)
     paused_route(h.route.read_bytes(), h.domain)
-    return hashlib.sha256(json.dumps(binding(h, floor), sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(binding(h, floor, promotion), sort_keys=True).encode()).hexdigest()
 
 
 def listening(socket: Path) -> bool:
@@ -366,14 +372,13 @@ def show_route(h: Handoff, saved: Path, pause: bool) -> None:
             time.sleep(0.1)
 
 
-def move_socket(h: Handoff, to_shared: bool, saved: Path, lock: MaintenanceLock) -> None:
-    """Transfer a quiescent socket to the requested master with recoverable files.
-    Why: Two live masters must never bind the same registered pathname.
-    Args: h binds the site, to_shared selects the destination, saved holds the verified pool, and lock is the host lease.
-    How: Withdraw and confirm the source listener first. Activate the destination, then query its site-specific PHP revision.
-    Returns: None after verified serving state. Failure leaves files covered by the placement journal.
+def withdraw_source(h: Handoff, source: Path, lock: MaintenanceLock) -> None:
+    """Release one reviewed version or package pool and confirm its listener closed.
+    Why: Only one master can own the tenant's socket during a placement handoff.
+    Args: h binds the site, source is its checked pool and lock owns host maintenance.
+    How: Drain the source master and retain its configuration until the kernel listener disappears.
+    Returns: None after withdrawal or when already withdrawn. Conflicts and timeouts preserve recovery evidence.
     """
-    target, source = (h.shared, h.pool) if to_shared else (h.pool, h.shared)
     retired = source.with_suffix(".conf.retiring")
     if source.exists() or retired.exists():
         if source == h.shared:
@@ -399,6 +404,17 @@ def move_socket(h: Handoff, to_shared: bool, saved: Path, lock: MaintenanceLock)
             h.socket.unlink()
         retired.unlink(missing_ok=True)
         sync_directory(source.parent)
+
+
+def move_socket(h: Handoff, to_shared: bool, saved: Path, lock: MaintenanceLock) -> None:
+    """Transfer a quiescent socket to the requested master with recoverable files.
+    Why: Two live masters must never bind the same registered pathname.
+    Args: h binds the site, to_shared selects the destination, saved holds the verified pool, and lock is the host lease.
+    How: Withdraw and confirm the source listener first. Activate the destination, then query its site-specific PHP revision.
+    Returns: None after verified serving state. Failure leaves files covered by the placement journal.
+    """
+    target, source = (h.shared, h.pool) if to_shared else (h.pool, h.shared)
+    withdraw_source(h, source, lock)
     if to_shared:
         prepare(Path("/"), h.site.version)
     ready = target.with_suffix(".conf.ready")
@@ -420,18 +436,19 @@ def move_socket(h: Handoff, to_shared: bool, saved: Path, lock: MaintenanceLock)
                             h.domain, Path("/etc/angie/tenant-custom") / h.domain / ".leanstack-status")
 
 
-def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollback: bool = False) -> None:
+def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollback: bool = False,
+            promotion: tuple[int, int] | None = None) -> None:
     """Apply or replay an explicitly reviewed same-version placement change.
     Why: Changes to Angie, both PHP services and SQLite require a durable decision and a route back to the original generation.
-    Args: h identifies the live registration, floor is the requested reservation, token is the preview digest, lock owns maintenance and rollback requests the precommit source.
+    Args: h identifies the live registration, floor is the requested reservation, token is the preview digest, lock owns maintenance and rollback requests the precommit source and promotion supplies the reviewed byte limits for a new private master.
     How: Capture verified originals atomically. Reconcile only recognized files, pause the route, move the socket, commit and reopen the site.
     Returns: None after the live generation is confirmed. Ambiguous ownership or failed rollback retains the private journal for explicit retry.
     """
     if not h.journal.exists():
-        if rollback or review(h, floor) != token:
+        if rollback or review(h, floor, promotion) != token:
             raise ValueError("Stale placement review. Preview the current site before maintenance.")
         source = h.shared if h.site.managed_shared else h.pool
-        fields = binding(h, floor)
+        fields = binding(h, floor, promotion)
         with tempfile.TemporaryDirectory(dir=h.registry.parent, prefix=".placement-") as tmp:
             stage = Path(tmp) / "record"
             stage.mkdir(mode=0o700)
@@ -442,7 +459,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
             with (stage / "paused").open("rb") as stream:
                 os.fsync(stream.fileno())
             if (metadata(stage / "pool") != fields["pool"] or metadata(stage / "route") != fields["route"]
-                    or binding(h, floor) != fields or hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest() != token):
+                    or binding(h, floor, promotion) != fields or hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest() != token):
                 raise ValueError("The serving generation changed while capturing the placement review")
             write_operation(stage, "placement.json", {"review": fields, "paused": metadata(stage / "paused")}, lock)
             stage.rename(h.journal)
@@ -462,6 +479,13 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
     target_shared = floor == 0
     current_shared = h.site.reserved_workers == 0 if h.site.tenant_master else h.site.managed_shared
     committed = current_shared == target_shared and h.site.reserved_workers == floor
+    adoption = original.get("promotion")
+    if adoption is not None:
+        if (not isinstance(adoption, list) or len(adoption) != 2 or
+                any(type(n) is not int or not 0 < n < 2**60 or n % os.sysconf("SC_PAGE_SIZE") for n in adoption)
+                or old_floor != 0 or floor < 1):
+            raise ValueError("Invalid private promotion budget in placement review")
+        committed = h.site.tenant_master and h.site.reserved_workers == floor
     if not committed and (current_shared, h.site.reserved_workers) != (old_shared, old_floor):
         raise ValueError("Unrecognized placement registration")
     if rollback and committed:
@@ -476,8 +500,9 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
                 raise ValueError(f"Unrecognized placement file {file}")
     desired = old_shared if rollback else target_shared
     if not committed:
-        show_route(h, paused, True)
-        if rollback and not h.site.tenant_master:
+        if adoption is None:
+            show_route(h, paused, True)
+        if rollback and not h.site.tenant_master and adoption is None:
             # Discard only the verified, unpublished destination. Restore a withdrawn source on retry.
             abandoned = h.pool if desired else h.shared
             abandoned.with_suffix(".conf.ready").unlink(missing_ok=True)
@@ -488,7 +513,10 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
                     raise ValueError("Conflicting source and retained placement pool")
                 previous.rename(restored)
                 sync_directory(restored.parent)
-        if h.site.tenant_master:
+        if adoption is not None:
+            from tenant_promotion import transfer
+            transfer(h, floor, (adoption[0], adoption[1]), token, pool, rollback, lock)
+        elif h.site.tenant_master:
             reviewed = original.get("tenant_units")
             if not isinstance(reviewed, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in reviewed.items()):
                 raise ValueError("Private PHP unit review missing")
@@ -498,7 +526,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
         if not rollback:
             with closing(sqlite3.connect(h.registry.as_uri() + "?mode=rw", uri=True, timeout=3)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                kind = "tenant-master" if h.site.tenant_master else ("shared-master" if desired else "dedicated")
+                kind = "tenant-master" if h.site.tenant_master or adoption is not None else ("shared-master" if desired else "dedicated")
                 result = db.execute("UPDATE sites SET pool_type=? WHERE id=? AND domain=? AND user=? AND php_version=? "
                                     "AND pool_type=? AND reserved_workers=?",
                                     (kind, h.site.site_id, h.domain, h.site.owner, h.site.version,
@@ -506,8 +534,16 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
                 if result.rowcount != 1:
                     raise ValueError("The reviewed registration changed during placement")
                 set_reserved_workers(db, h.site.site_id, h.domain, floor)
+                if adoption is not None:
+                    receipt = json.dumps([*adoption, token])
+                    if db.execute("UPDATE sites SET tenant_limits=? WHERE id=? AND tenant_limits IS NULL",
+                                  (receipt, h.site.site_id)).rowcount != 1:
+                        raise ValueError("Legacy tenant already has a private PHP receipt")
                 if db.execute("SELECT pool_type,reserved_workers FROM sites WHERE id=?", (h.site.site_id,)).fetchone() != (kind, floor):
                     raise ValueError("Could not verify the committed placement")
+    if adoption is not None and not rollback:
+        from tenant_promotion import destination
+        h = destination(h, floor)
     serving = h.shared if desired else h.pool
     if metadata(serving) != original["pool"] or not (listening(h.socket) if h.site.tenant_master else owns_socket(h, desired)):
         raise ValueError("Cannot confirm the selected placement before reopening")

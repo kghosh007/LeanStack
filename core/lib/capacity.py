@@ -1809,15 +1809,11 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     supports_shared = site.managed_shared or (root / "etc/systemd/system/ls-shared-fpm@.service").is_file()
     currently_shared = site.reserved_workers == 0 if site.tenant_master else site.managed_shared
     handoff = supports_shared and options.placement is not None and (floor == 0) != currently_shared
+    promote_legacy = bool(floor and not site.tenant_master and not site.reserved_workers
+                          and shared_php_policy(root / "etc/lsctl/shared-php.conf").tenant_bytes)
+    handoff = handoff or promote_legacy
     if handoff and not floor and pool.mode != "ondemand":
         raise ValueError(f"{options.domain}: select an ondemand pool with site:pool before migrating to shared PHP")
-    token = None
-    if handoff and root == Path("/"):
-        token = review(paths(site, options.domain, registry), floor)
-    if handoff and options.apply and (not token or token != options.review):
-        raise ValueError(f"{options.domain}: managed shared PHP handoff requires a verified current review. Refused before maintenance.")
-    if not handoff and options.review is not None:
-        raise ValueError("This placement review no longer describes a runtime handoff")
     if floor > pool.children:
         raise ValueError(f"{options.domain}: site:pool must admit at least {floor} workers first (current cap {pool.children})")
     total, cores, profile = host_profile(root)
@@ -1827,12 +1823,22 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     _, pooled = pooled_runtime(root, registry, sites, current, services["tenant_fpm_allowance"])
     state = MemoryState(services, instances, list(current.pools.values()), cron, pooled=pooled)
     proposed = None
-    if handoff and site.tenant_master:
+    promotion = None
+    if handoff and (site.tenant_master or promote_legacy):
         # The service can run up to its configured cap, even when the promised floor is smaller.
         # Reprice the entire master and all its workers when it leaves the shared allowance.
         destination = site.version + ("-dedicated-" if floor else "-tenant-") + site.owner
         changed_instances = dict(instances)
-        changed_instances[destination] = changed_instances.pop(pool.instance)
+        cache = instances[pool.instance]
+        if promote_legacy:
+            # A package master remains. A version-shared master retires with its last pool.
+            if site.managed_shared and sum(p.instance == pool.instance for p in state.pools) == 1:
+                del changed_instances[pool.instance]
+            promotion = (kernel_job_ceiling(FPM_MASTER_BYTES + cache.opcache + cache.jit + cache.apcu
+                                            + pool.worker_budget_bytes), cron_job_ceiling(root, site.version))
+        else:
+            del changed_instances[pool.instance]
+        changed_instances[destination] = cache
         changed_pools = [Pool(destination, pool.children, pool.memory_limit) if item == pool else item for item in state.pools]
         proposed = MemoryState(services, changed_instances, changed_pools, cron, pooled=pooled)
         if not floor:
@@ -1849,10 +1855,17 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     growing = floor > site.reserved_workers or budget["proposed_usage_bytes"] > budget["current_usage_bytes"]
     if growing and budget["surplus_bytes"] < 0:
         raise ValueError(f"PHP memory budget is overcommitted by {-budget['surplus_bytes']} bytes; free capacity before reserving workers")
+    token = None
+    if handoff and root == Path("/"):
+        token = review(paths(site, options.domain, registry), floor, promotion)
+    if handoff and options.apply and (not token or token != options.review):
+        raise ValueError(f"{options.domain}: managed shared PHP handoff requires a verified current review. Refused before maintenance.")
+    if not handoff and options.review is not None:
+        raise ValueError("This placement review no longer describes a runtime handoff")
     if options.apply and handoff and token:
         handoff_paths = paths(site, options.domain, registry)
         try:
-            migrate(handoff_paths, floor, token, lock)
+            migrate(handoff_paths, floor, token, lock, promotion=promotion)
         except (ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as failure:
             # A fresh precommit failure can reopen the original generation. A committed change must replay forward.
             if handoff_paths.journal.exists() and _registered_sites(registry).get(options.domain) == site:
@@ -1874,7 +1887,7 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
                       "runtime_handoff": {
                           "from": ("private shared" if currently_shared else "private dedicated") if site.tenant_master
                           else ("managed shared" if site.managed_shared else "package"),
-                          "to": ("private dedicated" if floor else "private shared") if site.tenant_master
+                          "to": ("private dedicated" if floor else "private shared") if site.tenant_master or promote_legacy
                           else ("package" if floor else "managed shared"),
                           "maintenance_scope": options.domain, "maintenance_http_status": 503,
                           "retry_after_seconds": 5, "drain_supported": token is not None, "review": token,

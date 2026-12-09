@@ -145,7 +145,7 @@ All six checks passed on Ubuntu 24.04 amd64. Each placement used two newly creat
 
 ### Shared placement acceptance checklist
 
-Gate 5 has **8 passed checks and 2 remaining**, including one dependency check. PL-02 qualified isolation on the shipped runtime. PL-03 must repeat affected checks when the serving layout changes. Shared placement uses the same evidence for overlapping checks. These subtotals belong to their parent and add zero rows to the release totals.
+Gate 5 has **9 passed checks and 1 remaining**. Check 9 passed for registration-owned tenant masters. The final check covers lifecycle recovery and pooled admission. Release counts remain 5/20 local CLI, 31/53 overall and 0/7 full alignment gates.
 
 | Gate 5 check | Status | Evidence or remaining acceptance |
 | --- | --- | --- |
@@ -157,18 +157,18 @@ Gate 5 has **8 passed checks and 2 remaining**, including one dependency check. 
 | Migrate an existing site's pool | Passed on Ubuntu 24.04 amd64 | Both directions preserved the registration and UID. An eight-second request finished during maintenance. Three neighbors served throughout, and cross-alias rollback restored the source. [Installed migration](evidence/PL-03.md#same-version-placement-migration) |
 | Serve queued tenants under sustained contention (#0330) | Passed on the qualified mixed host | Three queued tenants completed 408 requests over 45 seconds, with four shared workers at peak. A dedicated shop completed checkout and persisted one order. [Installed workload](evidence/PL-03.md#sustained-contention-on-the-installed-mixed-host) |
 | Recover the worker budget across reload and restart | Passed on the qualified mixed host | Queued PHP 8.3 requests survived allocator restart during master re-exec. A cold start waited for native readiness. Both workloads retained the four-worker ceiling, dedicated floors and durable checkout. [Restart qualification](evidence/PL-03.md#allocator-restart-and-php-master-recovery) |
-| Verify inputs for pooled RAM admission | Partial | Reconcile the capacity inventory from gate 2, the effective PHP inventory from gate 3 and the enforceable host RAM controls from gate 4. The installed preview still charges full per-site caps. [Gate dependencies](../../plan.md#alignment-work-in-execution-order) |
+| Verify inputs for pooled RAM admission | Passed for the installed tenant-master layout on Ubuntu 24.04 amd64 | Both CLI names reconciled registration, live FPM grants and job ceilings. Sustained byte competition, real cron, a contained WP-CLI OOM, recovery and neighboring services passed. Dedicated and legacy pools keep their full charge. [Gate 5 input qualification](evidence/PL-03.md#gate-5-check-9--verify-the-inputs-to-pooled-admission) |
 | Admit from the verified shared RAM budget | Open | On identical settings, show the exact dedicated shortfall and admit shared placement when it fits. When neither fits, refuse both before allocation. Test simultaneous creates and verify commitments, isolation and serving neighbors on the mixed host. |
 
-The two remaining Gate 5 checks have these delivery steps. A component trial counts once here and leaves the release totals unchanged.
+The following stages track the work behind checks 9 and 10.
 
 **Cold startup.** Vendor PHP 8.3 and 8.4 served the original queued requests in both start orders. One worker had to be available before FPM started. The cgroup lender then verified byte and worker refusal independently, replayed an existing grant and charged residual pages across donor withdrawal. [Funding evidence](evidence/PL-03.md#funding-the-first-worker-before-tenant-php-starts)
 
 | Remaining work | Status | Evidence required |
 | --- | --- | --- |
 | Measure the on-demand tenant master | Passed on the guarded guest | Cold activation, serving UID, four shared slots, real WordPress cache sizing, local OOM recovery and neighbor readback. [Trial results](evidence/PL-03.md#socket-activated-tenant-masters-on-the-mixed-guest) |
-| Bind installed FPM, cron and managed WP-CLI to each tenant | New shared creation and socket recovery passed on the opt-in runtime. Host protection remains open. | Normal create publishes the parent before provisioning and places FPM inside it. A domain-only retry recovered the original shop registration. The earlier aggregate check exercised FPM, cron and provisioning together. Repeat pressure qualification through the installed layout. [Installed creation](evidence/PL-03.md#installed-funded-creation-and-recovery) · [Aggregate qualification](evidence/PL-03.md#registration-owned-tenant-memory) |
-| Enforce transferable memory credit alongside worker slots | Partial. Warm retention, automatic RAM increase, over-budget refusal and restart passed. | Verify that competing tenants keep serving with a reduced allowance. Qualify mixed-host protection before enabling pooled pricing. [Installed policy check](evidence/PL-03.md#changing-the-host-ram-allowance) [Funding evidence](evidence/PL-03.md#funding-the-first-worker-before-tenant-php-starts) |
+| Bind installed FPM, cron and managed WP-CLI to each tenant | Passed on the opt-in runtime | Installed tenant masters, cron callback membership, job ceilings, provisioning pressure and recovery passed. [Installed readback](evidence/PL-03.md#gate-5-check-9--verify-the-inputs-to-pooled-admission) |
+| Enforce transferable memory credit alongside worker slots | Passed on the mixed guest | Rotating grants under a 600 MiB allowance served all four origins. Policy increase, reduction, refusal and restart passed. [Contention](evidence/PL-03.md#sustained-contention-for-tenant-ram) · [Policy](evidence/PL-03.md#changing-the-host-ram-allowance) |
 | Qualify lifecycle on the new topology | Open | Use installed create, resize, version switch, placement, rollback and retirement. Include existing package and shared tenants. |
 | Admit and refuse through installed CLI on the qualified host | Open | Compare identical shared and dedicated proposals. Verify exact deficit, concurrent creates, both-mode refusal and durable mixed-origin service. |
 

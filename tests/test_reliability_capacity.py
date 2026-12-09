@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -63,6 +64,44 @@ class MemoryCapacityTests(unittest.TestCase):
         result = calculate_memory(8192 * MIB, state, 128 * MIB)["reservations_bytes"]
         self.assertEqual(result["unallocated_tenant_fpm"], (720 - 32 - 64 - 320) * MIB)
         self.assertEqual(result["fpm_pool_limits"], 6 * 128 * MIB)
+
+    def test_tenant_ram_readback_rejects_missing_or_conflicting_grants(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parent = Path("lstenant.slice/lstenant-4.slice")
+            branch = root / "sys/fs/cgroup" / parent / "lstenant-4-fpm.slice"
+            pool = capacity.ConfiguredPool("8.3-tenant-selector", 2, 128 * MIB, "selector", "selector",
+                                           "/run/php/php8.3-selector.sock", "ondemand", "pool", "memory_limit")
+            conf = root / "pool.conf"
+            inventory = capacity.PhpInventory({pool.instance: FpmInstance()}, {conf: pool}, {"site.test": conf})
+            sites = {"site.test": capacity.RegisteredSite(4, "selector", "8.3", "ondemand", 128 * MIB, 0, False, True)}
+            db = root / "sites.db"
+            allowance, full, job = 720 * MIB, 352 * MIB, 288 * MIB
+            def read():
+                return capacity.tenant_ram_inventory(root, db, sites, inventory, allowance)
+            with self.assertRaisesRegex(ValueError, "active FPM slice inventory"):
+                read()
+            branch.mkdir(parents=True)
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            address = root / pool.listen.lstrip("/")
+            address.parent.mkdir(parents=True)
+            listener.bind(str(address))
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("CREATE TABLE sites(id INTEGER,tenant_limits TEXT,pool_type TEXT)")
+                conn.execute("INSERT INTO sites VALUES(4,?,'tenant-master')", (json.dumps([full, job, "a" * 64]),))
+            (branch.parent / "memory.max").write_text(str(full + 2 * job))
+            for name, value in {"pids.max": 2, "pids.current": 1, "memory.max": 192 * MIB,
+                                "memory.current": 20 * MIB, "memory.swap.max": 0}.items():
+                (branch / name).write_text(str(value))
+            from shared_php import TenantMaster
+            master = TenantMaster("ls-tenant-fpm@4.service", pool.listen, branch, full, 3, 160 * MIB, "active", "")
+            with mock.patch("shared_php.loaded_tenant_masters", return_value=[master]), \
+                    mock.patch.object(capacity, "tenant_job_slice", return_value=(parent, full + 2 * job)):
+                self.assertEqual(read()["site.test"]["grant_bytes"], 192 * MIB)
+                (branch / "memory.max").write_text(str(191 * MIB))
+                with self.assertRaisesRegex(ValueError, "conflicting kernel grant"):
+                    read()
 
     def test_native_admission_needs_measured_total_and_distinguishes_missing_available(self):
         from installer.probe import HardwareProbe

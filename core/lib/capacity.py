@@ -1181,6 +1181,18 @@ class SharedPhpBudget(TypedDict):
     ram_admission: Literal["full_site_caps"]
 
 
+class TenantRam(TypedDict):
+    """Readback of the installed serving and job boundaries for one registration."""
+
+    site_id: int
+    service_bytes: int
+    grant_bytes: int
+    charged_bytes: int
+    worker_slots: int
+    parent_bytes: int
+    job_bytes: int
+
+
 @dataclass(frozen=True)
 class SharedPhpPolicy:
     """Host worker count, tenant FPM allowance and its warm retention limit, in bytes."""
@@ -1352,7 +1364,11 @@ def shared_runtime_active(root: Path, versions: set[str], slots: int) -> bool:
     group_root = root / "sys/fs/cgroup/lsphp.slice"
     found: set[str] = set()
     try:
-        total = held_workers(tenant_fpm_slices(root).values())
+        tenant_groups = tenant_fpm_slices(root)
+        total = held_workers(tenant_groups.values())
+        if root == Path("/") and subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", "ls-shared-php.service"],
+                                                 timeout=3).returncode:
+            return False
         for group in group_root.glob("ls-shared-fpm@*.service"):
             version = group.name.removeprefix("ls-shared-fpm@").removesuffix(".service")
             if not re.fullmatch(r"8\.[1-5]", version):
@@ -1368,9 +1384,64 @@ def shared_runtime_active(root: Path, versions: set[str], slots: int) -> bool:
                 return False
             total += max(limit, actual) - 1
             found.add(version)
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    return bool(versions) and versions <= found and total <= slots
+    return bool(versions or tenant_groups) and versions <= found and total <= slots
+
+
+def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, RegisteredSite],
+                         inventory: PhpInventory, allowance: int) -> dict[str, TenantRam]:
+    """Bind live tenant PHP ceilings to their registrations and priced pool configurations.
+    Why: A configured socket, an absent cgroup or an old RAM estimate cannot justify pooled admission.
+    Args: root selects the host, registry retains the creation grants, sites and inventory describe the parsed pools, and allowance is the admitted host FPM budget in bytes.
+    How: Match all tenant branches against registered IDs. Compare native unit, pool and job limits with the saved ceilings and sum the larger of grant or resident bytes.
+    Returns: Per-domain readbacks for the installed tenant layout. Missing, conflicting or over-budget evidence raises before a shared saving can be used.
+    """
+    from shared_php import loaded_tenant_masters
+
+    selected = {row.site_id: domain for domain, row in sites.items() if row.tenant_master}
+    branches = tenant_fpm_slices(root)
+    if set(branches) != set(selected):
+        raise ValueError("Registered tenant PHP masters do not match the active FPM slice inventory")
+    if not selected:
+        return {}
+    with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        receipts = dict(db.execute("SELECT id,tenant_limits FROM sites WHERE pool_type='tenant-master'"))
+    masters = {master.group: master for master in loaded_tenant_masters(branches)}
+    output: dict[str, TenantRam] = {}
+    for number, domain in selected.items():
+        branch = branches[number]
+        master = masters[branch]
+        row = sites[domain]
+        pool = inventory.pools[inventory.registered[domain]]
+        if not stat.S_ISSOCK(_rooted(root, pool.listen).lstat().st_mode):
+            raise ValueError(f"{domain}: missing tenant FPM listener")
+        cache = inventory.instances[pool.instance]
+        full = kernel_job_ceiling(FPM_MASTER_BYTES + cache.opcache + cache.jit + cache.apcu + pool.worker_budget_bytes)
+        job = cron_job_ceiling(root, row.version)
+        saved = json.loads(receipts[number] or "null")
+        if (not isinstance(saved, list) or len(saved) != 3 or
+                not isinstance(saved[2], str) or not re.fullmatch(r"[0-9a-f]{64}", saved[2]) or
+                any(type(size) is not int for size in saved[:2]) or saved[:2] != [full, job] or
+                (master.socket, master.memory, master.tasks, master.worker_bytes) !=
+                (pool.listen, full, pool.children + 1, kernel_job_ceiling(pool.memory_limit + NATIVE_WORKER_BYTES))):
+            raise ValueError(f"{domain}: loaded tenant service conflicts with its admitted PHP or job settings")
+        parent, parent_bytes = tenant_job_slice(root, number)
+        if (root / "sys/fs/cgroup" / parent != branch.parent or parent_bytes != full + 2 * job
+                or int((branch.parent / "memory.max").read_text()) != parent_bytes):
+            raise ValueError(f"{domain}: cannot verify the tenant parent ceiling")
+        limit = int((branch / "memory.max").read_text())
+        tasks = int((branch / "pids.max").read_text())
+        if (not 0 < limit <= full or not 0 < tasks <= master.tasks or
+                tasks > 1 and limit < master.grant_bytes(tasks - 1) or int((branch / "memory.swap.max").read_text())):
+            raise ValueError(f"{domain}: conflicting kernel grant for tenant PHP")
+        output[domain] = TenantRam(site_id=number, service_bytes=full, grant_bytes=limit,
+                                   charged_bytes=max(limit, int((branch / "memory.current").read_text())),
+                                   worker_slots=max(tasks, int((branch / "pids.current").read_text())) - 1,
+                                   parent_bytes=parent_bytes, job_bytes=job)
+    if sum(entry["charged_bytes"] for entry in output.values()) > allowance:
+        raise ValueError("Existing tenant PHP grants exceed the admitted host allowance")
+    return output
 
 
 def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
@@ -1419,6 +1490,7 @@ class SiteCapacity:
     ram: Optional["RamInfo"] = None
     shared_php: SharedPhpBudget | None = None
     tenant_fpm_bytes: int = 0
+    tenant_ram: Mapping[str, TenantRam] = field(default_factory=dict)
 
     def admitted_workers(self) -> int:
         """Check the proposal before using any reservation from it.
@@ -1501,6 +1573,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     reason = storage_refusal(storage) if storage else ""
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
     shared = None
+    tenant_ram = tenant_ram_inventory(root, registry, sites, current, services["tenant_fpm_allowance"])
     if placement_mode not in ("shared", "dedicated"):
         raise ValueError("Expected shared or dedicated placement")
     if action == "create" and placement_mode == "shared":
@@ -1516,10 +1589,10 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
             reason = reason or (f"Tenant FPM startup needs {first_grant} bytes and its host allowance is "
                                 f"{allowance} bytes. Deficit {first_grant - allowance} bytes.")
         shared = shared_php_budget(slots, eligible)
-        managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible}
-        shared["enforced"] = (all(pool.instance.endswith("-shared") for pool in eligible)
+        managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible if pool.instance.endswith("-shared")}
+        shared["enforced"] = (all(pool.instance.endswith("-shared") or "-tenant-" in pool.instance for pool in eligible)
                               and shared_runtime_active(root, managed_versions, slots))
-    return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared, tenant_bytes)
+    return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared, tenant_bytes, tenant_ram)
 
 
 def admit_site(root: Path, registry: Path, action: str, domain: str, version: str, raw_limit: str,
@@ -1558,7 +1631,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
                    for name, instance in plan.inventory.instances.items()}
         print(json.dumps({"observed_at_unix": int(time.time()), "domain": domain, "placement": placement_mode,
                           "workers": plan.workers, "fits": not plan.refusal, "reason": plan.refusal, "shared_php": plan.shared_php,
-                          "tenant_fpm_bytes": plan.tenant_fpm_bytes,
+                          "tenant_fpm_bytes": plan.tenant_fpm_bytes, "tenant_ram": plan.tenant_ram,
                           "memory": plan.memory, "ram_source": plan.ram["source"],
                           "available_memory_bytes": plan.ram["available_bytes"],
                           "cache_storage": plan.storage, "current_pools": pools, "current_fpm_masters": masters}))

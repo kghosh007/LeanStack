@@ -195,6 +195,32 @@ class CronCommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(json.loads(result.stdout)["results"][0]["oldest_due_at"], 1795000000)
 
+    def test_orphan_scope_blocks_manual_and_scheduled_dispatch_until_release(self):
+        marker = self.site / "ran"
+        self.site.chmod(0o777)
+        self.fake_php('from pathlib import Path\nPath("ran").touch()\n'
+                      'os.write(int(sys.argv[-1]), b\'{"status":"ok","attempted":0,"succeeded":0,"failed":0,"uncertain":0}\\n\')')
+        scope = self.root / "sys/fs/cgroup/system.slice/ls-cron-site-91.scope"
+        scope.mkdir(parents=True)
+        (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        for args in [("--domain=shop.example",), ("--all",)]:
+            result = self.invoke(ROOT / "core/bin/ls-cron-queue", *args, "--json")
+            self.assertEqual(result.returncode, 75, result.stdout)
+            self.assertFalse(marker.exists())
+        (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        self.assertEqual(self.invoke(ROOT / "core/bin/cp-cron-queue", "--all").returncode, 0)
+        self.assertTrue(marker.exists())
+
+    def test_cron_ceiling_uses_host_cli_settings_and_rounds_down(self):
+        cli = self.root / "etc/php/8.5/cli"
+        cli.mkdir(parents=True)
+        (cli / "php.ini").write_text("memory_limit=402653185\n")
+        (self.site / "wp-config.php").write_text("<?php define('WP_MAX_MEMORY_LIMIT', '2G');\n")
+        self.assertEqual(cron.cron_job_ceiling(self.root, "8.5"), 416 * 1024**2)
+        (cli / "php.ini").write_text("memory_limit=-1\n")
+        with self.assertRaises(ValueError):
+            cron.cron_job_ceiling(self.root, "8.5")
+
     def test_valid_output_requires_clean_exit_and_warning_stays_private(self):
         fake_run = ('print("private tenant data", file=sys.stderr)\n'
                     'os.write(1, b"untrusted output" * 50000)\n'

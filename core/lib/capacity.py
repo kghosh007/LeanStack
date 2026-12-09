@@ -871,6 +871,26 @@ def _cron_limit(root: Path, php_dir: Path, user: str | None, changes: Mapping[Pa
     return limit
 
 
+def kernel_job_ceiling(reserved: int) -> int:
+    """Convert one admitted CLI reservation to a cgroup v2 byte limit.
+    Why: The kernel rounds a partial page upward, which could grant unreserved bytes.
+    Args: reserved is the job reservation in bytes including the native allowance.
+    How: Round down to the host page size.
+    Returns: A whole-page byte ceiling for the job.
+    """
+    return reserved - reserved % os.sysconf("SC_PAGE_SIZE")
+
+
+def cron_job_ceiling(root: Path, version: str) -> int:
+    """Price one scheduled PHP job from the host-controlled CLI configuration.
+    Why: WordPress can request more PHP memory, but only host policy may raise a kernel ceiling.
+    Args: root selects the host and version is the validated registered PHP series.
+    How: Use the same CLI floor and native allowance as admission and round down to whole pages.
+    Returns: Enforceable bytes for one job. Unbounded host settings raise ValueError.
+    """
+    return kernel_job_ceiling(_cron_limit(root, root / "etc/php" / version, None, {}) + NATIVE_WORKER_BYTES)
+
+
 @dataclass
 class PhpInventory:
     """Known PHP instances and pools plus ambiguity that blocks growth."""
@@ -1579,8 +1599,7 @@ def main(args: Sequence[str]) -> int:
             if plan.memory is None:
                 raise ValueError("Missing memory budget for site creation")
             limit = plan.memory["reservations_bytes"]["cli_provisioning"]
-            # memory.max rounds partial pages up. Never grant more than admission charged.
-            print(workers, limit - limit % os.sysconf("SC_PAGE_SIZE"))
+            print(workers, kernel_job_ceiling(limit))
         elif action == "admit":
             root, registry, mutation, domain, version, memory, cap, *paths = values
             placement_mode = paths.pop() if len(paths) == 6 else "shared"

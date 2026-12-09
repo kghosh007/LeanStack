@@ -125,7 +125,7 @@ class MaintenanceLock:
             else:
                 self.fd = _open(self.path)
             deadline = time.monotonic() + wait_seconds
-            job = self.path.parent.parent / "sys/fs/cgroup/system.slice/ls-wp-provision.service"
+            cgroups = self.path.parent.parent / "sys/fs/cgroup"
             while True:
                 try:
                     fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -135,9 +135,10 @@ class MaintenanceLock:
                     busy = self.path
                 else:
                     # PID 1 can still be running a WP-CLI job after its creating shell lost the lease.
-                    try:
-                        job.stat()
-                    except FileNotFoundError:
+                    job = next((path for pattern in ("system.slice/ls-wp-provision.service",
+                                                     "lstenant.slice/lstenant-*.slice/ls-wp-provision.service")
+                                for path in cgroups.glob(pattern)), None)
+                    if job is None:
                         break
                     busy = job
                 remaining = deadline - time.monotonic()

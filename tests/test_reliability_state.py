@@ -70,6 +70,23 @@ class TestRegistrationState(unittest.TestCase):
                          (self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"]))
         return self.function("create_registration_fields") + self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
+    def test_pending_id_survives_interleaved_registration(self):
+        finish = self.registration()
+        path = self.env["DB_FILE"]
+        args = (path, self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"])
+        with self.assertRaisesRegex(ValueError, "Pending Unix account changed"):
+            DB.creation_id(*args[:-1], "different")
+        reserved = DB.creation_id(*args)
+        with sqlite3.connect(path) as db:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(sites)") if row[1] not in ("id", "domain")]
+            names = ",".join(columns)
+            later = db.execute(f"INSERT INTO sites (domain,{names}) SELECT 'later.test',{names} FROM sites LIMIT 1").lastrowid
+        self.assertGreater(later, reserved)
+        self.assertEqual(DB.creation_id(*args), reserved)
+        self.assertEqual(self.bash(finish).returncode, 0)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT id FROM sites WHERE domain=?", (args[1],)).fetchone(), (reserved,))
+
     def test_private_wordpress_config_publication(self):
         private = self.work / 'private'
         private.mkdir(mode=0o700)

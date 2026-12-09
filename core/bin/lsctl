@@ -879,10 +879,12 @@ create_cleanup_user() {
 # Returns: zero after attempted services release the route and tenant processes drain, otherwise nonzero.
 create_withdraw_services() {
     local path attempt status
-    if [[ -d "${LEANSTACK_ROOT:-}/sys/fs/cgroup/system.slice/ls-wp-provision.service" ]]; then
-        echo "ERROR: Provisioning WP-CLI still owns a live cgroup. Retry after the service exits." >&2
-        return 75
-    fi
+    for path in "${LEANSTACK_ROOT:-}"/sys/fs/cgroup/{system.slice,lstenant.slice/lstenant-*.slice}/ls-wp-provision.service; do
+        if [[ -d "$path" ]]; then
+            echo "ERROR: Provisioning WP-CLI still owns a live cgroup. Retry after the service exits." >&2
+            return 75
+        fi
+    done
     if [[ "$CREATE_ANGIE_RELOADED" == 1 ]]; then
         create_require_unused_paths "${VHOST_FILE}.retiring" "${ZONE_FILE}.retiring" || return $?
         for path in "$VHOST_FILE" "$ZONE_FILE"; do
@@ -990,21 +992,26 @@ run_provisioning_wp() {
     shift
     local -a payload=(/bin/sh -ec '
         IFS= read -r membership < /proc/self/cgroup
-        group=/system.slice/ls-wp-provision.service
+        group=/$2/ls-wp-provision.service
         IFS= read -r ram < "/sys/fs/cgroup${group}/memory.max"
         IFS= read -r swap < "/sys/fs/cgroup${group}/memory.swap.max"
         if [ "$membership" != "0::${group}" ] || [ "$ram" != "$1" ] || [ "$swap" != 0 ]; then
             echo "ERROR: Kernel did not apply the admitted WP-CLI memory limit." >&2
             exit 1
         fi
-        shift
+        if [ "$3" != 0 ]; then
+            IFS= read -r ram < "/sys/fs/cgroup${group%/*}/memory.max"
+            IFS= read -r swap < "/sys/fs/cgroup${group%/*}/memory.swap.max"
+            test "$ram" = "$3" && test "$swap" = 0 || exit 1
+        fi
+        shift 3
         exec "$@"
-    ' sh "$PROVISIONING_BYTES" "$PHP_BIN" "$WP_BIN" "$@")
+    ' sh "$PROVISIONING_BYTES" "$PROVISIONING_SLICE" "$TENANT_SLICE_BYTES" "$PHP_BIN" "$WP_BIN" "$@")
     # PID 1 checks the creating shell's lease after the unit cgroup exists. If the shell dies later,
     # the next maintenance owner sees that cgroup until systemd has finished all tenant processes.
     # systemd expands dollars in service arguments. Escape once to preserve PHP and operator text literally.
     leanstack_maintenance_external systemd-run --quiet --wait --collect --pipe --service-type=exec \
-        --unit=ls-wp-provision.service --slice=system.slice --uid="$user" --working-directory="$WEB_ROOT" \
+        --unit=ls-wp-provision.service --slice="${PROVISIONING_SLICE##*/}" --uid="$user" --working-directory="$WEB_ROOT" \
         -p "ExecStartPre=+/usr/bin/test /proc/$CREATE_OWNER/fd/${_LEANSTACK_MAINTENANCE_OWNED_FD:?} -ef /run/ls-maintenance.lock" \
         -p "MemoryMax=$PROVISIONING_BYTES" -p MemorySwapMax=0 -p OOMPolicy=kill -p NoNewPrivileges=yes \
         -- "${payload[@]//\$/\$\$}"
@@ -2875,6 +2882,9 @@ except (OSError, ValueError) as error:
             for field in "${create_fields[@]}"; do printf '%s\0' "${!field}"; done |
                 leanstack_maintenance_external python3 "${LIB_DIR}/db.py" reserve-creation "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" "${topology[@]}"
         fi
+        SITE_ID=$(leanstack_maintenance_external python3 "${LIB_DIR}/db.py" creation-id "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN")
+        slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
+        read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             CREATE_PENDING="system account and group for $USER_NAME"
             useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c ",,,,LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"

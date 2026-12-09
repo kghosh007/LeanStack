@@ -180,6 +180,8 @@ sudo lsctl wp:create \
 
 During creation, systemd runs tenant WP-CLI commands with a cgroup v2 RAM ceiling and zero swap. The ceiling uses the selected PHP version's host CLI memory limit, with a 256 MiB floor and a 32 MiB native allowance. `site:capacity` includes this job alongside scheduled cron. If the creator is interrupted, `systemctl status ls-wp-provision.service` shows any surviving job. Retry after it exits.
 
+Cron and provisioning also honor a registration-specific systemd slice at `/etc/systemd/system/lstenant-<site-id>.slice`. The unit must be root-owned and writable only by root. Set a positive, page-aligned `MemoryMax` and `MemorySwapMax=0`, then reload systemd. Both jobs check the loaded limits and their kernel cgroup before running PHP. Hosts using the standard layout retain the individual job limits. Serving PHP-FPM currently requires separate placement in that slice. [Runtime qualification](docs/implementation/evidence/PL-03.md#registration-owned-tenant-memory)
+
 ### 2. Atomic Zero-Downtime PHP Version Switching
 ```bash
 sudo lsctl site:php shop.example.com 8.3

@@ -19,6 +19,17 @@ from capacity import NATIVE_WORKER_BYTES, _cron_limit
 from valkey import ADMIN_CREDENTIAL, command, load_admin
 
 
+def provisioning_command(directory, cli=ROOT / "core/bin/lsctl", helpers=LIB):
+    # Use the exact shell callable with a real maintenance owner. The public create regression
+    # separately exercises the call sites and rollback, without creating another site on this host.
+    source = cli.read_text()
+    launcher = source[source.index("run_provisioning_wp() {"):].split("\n}\n", 1)[0] + "\n}\n"
+    shell = ("set -eu\nsource " + shlex.quote(str(helpers / "maintenance.sh"))
+             + '\nleanstack_maintenance_acquire 5 || { status=$?; echo "$LEANSTACK_MAINTENANCE_RESULT" >&2; exit "$status"; }\n'
+             + launcher + '\nCREATE_OWNER=$BASHPID\nrun_provisioning_wp "$USER_NAME" "$@"')
+    return ["bash", "-c", shell, "probe", "--path=" + directory, "eval"]
+
+
 def run():
     subprocess.run(["bash", str(Path(__file__).with_name("guard.sh")), os.environ["LEANSTACK_EXPECTED_MACHINE_ID"],
                     os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
@@ -36,14 +47,8 @@ def run():
     group = Path("/sys/fs/cgroup/system.slice/ls-wp-provision.service")
     limit -= limit % os.sysconf("SC_PAGE_SIZE")
     env = dict(os.environ, USER_NAME=user, WEB_ROOT=directory, PHP_BIN="/usr/bin/php" + version,
-               WP_BIN="/usr/local/bin/wp", PROVISIONING_BYTES=str(limit))
-    # Use the exact shell callable with a real maintenance owner. The public create regression
-    # separately exercises the call sites and rollback, without creating another site on this host.
-    source = (ROOT / "core/bin/lsctl").read_text()
-    launcher = source[source.index("run_provisioning_wp() {"):].split("\n}\n", 1)[0] + "\n}\n"
-    shell = ("set -eu\nsource " + shlex.quote(str(LIB / "maintenance.sh")) + "\nleanstack_maintenance_acquire 0\n"
-             + launcher + '\nCREATE_OWNER=$BASHPID\nrun_provisioning_wp "$USER_NAME" "$@"')
-    wp = ["bash", "-c", shell, "probe", "--path=" + directory, "eval"]
+               WP_BIN="/usr/local/bin/wp", PROVISIONING_BYTES=str(limit), PROVISIONING_SLICE="system.slice", TENANT_SLICE_BYTES="0")
+    wp = provisioning_command(directory)
     message = b"fixture $HOME\0stdin"
     verify = wp + ['echo posix_geteuid()."|".stream_get_contents(STDIN);']
     assert subprocess.check_output(verify, env=env, input=message, timeout=10) == str(uid).encode() + b"|" + message

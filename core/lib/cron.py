@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -23,7 +24,7 @@ from types import FrameType
 from typing import Literal, TypeGuard, TypedDict
 
 from backup import sync_directory
-from capacity import CRON_CONCURRENCY, cron_job_ceiling
+from capacity import CRON_CONCURRENCY, cron_job_ceiling, tenant_job_slice
 from db import registered_cron_sites
 
 BATCH_SECONDS = 150
@@ -87,8 +88,13 @@ IFS= read -r swap < "$2/memory.swap.max"
 test "$membership" = "0::${2#/sys/fs/cgroup}"
 test "$ram" = "$3"
 test "$swap" = 0
+if [ "$5" != 0 ]; then
+    IFS= read -r ram < "${2%/*}/memory.max"
+    IFS= read -r swap < "${2%/*}/memory.swap.max"
+    test "$ram" = "$5" && test "$swap" = 0 || exit 1
+fi
 cd "$4"
-shift 4
+shift 5
 exec "$@"
 '''
 
@@ -244,13 +250,23 @@ def _populated(scope: Path) -> bool:
     """Read the kernel's live-process flag for a scheduled job.
     Why: Descendants can outlive the group leader or a crashed scheduler.
     Args: scope is the systemd cgroup path derived from the registration ID.
-    How: Read cgroup.events, accepting collection between enumeration and read.
+    How: Read cgroup.events. Reopen once if the kernel invalidates the open file during collection.
     Returns: True while any descendant remains. An unreadable or invalid flag blocks dispatch.
     """
+    accounting = scope / "cgroup.events"
     try:
-        events = dict(line.split() for line in (scope / "cgroup.events").read_text().splitlines())
+        try:
+            data = accounting.read_text()
+        except OSError as error:
+            if error.errno != errno.ENODEV:
+                raise
+            # A fresh descriptor observes a replacement scope even if the old handle was deactivated.
+            data = accounting.read_text()
     except FileNotFoundError:
+        if scope.exists():
+            raise
         return False
+    events = dict(line.split() for line in data.splitlines())
     if events.get("populated") not in {"0", "1"}:
         raise ValueError("invalid_cron_scope")
     return events["populated"] == "1"
@@ -278,7 +294,10 @@ def host_lock(root: Path, *, status: bool = False) -> Iterator[None]:
         except BlockingIOError as error:
             raise QueueBusy("Host cron lock is held by another batch") from error
         _private_file(fd, path, owner)
-        if any(_populated(scope) for scope in (root / SCOPE_DIR).glob("ls-cron-site-*.scope")):
+        cgroups = (root / SCOPE_DIR).parent
+        if any(_populated(scope) for pattern in ("system.slice/ls-cron-site-*.scope",
+                                                 "lstenant.slice/lstenant-*.slice/ls-cron-site-*.scope")
+               for scope in cgroups.glob(pattern)):
             raise QueueBusy("Previous tenant cron job is still running")
         yield
     finally:
@@ -607,21 +626,22 @@ def launch_site(site: Site, root: Path, start: float) -> Child:
         args, directory, env, identity = _tenant_command(site, root, write_fd)
         scope = None
         if root == Path("/"):
-            scope = root / SCOPE_DIR / f"ls-cron-site-{site.id}.scope"
             try:
                 limit = str(cron_job_ceiling(root, site.php_version))
-            except (OSError, ValueError) as error:
+                parent, parent_limit = tenant_job_slice(root, site.id)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
                 raise ValueError("cron_memory_limit_unavailable") from error
+            scope = root / "sys/fs/cgroup" / parent / f"ls-cron-site-{site.id}.scope"
             # Scope mode execs in this process. PGID, result FD and argument bytes survive the handoff.
             # Drop credentials before entering the tenant's directory or applying its environment.
-            args = ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect", "--slice=system.slice",
+            args = ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect", "--slice=" + parent.name,
                     "--unit=" + scope.name, "-p", "MemoryMax=" + limit, "-p", "MemorySwapMax=0",
                     "-p", f"RuntimeMaxSec={SITE_SECONDS + TERM_GRACE + 1}", "-p", f"TimeoutStopSec={TERM_GRACE}",
                     "--", "/usr/bin/setpriv", "--reuid=" + str(identity["user"]), "--regid=" + str(identity["group"]),
                     "--groups=" + ",".join(map(str, identity["extra_groups"])), "--no-new-privs", "--pdeathsig=KILL",
                     "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()),
                     "/bin/sh", "-ec", CRON_SCOPE_CHECK, "ls-cron", str(os.getpid()), str(scope), limit,
-                    str(directory), *args]
+                    str(directory), str(parent_limit), *args]
             directory, env, identity = root, {"PATH": "/usr/bin:/bin", "LANG": "C"}, {"umask": 0o077}
         process = subprocess.Popen(args, cwd=directory, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(write_fd,), **identity)

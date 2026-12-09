@@ -334,10 +334,13 @@ bootstrap_maintenance_acquire() {
         fi
     fi
     if flock -x -n -E 75 "$LEANSTACK_MAINTENANCE_FD"; then
-        if [[ -d /sys/fs/cgroup/system.slice/ls-wp-provision.service ]]; then
-            echo "BUSY: A provisioning WP-CLI job is still running." >&2
-            return 75
-        fi
+        local job
+        for job in /sys/fs/cgroup/{system.slice,lstenant.slice/lstenant-*.slice}/ls-wp-provision.service; do
+            if [[ -d "$job" ]]; then
+                echo "BUSY: A provisioning WP-CLI job is still running." >&2
+                return 75
+            fi
+        done
         export LEANSTACK_MAINTENANCE_FD
     else
         result=$?

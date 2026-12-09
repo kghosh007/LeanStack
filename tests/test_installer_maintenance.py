@@ -300,14 +300,15 @@ class BootstrapMaintenanceTests(unittest.TestCase):
                                     text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 75, result.stderr)
             self.assertFalse((root / 'commands').exists())
-        job = root / 'sys/fs/cgroup/system.slice/ls-wp-provision.service'
-        job.mkdir(parents=True)
-        result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
-                                text=True, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertIn('provisioning WP-CLI job', result.stderr)
-        self.assertFalse((root / 'commands').exists())
-        job.rmdir()
+        for parent in ('system.slice', 'lstenant.slice/lstenant-14.slice'):
+            job = root / 'sys/fs/cgroup' / parent / 'ls-wp-provision.service'
+            job.mkdir(parents=True)
+            result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertIn('provisioning WP-CLI job', result.stderr)
+            self.assertFalse((root / 'commands').exists())
+            job.rmdir()
         result = subprocess.run(['/bin/bash', str(script), '--non-interactive'], env=env, cwd=root,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 23, result.stderr)

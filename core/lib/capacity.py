@@ -1562,6 +1562,39 @@ def _tuning_services(total: int, cores: int, services: dict[str, int], database:
         services["valkey_maxmemory"] if valkey_cap is None else valkey_cap, services["angie_shared_zones"])
 
 
+def tenant_job_slice(root: Path, site_id: int) -> tuple[Path, int]:
+    """Resolve a tenant's configured systemd slice and its effective byte ceiling.
+    Why: Provisioning and cron must join the same registration boundary as a tenant PHP master.
+    Args: root is the host root or fixture. The positive SQLite site_id identifies one registration.
+    How: Check the exact administrator-owned unit, then ask systemd for its loaded limits and configuration state.
+    Returns: The cgroup-relative slice path and RAM bytes. Unconfigured sites use system.slice and zero. Unsafe or stale policy raises ValueError.
+    """
+    if type(site_id) is not int or not 0 < site_id < 2**63:
+        raise ValueError("Invalid tenant slice registration ID")
+    group = Path("lstenant.slice") / f"lstenant-{site_id}.slice"
+    unit = root / "etc/systemd/system" / group.name
+    try:
+        info = unit.lstat()
+    except FileNotFoundError:
+        if (root / "sys/fs/cgroup" / group).exists():
+            raise ValueError(f"Active tenant slice has lost its configuration: {group.name}") from None
+        return Path("system.slice"), 0
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError(f"Unsafe tenant slice configuration: {unit}")
+    manager = "/usr/bin/systemctl" if root == Path("/") else "systemctl"
+    response = subprocess.run([manager, "show", "--property=FragmentPath,NeedDaemonReload,MemoryMax,MemorySwapMax",
+                               group.name], check=True, capture_output=True, text=True, timeout=5)
+    settings = dict(line.split("=", 1) for line in response.stdout.splitlines())
+    limit = settings.get("MemoryMax", "")
+    if (settings.get("FragmentPath") != str(unit) or settings.get("NeedDaemonReload") != "no" or
+            settings.get("MemorySwapMax") != "0" or not re.fullmatch(r"[1-9][0-9]{0,18}", limit)
+            or int(limit) >= 2**63):
+        raise ValueError(f"Expected a loaded, finite tenant RAM ceiling and zero swap on {group.name}")
+    if int(limit) % os.sysconf("SC_PAGE_SIZE"):
+        raise ValueError(f"MemoryMax must be a whole number of kernel pages on {group.name}")
+    return group, int(limit)
+
+
 def main(args: Sequence[str]) -> int:
     """Dispatch one capacity operation for the operator CLI.
     Why: Host commands need a stable exit status and a bounded error message.
@@ -1573,6 +1606,9 @@ def main(args: Sequence[str]) -> int:
         action, *values = args
         if action == "memory-limit":
             print(parse_memory_limit(*values))
+        elif action == "tenant-job-slice":
+            root, site_id = values
+            print(*tenant_job_slice(Path(root), int(site_id)))
         elif action == "site-zone":
             print(render_site_cache(values[0], Path(values[1])), end="")
         elif action == "placement":

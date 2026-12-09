@@ -180,12 +180,16 @@ exec /usr/bin/getent "$@"''')
     def test_account_creation_retry_reuses_the_published_identity(self) -> None:
         """Retry the other public spelling and register the original Unix account exactly once."""
         _, user = self.interrupt_account_creation()
+        with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as db:
+            reserved, = db.execute('SELECT site_id FROM pending_site_accounts WHERE user=?', (user,)).fetchone()
+            self.assertGreater(reserved, 0)
         result = self.fixture.control('lsctl', 'site:create', '--domain=interrupted.example.test',
                                       '--admin-email=fixture@example.test', '--memory-limit=256M')
         self.fixture.assert_ok(result)
         self.assertEqual(self.rows(), [('interrupted.example.test', user)])
         with closing(sqlite3.connect(self.fixture.env['LEANSTACK_DB'])) as connection:
             self.assertEqual(connection.execute('SELECT * FROM pending_site_accounts').fetchall(), [])
+            self.assertEqual(connection.execute('SELECT id FROM sites WHERE user=?', (user,)).fetchone(), (reserved,))
         self.assertEqual((self.root / 'useradd-calls').read_text().splitlines(), [user])
         self.unchanged_other()
 
@@ -446,6 +450,12 @@ exit 0""")
         cli.mkdir(parents=True, exist_ok=True)
         # The kernel rounds up. The launcher must round down to stay inside the admitted bytes.
         (cli / "php.ini").write_text("memory_limit=402653185\n")
+        unit = self.host / "etc/systemd/system/lstenant-1.slice"
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.touch(mode=0o644)
+        self.fixture.stub("systemctl", f"""if [[ "$1" == show && "${{!#}}" == {unit.name} ]]; then
+    printf '%s\\n' {shlex.quote('FragmentPath=' + str(unit))} NeedDaemonReload=no MemoryMax=805306368 MemorySwapMax=0
+fi""")
         called = self.root / "bounded-wp"
         self.fixture.stub("systemd-run", f"""
 case " $* " in
@@ -455,6 +465,7 @@ esac
 [[ " $* " == *" MemoryMax=436207616 "* &&
    " $* " == *" MemorySwapMax=0 "* &&
    " $* " == *" --unit=ls-wp-provision.service "* &&
+   " $* " == *" --slice=lstenant-1.slice "* &&
    " $* " == *" --uid="* ]] || exit 84
 cat > {shlex.quote(str(called))}
 exit 42""")

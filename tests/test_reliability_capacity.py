@@ -21,6 +21,32 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class MemoryCapacityTests(unittest.TestCase):
+    def test_tenant_slice_refuses_stale_unbounded_and_missing_active_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = root / "etc/systemd/system/lstenant-12.slice"
+            self.assertEqual(capacity.tenant_job_slice(root, 12), (Path("system.slice"), 0))
+            group = Path("lstenant.slice") / unit.name
+            (root / "sys/fs/cgroup" / group).mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "lost its configuration"):
+                capacity.tenant_job_slice(root, 12)
+            unit.parent.mkdir(parents=True)
+            unit.touch(mode=0o644)
+            good = f"FragmentPath={unit}\nMemoryMax=268435456\nMemorySwapMax=0\nNeedDaemonReload=no\n"
+            with mock.patch.object(capacity.subprocess, "run") as show:
+                show.return_value.stdout = good
+                self.assertEqual(capacity.tenant_job_slice(root, 12), (group, 268435456))
+                for old, new in (("=no", "=yes"), (str(unit), "/run/other"), ("268435456", "infinity"), ("SwapMax=0", "SwapMax=1")):
+                    show.return_value.stdout = good.replace(old, new)
+                    with self.assertRaisesRegex(ValueError, "finite tenant"):
+                        capacity.tenant_job_slice(root, 12)
+                show.return_value.stdout = good.replace("268435456", "268435457")
+                with self.assertRaisesRegex(ValueError, "kernel pages"):
+                    capacity.tenant_job_slice(root, 12)
+            unit.chmod(0o666)
+            with self.assertRaisesRegex(ValueError, "Unsafe"):
+                capacity.tenant_job_slice(root, 12)
+
     def test_shared_target_spans_php_versions(self):
         budget = capacity.shared_php_budget(4, [Pool("8.3", 4, 128 * MIB), Pool("8.5", 2, 256 * MIB)])
         self.assertEqual(budget["bounded_worker_bytes"], (2 * 288 + 2 * 160) * MIB)

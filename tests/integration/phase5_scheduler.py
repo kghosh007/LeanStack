@@ -1,6 +1,7 @@
 """Phase 5 scheduler contracts with controlled time and real process groups."""
 
 import copy
+import errno
 import json
 import os
 import pwd
@@ -12,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -200,16 +202,29 @@ class CronCommandTests(unittest.TestCase):
         self.site.chmod(0o777)
         self.fake_php('from pathlib import Path\nPath("ran").touch()\n'
                       'os.write(int(sys.argv[-1]), b\'{"status":"ok","attempted":0,"succeeded":0,"failed":0,"uncertain":0}\\n\')')
-        scope = self.root / "sys/fs/cgroup/system.slice/ls-cron-site-91.scope"
-        scope.mkdir(parents=True)
-        (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
-        for args in [("--domain=shop.example",), ("--all",)]:
-            result = self.invoke(ROOT / "core/bin/ls-cron-queue", *args, "--json")
-            self.assertEqual(result.returncode, 75, result.stdout)
-            self.assertFalse(marker.exists())
-        (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
+        for parent in ("system.slice", "lstenant.slice/lstenant-91.slice"):
+            scope = self.root / "sys/fs/cgroup" / parent / "ls-cron-site-91.scope"
+            scope.mkdir(parents=True)
+            (scope / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+            for args in [("--domain=shop.example",), ("--all",)]:
+                result = self.invoke(ROOT / "core/bin/ls-cron-queue", *args, "--json")
+                self.assertEqual(result.returncode, 75, result.stdout)
+                self.assertFalse(marker.exists())
+            (scope / "cgroup.events").write_text("populated 0\nfrozen 0\n")
         self.assertEqual(self.invoke(ROOT / "core/bin/cp-cron-queue", "--all").returncode, 0)
         self.assertTrue(marker.exists())
+
+    def test_scope_collection_reopens_accounting_and_preserves_uncertainty(self):
+        scope = self.root / "cgroup"
+        gone = OSError(errno.ENODEV, "No such device")
+        with patch.object(Path, "read_text", side_effect=[gone, FileNotFoundError()]):
+            self.assertFalse(cron._populated(scope))
+        scope.mkdir()
+        with patch.object(Path, "read_text", side_effect=[gone, "populated 1\n"]):
+            self.assertTrue(cron._populated(scope))
+        for error in (PermissionError(), FileNotFoundError(), gone):
+            with patch.object(Path, "read_text", side_effect=[gone, error]), self.assertRaises(type(error)):
+                cron._populated(scope)
 
     def test_cron_ceiling_uses_host_cli_settings_and_rounds_down(self):
         cli = self.root / "etc/php/8.5/cli"

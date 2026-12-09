@@ -131,8 +131,8 @@ class SharedPhpTests(unittest.TestCase):
                        "site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix")
             with sqlite3.connect(registry) as conn:
                 conn.execute(f"CREATE TABLE sites (id INTEGER PRIMARY KEY,{columns})")
-                conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation)")
-                conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL)")
+                conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation,site_id)")
+                conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL,NULL)")
             args = ("site.test", "tenant", "token", paths)
             fields = ["site.test", "tenant", *["retained"] * 16]
             shared_activation(registry, "stage", *args, fields)

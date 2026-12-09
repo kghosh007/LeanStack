@@ -344,6 +344,36 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
                          (domain, token))
 
 
+def creation_id(db_path: str, domain: str, user: str, token: str) -> int:
+    """Reserve the final registration ID before the first tenant job starts.
+    Why: Provisioning and later cron dispatch must select the same tenant even across an interrupted create.
+    Args: db_path is the private registry. The domain, user and token identify its pending account.
+    How: Hold a SQLite writer transaction and advance the sites AUTOINCREMENT sequence once per claim.
+    Returns: The positive registration ID. A missing claim, collision or exhausted sequence aborts the transaction.
+    """
+    with closing(get_connection(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT site_id FROM pending_site_accounts WHERE domain=? AND user=? AND token=?",
+                           (domain, user, token)).fetchone()
+        if row is None:
+            raise ValueError("Pending Unix account changed before registration ID reservation")
+        number = row[0]
+        if number is None:
+            # Older creators also use AUTOINCREMENT. Skip this ID even if the pending site is later abandoned.
+            highest, = conn.execute("SELECT max(value) FROM (SELECT coalesce(max(id),0) AS value FROM sites "
+                                    "UNION ALL SELECT max(site_id) FROM pending_site_accounts "
+                                    "UNION ALL SELECT seq FROM sqlite_sequence WHERE name='sites')").fetchone()
+            if type(highest) is not int or not 0 <= highest < 2**63 - 1:
+                raise ValueError("Invalid or exhausted site registration sequence")
+            number = highest + 1
+            if not conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='sites'", (number,)).rowcount:
+                conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('sites',?)", (number,))
+            conn.execute("UPDATE pending_site_accounts SET site_id=? WHERE domain=?", (number, domain))
+        if type(number) is not int or number <= 0 or conn.execute("SELECT 1 FROM sites WHERE id=?", (number,)).fetchone():
+            raise ValueError("Invalid or occupied pending registration ID")
+        return number
+
+
 def original_creation(db_path: str, domain: str, options: list[str]) -> list[str]:
     """Read the original site settings or authorize profile resolution for a new site.
     Why: A changed profile or explicit override must not silently change a pending installation.
@@ -452,7 +482,7 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
     """Commit a new site registration under the caller's maintenance lease.
     Why: A failed insert or changed account reservation must leave the pending checkpoint available.
     Args: db_path selects the registry, token binds the pending account, fields contains 18 registration values and reserved_workers is the admitted dedicated count or zero.
-    How: Delete the matching pending claim and insert the new site in one SQLite transaction.
+    How: Consume the claim and insert its reserved ID in one transaction. A legacy activation with a null ID uses AUTOINCREMENT.
     Returns: None on commit. Invalid fields, a stale claim or a database error abort registration.
     """
     if type(reserved_workers) is not int or not 0 <= reserved_workers <= 999_999_999:
@@ -460,14 +490,14 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
     if len(fields) != 18:
         raise ValueError("Expected all 18 site registration fields")
     with closing(get_connection(db_path)) as conn, conn:
-        claim = conn.execute("DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=?",
-                             (fields[0], fields[1], token))
-        if claim.rowcount != 1:
+        claim = conn.execute("DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=? RETURNING site_id",
+                             (fields[0], fields[1], token)).fetchone()
+        if claim is None:
             raise ValueError("Pending Unix account changed before registration")
         site_id = conn.execute("""INSERT INTO sites
-            (domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
+            (id,domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
              site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", fields).lastrowid
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (claim[0], *fields)).lastrowid
         if reserved_workers:
             if site_id is None:
                 raise ValueError("Missing new registration ID")
@@ -532,6 +562,15 @@ def main() -> None:
                 conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN activation TEXT")
             if columns and "settings" not in columns:
                 conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN settings BLOB")
+            if columns and "site_id" not in columns:
+                conn.execute("ALTER TABLE pending_site_accounts ADD COLUMN site_id INTEGER CHECK(site_id > 0)")
+                conn.execute("CREATE UNIQUE INDEX pending_site_registration_id ON pending_site_accounts(site_id)")
+
+    elif cmd == "creation-id" and len(sys.argv) == 6:
+        try:
+            print(creation_id(db_path, sys.argv[3], sys.argv[4], sys.argv[5]))
+        except (ValueError, sqlite3.Error) as error:
+            sys.exit(f"ERROR: {error}")
 
     elif cmd in ("reserve-creation", "original-creation"):
         try:

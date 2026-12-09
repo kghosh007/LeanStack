@@ -74,6 +74,8 @@ def retirement(registry: Path, domain: str, number: int, *, withdraw: bool, lock
     if not site or site.site_id != number or not site.tenant_master:
         raise ValueError("Private PHP retirement registration changed")
     h = paths(site, domain, registry)
+    if os.path.lexists(h.pool.with_suffix(".conf.bak")):
+        raise ValueError("Resume the private PHP resize before retirement")
     files = runtime_files(h)
     clean_grants(number, remove=False)
     with closing(sqlite3.connect(registry.as_uri() + "?mode=rw", uri=True)) as db, db:

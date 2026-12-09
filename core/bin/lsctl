@@ -2331,6 +2331,10 @@ else:
             echo "ERROR: Invalid registered PHP identity for $DOMAIN." >&2
             exit 1
         }
+        if [[ "$POOL_TYPE" == tenant-master ]]; then
+            [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Private PHP resize requires the installed runtime." >&2; exit 1; }
+            exec python3 -I "${LIB_DIR}/tenant_resize.py" "$DB_FILE" "$DOMAIN" "$NEW_MODE" "$NEW_MAX"
+        fi
         POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
         FPM_DIR="$(php_pool_root)/${PHP_VER}/fpm"

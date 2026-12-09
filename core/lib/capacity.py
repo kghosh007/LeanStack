@@ -958,6 +958,8 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
                 current.instances[version + "-shared"] = current.instances[version]
                 paths.extend(_pool_files(shared / "php-fpm.conf", [expected]))
             tenant_pools: dict[Path, str] = {}
+            for backup in (fpm / "leanstack-tenants").glob("*/pool.d/*.conf.bak"):
+                current.errors.append(f"{backup}: resume the private PHP resize before changing capacity")
             for config in sorted((fpm / "leanstack-tenants").glob("*/php-fpm.conf")):
                 master = config.parent
                 expected = master / "pool.d" / (master.name + ".conf")

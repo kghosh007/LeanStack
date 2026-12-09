@@ -66,6 +66,8 @@ def validate_resize(pool: Path, candidates: Mapping[str, str], expected: bytes) 
         return True
     master = pool.parent.parent
     fpm = master.parent if master.name == "leanstack-shared" else master
+    if master.parent.name == "leanstack-tenants":
+        fpm = master.parent.parent
     with tempfile.TemporaryDirectory(prefix="ls-fpm-") as scratch:
         return validate_fpm_candidates(Path("/"), fpm, fpm.parent.name, candidates, Path(scratch),
                                        master_config=master / "php-fpm.conf")

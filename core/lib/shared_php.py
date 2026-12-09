@@ -255,7 +255,8 @@ def loaded_tenant_masters(branches: dict[int, Path], *, scheduling: bool = False
                 fixed = branch.name.removesuffix("-fpm.slice") + "-dedicated.slice"
                 # The private listener survives daemon-reload. Do not lend to a changing service.
                 # Its entire old branch still counts against every other worker and RAM grant.
-                if props.get("Slice") == fixed or props.get("NeedDaemonReload") == "yes":
+                if (props.get("Slice") == fixed or props.get("NeedDaemonReload") == "yes" or
+                        (Path("/run/systemd/system") / (unit + ".d/90-leanstack-resize.conf")).exists()):
                     departing.add(unit)
                     continue
             if (branch is None or descriptor is None or not LISTENER.fullmatch(descriptor[1]) or

@@ -119,6 +119,7 @@ class MemoryState:
     pools: Sequence[Pool] = ()
     cron_limits: Sequence[int] = ()
     provisioning_limit: int = 0  # PHP CLI bytes for the single create holding the maintenance lock.
+    pooled: bool = False  # True only after reconciling the registered services and live lender.
 
 
 def service_reservations(total_bytes: int, cores: int, database: Mapping[str, int],
@@ -153,21 +154,29 @@ def _itemize(state: MemoryState) -> dict[str, int]:
             raise ValueError(f"Pool references unknown FPM instance {pool.instance}")
     services = dict(state.services)
     allowance = services.pop("tenant_fpm_allowance", 0)
-    if allowance:
-        # Full site caps are still charged. Reserve only the unused part of the host allowance.
+    shared = {name for name in state.instances if name.partition("-")[2].startswith("tenant-")}
+    instances = state.instances
+    pools = state.pools
+    if allowance and state.pooled:
+        # The kernel limits all verified shared FPM masters and workers to this allowance.
+        # Cron, WP-CLI and dedicated services remain separate host commitments.
+        services["pooled_tenant_fpm"] = allowance
+        instances = {name: instance for name, instance in instances.items() if name not in shared}
+        pools = [pool for pool in pools if pool.instance not in shared]
+    elif allowance:
         charged = sum(FPM_MASTER_BYTES + instance.opcache + instance.jit + instance.apcu
-                      for name, instance in state.instances.items() if name.partition("-")[2].startswith("tenant-"))
+                      for name, instance in instances.items() if name in shared)
         charged += sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
-                       for pool in state.pools if pool.instance.partition("-")[2].startswith("tenant-"))
+                       for pool in pools if pool.instance in shared)
         services["unallocated_tenant_fpm"] = max(0, allowance - charged)
     return {
         **services,
-        "fpm_masters": len(state.instances) * FPM_MASTER_BYTES,
-        "fpm_opcache": sum(instance.opcache for instance in state.instances.values()),
-        "fpm_jit": sum(instance.jit for instance in state.instances.values()),
-        "fpm_apcu": sum(instance.apcu for instance in state.instances.values()),
-        "fpm_pool_limits": sum(pool.children * pool.memory_limit for pool in state.pools),
-        "fpm_worker_native": sum(pool.children * NATIVE_WORKER_BYTES for pool in state.pools),
+        "fpm_masters": len(instances) * FPM_MASTER_BYTES,
+        "fpm_opcache": sum(instance.opcache for instance in instances.values()),
+        "fpm_jit": sum(instance.jit for instance in instances.values()),
+        "fpm_apcu": sum(instance.apcu for instance in instances.values()),
+        "fpm_pool_limits": sum(pool.children * pool.memory_limit for pool in pools),
+        "fpm_worker_native": sum(pool.children * NATIVE_WORKER_BYTES for pool in pools),
         "cli_cron": sum(limit + NATIVE_WORKER_BYTES
                         for limit in sorted(state.cron_limits, reverse=True)[:CRON_CONCURRENCY]),
         "cli_provisioning": state.provisioning_limit + NATIVE_WORKER_BYTES if state.provisioning_limit else 0,
@@ -1112,6 +1121,13 @@ def _admitted_pool(root: Path, action: str, domain: str, pool_path: Path, socket
     """
     if next(registry.parent.glob("placement-[0-9]*"), None) is not None:
         raise ValueError("Resume the pending placement before admitting another PHP allocation")
+    if registry.is_file():
+        with closing(sqlite3.connect(registry.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_accounts'").fetchone()
+                    and "tenant_limits" in {row[1] for row in db.execute("PRAGMA table_info(pending_site_accounts)")}
+                    and db.execute("SELECT 1 FROM pending_site_accounts WHERE tenant_limits IS NOT NULL "
+                                   "AND domain<>? LIMIT 1", (domain,)).fetchone()):
+                raise ValueError("Resume the pending private PHP creation before admitting another allocation")
     limit = parse_memory_limit(raw_limit, f"{domain}: memory_limit")
     if not re.fullmatch(r"8\.[1-5]", version):
         raise ValueError(f"{domain}: unsupported PHP version {version!r}")
@@ -1180,7 +1196,8 @@ class SharedPhpBudget(TypedDict):
     bounded_worker_bytes: int
     admitted_worker_bytes: int
     enforced: bool  # Published JSON field for the live kernel worker count.
-    ram_admission: Literal["full_site_caps"]
+    ram_admission: Literal["full_site_caps", "host_allowance"]
+    host_allowance_bytes: int
 
 
 class TenantRam(TypedDict):
@@ -1291,8 +1308,9 @@ def reconcile_shared_bytes(root: Path, registry: Path, lock: Optional["Maintenan
     services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
     limits = [_cron_limit(root, directories[site.version], site.owner, {}) for site in sites.values()]
     pools = list(current.pools.values())
-    baseline = MemoryState(services, current.instances, pools, limits)
-    proposed = MemoryState({**services, "tenant_fpm_allowance": requested}, current.instances, pools, limits)
+    _, pooled = pooled_runtime(root, registry, sites, current, previous)
+    baseline = MemoryState(services, current.instances, pools, limits, pooled=pooled)
+    proposed = MemoryState({**services, "tenant_fpm_allowance": requested}, current.instances, pools, limits, pooled=pooled)
     budget = calculate_memory(total, baseline, DEFAULT_CLI_LIMIT, proposed)
     if requested > previous and budget["surplus_bytes"] < 0:
         raise ValueError(f"Shared PHP increase refused. Deficit {-budget['surplus_bytes']} bytes. "
@@ -1453,6 +1471,22 @@ def tenant_ram_inventory(root: Path, registry: Path, sites: Mapping[str, Registe
     return output
 
 
+def pooled_runtime(root: Path, registry: Path, sites: Mapping[str, RegisteredSite],
+                   inventory: PhpInventory, allowance: int) -> tuple[dict[str, TenantRam], bool]:
+    """Verify the inputs that permit one shared FPM allowance to replace individual site caps.
+    Why: A configured RAM budget alone cannot prove that all participating masters are bounded.
+    Args: root and registry select the host and registrations, sites and inventory bind pools to owners, and allowance is the committed byte limit.
+    How: Verify every private grant including dedicated branches. Check the lender and worker ceiling across all managed versions before granting pooled credit.
+    Returns: Per-site kernel observations and permission to use pooled pricing. Missing grants raise. An unavailable lender leaves full-cap pricing in force.
+    """
+    grants = tenant_ram_inventory(root, registry, sites, inventory, allowance)
+    if not allowance or not any(not sites[name].reserved_workers for name in grants):
+        return grants, False
+    versions = {row.version for row in sites.values() if row.managed_shared}
+    slots = shared_worker_limit(root / "etc/lsctl/shared-php.conf")
+    return grants, shared_runtime_active(root, versions, slots)
+
+
 def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
     """Price the most expensive simultaneous combination of eligible shared workers.
     Why: Tenants can choose different PHP memory limits and different per-site worker caps.
@@ -1470,7 +1504,7 @@ def shared_php_budget(slots: int, pools: Sequence[Pool]) -> SharedPhpBudget:
     return SharedPhpBudget(configured_workers=slots, eligible_sites=len(pools),
                            site_worker_caps=sum(pool.children for pool in pools),
                            bounded_worker_bytes=bounded, admitted_worker_bytes=admitted, enforced=False,
-                           ram_admission="full_site_caps")
+                           ram_admission="full_site_caps", host_allowance_bytes=0)
 
 
 def shared_php_summary(budget: SharedPhpBudget) -> str:
@@ -1480,11 +1514,14 @@ def shared_php_summary(budget: SharedPhpBudget) -> str:
     How: Display the host target, sum of pool caps and both worker costs in MiB.
     Returns: A single diagnostic line suitable for previews and create output.
     """
+    pricing = (f"Private shared masters and workers use the verified {budget['host_allowance_bytes'] / MIB:.2f} MiB host allowance."
+               if budget["ram_admission"] == "host_allowance" else
+               f"RAM admission charges full site caps ({budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers).")
     return (f"Shared PHP target: {budget['configured_workers']} workers across {budget['eligible_sites']} sites "
             f"(sum of site caps: {budget['site_worker_caps']}). Bounded model: "
             f"{budget['bounded_worker_bytes'] / MIB:.2f} MiB. "
             f"Live worker count verified: {'yes' if budget['enforced'] else 'no'}. "
-            f"RAM admission charges full site caps ({budget['admitted_worker_bytes'] / MIB:.2f} MiB for shared workers).")
+            + pricing)
 
 
 @dataclass(frozen=True)
@@ -1553,7 +1590,8 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     cron = {site: _cron_limit(root, root / "etc/php" / row.version, row.owner, {}) for site, row in sites.items()}
     # An empty remapped master uses the reference settings in both the budget and its inventory.
     current.instances = {name: proposed_instances[name] for name in current.instances}
-    baseline = MemoryState(services, current.instances, list(current.pools.values()), list(cron.values()))
+    tenant_ram, pooled = pooled_runtime(root, registry, sites, current, services["tenant_fpm_allowance"])
+    baseline = MemoryState(services, current.instances, list(current.pools.values()), list(cron.values()), pooled=pooled)
     next_services = dict(services)
     storage = None
     if tenant_bytes and action == "create" and preview_policy:
@@ -1577,12 +1615,11 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     pools = [pool for path, pool in current.pools.items() if action != "pool" or path != old_path]
     # Creation invokes WP-CLI sequentially. Cron uses a separate lock and can run throughout the create.
     proposed = MemoryState(next_services, proposed_instances, [*pools, addition], list(cron.values()),
-                           provisioning_limit=cron[domain] if action == "create" else 0)
+                           provisioning_limit=cron[domain] if action == "create" else 0, pooled=pooled)
     memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
     reason = storage_refusal(storage) if storage else ""
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
     shared = None
-    tenant_ram = tenant_ram_inventory(root, registry, sites, current, services["tenant_fpm_allowance"])
     if placement_mode not in ("shared", "dedicated"):
         raise ValueError("Expected shared or dedicated placement")
     if action == "create" and placement_mode == "shared":
@@ -1594,12 +1631,28 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         first_grant = tenant_bytes - (addition.children - 1) * kernel_job_ceiling(addition.memory_limit + NATIVE_WORKER_BYTES)
         allowance = next_services["tenant_fpm_allowance"]
         first_grant += sum(site.tenant_master and not site.reserved_workers for site in sites.values()) * os.sysconf("SC_PAGE_SIZE")
+        if tenant_bytes:
+            # An added parked listener also consumes one page when an older site wakes.
+            page = os.sysconf("SC_PAGE_SIZE")
+            peers = sum(row.tenant_master and not row.reserved_workers for row in sites.values())
+            for site_name, grant in tenant_ram.items():
+                if sites[site_name].reserved_workers:
+                    continue
+                existing = current.pools[current.registered[site_name]]
+                first = grant["service_bytes"] - (existing.children - 1) * kernel_job_ceiling(existing.memory_limit + NATIVE_WORKER_BYTES)
+                first_grant = max(first_grant, first + peers * page)
         if tenant_bytes and first_grant > allowance:
             reason = reason or (f"Tenant FPM startup needs {first_grant} bytes and its host allowance is "
                                 f"{allowance} bytes. Deficit {first_grant - allowance} bytes.")
         shared = shared_php_budget(slots, eligible)
+        if pooled and tenant_bytes:
+            shared["ram_admission"] = "host_allowance"
+            shared["host_allowance_bytes"] = allowance
+            # Legacy pools stay charged in full outside the tenant allowance.
+            shared["admitted_worker_bytes"] = sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
+                                                   for pool in eligible if not pool.instance.partition("-")[2].startswith("tenant-"))
         managed_versions = {pool.instance.removesuffix("-shared") for pool in eligible if pool.instance.endswith("-shared")}
-        shared["enforced"] = (all(pool.instance.endswith("-shared") or "-tenant-" in pool.instance for pool in eligible)
+        shared["enforced"] = (all(pool.instance.endswith("-shared") or pool.instance.partition("-")[2].startswith("tenant-") for pool in eligible)
                               and shared_runtime_active(root, managed_versions, slots))
     return SiteCapacity(addition.children, current, memory, storage, reason, ram, shared, tenant_bytes, tenant_ram)
 
@@ -1740,10 +1793,9 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     services, _, _, _ = _host_services(root, total, cores, profile, angie, sites)
     instances = _proposed_fpm(root, "pool", site.version, current, profile)
     cron = [_cron_limit(root, directories[row.version], row.owner, {}) for row in sites.values()]
-    state = MemoryState(services, instances, list(current.pools.values()), cron)
+    _, pooled = pooled_runtime(root, registry, sites, current, services["tenant_fpm_allowance"])
+    state = MemoryState(services, instances, list(current.pools.values()), cron, pooled=pooled)
     proposed = None
-    if site.tenant_master:
-        tenant_ram_inventory(root, registry, sites, current, services["tenant_fpm_allowance"])
     if handoff and site.tenant_master:
         # The service can run up to its configured cap, even when the promised floor is smaller.
         # Reprice the entire master and all its workers when it leaves the shared allowance.
@@ -1751,7 +1803,7 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
         changed_instances = dict(instances)
         changed_instances[destination] = changed_instances.pop(pool.instance)
         changed_pools = [Pool(destination, pool.children, pool.memory_limit) if item == pool else item for item in state.pools]
-        proposed = MemoryState(services, changed_instances, changed_pools, cron)
+        proposed = MemoryState(services, changed_instances, changed_pools, cron, pooled=pooled)
         if not floor:
             peers = sum(row.tenant_master and not row.reserved_workers for row in sites.values())
             cache = instances[pool.instance]
@@ -1761,7 +1813,7 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
                 raise ValueError(f"Shared PHP startup requires {minimum} bytes, allowance {services['tenant_fpm_allowance']} bytes")
     elif handoff and not floor and site.version + "-shared" not in instances:
         # The worker cap is unchanged, but the first shared pool needs an additional FPM master and caches.
-        proposed = MemoryState(services, {**instances, site.version + "-shared": instances[site.version]}, state.pools, cron)
+        proposed = MemoryState(services, {**instances, site.version + "-shared": instances[site.version]}, state.pools, cron, pooled=pooled)
     budget = calculate_memory(total, state, pool.memory_limit, proposed)
     growing = floor > site.reserved_workers or budget["proposed_usage_bytes"] > budget["current_usage_bytes"]
     if growing and budget["surplus_bytes"] < 0:
@@ -1832,8 +1884,19 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
     cron = [_cron_limit(root, directories[site.version], site.owner, {}) for site in sites.values() if site.version in directories]
     new_cron = [_cron_limit(root, directories[site.version], site.owner, changes) for site in sites.values() if site.version in directories]
     updated = _tuning_services(total, cores, services, database, valkey_cap)
-    result = calculate_memory(total, MemoryState(services, before.instances, list(before.pools.values()), cron),
-                              DEFAULT_CLI_LIMIT, MemoryState(updated, after.instances, list(after.pools.values()), new_cron))
+    _, pooled = pooled_runtime(root, registry, sites, before, services["tenant_fpm_allowance"])
+    if changes:
+        for name, site in sites.items():
+            if not site.tenant_master:
+                continue
+            old = before.pools[before.registered[name]]
+            new = after.pools[after.registered[name]]
+            if (old != new or before.instances[old.instance] != after.instances[new.instance] or
+                    _cron_limit(root, directories[site.version], site.owner, {}) !=
+                    _cron_limit(root, directories[site.version], site.owner, changes)):
+                raise ValueError(f"{name}: migrate the private PHP limits before changing the host settings")
+    result = calculate_memory(total, MemoryState(services, before.instances, list(before.pools.values()), cron, pooled=pooled),
+                              DEFAULT_CLI_LIMIT, MemoryState(updated, after.instances, list(after.pools.values()), new_cron, pooled=pooled))
     growth = result["proposed_usage_bytes"] - result["current_usage_bytes"]
     if growth > 0 and result["surplus_bytes"] < 0:
         raise ValueError(f"Capacity migration required. Tuning adds {growth} bytes with "

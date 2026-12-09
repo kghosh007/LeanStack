@@ -65,6 +65,23 @@ class MemoryCapacityTests(unittest.TestCase):
         self.assertEqual(result["unallocated_tenant_fpm"], (720 - 32 - 64 - 320) * MIB)
         self.assertEqual(result["fpm_pool_limits"], 6 * 128 * MIB)
 
+    def test_private_shared_cost_requires_verified_runtime_and_preserves_other_reservations(self):
+        instances = {name: FpmInstance(opcache=64 * MIB) for name in
+                     ("8.3", "8.3-tenant-wp", "8.4-tenant-shop", "8.3-dedicated-a-tenant-b")}
+        pools = [Pool(name, 4, 256 * MIB) for name in instances]
+        services = {"tenant_fpm_allowance": 720 * MIB, "database": 1024 * MIB}
+        full = MemoryState(services, instances, pools, [256 * MIB], 256 * MIB)
+        verified = MemoryState(services, instances, pools, [256 * MIB], 256 * MIB, pooled=True)
+        budget = calculate_memory(8 * 1024 * MIB, full, 256 * MIB, verified)
+        result = budget["reservations_bytes"]
+        self.assertEqual(result["pooled_tenant_fpm"], 720 * MIB)
+        self.assertEqual(result["fpm_pool_limits"], 8 * 256 * MIB)
+        self.assertEqual(result["fpm_masters"] + result["fpm_opcache"], 2 * 96 * MIB)
+        self.assertEqual(result["database"], 1024 * MIB)
+        self.assertEqual(result["cli_provisioning"], 288 * MIB)
+        self.assertEqual(result["cli_cron"], 288 * MIB)
+        self.assertNotIn("pooled_tenant_fpm", budget["current_reservations_bytes"])
+
     def test_tenant_ram_readback_rejects_missing_or_conflicting_grants(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

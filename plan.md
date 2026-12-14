@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 21 open tasks, 14 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 20 open tasks, 13 lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -111,7 +111,15 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · HO-01, tenant lifecycle recovery.** Target 7/20 local CLI and 33/53 overall. Extend recovery across the handoff to tenant ownership, database and runtime allocation, then verify interrupted reconciliation. Gate 7 remains the integrated qualification after the remaining local CLI outcomes.
+**Next counted milestone · HO-02, Angie publication and recovery.** Target 8/20 local CLI and 34/53 overall. Route vhost changes through one publication owner. Verify failed validation and activation, rollback and named HTTPS before moving certificate and trusted-range writers. Gate 7 remains the integrated qualification after the remaining local CLI outcomes.
+
+**HO-01 passed on 14 December 2026.** The installed candidate `7861aa4` advanced delivery to **33/53** overall and **7/20** local CLI. Alignment remains **6/7**. [Installed lifecycle evidence](docs/implementation/evidence/HO-01.md#installed-lifecycle-qualification)
+
+The verification plan started at `4529524`.
+
+1. Reproduce a lost acknowledgement after the database, grant, cache and home handoff. Keep the original reservation and reject unverified resources before changing them.
+2. Exercise cancellation during runtime publication and tenant reconciliation through both installed commands. Verify one registration, exact ownership and grants, and uninterrupted service for the neighboring site.
+3. Recheck retirement and replay, run focused and full regression checks, then record the installed evidence before changing either count.
 
 **Work that can proceed independently.** Fix known ownership/recovery defects in HO-01/02/03 and source contracts in AR-05 when the fix preserves the intended model. PL-02 isolation evidence remains useful for all placements. SC-03 can proceed after its Angie prerequisite. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
 
@@ -119,13 +127,13 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Code quality is a per-commit prerequisite.** Apply LeanStack Engineering 1.1.0 to each touched owner before building its next caller. Prioritize installer recovery and provisioning for gate 1, DB policy for gate 3, and runtime, watcher and storage writers for gates 4–5. Require source-level types, callable contracts, native validation and public failure/retry coverage. Retain one commit per original outcome, with smaller prerequisite commits as needed. Follow the existing AR-05 cumulative gate and full-repository audit. [Current source measurements](docs/audits/2026-12-06/PRODUCT-ALIGNMENT.md#source-quality-baseline)
 
-### 1. Make tenant retirement and runtime changes recoverable · 3 remaining · target 35/53
+### 1. Make tenant retirement and runtime changes recoverable · 2 remaining · target 35/53
 
-**HO-01 on 6 December 2026.** New reservations retain the effective settings. The marked VPS resumed with the original UID, PHP version and document root after the profile disappeared. Next, verify recovery after WordPress files, database grants and runtime configuration are published. [Recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation)
+HO-01 and HO-03 passed on Ubuntu 24.04 amd64. HO-02 and AR-05 remain open in this group. The [recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation) distinguishes automatic replay from operator review of unverified changes.
 
 | Task | Proposed commit sequence | Evidence to close |
 | --- | --- | --- |
-| HO-01 | Start with `fix(lifecycle): retain pending service withdrawals during site retirement`. Exercise each of the three failures through the real dispatch branch. Persist the affected service and pending withdrawal before unlinking its configuration. Stop before database and Unix teardown on failure. Next, commit registration-bound retire replay, then resumable create and reconcile in separate changes. | Retry after the file is absent and after a process interruption. Verify the original dump and registration, refusal after domain reuse, one final retirement and a working neighboring shop. Repeat create and reconcile without duplicate resources. |
+| HO-01 | Completed at `7861aa4` with installed evidence in `241285a`. | [Creation, reconciliation, retirement and replay](docs/implementation/evidence/HO-01.md#installed-lifecycle-qualification) |
 | HO-02 | `refactor(angie): route site configuration through its publication owner`. Move vhost callers first, then certificate and trusted-range callers in separate commits. Preserve operator edits and address the valid fixture hostname rejected under #0202. | Fail validation and activation separately. Recover the prior generation, then observe the corrected named HTTPS route while a second site serves. |
 | HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
 | AR-05 | Repair cumulative Ruff, mypy and callable findings against the adoption base. Run all three local jobs on the same candidate before recording hosted CI. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |

@@ -335,7 +335,7 @@ def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: 
     if local:
         options.insert(0, '--protocol=socket')
     # Keep the dump on the volume checked for capacity. The kernel owns scratch cleanup.
-    with tempfile.TemporaryFile(dir=path.parent) as raw, tempfile.TemporaryFile() as errors:
+    with tempfile.TemporaryFile(dir=path.parent) as raw, tempfile.TemporaryFile(dir=path.parent) as errors:
         result = subprocess.run([dump_tool, *options], stdout=raw, stderr=errors, timeout=600)
         if result.returncode:
             raise RuntimeError('MariaDB dump failed')
@@ -352,7 +352,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
     """Publish a private backup directory under the caller's maintenance lease.
     Why: Upgrade and restore operations must retain the state required for rollback.
     Args: destination is new, control_databases and config_roots map artifact names to sources, source_dir identifies the checkout, require_mariadb and full_server select SQL coverage, consistency selects locking and selected_tenant restricts a local tenant dump.
-    How: Snapshot control databases, check capacity, capture configuration and SQL, verify the manifest and sync the rename.
+    How: Check space before control snapshots and SQL staging, capture data, verify the manifest and sync the rename.
     Returns: The published directory path. Failures retain diagnostic input and withhold the completion marker.
     """
     if consistency not in ('transactional', 'global-lock'):
@@ -366,6 +366,15 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
     destination = Path(destination).absolute()
     if os.path.lexists(destination):
         raise FileExistsError(destination)
+    from capacity import check_volumes, host_reserves, require_space
+    root_path = Path(os.environ.get("LEANSTACK_ROOT") or "/")
+    reserves = host_reserves(root_path)
+    parent = next(path for path in destination.parents if path.is_dir())
+    if reserves.tenant_bytes:
+        check_volumes(root_path)
+        if parent.stat().st_dev != (root_path / "var/backups/lsctl").stat().st_dev:
+            raise ValueError("Backup destination is outside the protected backup filesystem")
+    require_space(parent, 16 * 1024 * 1024, 16, reserves)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=f'.{destination.name}.incomplete-', dir=destination.parent))
     artifacts: list[ArtifactRecord] = []
@@ -410,6 +419,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
             if Path(name).name != name or name in ('.', '..') or name in reserved:
                 raise ValueError('Invalid control database artifact name')
             source_path = Path(source).resolve(strict=True)
+            require_space(folder, estimated + source_path.stat().st_size, inode_count, reserves)
             sqlite_backup(str(source_path), str(folder / name))
             controls[name] = str(source_path)
             estimated += (folder / name).stat().st_size
@@ -473,9 +483,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
             estimated += 4 * int(size)
             inode_count += len(tenants) + 3
 
-        space = os.statvfs(folder)
-        if space.f_bavail * space.f_frsize < estimated or (space.f_favail >= 0 and space.f_favail < inode_count):
-            raise OSError('Insufficient backup capacity (estimated bytes/inodes)')
+        require_space(folder, estimated, inode_count, reserves)
         manifest['capacity_estimate_bytes'] = estimated
         for entry, relative, metadata in config_entries:
             target = folder / relative
@@ -697,8 +705,8 @@ def main() -> int:
     """Dispatch backup capture or nightly retention from the command line.
     Why: Upgrade jobs need a verified directory and the watcher needs bounded retention.
     Args: None. Read command arguments and scoping variables from the process.
-    How: Discover the configured sources for capture or acquire the host lease for retention.
-    Returns: Zero on success, the busy exit code on retention contention or one on operational failure.
+    How: Acquire or adopt the host lease for capture and retention.
+    Returns: Zero on success, the busy exit code on contention or one on operational failure.
     """
     if sys.argv[1:] == ["--prune-nightly"]:
         test_root = os.environ.get("LEANSTACK_ROOT") or None
@@ -714,6 +722,7 @@ def main() -> int:
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, sqlite3.Error) as error:
             print(f"ERROR: Nightly retention stopped: {error}", file=sys.stderr)
             return 1
+    from capacity import CapacityShortfall
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination')
     parser.add_argument('--root', default='')
@@ -721,18 +730,22 @@ def main() -> int:
     parser.add_argument('--consistency', choices=('transactional', 'global-lock'), default='transactional')
     args = parser.parse_args()
     root = Path(args.root or '/')
-    controls = {target: root / source for target, source in
-                [('sites.db', 'var/lib/lsctl/sites.db'), ('sites_cpctl.db', 'var/lib/cpctl/sites.db')]
-                if (root / source).is_file()}
-    if os.environ.get('LEANSTACK_DB'):
-        controls['sites.db'] = Path(os.environ['LEANSTACK_DB'])
-    configs = {name: root / 'etc' / name for name in ('angie', 'php', 'mysql', 'valkey', 'leanstack')
-               if (root / 'etc' / name).exists()}
     try:
-        print(create_backup(args.destination, controls, configs, args.source,
-                            require_mariadb='mysql' in configs, full_server=True, consistency=args.consistency))
+        with MaintenanceLock(test_root=root if root != Path('/') else None):
+            controls = {target: root / source for target, source in
+                        [('sites.db', 'var/lib/lsctl/sites.db'), ('sites_cpctl.db', 'var/lib/cpctl/sites.db')]
+                        if (root / source).is_file()}
+            if os.environ.get('LEANSTACK_DB'):
+                controls['sites.db'] = Path(os.environ['LEANSTACK_DB'])
+            configs = {name: root / 'etc' / name for name in ('angie', 'php', 'mysql', 'valkey', 'leanstack')
+                       if (root / 'etc' / name).exists()}
+            print(create_backup(args.destination, controls, configs, args.source,
+                                require_mariadb='mysql' in configs, full_server=True, consistency=args.consistency))
+    except MaintenanceBusy as error:
+        print(str(error), file=sys.stderr)
+        return BUSY_EXIT
     except Exception as error:
-        detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        detail = str(error) if isinstance(error, (RuntimeError, CapacityShortfall)) else type(error).__name__
         print(f'ERROR: Required backup failed: {detail}; incomplete set retained.', file=sys.stderr)
         return 1
     return 0

@@ -30,7 +30,7 @@ for directory in (SOURCE / "core/lib", Path("/opt/leanstack/core/lib"), Path("/e
 
 # The installed CLI and the source checkout select their library directory above.
 from backup import ArtifactRecord, BackupManifest, create_backup, run_query, sync_directory, verify_backup  # noqa: E402
-from capacity import site_cache  # noqa: E402
+from capacity import MIB, HostReserves, check_volumes, host_reserves, require_space, site_cache  # noqa: E402
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock  # noqa: E402
 from recovery import write_operation  # noqa: E402
 from tenant_grants import grant_state, schema_scope  # noqa: E402
@@ -193,25 +193,30 @@ def selection(path: Path, site: Site) -> tuple[BackupManifest, ArtifactRecord, s
     return manifest, artifact, tables
 
 
-def stage_import(path: Path, artifact: ArtifactRecord, output: BinaryIO) -> None:
+def stage_import(path: Path, artifact: ArtifactRecord, output: BinaryIO, scratch: Path, reserves: HostReserves) -> None:
     """Stage verified decompressed bytes before the database can change.
     Why: The source could change after preview.
-    Args: path names the gzip, artifact gives its digest and size, and output is caller-owned seekable scratch.
-    How: Hash compressed bytes in chunks and decompress the verified copy.
+    Args: path names the gzip, artifact gives its digest and size, output is seekable, scratch is its directory and reserves sets the floors.
+    How: Check temporary space for the compressed file and every expanded chunk before writing.
     Returns: None. Rewinds output on success. Read, integrity and write errors propagate.
     """
     digest = hashlib.sha256()
     size = 0
-    with path.open("rb") as source, tempfile.TemporaryFile() as compressed:
+    with path.open("rb") as source, tempfile.TemporaryFile(dir=scratch) as compressed:
         while chunk := source.read(1024 * 1024):
             size += len(chunk)
+            if size > artifact["size"]:
+                raise ValueError("Selected backup artifact changed")
             digest.update(chunk)
             compressed.write(chunk)
         if size != artifact["size"] or digest.hexdigest() != artifact["sha256"]:
             raise ValueError("Selected backup artifact changed")
         compressed.seek(0)
         with gzip.GzipFile(fileobj=compressed) as contents:
-            shutil.copyfileobj(contents, output, length=1024 * 1024)
+            while chunk := contents.read(MIB):
+                require_space(scratch, len(chunk), 0, reserves)
+                output.write(chunk)
+        output.flush()
     output.seek(0)
 
 
@@ -716,9 +721,25 @@ def command(args: RestoreArguments, lock: MaintenanceLock | None) -> None:
     if not client:
         raise ValueError("The local MariaDB client is required")
     restore = Restore(site, registry, lock, client)
+    reserves = host_reserves(restore.root)
+    scratch = restore.root / "tmp" if reserves.tenant_bytes else Path(tempfile.gettempdir())
+    require_space(scratch, artifact["size"], 2, reserves)
+    if reserves.tenant_bytes:
+        check_volumes(restore.root)
     restore.validate_target(manifest, args.recover)
-    with tempfile.TemporaryFile() as sql_file:
-        stage_import(path / artifact["path"], artifact, sql_file)
+    with tempfile.TemporaryFile(dir=scratch) as sql_file:
+        stage_import(path / artifact["path"], artifact, sql_file, scratch, reserves)
+        data = Path(restore.query("SELECT @@datadir"))
+        if not data.is_absolute() or not data.is_dir():
+            raise ValueError("Cannot identify the local MariaDB data filesystem")
+        if reserves.tenant_bytes and data.stat().st_dev != (restore.root / "var/lib/mysql").stat().st_dev:
+            raise ValueError("MariaDB uses an unverified data filesystem")
+        require_space(data, 16 * MIB + 4 * os.fstat(sql_file.fileno()).st_size, 16 + 2 * len(tables), reserves)
+        if not args.recover:
+            current = int(restore.query("SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) "
+                                        f"FROM information_schema.TABLES WHERE TABLE_SCHEMA='{restore.database}'"))
+            parent = next(path for path in restore.directory.parents if path.is_dir())
+            require_space(parent, 16 * MIB + 4 * current + registry.stat().st_size, 24, reserves)
         try:
             restore.apply(path, tables, sql_file, args.recover, args.keep_paused)
         except (Exception, KeyboardInterrupt):

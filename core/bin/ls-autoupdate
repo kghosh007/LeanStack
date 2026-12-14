@@ -89,7 +89,10 @@ preflight_syntax_check() {
     log "[PREFLIGHT] Pre-flight checks passed."
 }
 
-# 4. Verified Upgrade Backup Set
+# Capture the nightly upgrade backup under the caller's maintenance lease.
+# Args: none. BACKUP_DIR names the private destination.
+# Stdout: progress and the verified destination, or a failure diagnostic.
+# Returns: zero on success, one if the backup cannot be published.
 create_snapshot() {
     log "[SNAPSHOT] Creating a verified upgrade backup set..."
     local backup_helper="" candidate source_dir="${SCRIPT_DIR}/../.."
@@ -100,7 +103,7 @@ create_snapshot() {
             break
         fi
     done
-    if [ -z "$backup_helper" ] || ! leanstack_maintenance_external python3 "$backup_helper" "$BACKUP_DIR" \
+    if [ -z "$backup_helper" ] || ! command python3 "$backup_helper" "$BACKUP_DIR" \
             --root "${LEANSTACK_ROOT:-}" --source "$source_dir" \
             --consistency "${LEANSTACK_BACKUP_CONSISTENCY:-transactional}"; then
         log "[FATAL] Required backup failed; aborting update. Preserve incomplete artifacts for diagnosis."

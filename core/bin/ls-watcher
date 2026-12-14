@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # LeanStack Autonomous Watcher & Self-Healing Health Recovery Engine (ls-watcher)
-# Ultra-lightweight health monitor and self-healing engine (<3MB RAM, 0MB idle)
+# One-shot health checks and recovery under the watcher timer.
 # ==============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -425,6 +425,8 @@ check_php_hardening_revert() {
 # Returns: nonzero when a required check fails or retention needs operator review.
 main() {
     local retention_status=0 cron_status=0 permission_status=0
+    leanstack_maintenance_external python3 "$MAINTENANCE_LIB/capacity.py" pressure "${LEANSTACK_ROOT:-/}" ||
+        log "[WARN] Host pressure sample unavailable. Check watcher:status."
     check_angie
     check_mariadb
     check_valkey

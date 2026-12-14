@@ -91,6 +91,33 @@ class RestoreTests(unittest.TestCase):
         self.assertIn("rewinds its newer orders", result.stdout)
         self.assertFalse((self.root / "var/backups").exists())
 
+    def test_restore_checks_expanded_sql_against_staging_reserve(self):
+        dump = self.backup / "tenant-0000.sql.gz"
+        dump.write_bytes(gzip.compress(b"a" * (2 * 1024**2)))
+        artifact = artifact_record(self.backup, dump, "tenant_sql")
+        space = mock.Mock(f_frsize=4096, f_blocks=1024**2, f_files=16384,
+                          f_favail=8192, f_bavail=65536 + 128)
+        with tempfile.TemporaryFile() as output, mock.patch.object(os, "statvfs", return_value=space):
+            with self.assertRaisesRegex(OSError, "bytes"):
+                restore.stage_import(dump, artifact, output, Path(tempfile.gettempdir()), restore.HostReserves())
+            self.assertEqual(output.tell(), 0)
+
+    def test_protected_restore_never_spills_to_a_fallback_directory(self):
+        args = restore.RestoreArguments(site="a.example", backup=self.backup, apply=True, recover=False)
+        scratch = self.root / "tmp"
+        scratch.mkdir()
+        with mock.patch.dict(os.environ, self.env), MaintenanceLock() as lock, \
+                mock.patch.object(restore.Restore, "validate_target") as inventory, \
+                mock.patch.object(restore.shutil, "which", return_value="mariadb"), \
+                mock.patch.object(restore, "host_reserves", return_value=mock.Mock(tenant_bytes=1)), \
+                mock.patch.object(restore, "require_space", side_effect=OSError("no scratch")) as check, \
+                mock.patch.object(tempfile, "TemporaryFile") as stage:
+            with self.assertRaisesRegex(OSError, "no scratch"):
+                restore.command(args, lock)
+            self.assertEqual(check.call_args.args[0], scratch)
+            inventory.assert_not_called()
+            stage.assert_not_called()
+
     def test_corrupt_backup_stops_apply_before_any_database_command(self):
         with (self.backup / "tenant-0000.sql.gz").open("ab") as stream:
             stream.write(b"corrupt")

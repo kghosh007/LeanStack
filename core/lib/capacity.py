@@ -153,6 +153,7 @@ def _itemize(state: MemoryState) -> dict[str, int]:
         if pool.instance not in state.instances:
             raise ValueError(f"Pool references unknown FPM instance {pool.instance}")
     services = dict(state.services)
+    ceiling = services.pop("tenant_ceiling", 0)
     allowance = services.pop("tenant_fpm_allowance", 0)
     shared = {name for name in state.instances if name.partition("-")[2].startswith("tenant-")}
     instances = state.instances
@@ -169,7 +170,7 @@ def _itemize(state: MemoryState) -> dict[str, int]:
         charged += sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
                        for pool in pools if pool.instance in shared)
         services["unallocated_tenant_fpm"] = max(0, allowance - charged)
-    return {
+    charges = {
         **services,
         "fpm_masters": len(instances) * FPM_MASTER_BYTES,
         "fpm_opcache": sum(instance.opcache for instance in instances.values()),
@@ -181,6 +182,18 @@ def _itemize(state: MemoryState) -> dict[str, int]:
                         for limit in sorted(state.cron_limits, reverse=True)[:CRON_CONCURRENCY]),
         "cli_provisioning": state.provisioning_limit + NATIVE_WORKER_BYTES if state.provisioning_limit else 0,
     }
+    if ceiling:
+        managed = {name for name in instances if name.partition("-")[2].startswith(("tenant-", "dedicated-"))}
+        used = sum(FPM_MASTER_BYTES + item.opcache + item.jit + item.apcu
+                   for name, item in instances.items() if name in managed)
+        used += sum(pool.children * (pool.memory_limit + NATIVE_WORKER_BYTES)
+                    for pool in pools if pool.instance in managed)
+        used += sum(charges.get(key, 0) for key in ("cli_cron", "cli_provisioning", "pooled_tenant_fpm",
+                                                    "unallocated_tenant_fpm"))
+        if used > ceiling:
+            raise ValueError(f"Work exceeds tenant ceiling {ceiling} by {used - ceiling} bytes")
+        charges["tenant_unused"] = ceiling - used
+    return charges
 
 
 def calculate_memory(total_bytes: int, current: MemoryState, requested_limit: int,
@@ -697,6 +710,7 @@ class HostReserves:
     control_bytes: int = 128 * MIB
     cache_bytes: int = 256 * MIB
     cache_inodes: int = 1024
+    tenant_bytes: int = 0
 
 
 DEFAULT_RESERVES = HostReserves()
@@ -722,14 +736,164 @@ def host_reserves(root: Path) -> HostReserves:
         if not line or line.startswith("#"):
             continue
         key, separator, raw = line.partition("=")
-        if not separator or key in values or key not in {"version", "control_mib", "cache_mib", "cache_inodes"}:
+        if not separator or key in values or key not in {"version", "control_mib", "cache_mib", "cache_inodes", "tenant_mib"}:
             raise ValueError(f"{path}: expected unique capacity settings")
         values[key] = _positive_count(raw, f"{path}: {key}")
     if values.get("version") != 1:
         raise ValueError(f"{path}: expected version=1")
     return HostReserves(max(HostReserves.control_bytes, values.get("control_mib", 0) * MIB),
                         max(HostReserves.cache_bytes, values.get("cache_mib", 0) * MIB),
-                        max(HostReserves.cache_inodes, values.get("cache_inodes", 0)))
+                        max(HostReserves.cache_inodes, values.get("cache_inodes", 0)), values.get("tenant_mib", 0) * MIB)
+
+
+WORKLOAD_PATHS = ("home", "var/log/lsctl/sites", "var/lib/mysql", "var/cache/angie", "var/backups/lsctl", "tmp")
+
+
+def filesystem_space(path: Path, reserves: HostReserves) -> dict[str, int]:
+    """Measure a destination and retain the larger policy or proportional floors.
+    Why: Staging and cache growth must leave recovery space on the actual destination.
+    Args: path is an existing directory and reserves gives byte and inode minima.
+    How: Use unprivileged free blocks and inodes without crediting reserved blocks.
+    Returns: Raw free amounts and floors. Unknown capacity raises OSError.
+    """
+    sizes = os.statvfs(path)
+    if sizes.f_frsize <= 0 or min(sizes.f_bavail, sizes.f_favail) < 0 or min(sizes.f_files, sizes.f_blocks) <= 0:
+        raise OSError(f"{path}: filesystem capacity unknown")
+    return {"block_bytes": sizes.f_frsize, "free_bytes": sizes.f_bavail * sizes.f_frsize, "free_inodes": sizes.f_favail,
+            "reserve_bytes": max(reserves.cache_bytes, sizes.f_blocks * sizes.f_frsize // 20),
+            "reserve_inodes": max(reserves.cache_inodes, sizes.f_files // 100)}
+
+
+class CapacityShortfall(OSError):
+    """A safe diagnostic containing the destination and the amount missing after reserves."""
+
+
+def require_space(path: Path, size: int, nodes: int, reserves: HostReserves) -> None:
+    """Check a pending allocation on its destination filesystem.
+    Why: An earlier preview cannot reserve space for the next writer.
+    Args: path selects an existing directory, size and nodes are additional bytes and inodes, reserves sets the floors.
+    How: Compare the live free amounts to the sum of the request and each reserve.
+    Returns: None if both fit. Raise OSError with the exhausted resource otherwise.
+    """
+    space = filesystem_space(path, reserves)
+    for key, amount in (("bytes", size), ("inodes", nodes)):
+        deficit = amount + space["reserve_" + key] - space["free_" + key]
+        if deficit > 0:
+            raise CapacityShortfall(f"{path}: insufficient capacity after reserve, short {deficit} {key}")
+
+
+def tenant_memory(root: Path, expected: int) -> dict[str, object]:
+    """Compare the active aggregate tenant cgroup with the requested ceiling.
+    Why: A systemd file alone cannot demonstrate kernel enforcement.
+    Args: root selects the host and expected is the byte ceiling or zero for no policy.
+    How: Read unified cgroup accounting, hard memory and swap limits and cumulative OOM kills.
+    Returns: A bounded observation distinguishing drift, missing controls and optional policy.
+    """
+    group = root / "sys/fs/cgroup/lstenant.slice"
+    result: dict[str, object] = {"expected_bytes": expected or None, "state": "unmanaged"}
+    try:
+        limit = (group / "memory.max").read_text().strip()
+        swap = (group / "memory.swap.max").read_text().strip()
+        events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+        result.update(current_bytes=int((group / "memory.current").read_text()), oom_kill=int(events["oom_kill"]),
+                      max_bytes=None if limit == "max" else int(limit), swap_bytes=None if swap == "max" else int(swap))
+        if expected:
+            result["state"] = "matched" if (limit, swap) == (str(expected), "0") else "drift"
+    except (OSError, KeyError, ValueError):
+        if expected:
+            result["state"] = "unavailable"
+    return result
+
+
+def check_protection(root: Path, reserves: HostReserves) -> None:
+    """Require the aggregate tenant boundary and isolated writable volumes.
+    Why: Tenant allocations must not consume the last control bytes or inodes.
+    Args: root selects the host and reserves supplies the requested aggregate limit.
+    How: Verify kernel readback, local filesystem types and distinct devices before accepting growth.
+    Returns: None when supported. Missing, shared or redirected paths and policy drift fail closed.
+    """
+    if tenant_memory(root, reserves.tenant_bytes)["state"] != "matched":
+        raise ValueError("Check lstenant.slice tenant memory limit and zero swap")
+    check_volumes(root)
+
+
+def check_volumes(root: Path) -> None:
+    """Verify that each high-growth path has an independent local device.
+    Why: A bind mount on the control device cannot protect the registry against ENOSPC.
+    Args: root selects the live or remapped host.
+    How: Compare device IDs and reject redirected paths and unrecognized filesystem types.
+    Returns: None on success. Unsupported layouts and failed probes raise before admission.
+    """
+    devices = {root.stat().st_dev, (root / "var/lib/lsctl").stat().st_dev}
+    for directory in WORKLOAD_PATHS:
+        path = root / directory
+        device = path.stat().st_dev
+        if not path.is_dir() or path.resolve() != path or device in devices:
+            raise ValueError(f"{path}: host protection requires a separate local filesystem")
+        devices.add(device)
+    kinds = subprocess.run(["/usr/bin/stat", "-f", "-c", "%T", "--", *(root / name for name in WORKLOAD_PATHS)],
+                           capture_output=True, text=True, check=True, timeout=3).stdout.splitlines()
+    if len(kinds) != len(WORKLOAD_PATHS) or set(kinds) - {"ext2/ext3", "xfs"}:
+        raise ValueError("Unsupported workload filesystem. Use independent ext4 or XFS volumes")
+
+
+def pressure_average(path: Path) -> float | None:
+    """Read the ten-second percentage of time with stalled tasks.
+    Why: Low free RAM alone does not establish contention.
+    Args: path names a kernel pressure stall information file.
+    How: Parse the bounded some record and keep missing or malformed readings distinct from zero.
+    Returns: A percentage or None when the controller has no usable reading.
+    """
+    try:
+        with path.open() as stream:
+            match = re.match(r"some avg10=(\d+\.\d+) ", stream.readline(256))
+        if match and float(match[1]) <= 100:
+            return float(match[1])
+    except OSError:
+        pass
+    return None
+
+
+def pressure_report(root: Path) -> dict[str, object]:
+    """Sample host pressure and individual write destinations without walking tenant data.
+    Why: Operators need to detect policy drift, blocked work and reserve depletion between admissions.
+    Args: root selects the live or remapped host.
+    How: Read fixed cgroup and PSI counters and one statvfs per known path, with no repairs.
+    Returns: Live JSON fields with unavailable samples kept distinct from zero.
+    """
+    reserves = host_reserves(root)
+    group = root / "sys/fs/cgroup/lstenant.slice"
+    memory = tenant_memory(root, reserves.tenant_bytes)
+    data: dict[str, object] = {"tenant_memory": memory, "policy": "unmanaged"}
+    try:
+        with (root / "proc/meminfo").open() as stream:
+            available = re.search(r"^MemAvailable:\s+(\d+) kB$", stream.read(8192), re.M)
+        data["host_available_bytes"] = int(available[1]) * 1024 if available else None
+    except OSError:
+        data["host_available_bytes"] = None
+    if reserves.tenant_bytes:
+        try:
+            if memory["state"] != "matched":
+                raise ValueError("Check lstenant.slice tenant memory limit and zero swap")
+            check_volumes(root)
+            data["policy"] = "matched"
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            data["policy"] = "drift"
+            data["reason"] = str(error)
+    for resource in ("memory", "io"):
+        data[f"host_{resource}_some_avg10"] = pressure_average(root / "proc/pressure" / resource)
+        data[f"tenant_{resource}_some_avg10"] = pressure_average(group / f"{resource}.pressure")
+    filesystems: dict[str, object] = {}
+    for name in ("var/lib/lsctl", *WORKLOAD_PATHS):
+        path = root / name
+        try:
+            space = filesystem_space(path, reserves)
+            low = any(space["free_" + key] <= space["reserve_" + key] for key in ("bytes", "inodes"))
+            filesystems["/" + name] = {**space, "pressure": low, "device": path.stat().st_dev}
+        except OSError:
+            filesystems["/" + name] = None
+    data["filesystems"] = filesystems
+    return data
 
 
 class CacheStorageBudget(TypedDict):
@@ -754,7 +918,7 @@ def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath,
     """
     parent = _nearest_existing(proposed.path)
     device = parent.stat().st_dev
-    sizes = os.statvfs(parent)
+    space = filesystem_space(parent, reserves)
     local = []
     directories: set[Path] = set()
     for cache in (*caches, proposed):
@@ -763,14 +927,12 @@ def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath,
         directories.add(cache.path)
         if _nearest_existing(cache.path).stat().st_dev == device:
             local.append(cache)
-    if sizes.f_frsize <= 0 or min(sizes.f_bavail, sizes.f_favail) < 0:
-        raise ValueError(f"{parent}: filesystem byte or inode availability is unknown")
-    reserve_bytes = max(reserves.cache_bytes, sizes.f_blocks * sizes.f_frsize // 20)
-    reserve_nodes = max(reserves.cache_inodes, sizes.f_files // 100)
-    free_bytes = max(0, sizes.f_bavail * sizes.f_frsize - reserve_bytes)
-    free_nodes = max(0, sizes.f_favail - reserve_nodes)
+    reserve_bytes = space["reserve_bytes"]
+    reserve_nodes = space["reserve_inodes"]
+    free_bytes = max(0, space["free_bytes"] - reserve_bytes)
+    free_nodes = max(0, space["free_inodes"] - reserve_nodes)
     need_bytes = sum(cache.disk_bytes for cache in local)
-    node_targets = {cache.path: min(cache.keys, cache.disk_bytes // sizes.f_frsize) + cache.directories for cache in local}
+    node_targets = {cache.path: min(cache.keys, cache.disk_bytes // space["block_bytes"]) + cache.directories for cache in local}
     need_nodes = sum(node_targets.values())
     if need_bytes > free_bytes or need_nodes > free_nodes:
         deadline = time.monotonic() + 5
@@ -1109,6 +1271,11 @@ def _host_services(root: Path, total: int, cores: int, profile: HostProfile, ang
     valkey_bytes = _valkey_reservation(root, _positive_count(str(profile["valkey"]["maxmemory_mb"]), "Valkey maxmemory MiB") * MIB)
     services = service_reservations(total, cores, database, valkey_bytes, sum(zone[0] for zone in zones.values()))
     services["os_and_control"] = reserves.control_bytes
+    if reserves.tenant_bytes:
+        if any(not site.tenant_master for site in sites.values()):
+            raise ValueError("Host protection requires private tenant PHP masters")
+        check_protection(root, reserves)
+        services["tenant_ceiling"] = reserves.tenant_bytes
     services["tenant_fpm_allowance"] = admitted_shared_bytes(root)
     return services, zones, caches, includes
 
@@ -1693,6 +1860,11 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
                            provisioning_limit=cron[domain] if action == "create" else 0, pooled=pooled)
     memory = calculate_memory(total, baseline, addition.memory_limit, proposed)
     reason = storage_refusal(storage) if storage else ""
+    if reserves.tenant_bytes and action == "create":
+        if not tenant_bytes:
+            raise ValueError("Host protection requires private tenant PHP masters")
+        for directory in ("var/lib/lsctl", *WORKLOAD_PATHS):
+            require_space(root / directory, 1, 1, reserves)
     reason = reason or memory_refusal(memory, addition.children, "PHP switch overlap" if action == "php" else action)
     shared = None
     if placement_mode not in ("shared", "dedicated"):
@@ -2017,6 +2189,7 @@ def _tuning_services(total: int, cores: int, services: dict[str, int], database:
     return {**service_reservations(total, cores, buffers,
             services["valkey_maxmemory"] if valkey_cap is None else valkey_cap, services["angie_shared_zones"]),
             "os_and_control": services["os_and_control"],
+            "tenant_ceiling": services.get("tenant_ceiling", 0),
             "tenant_fpm_allowance": services.get("tenant_fpm_allowance", 0)}
 
 
@@ -2030,10 +2203,15 @@ def tenant_job_slice(root: Path, site_id: int) -> tuple[Path, int]:
     if type(site_id) is not int or not 0 < site_id < 2**63:
         raise ValueError("Invalid tenant slice registration ID")
     group = Path("lstenant.slice") / f"lstenant-{site_id}.slice"
+    reserves = host_reserves(root)
+    if reserves.tenant_bytes and tenant_memory(root, reserves.tenant_bytes)["state"] != "matched":
+        raise ValueError("Check lstenant.slice tenant memory limit and zero swap")
     unit = root / "etc/systemd/system" / group.name
     try:
         info = unit.lstat()
     except FileNotFoundError:
+        if reserves.tenant_bytes:
+            raise ValueError(f"Missing protected tenant slice: {group.name}") from None
         if (root / "sys/fs/cgroup" / group).exists():
             raise ValueError(f"Active tenant slice has lost its configuration: {group.name}") from None
         return Path("system.slice"), 0
@@ -2062,7 +2240,9 @@ def main(args: Sequence[str]) -> int:
     """
     try:
         action, *values = args
-        if action == "memory-limit":
+        if action == "pressure":
+            print(json.dumps(pressure_report(Path(values[0]))))
+        elif action == "memory-limit":
             print(parse_memory_limit(*values))
         elif action == "tenant-job-slice":
             root, site_id = values

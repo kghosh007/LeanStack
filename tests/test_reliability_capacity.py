@@ -22,6 +22,58 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class MemoryCapacityTests(unittest.TestCase):
+    def test_tenant_ceiling_preserves_service_floor_and_checks_all_jobs(self):
+        services = {"os_and_control": 256*MIB, "tenant_ceiling": 1024*MIB, "tenant_fpm_allowance": 256*MIB}
+        instances = {"8.3": FpmInstance(), "8.3-dedicated-one": FpmInstance()}
+        pools = [Pool(name, 1, 128*MIB) for name in instances]
+        state = MemoryState(services, instances, pools, [256*MIB], 256*MIB, pooled=True)
+        budget = calculate_memory(1472*MIB, state, 128*MIB)
+        self.assertEqual(budget["surplus_bytes"], 0)
+        self.assertEqual(budget["reservations_bytes"]["tenant_unused"], 0)
+        services["tenant_ceiling"] += MIB
+        self.assertEqual(calculate_memory(1472*MIB, state, MIB)["surplus_bytes"], -MIB)
+        services["tenant_ceiling"] -= 2*MIB
+        with self.assertRaisesRegex(ValueError, "tenant ceiling"):
+            calculate_memory(8192*MIB, state, MIB)
+
+    def test_pressure_readback_distinguishes_missing_and_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            policy = root / "etc/lsctl/capacity.conf"
+            policy.parent.mkdir(parents=True)
+            (root / "etc").chmod(0o755)
+            policy.parent.chmod(0o755)
+            policy.write_text("version=1\ntenant_mib=512\n")
+            policy.chmod(0o600)
+            self.assertEqual(capacity.pressure_report(root)["tenant_memory"]["state"], "unavailable")
+            group = root / "sys/fs/cgroup/lstenant.slice"
+            group.mkdir(parents=True)
+            for key, value in {"max":512*MIB,"current":128*MIB,"swap.max":0,"events":"oom_kill 2\n"}.items():
+                (group / ("memory."+key)).write_text(str(value))
+            report = capacity.pressure_report(root)
+            self.assertEqual(report["tenant_memory"]["state"], "matched")
+            self.assertEqual(report["tenant_memory"]["oom_kill"], 2)
+            self.assertIsNone(report["host_available_bytes"])
+            self.assertIsNone(report["tenant_memory_some_avg10"])
+            (root / "proc").mkdir()
+            (root / "proc/meminfo").write_text("MemAvailable:    4321 kB\n")
+            (group / "memory.pressure").write_text("some avg10=3.25 avg60=0.01 avg300=0.08 total=9\n")
+            (root / "var/lib/lsctl").mkdir(parents=True)
+            (root / "home").mkdir()
+            report = capacity.pressure_report(root)
+            self.assertEqual(report["host_available_bytes"], 4321 * 1024)
+            self.assertEqual(report["tenant_memory_some_avg10"], 3.25)
+            self.assertEqual(report["policy"], "drift")
+            self.assertIn("separate local filesystem", report["reason"])
+            self.assertFalse(report["filesystems"]["/home"]["pressure"])
+            self.assertIsNone(report["filesystems"]["/var/lib/mysql"])
+            for key, value in (("max", "max"), ("max", str(600*MIB)), ("swap.max","4096")):
+                (group / "memory.max").write_text(str(512*MIB))
+                (group / ("memory."+key)).write_text(value)
+                self.assertEqual(capacity.pressure_report(root)["tenant_memory"]["state"], "drift")
+                with self.assertRaisesRegex(ValueError, "tenant memory"):
+                    capacity.check_protection(root, capacity.host_reserves(root))
+
     def test_tenant_slice_refuses_stale_unbounded_and_missing_active_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

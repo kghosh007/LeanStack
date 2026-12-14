@@ -164,6 +164,18 @@ find() { :; }
             self.assertEqual(upgrader.create_upgrade_backup('identity'), 'fixture')
         self.assertEqual(create.call_args.args[2]['leanstack'], identity.parent)
 
+    def test_direct_capture_refuses_a_restore_lease_and_adopts_nightly_lease(self):
+        folder = self.root / "direct"
+        args = [sys.executable, str(ROOT / "core/lib/backup.py"), str(folder), "--root", str(self.root)]
+        env = dict(os.environ, LEANSTACK_ROOT=str(self.root), LEANSTACK_DB="")
+        with backup.MaintenanceLock(test_root=self.root) as lock:
+            busy = subprocess.run(args, env=env, capture_output=True, timeout=10)
+            self.assertEqual(busy.returncode, 75, busy.stderr)
+            self.assertFalse(folder.exists())
+            subprocess.run(args, **lock.child_options(env), capture_output=True, check=True, timeout=10)
+            lock.require_held()
+        self.assertEqual(backup.verify_backup(folder)["backup_id"], "direct")
+
     def assert_incomplete(self, name="set"):
         self.assertFalse((self.root / name).exists())
         for folder in self.root.glob(f".{name}.incomplete-*"):
@@ -309,6 +321,8 @@ find() { :; }
 
     def test_space_and_inode_estimate_prevents_dump_and_no_overwrite(self):
         class Full:
+            f_blocks = 1024 * 1024
+            f_files = 8192
             f_bavail = 0
             f_frsize = 4096
             f_favail = 0
@@ -321,6 +335,17 @@ find() { :; }
         with self.assertRaises(FileExistsError):
             self.create('prior')
         backup.verify_backup(self.root / 'prior')
+
+    def test_backup_keeps_recovery_space_before_copying_control_state(self):
+        space = mock.Mock(f_frsize=4096, f_blocks=1024**2, f_files=16384, f_favail=1024, f_bavail=1024**2)
+        for key in ("inodes", "bytes"):
+            with mock.patch.object(backup.os, "statvfs", return_value=space), \
+                    mock.patch.object(backup, "sqlite_backup") as copy:
+                with self.assertRaisesRegex(OSError, key):
+                    self.create(key)
+                copy.assert_not_called()
+            space.f_favail = 8192
+            space.f_bavail = 65536
 
     def test_legacy_alias_keeps_both_snapshots_but_one_tenant_inventory(self):
         legacy = self.root / 'legacy.db'

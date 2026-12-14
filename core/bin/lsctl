@@ -1426,7 +1426,7 @@ Commands:
   cf:sync         Synchronize Cloudflare IP ranges into Angie
   cron:run        Execute anti-thundering background cron queue
   cron:status     Display background cron timer & execution status (--json supported)
-  watcher:status  Check watcher and updater units, maintenance lock, and root filesystem (--json supported)
+  watcher:status  Check units, maintenance lock, tenant limits and filesystem pressure (--json supported)
   watcher:run     Run autonomous health recovery checks immediately
   update:auto     Trigger autonomous software & security update run
   uninstall       Preview or apply recorded installation removal
@@ -1619,8 +1619,8 @@ case "$COMMAND" in
             fi
         done
 
-        leanstack_maintenance_external python3 - "$JSON_OUT" "$WATCHER_TIMER" "$WATCHER_SVC" \
-            "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" << 'PY'
+        leanstack_maintenance_external python3 -I - "$JSON_OUT" "$WATCHER_TIMER" "$WATCHER_SVC" \
+            "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" "$LIB_DIR" << 'PY'
 import datetime
 import json
 import sys
@@ -1650,7 +1650,14 @@ def print_metric(label, unit, metric):
     print(f"  {label:<26}{free}, {usage}")
 
 
-json_out, watcher_timer, watcher_service, updater_timer, updater_service, locked, root, sample = sys.argv[1:]
+json_out, watcher_timer, watcher_service, updater_timer, updater_service, locked, root, sample, library = sys.argv[1:]
+sys.path.insert(0, library)
+try:
+    from pathlib import Path
+    from capacity import pressure_report
+    pressure = pressure_report(Path(root))
+except (ImportError, OSError, ValueError) as error:
+    pressure = {"policy": "unavailable", "reason": str(error)}
 rows = sample.splitlines()
 fields = rows[1].split() if len(rows) == 2 else []
 if len(fields) != 6:
@@ -1665,6 +1672,7 @@ if json_out == "1":
         "autoupdate_timer": updater_timer,
         "autoupdate_service": updater_service,
         "maintenance_locked": locked == "true",
+        "pressure": pressure,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "filesystem": {
             "path": root,
@@ -1690,6 +1698,16 @@ else:
     print(f"  Root Filesystem:          {root} (pressure at {PRESSURE_THRESHOLD}% used)")
     print_metric("Disk:", "bytes", disk)
     print_metric("Inodes:", "inodes", inodes)
+    print(f"  Host protection controls: {pressure['policy']}")
+    if "reason" in pressure:
+        print(f"  {pressure['reason']}")
+    if "tenant_memory" in pressure:
+        memory = pressure["tenant_memory"]
+        print(f"  Tenant RAM: {memory.get('current_bytes', 'unknown')} bytes, limit {memory.get('max_bytes') or 'unknown'}, "
+              f"OOM kills {memory.get('oom_kill', 'unknown')}")
+    for path, space in pressure.get("filesystems", {}).items():
+        if not space or space["pressure"]:
+            print(f"  {path}: {'pressure' if space else 'unknown'}")
     print("=" * 58)
 PY
         if [ "$JSON_OUT" -eq 1 ]; then

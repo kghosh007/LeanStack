@@ -45,7 +45,11 @@ A pending home and its initial document root can be recovered while their owners
 
 On 6 December 2026 the project owner selected the following recovery behavior for `lsctl site:create` and `wp:create`. A retry must resume the original effective settings, including values selected from a profile or its defaults. If a profile changes between attempts, the saved settings still govern recovery. An explicit conflicting option must return a conflict before changing the pending tenant. The operator can change settings after recovery through the normal site commands.
 
-New reservations retain their effective settings. Core acquisition uses the account's private staging directory. A retry reuses a completed core tree after checking its inode bindings and digest. Changed public contents remain available for review. The guarded VPS confirmed domain-only replay after core publication. Replay after database creation, grants and service publication remains open. [Lifecycle evidence](evidence/HO-01.md)
+New reservations retain their effective settings. Core acquisition uses the account's private staging directory. A retry reuses a completed core tree after checking its inode bindings and digest. Changed public contents remain available for review.
+
+After core verification, the same private directory holds a mode `0600` allocation receipt. It contains credentials and must stay private. The CLI verifies the reserved account, home and document root, MariaDB schema comment, authenticated local login, literal grant and Valkey identity before continuing. The comment binds the database to the reservation when MariaDB creates it. Only the absent SQL steps run on retry.
+
+The handoff receipt covers the prepared files before removing the witness links. A second digest covers the installed WordPress tree. The CLI checks the recorded PHP pool, Angie zone, cache directory and vhost as publication progresses. A managed activation transfers responsibility to the existing registry checkpoint. A package pool keeps its receipt until registration. A mismatch or an interruption that leaves unverified files requires operator review. Preserve the original evidence and never adopt an unrelated resource by name. [Installed lifecycle qualification](evidence/HO-01.md#installed-lifecycle-qualification)
 
 A legacy reservation can identify the Unix account without recording the original settings. Either create alias reports the missing settings and preserves the reservation and tenant for operator review. Supplying fresh flags cannot establish the historical settings.
 

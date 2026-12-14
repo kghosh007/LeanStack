@@ -333,6 +333,15 @@ under `creation_settings` after success.
 
 Read the original settings with `sudo lsctl site:info DOMAIN --json` under `creation_settings`. Older registrations can lack this snapshot. After an interruption, retry by domain. The CLI keeps the reserved settings even if the profile is edited or removed. Use `--admin-pass-stdin` for private input with an agency file. For intentional local retrieval, use `sudo lsctl site:info DOMAIN --show-credentials` on a private terminal.
 
+After an interrupted create, check `sudo lsctl site:info DOMAIN --json` first.
+If the site is still pending, run `sudo cpctl site:create --domain=DOMAIN`.
+Both CLI names use the same reservation. Keep the private staging directory
+under `/home` and the registry intact. They contain credentials.
+If verification fails, preserve the files, database and cache identity.
+Review the [recovery checks](docs/implementation/evidence/HO-01.md#installed-lifecycle-qualification)
+before restoring a known state. Never invent a receipt or remove a conflicting
+resource to force a retry.
+
 `site:capacity` reports current and proposed RAM commitments in MiB and the
 cache filesystem's byte and inode budget. Each configured PHP pool lists its worker
 count, PHP limit source, native allowance and total worker budget. Five workers with

@@ -34,7 +34,7 @@ import mariadb_runtime
 from php_extensions import PHP_SERIES
 from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
-                        verify_payload, preflight_cron_install, preflight_install_templates)
+                        verify_payload, preflight_cron_install, preflight_install_templates, source_revision)
 from install_recovery import JOIN_ENV, InstallReceipt, installation, unit_details as query_unit
 
 
@@ -566,7 +566,7 @@ class LeanStackInstaller:
         version_data = {
             "version": v_num,
             "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "git_commit": "HEAD",
+            "git_commit": source_revision(self.base_dir),
             "schema_version": 2
         }
         _write_text("/etc/leanstack/version.json", json.dumps(version_data, indent=2))

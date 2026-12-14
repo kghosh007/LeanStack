@@ -4017,13 +4017,8 @@ from           noreply@{domain}
         """Records version information and timestamp into /etc/leanstack/version.json."""
         if not self.dry_run:
             os.makedirs(os.path.dirname(self.version_file), exist_ok=True)
-        git_commit = "HEAD"
-        try:
-            res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.base_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if res.returncode == 0 and res.stdout.strip():
-                git_commit = res.stdout.strip()
-        except Exception:
-            pass
+            deployment_helper()
+            from deployment import source_revision
 
         version_str = "1.3.0"
         try:
@@ -4036,7 +4031,7 @@ from           noreply@{domain}
 
         data = {
             "version": version_str,
-            "git_commit": git_commit,
+                "git_commit": source_revision(self.base_dir),
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "last_migrations_applied": applied_count
         }

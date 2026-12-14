@@ -1,5 +1,6 @@
 """Real temporary filesystem deployment; service calls are recorded stubs."""
 import importlib.util
+import json
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 import os
@@ -207,6 +208,10 @@ class DeploymentTests(unittest.TestCase):
     def test_fresh_installer_copies_helpers_before_schema_despite_cache(self):
         sys.path.insert(0, str(ROOT / "installer"))
         payload = self.payload()
+        subprocess.run(["git", "init", "-q"], cwd=payload, check=True)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                        "commit", "-qm", "payload", "--allow-empty"], cwd=payload, check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=payload, text=True).strip()
         module = self.load_remapped("installer/tui.py", "deploy_tui")
         installer = module.LeanStackInstaller()
         installer.base_dir = str(payload)
@@ -218,6 +223,9 @@ class DeploymentTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, "", "")
         with mock.patch.object(module, "_run", side_effect=run):
             installer._run_phase6({}, mock.Mock())
+        version = json.loads((self.root / "host/etc/leanstack/version.json").read_bytes())
+        self.assertEqual(version["git_commit"], revision)
+        self.assertEqual(deployment.source_revision(payload / "core"), "unknown")
         target = self.root / "host/etc/lsctl/lib"
         self.assertEqual({p.name for p in target.iterdir()}, set(HELPERS))
 

@@ -675,6 +675,25 @@ def install_helpers(source: Path | str, destination: Path | str) -> None:
         install_file(source / name, Path(destination) / name)
 
 
+def source_revision(source: Path | str) -> str:
+    """Identify the checkout used by the installer or upgrader.
+    Why: A symbolic HEAD or a parent repository cannot identify the deployed release.
+    Args: source is the selected payload root.
+    How: Require local Git metadata and resolve HEAD with a bounded read-only command.
+    Returns: The commit hash, or unknown for archives and unavailable checkouts.
+    """
+    import subprocess
+    if (Path(source) / ".git").exists():
+        try:
+            result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=source,
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", result.stdout.strip()):
+                return result.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "unknown"
+
+
 def validate_source(core: Path | str) -> None:
     """Check required host commands and libraries.
     Why: Installation and upgrade both depend on the packaged control payload.

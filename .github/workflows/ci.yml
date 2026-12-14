@@ -34,9 +34,9 @@ jobs:
           python -m ruff check --config "$plugin/ruff.toml" "$plugin/scripts"
           python "$plugin/scripts/catalog.py" --check --summary "$plugin"/scripts/*.py
           bash devtools/test-check-changes.sh
-          # The gate begins with the reviewed tooling introduction. Earlier contracts have separate audit records.
+          # Main verifies the full adoption window. Pull requests check changes since their base.
           adoption=45bf5e44b83ae97c3f14941fa334ffbb4610f690
-          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || git merge-base --is-ancestor "$BASE" "$adoption"; then
+          if [[ "$GITHUB_EVENT_NAME" == push || -z "$BASE" || "$BASE" =~ ^0+$ ]] || git merge-base --is-ancestor "$BASE" "$adoption"; then
             BASE=$adoption
           fi
           bash devtools/check-changes.sh "$BASE"
@@ -50,10 +50,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install POSIX ACL tools and Redis for cache fixtures
+      - name: Install POSIX ACL tools and Valkey for cache fixtures
         run: |
           sudo apt-get update
-          sudo apt-get install -y acl redis-server
+          sudo apt-get install -y acl valkey-server valkey-tools
+          valkey-server --version
       - run: python -m pip install -r devtools/requirements-test.txt
       - name: Run all Python tests and show fixture skips
         run: |

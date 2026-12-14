@@ -356,7 +356,7 @@ exec /usr/bin/getent "$@"''')
         self.unchanged_other()
 
     def test_retry_after_webroot_publication_preserves_original_directory(self):
-        home = self.interrupt_home(f'rm -- "{self.host}/home/${{USER_NAME}}/.leanstack-create"')
+        home = self.interrupt_home('if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]')
         webroot = home / 'htdocs'
         original = webroot.stat()
         # Keep the original outside the home so the check reaches the document root itself.
@@ -425,7 +425,7 @@ exec /usr/bin/cp "$@"''')
         slot, = home.parent.glob('.leanstack-create-*')
         inode = (slot / 'webroot').stat().st_ino
         self.fixture.stub('cp', 'exec /usr/bin/cp "$@"')
-        anchor = f'rm -- "{home.parent}/${{USER_NAME}}/.leanstack-create"'
+        anchor = 'if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]'
         script = self.fixture.bin / 'lsctl'
         original = script.read_text()
         self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
@@ -452,8 +452,78 @@ exec /usr/bin/cp "$@"''')
         self.assertFalse(slot.exists())
         self.unchanged_other()
 
+    def test_resume_database_cache_handoff_and_publication(self):
+        _, user = self.interrupt_account_creation("--max-children=1", "--acme-staging")
+        home = self.host / "home" / user
+        script = self.fixture.bin / "lsctl"
+        args = ("lsctl", "site:create", "--domain=interrupted.example.test")
+        # The credential probe deliberately resets PATH. Scope it to the same MariaDB double.
+        self.fixture.edit("lsctl", 'command python3 "${LIB_DIR}/tenant_grants.py" pending',
+                          """command python3 -c 'import os,runpy,sys
+os.defpath = os.environ["PATH"]
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[1:]
+runpy.run_module("tenant_grants", run_name="__main__")' "$LIB_DIR" pending""")
+        original = script.read_text()
+        state = self.root / "allocation"
+        state.mkdir()
+        self.fixture.stub("mariadb", f"""cd {shlex.quote(str(state))}
+case "$*" in
+  *'SELECT CURRENT_USER()'*) printf '%s@localhost\\tNULL\\n' '{user}_u'; exit ;;
+  *'CREATE DATABASE'*) [[ ! -f schema ]] || exit 33; echo "$*" | grep -oE '[0-9a-f]{{64}}' > schema; exit ;;
+esac
+sql=$(cat)
+case "$sql" in
+  *"CONCAT('schema:'"*)
+    if [[ -e schema ]]; then echo "schema:$(cat schema)"; fi
+    if [[ -e login ]]; then echo 'login:localhost'; fi ;;
+  *'CREATE USER'*) [[ ! -e login ]] || exit 34; touch login ;;
+  *'GRANT ALL'*) [[ ! -e grant ]] || exit 35; echo "$sql" | sed -n '/^GRANT /s/;$//p' | tee grant ;;
+  *'SHOW GRANTS'*) if [[ -e grant ]]; then cat grant; else echo "GRANT USAGE ON *.* TO '{user}_u'@'localhost'"; fi ;;
+esac""")
+        for anchor in ('CREATE_DB=1 CREATE_PENDING=', 'CREATE_DB_USER=1 CREATE_PENDING=',
+                       'CREATE_ACL=owned', 'CREATE_STAGE="WordPress installation for $DOMAIN"',
+                       'CREATE_STAGE="PHP-FPM validation for $USER_NAME"', 'CREATE_STAGE="Angie reload for $DOMAIN"'):
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, original)
+                script.write_text(original.replace(anchor, anchor + '\n        kill -KILL "$BASHPID"', 1))
+                result = self.fixture.control(*args)
+                script.write_text(original)
+                self.assertEqual(result.returncode, -9, result.stderr)
+                self.assertFalse(self.user_deleted.exists())
+                self.assertEqual(self.rows(), [])
+                self.fixture.assert_ok(self.fixture.contender())
+                self.unchanged_other()
+                if anchor.startswith("CREATE_DB"):
+                    schema = state / "schema"
+                    marker = schema.read_bytes()
+                    schema.write_bytes(b"other")
+                    self.assertNotEqual(self.fixture.control(*args).returncode, 0)
+                    self.assertEqual(schema.read_bytes(), b"other")
+                    self.assertFalse(self.user_deleted.exists())
+                    schema.write_bytes(marker)
+                    continue
+                if anchor == 'CREATE_ACL=owned':
+                    rule = self.acl.read_bytes()
+                    self.assertIn(user.encode(), rule)
+                else:
+                    self.assertEqual(self.acl.read_bytes(), rule)
+                if "WordPress installation" in anchor:
+                    config = home / "htdocs/wp-config.php"
+                    contents = config.read_bytes()
+                    config.write_bytes(b"changed")
+                    self.assertNotEqual(self.fixture.control(*args).returncode, 0)
+                    self.assertEqual(config.read_bytes(), b"changed")
+                    self.assertFalse(self.user_deleted.exists())
+                    config.write_bytes(contents)
+        self.fixture.assert_ok(self.fixture.control(*args))
+        self.assertEqual(self.rows(), [("interrupted.example.test", user)])
+        self.assertEqual(self.acl.read_bytes(), rule)
+        self.assertFalse(list(home.parent.glob(".leanstack-create-*")))
+        self.unchanged_other()
+
     def test_empty_document_root_from_older_cli_keeps_its_inode(self):
-        home = self.interrupt_home(f'rm -- "{self.host}/home/${{USER_NAME}}/.leanstack-create"')
+        home = self.interrupt_home('if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]')
         slot, = home.parent.glob('.leanstack-create-*')
         # The earlier CLI published the empty, witnessed directory before acquiring core.
         (slot / 'core.sha256').unlink()

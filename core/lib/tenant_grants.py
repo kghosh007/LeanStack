@@ -283,6 +283,38 @@ def grant_new_site(database: str, account: str, lock: MaintenanceLock) -> None:
         raise RuntimeError("New tenant database grant failed exact-scope readback")
 
 
+def pending_database(database: str, account: str, marker: str, password: str, lock: MaintenanceLock) -> str:
+    """Identify the last proven SQL allocation for an interrupted site.
+    Why: A matching schema or login name alone never establishes ownership.
+    Args: database and account are generated names, marker binds the reservation, password is its private credential and lock owns maintenance.
+    How: Check the schema comment, authenticated identity and exact privilege scope before allowing the next step.
+    Returns: The completed allocation step. Ambiguous or unrelated objects raise ValueError without a write.
+    """
+    if (not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}_u", account) or database != account[:-2] + "_db"
+            or not re.fullmatch(r"[0-9a-f]{64}", marker) or not re.fullmatch(r"[0-9a-f]{24}", password)):
+        raise ValueError("Invalid pending database identity")
+    lock.require_held()
+    rows = _database_command("mariadb", f"SELECT CONCAT('schema:', SCHEMA_COMMENT) FROM information_schema.SCHEMATA "
+                             f"WHERE SCHEMA_NAME='{database}';\n"
+                             f"SELECT CONCAT('login:', Host) FROM mysql.user WHERE User='{account}';").splitlines()
+    if not rows:
+        return "absent"
+    if rows not in (["schema:" + marker], ["schema:" + marker, "login:localhost"]):
+        raise ValueError("Pending database ownership changed")
+    if len(rows) == 2:
+        tenant = GrantTenant(database, account, password)
+        if not _registered_login("mariadb", tenant, select_database=False):
+            raise ValueError("Pending database login changed")
+        grants = _database_command("mariadb", f"SHOW GRANTS FOR '{account}'@'localhost';")
+        if grant_state(database, grants) == "exact":
+            return "granted"
+        if len(grants.splitlines()) != 1 or not grants.startswith("GRANT USAGE ON *.* TO "):
+            raise ValueError("Pending database privileges changed")
+    if _database_command("mariadb", f"SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='{database}' LIMIT 1;"):
+        raise ValueError("Unexpected tables in pending database")
+    return "login" if len(rows) == 2 else "schema"
+
+
 def main(args: Sequence[str]) -> int:
     """Apply and verify the grant for the site being created under the CLI lease.
     Why: Both installed create commands use the same grant policy as upgrade and restore.
@@ -291,9 +323,12 @@ def main(args: Sequence[str]) -> int:
     Returns: Zero on success, 75 on contention, the client exit status on database failure, or one for other failures.
     """
     try:
-        database, account = args
         with MaintenanceLock() as lock:
-            grant_new_site(database, account, lock)
+            if len(args) == 4 and args[0] == "pending":
+                print(pending_database(args[1], args[2], args[3], sys.stdin.read(25), lock))
+            else:
+                database, account = args
+                grant_new_site(database, account, lock)
     except MaintenanceBusy as error:
         print(str(error), file=sys.stderr)
         return BUSY_EXIT

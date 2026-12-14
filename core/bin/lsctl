@@ -779,7 +779,7 @@ create_publish_home() {
     CREATE_HOME_WITNESS="$CREATE_HOME_SLOT/$identity"
     marker="$directory/.leanstack-create"
     other=$(find "$CREATE_HOME_SLOT" -mindepth 1 -maxdepth 1 ! -name "$identity" ! -name home ! -name webroot \
-        ! -name core.partial ! -name core.sha256 -printf x -quit)
+        ! -name core.partial ! -name core.sha256 ! -name allocation ! -name allocation.new -printf x -quit)
     if [[ -n "$other" || ( "$published" == 1 && ( -e "$CREATE_HOME_SLOT/home" || -L "$CREATE_HOME_SLOT/home" ) ) ]]; then
         echo "ERROR: Tenant home identity conflict for $USER_NAME." >&2
         return 1
@@ -942,6 +942,129 @@ create_publish_webroot() {
     exec {core_lock}<&-
 }
 
+# Read the exact file and live ACL before resuming an interrupted publication.
+# Args: none. Supply the reserved user, password and prefix over a private pipe.
+# Stdout: absent or owned.
+# Returns: nonzero on an ambiguous account, prefix collision or unavailable service.
+create_cache_state() {
+    printf '%s\n' "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT" | command python3 -c '
+import hashlib, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import valkey
+from maintenance import MaintenanceLock
+user, password, prefix = sys.stdin.read().splitlines()
+acl, admin, socket = sys.argv[2:]
+with MaintenanceLock() as lock:
+    credentials = valkey.check_acl(acl, admin, socket, lock)
+    content = Path(acl).read_text()
+    valkey._exclusive_tenant_prefix(content, credentials, user, prefix)
+    rules = valkey._admin_matches(content, user)
+    live = valkey.get_user(credentials, socket, user)
+    if not rules and live is None:
+        print("absent")
+    elif (rules == [valkey.tenant_acl_line(user, password, prefix)] and live and "on" in live["flags"]
+          and live.get("keys") == "~" + prefix + "*" and live.get("passwords") == [hashlib.sha256(password.encode()).hexdigest()]):
+        print("owned")
+    else:
+        sys.exit("ERROR: Pending cache ownership changed.")
+' "$LIB_DIR" /etc/valkey/users.acl /etc/leanstack/valkey-admin.json /run/valkey/valkey.sock
+}
+
+# Fingerprint the pending tenant before handing it to WordPress or publishing services.
+# Args: none. The home and host custom files are bound to the reserved account.
+# Stdout: one digest. Only the home owner may change during handoff.
+# Returns: nonzero if any directory or file cannot be read.
+create_handoff_digest() {
+    local home="${WEB_ROOT%/*}"
+    (
+        set -eo pipefail
+        cd "$home"
+        stat -c '%d:%i:%a' .
+        find . -mindepth 1 -printf '%D:%i:%n:%U:%G:%y:%P\0' | LC_ALL=C sort -z
+        tar --format=gnu --sort=name --numeric-owner --mtime=@0 --owner=0 --group=0 -cf - .
+        create_core_digest "$PROD_CUSTOM"
+    ) | sha256sum
+}
+
+# Keep the generated credentials and completed publication steps in the private home slot.
+# Args: $1 is the last completed step. All fields are generated locally and contain no whitespace.
+# Stdout: none.
+# Returns: nonzero on a write or rename error. A failed replacement retains the old receipt.
+create_checkpoint() {
+    local slot="$CREATE_HOME_SLOT"
+    (umask 077
+     printf '%s\n' "$1" "$CREATE_BINDING" "$DB_PASS" "$VALKEY_PASS" "$TABLE_PREFIX" "$CACHE_KEY_SALT" \
+         "$CREATE_HOSTS" "$WP_VERSION" "$SITE_MAX_CHILDREN" "$PROVISIONING_BYTES" "$HOME_DIGEST" \
+         "$POOL_DIGEST" "$CACHE_DIGEST" "$VHOST_DIGEST" > "$slot/allocation.new")
+    mv -T -- "$slot/allocation.new" "$slot/allocation"
+    CREATE_PHASE=$1
+}
+
+# Verify the original reservation and every completed step before accepting a retry.
+# Args: none. The private slot is derived from the registry token under the host lease.
+# Stdout: none. Restores the original credentials, file signatures and allocation state.
+# Returns: nonzero on missing proof or a changed account, tree, configuration or service identity.
+create_resume() {
+    local slot="$CREATE_HOME_SLOT" home="${WEB_ROOT%/*}" owner
+    local -a record
+    [[ "$CREATE_ACCOUNT_PRESENT" == 1 && ! -L "$slot" && -d "$slot" &&
+       $(stat -c '%u:%a' "$slot") == "$EUID:700" &&
+       ! -L "$slot/allocation" && -f "$slot/allocation" &&
+       $(stat -c '%u:%a:%h' "$slot/allocation") == "$EUID:600:1" ]] || return 1
+    mapfile -t record < "$slot/allocation" || return 1
+    [[ ${#record[@]} == 14 && ! -L "$home" && ! -L "$WEB_ROOT" && -d "$WEB_ROOT" ]] || return 1
+    CREATE_PHASE=${record[0]} CREATE_BINDING=${record[1]} DB_PASS=${record[2]} VALKEY_PASS=${record[3]}
+    TABLE_PREFIX=${record[4]} CACHE_KEY_SALT=${record[5]} CREATE_HOSTS=${record[6]} WP_VERSION=${record[7]}
+    SITE_MAX_CHILDREN=${record[8]} PROVISIONING_BYTES=${record[9]} HOME_DIGEST=${record[10]}
+    POOL_DIGEST=${record[11]} CACHE_DIGEST=${record[12]} VHOST_DIGEST=${record[13]}
+    [[ "$CREATE_PHASE" =~ ^(sql|handoff|wordpress|pool|cache|route)$ &&
+       "$CREATE_BINDING" == "$(stat -c '%d:%i' "$home")-$(stat -c '%d:%i' "$WEB_ROOT")-$CREATE_ACCOUNT_IDS" &&
+       "$DB_PASS" =~ ^[0-9a-f]{24}$ && "$VALKEY_PASS" =~ ^[0-9a-f]{32}$ &&
+       "$TABLE_PREFIX" =~ ^wp_[0-9a-f]{6}_$ && "$CACHE_KEY_SALT" =~ ^[0-9a-f]{6}_$ &&
+       "$SITE_MAX_CHILDREN" =~ ^[1-9][0-9]*$ && "$PROVISIONING_BYTES" =~ ^[1-9][0-9]*$ ]] || return 1
+    SQL_STATE=$(printf %s "$DB_PASS" | command python3 "${LIB_DIR}/tenant_grants.py" pending "$DB_NAME" "$DB_USER" "$DB_MARKER") || return 1
+    ACL_STATE=$(create_cache_state) || return 1
+    if [[ "$CREATE_PHASE" == sql ]]; then
+        [[ "$ACL_STATE" == absent || "$SQL_STATE" == granted ]]
+        return
+    fi
+    owner=$(stat -c %u "$home") || return 1
+    [[ "$SQL_STATE" == granted && "$ACL_STATE" == owned &&
+       ( "$owner" == "${CREATE_ACCOUNT_IDS%:*}" || ( "$CREATE_PHASE" == handoff && "$owner" == "$EUID" ) || -n "${LEANSTACK_ROOT:-}" ) &&
+       "$HOME_DIGEST" == "$(create_handoff_digest)" ]] || return 1
+    if [[ "$CREATE_PHASE" == pool || "$CREATE_PHASE" == cache || "$CREATE_PHASE" == route ]]; then
+        [[ "$POOL_DIGEST" == "$(create_file_digest "$pool_destination")" ]] || return 1
+    fi
+    if [[ "$CREATE_PHASE" == cache || "$CREATE_PHASE" == route ]]; then
+        [[ -d "$SITE_CACHE_DIR" && ! -L "$SITE_CACHE_DIR" &&
+           "$CACHE_DIGEST" == "$(stat -c '%d:%i:%u:%g:%a' "$SITE_CACHE_DIR")-$(create_file_digest "$ZONE_FILE")" ]] || return 1
+    fi
+    if [[ "$CREATE_PHASE" == route ]]; then
+        [[ "$VHOST_DIGEST" == "$(create_file_digest "$VHOST_FILE")" ]] || return 1
+    fi
+}
+
+# Identify an administrator-owned runtime file by inode, permissions and content.
+# Args: $1 is the generated pool, zone or vhost path.
+# Stdout: a single signature.
+# Returns: nonzero for a missing, redirected or unreadable file.
+create_file_digest() {
+    [[ -f "$1" && ! -L "$1" && -O "$1" ]] || return 1
+    local sum
+    sum=$(sha256sum < "$1") || return 1
+    stat -c "%d:%i:%u:%g:%a:${sum%% *}" "$1"
+}
+
+# Release only the private receipt after rollback or transfer to the activation owner.
+# Args: none.
+# Stdout: none.
+# Returns: nonzero if the slot contains unexpected entries.
+create_release_slot() {
+    rm -f -- "$CREATE_HOME_SLOT/allocation" "$CREATE_HOME_SLOT/allocation.new"
+    rmdir -- "$CREATE_HOME_SLOT"
+}
+
 create_cleanup_paths() {
     local path
     for path in "${CREATE_FILES[@]}"; do
@@ -970,6 +1093,12 @@ create_cleanup_databases() {
 # Returns: zero after attempting cleanup. A userdel failure is reported without replacing the original error.
 create_cleanup_user() {
     [[ "$CREATE_USER" == 1 ]] || return 0
+    if [[ -n "${CREATE_HOME_SLOT:-}" ]]; then
+        if [[ -n "${CREATE_HOME_WITNESS:-}" ]]; then
+            rm -f -- "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
+        fi
+        create_release_slot || echo "ERROR: Inspect the retained site allocation receipt." >&2
+    fi
     userdel -r "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
 }
 
@@ -2973,36 +3102,60 @@ EOF
                 "$MEMORY_LIMIT" "$CLI_MAX_CHILDREN" "$PLACEMENT" "$CAPACITY_FORMAT" "$POOL_FILE" "$SOCKET_PATH" \
                 "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR"
         fi
-        admission=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
-        if [[ ! "$admission" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)(\ ([1-9][0-9]*))?$ ]]; then
-            echo "ERROR: Site admission did not return worker and WP-CLI limits." >&2
-            exit 1
+
+        CREATE_PHASE=new SQL_STATE=absent ACL_STATE=absent
+        HOME_DIGEST= POOL_DIGEST= CACHE_DIGEST= VHOST_DIGEST=
+        CREATE_HOSTS=0
+        DB_NAME="${USER_NAME}_db" DB_USER="${USER_NAME}_u"
+        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
+        PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
+        if [[ "$STAGE_VHOST" == 1 ]]; then
+            create_require_unused_paths "$VHOST_FILE"
+            VHOST_FILE="${VHOST_FILE}.ready"
         fi
-        SITE_MAX_CHILDREN=${BASH_REMATCH[1]} PROVISIONING_BYTES=${BASH_REMATCH[2]} TENANT_FPM_BYTES=${BASH_REMATCH[4]:-}
-        if [[ "$POOL_TYPE" == tenant-master && -z "$TENANT_FPM_BYTES" || "$POOL_TYPE" != tenant-master && -n "$TENANT_FPM_BYTES" ]]; then
-            echo "ERROR: PHP admission does not match the selected placement." >&2
-            exit 1
+        pool_destination="$POOL_FILE"
+        if [[ "$MANAGED_SHARED" == 1 ]]; then pool_destination="${POOL_FILE}.ready"; fi
+        if [[ -n "$CREATE_ACCOUNT_TOKEN" ]]; then
+            CREATE_HOME_SLOT="/home/.leanstack-create-$CREATE_ACCOUNT_TOKEN"
+            if [[ -e "$CREATE_HOME_SLOT/allocation" || -L "$CREATE_HOME_SLOT/allocation" ]]; then
+                create_check_account
+                DB_MARKER=$(printf %s "$CREATE_ACCOUNT_TOKEN" | sha256sum)
+                DB_MARKER=${DB_MARKER%% *}
+                create_resume || { echo "ERROR: Cannot verify pending resources for $DOMAIN. Inspect before retrying." >&2; exit 1; }
+            fi
+        fi
+        if [[ -z "$POOL_DIGEST" ]]; then
+            admission=$(admit_site_capacity create "$PHP_VER" "$CLI_MAX_CHILDREN" "$POOL_FILE" "$SOCKET_PATH" "$PLACEMENT") || exit 1
+            if [[ ! "$admission" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)(\ ([1-9][0-9]*))?$ ]]; then
+                echo "ERROR: Site admission did not return worker and WP-CLI limits." >&2
+                exit 1
+            fi
+            SITE_MAX_CHILDREN=${BASH_REMATCH[1]} PROVISIONING_BYTES=${BASH_REMATCH[2]} TENANT_FPM_BYTES=${BASH_REMATCH[4]:-}
+            if [[ "$POOL_TYPE" == tenant-master && -z "$TENANT_FPM_BYTES" || "$POOL_TYPE" != tenant-master && -n "$TENANT_FPM_BYTES" ]]; then
+                echo "ERROR: PHP admission does not match the selected placement." >&2
+                exit 1
+        fi
         fi
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"
-        CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL= CREATE_HOSTS=0
+        CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL=
         CREATE_USER=0 CREATE_ACME_STATE=0 CREATE_DB=0 CREATE_DB_USER=0 FPM_RELOAD_UNIT="" CREATE_ANGIE_RELOADED=0
         CREATE_STAGE="identity preflight for $DOMAIN"
-        trap 'create_finish "$?"' EXIT
-
-        DB_NAME="${USER_NAME}_db"
-        DB_USER="${USER_NAME}_u"
+        # A retry retains the original resources if any later step is uncertain.
+        if [[ "$CREATE_PHASE" == new ]]; then trap 'create_finish "$?"' EXIT; fi
         SITE_ID_COLLISION=$(db_query 'SELECT domain FROM sites WHERE user=? OR db_name=? OR db_user=? OR site_path=?;' "$USER_NAME" "$DB_NAME" "$DB_USER" "$WEB_ROOT")
         if [[ -n "$SITE_ID_COLLISION" ]]; then
             echo "ERROR: Tenant resources for $USER_NAME already have a registry owner." >&2
             exit 1
         fi
-        create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
-        if [[ "$MANAGED_SHARED" == 1 ]]; then
-            create_require_unused_paths "${POOL_FILE}.ready" "${POOL_FILE}.ready.staged"
-            if [[ "$POOL_TYPE" == shared-master ]]; then
-                leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" prepare "${LEANSTACK_ROOT:-/}" "$PHP_VER"
+        if [[ -z "$POOL_DIGEST" ]]; then
+            create_require_unused_paths "$POOL_FILE" "${POOL_FILE}.staged" "$SOCKET_PATH"
+            if [[ "$MANAGED_SHARED" == 1 ]]; then
+                create_require_unused_paths "${POOL_FILE}.ready" "${POOL_FILE}.ready.staged"
+                if [[ "$POOL_TYPE" == shared-master ]]; then
+                    leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" prepare "${LEANSTACK_ROOT:-/}" "$PHP_VER"
+                fi
             fi
         fi
         if [ -n "${LEANSTACK_ROOT:-}" ]; then
@@ -3042,27 +3195,25 @@ except (OSError, ValueError) as error:
     sys.exit("ERROR: " + str(error))
 ' "$LIB_DIR" "$TEMPLATE_DIR"
 
-        RAND_PREFIX=$(openssl rand -hex 3)
-        TABLE_PREFIX="wp_${RAND_PREFIX}_"
-        RAND_SALT=$(openssl rand -hex 3)
-        CACHE_KEY_SALT="${RAND_SALT}_"
-        VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
-        PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
-        create_require_unused_paths "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
-        if [[ "$STAGE_VHOST" == 1 ]]; then
-            VHOST_FILE="${VHOST_FILE}.ready"
-            create_require_unused_paths "$VHOST_FILE"
+        if [[ -z "$VHOST_DIGEST" ]]; then create_require_unused_paths "$VHOST_FILE"; fi
+        if [[ -z "$CACHE_DIGEST" ]]; then create_require_unused_paths "$ZONE_FILE" "$SITE_CACHE_DIR"; fi
+        if [[ -z "$HOME_DIGEST" ]]; then create_require_unused_paths "$PROD_CUSTOM"; fi
+        if [[ "$CREATE_PHASE" == new ]]; then
+            RAND_PREFIX=$(openssl rand -hex 3)
+            TABLE_PREFIX="wp_${RAND_PREFIX}_"
+            RAND_SALT=$(openssl rand -hex 3)
+            CACHE_KEY_SALT="${RAND_SALT}_"
+            create_check_account
+            if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
+                create_require_unused_paths "/home/${USER_NAME}"
+            fi
+            DB_COLLISION=$(tenant_database_resources "$DB_NAME" "$DB_USER")
+            if [[ -n "$DB_COLLISION" ]]; then
+                echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
+                exit 1
+            fi
+            valkey_acl absent "$USER_NAME" "$CACHE_KEY_SALT"
         fi
-        create_check_account
-        if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
-            create_require_unused_paths "/home/${USER_NAME}"
-        fi
-        DB_COLLISION=$(tenant_database_resources "$DB_NAME" "$DB_USER")
-        if [[ -n "$DB_COLLISION" ]]; then
-            echo "ERROR: Database $DB_NAME or DB user ${DB_USER}@localhost already exists." >&2
-            exit 1
-        fi
-        valkey_acl absent "$USER_NAME" "$CACHE_KEY_SALT"
 
         echo ">>> Provisioning Site: ${DOMAIN} (Profile: ${PROFILE})"
         echo ">>> Tenant: ${USER_NAME} | PHP: ${PHP_VER} | Pool: ${POOL_MODE}"
@@ -3088,12 +3239,51 @@ except (OSError, ValueError) as error:
             useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c ",,,,LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
         fi
         CREATE_PENDING=
-        CREATE_STAGE="home directory creation for $USER_NAME"
-        create_publish_home "/home/${USER_NAME}"
-        CREATE_STAGE="document root publication for $USER_NAME"
-        create_publish_webroot "$WEB_ROOT"
+        if [[ -z "$HOME_DIGEST" ]]; then
+            CREATE_STAGE="home directory creation for $USER_NAME"
+            create_publish_home "/home/${USER_NAME}"
+            CREATE_STAGE="document root publication for $USER_NAME"
+            create_publish_webroot "$WEB_ROOT"
+            if [[ "$CREATE_PHASE" == new ]]; then
+                if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+                    create_check_account
+                    [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || exit 1
+                fi
+                CREATE_BINDING="$(stat -c '%d:%i' "${WEB_ROOT%/*}")-$(stat -c '%d:%i' "$WEB_ROOT")-$CREATE_ACCOUNT_IDS"
+                DB_PASS=$(openssl rand -hex 12)
+                VALKEY_PASS=$(openssl rand -hex 16)
+                DB_MARKER=$(printf %s "$CREATE_ACCOUNT_TOKEN" | sha256sum)
+                DB_MARKER=${DB_MARKER%% *}
+                create_checkpoint sql
+            fi
+            CREATE_USER=1
+            # The schema comment is committed by the same DDL as the schema.
+            if [[ "$SQL_STATE" == absent ]]; then
+                CREATE_STAGE="database creation for $DB_NAME"
+                CREATE_PENDING="database $DB_NAME"
+                mariadb -e "CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci COMMENT = '$DB_MARKER';"
+                CREATE_DB=1 CREATE_PENDING=
+            fi
+            if [[ "$SQL_STATE" == absent || "$SQL_STATE" == schema ]]; then
+                CREATE_STAGE="database user creation for ${DB_USER}@localhost"
+                CREATE_PENDING="database user ${DB_USER}@localhost"
+                mariadb <<EOF
+CREATE USER '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
+EOF
+                CREATE_DB_USER=1 CREATE_PENDING=
+            fi
+            if [[ "$SQL_STATE" != granted ]]; then
+                CREATE_STAGE="database grant for ${DB_USER}@localhost"
+                command python3 "${LIB_DIR}/tenant_grants.py" "$DB_NAME" "$DB_USER"
+            fi
+            if [[ "$ACL_STATE" == absent ]]; then
+                CREATE_STAGE="Valkey ACL publication for $USER_NAME"
+                CREATE_ACL=attempted
+                valkey_acl set "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"
+                CREATE_ACL=owned
+            fi
+            grant_valkey_socket
         rm -- "/home/${USER_NAME}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
-        CREATE_USER=1
         # PHP uploads, sessions and temporary files use this directory from the first request.
         mkdir -m 700 -- "/home/${USER_NAME}/tmp"
         chown "${USER_NAME}:${USER_NAME}" "/home/${USER_NAME}/tmp"
@@ -3117,40 +3307,6 @@ except (OSError, ValueError) as error:
             DAEMON_LOG_DIR="/var/log/lsctl/sites/${USER_NAME}"
         fi
 
-        # MariaDB Database Creation
-        CREATE_STAGE="database creation for $DB_NAME"
-        DB_PASS=$(openssl rand -hex 12)
-        CREATE_PENDING="database $DB_NAME"
-        mariadb -e "CREATE DATABASE \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;"
-        CREATE_DB=1 CREATE_PENDING=
-        CREATE_STAGE="database user creation for ${DB_USER}@localhost"
-        CREATE_PENDING="database user ${DB_USER}@localhost"
-        mariadb <<EOF
-CREATE USER '${DB_USER}'@'localhost' IDENTIFIED BY '${DB_PASS}';
-EOF
-        CREATE_DB_USER=1 CREATE_PENDING=
-        CREATE_STAGE="database grant for ${DB_USER}@localhost"
-        command python3 "${LIB_DIR}/tenant_grants.py" "$DB_NAME" "$DB_USER"
-
-        # PHP-FPM pool from the host budget and this site's memory_limit.
-        CREATE_STAGE="PHP pool publication for $USER_NAME"
-        mkdir -p "$(dirname "$POOL_FILE")"
-        pool_destination="$POOL_FILE"
-        if [[ "$MANAGED_SHARED" == 1 ]]; then pool_destination="${POOL_FILE}.ready"; fi
-        create_claim_file "$pool_destination"
-        create_claim_file "${pool_destination}.staged"
-        write_pool_file "$pool_destination" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
-
-        CREATE_STAGE="PHP-FPM validation for $USER_NAME"
-        if [[ "$MANAGED_SHARED" == 0 ]]; then
-            activate_fpm_pool "$PHP_VER" || {
-                status=$?
-                [[ -z "$FPM_RELOAD_UNIT" ]] || CREATE_STAGE="PHP-FPM reload for $USER_NAME"
-                exit "$status"
-            }
-        fi
-        TARGET_SOCKET="unix:${SOCKET_PATH}"
-
         # Cryptographic Salts
         CREATE_STAGE="WordPress credential generation for $DOMAIN"
         SALT_KEYS=""
@@ -3164,25 +3320,13 @@ EOF
             CACHE_LINE+=" define( 'WP_REDIS_DISABLED', true );"
         fi
 
-        # Valkey ACL user. Every site stays on DB 0; the key prefix is the boundary.
-        VALKEY_PASS=$(openssl rand -hex 16)
         VALKEY_DB=0
-
-        CREATE_STAGE="Valkey ACL publication for $USER_NAME"
-        CREATE_ACL=attempted
-        valkey_acl set "$USER_NAME" "$VALKEY_PASS" "$CACHE_KEY_SALT"
-        CREATE_ACL=owned
-        grant_valkey_socket
-
         # Generate wp-config.php
         CREATE_STAGE="WordPress configuration for $DOMAIN"
         WP_CONFIG="${WEB_ROOT}/wp-config.php"
         create_publish_wp_config "${TEMPLATE_DIR}/wp-config.php.tpl" "$WP_CONFIG" "$CREATE_HOME_SLOT"
-        leanstack_maintenance_external rmdir -- "$CREATE_HOME_SLOT"
 
         # Hardened Multi-Tenant Filesystem Permissions
-        chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
-        chmod 750 "/home/${USER_NAME}"
         chown -R "${USER_NAME}:www-data" "$WEB_ROOT" "$LOG_DIR"
         chmod 750 "$WEB_ROOT"
         chown "${USER_NAME}:${USER_NAME}" "$WP_CONFIG" 2>/dev/null || chown "${USER_NAME}:www-data" "$WP_CONFIG" 2>/dev/null || true
@@ -3285,24 +3429,6 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
 ' "$LIB_DIR" "${PROD_CUSTOM}/cache-config.conf" > "${PROD_CUSTOM}/cache-ttl.conf"
         mkdir -m 750 "${PROD_CUSTOM}/.leanstack-status"
 
-        # Scaffold Per-Site Dedicated FastCGI Cache Directory & Angie Zone
-        ZONE_KEY=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
-        mkdir -p "${ANGIE_CACHE_DIR}/sites" "${ANGIE_CONF_DIR}/cache-zones"
-        chmod 755 "$ANGIE_CACHE_DIR" 2>/dev/null || true
-        chown root:www-data "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
-        chmod 0711 "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
-        mkdir "$SITE_CACHE_DIR"
-        CREATE_DIRS+=("$SITE_CACHE_DIR")
-        chown "${USER_NAME}:www-data" "$SITE_CACHE_DIR"
-        chmod 2770 "$SITE_CACHE_DIR"
-        if type -P setfacl &>/dev/null; then
-            setfacl -R -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
-            setfacl -R -d -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
-        fi
-
-        create_claim_file "$ZONE_FILE"
-        leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
-
         # Compatibility symlink for plugins expecting .nginx.conf
         ln -sf "${TENANT_NGINX}/custom-early.conf" "${WEB_ROOT}/.nginx.conf"
 
@@ -3311,8 +3437,15 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         chmod 644 "${TENANT_NGINX}"/*.conf
         chown -R "root:${USER_NAME}" "$PROD_CUSTOM"
         chmod 750 "$PROD_CUSTOM"
-        chmod 644 "${PROD_CUSTOM}"/*.conf "/etc/angie/cache-zones/${DOMAIN}.conf" 2>/dev/null || true
+        chmod 644 "${PROD_CUSTOM}"/*.conf 2>/dev/null || true
 
+            HOME_DIGEST=$(create_handoff_digest)
+            create_checkpoint handoff
+        fi
+
+        if [[ "$CREATE_PHASE" == handoff ]]; then
+        chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
+        chmod 750 "/home/${USER_NAME}"
         # WP-CLI Core Installation
         CREATE_STAGE="WordPress installation for $DOMAIN"
         # Some WP-CLI releases echo the completed prompt, including the password.
@@ -3416,11 +3549,63 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             done
         fi
 
+            HOME_DIGEST=$(create_handoff_digest)
+            create_checkpoint wordpress
+        fi
+
+        if [[ "$CREATE_PHASE" == wordpress ]]; then
+            # PHP-FPM pool from the host budget and this site's memory_limit.
+            CREATE_STAGE="PHP pool publication for $USER_NAME"
+            mkdir -p "$(dirname "$POOL_FILE")"
+            create_claim_file "$pool_destination"
+            create_claim_file "${pool_destination}.staged"
+            write_pool_file "$pool_destination" "$USER_NAME" "$SOCKET_PATH" "$POOL_MODE" "$SITE_MAX_CHILDREN" "$WEB_ROOT" "$MEMORY_LIMIT" "$DOMAIN"
+
+            POOL_DIGEST=$(create_file_digest "$pool_destination")
+            create_checkpoint pool
+        fi
+        CREATE_STAGE="PHP-FPM validation for $USER_NAME"
+        if [[ "$MANAGED_SHARED" == 0 ]]; then
+            activate_fpm_pool "$PHP_VER" || {
+                status=$?
+                [[ -z "$FPM_RELOAD_UNIT" ]] || CREATE_STAGE="PHP-FPM reload for $USER_NAME"
+                exit "$status"
+            }
+        fi
+        TARGET_SOCKET="unix:${SOCKET_PATH}"
+
+        ZONE_KEY=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g')
+        if [[ "$CREATE_PHASE" == pool ]]; then
+            # Scaffold Per-Site Dedicated FastCGI Cache Directory & Angie Zone
+            mkdir -p "${ANGIE_CACHE_DIR}/sites" "${ANGIE_CONF_DIR}/cache-zones"
+            chmod 755 "$ANGIE_CACHE_DIR" 2>/dev/null || true
+            chown root:www-data "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
+            chmod 0711 "${ANGIE_CACHE_DIR}/sites" 2>/dev/null || true
+            mkdir "$SITE_CACHE_DIR"
+            CREATE_DIRS+=("$SITE_CACHE_DIR")
+            chown "${USER_NAME}:www-data" "$SITE_CACHE_DIR"
+            chmod 2770 "$SITE_CACHE_DIR"
+            if type -P setfacl &>/dev/null; then
+                setfacl -R -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
+                setfacl -R -d -m "u:${USER_NAME}:rwx,g:www-data:rwx,m::rwx" "$SITE_CACHE_DIR" 2>/dev/null || true
+            fi
+
+            create_claim_file "$ZONE_FILE"
+            leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" site-zone "$DOMAIN" "$SITE_CACHE_DIR" > "$ZONE_FILE"
+
+            chmod 644 "$ZONE_FILE"
+            CACHE_DIGEST="$(stat -c '%d:%i:%u:%g:%a' "$SITE_CACHE_DIR")-$(create_file_digest "$ZONE_FILE")"
+            create_checkpoint cache
+        fi
+        DAEMON_LOG_DIR="$LOG_DIR"
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then DAEMON_LOG_DIR="/var/log/lsctl/sites/${USER_NAME}"; fi
         # Angie Virtual Host Generation
         CREATE_STAGE="managed PHP runtime verification for $DOMAIN"
         if [[ "$MANAGED_SHARED" == 0 && ( -z "${LEANSTACK_ROOT:-}" || -S "$SOCKET_PATH" ) ]]; then
             verify_create_php
         fi
+        PURGE_DIRECTIVE="return 204;"
+        if [[ "$CREATE_PHASE" == cache ]]; then
         CREATE_STAGE="Angie vhost publication for $DOMAIN"
         ensure_ssl_fallback
         mkdir -p "$(dirname "$VHOST_FILE")"
@@ -3460,6 +3645,9 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN"
             CREATE_ACME_STATE=1
         fi
+            VHOST_DIGEST=$(create_file_digest "$VHOST_FILE")
+            create_checkpoint route
+        fi
         if type -P angie &>/dev/null; then
             CREATE_STAGE="Angie validation for $DOMAIN"
             # Keep the trailing diagnostic without buffering warnings from every configured site.
@@ -3478,6 +3666,8 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 fi
                 sed -i "s|^\([[:space:]]*\)fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";[[:space:]]*\$|\1return 204;|" "$VHOST_FILE"
                 angie -t
+                VHOST_DIGEST=$(create_file_digest "$VHOST_FILE")
+                create_checkpoint route
             fi
             CREATE_STAGE="Angie reload for $DOMAIN"
             if [[ "$STAGE_VHOST" == 0 ]]; then
@@ -3499,6 +3689,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             } | shared_activation_record stage
             # The private registry now owns every input needed to resume after SIGKILL.
             trap leanstack_maintenance_release EXIT
+            create_release_slot
             finish_shared_activation
         fi
 
@@ -3524,6 +3715,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         fi
 
         trap leanstack_maintenance_release EXIT
+        if [[ "$STAGE_VHOST" == 0 ]]; then create_release_slot; fi
 
         send_site_ready_email "$DOMAIN" "$ADMIN_EMAIL" "$USER_NAME" "$WEB_ROOT"
 

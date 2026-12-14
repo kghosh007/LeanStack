@@ -228,6 +228,15 @@ class SharedPhpTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 shared_activation(registry, "finish", *args, [])
             paths[1].write_text(paths[1].name)
+            route = paths[1].with_suffix(".conf.ready")
+            route.write_bytes(paths[1].read_bytes())
+            route.chmod(0o644)
+            shared_activation(registry, "check", *args, [])
+            route.write_bytes(b"operator edit")
+            with self.assertRaises(ValueError):
+                shared_activation(registry, "check", *args, [])
+            self.assertEqual(route.read_bytes(), b"operator edit")
+            route.unlink()
             shared_activation(registry, "check", *args, [])
             shared_activation(registry, "finish", *args, [])
             with self.assertRaisesRegex(ValueError, "no matching"):

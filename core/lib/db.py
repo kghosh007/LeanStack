@@ -480,15 +480,24 @@ def shared_activation(db_path: str, action: str, domain: str, user: str, token: 
     signatures = []
     for index, path in enumerate(paths):
         staged = path.with_suffix(".conf.ready")
+        files = [path]
         if index < 2 and os.path.lexists(staged):
+            files = [staged]
             if os.path.lexists(path):
-                raise ValueError(f"Both staged and published activation files exist for {path}")
-            path = staged
-        info = path.lstat()
-        if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
-            raise ValueError(f"Unsafe shared activation file {path}")
-        signatures.append(hashlib.sha256(path.read_bytes()).hexdigest())
+                if index != 1 or action in {"stage", "finish"}:
+                    raise ValueError(f"Both staged and published activation files exist for {path}")
+                # Publication may have committed before the CLI removed the reviewed input.
+                files.append(path)
+        for candidate in files:
+            info = candidate.lstat()
+            if (candidate.resolve() != candidate or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
+                raise ValueError(f"Unsafe shared activation file {candidate}")
+            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            if candidate == files[0]:
+                signatures.append(digest)
+            elif digest != signatures[-1]:
+                raise ValueError("Published Angie route conflicts with the staged input")
     with closing(get_connection(db_path)) as conn, conn:
         if action in {"draft", "confirm"}:
             conn.execute("BEGIN IMMEDIATE")

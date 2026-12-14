@@ -828,12 +828,15 @@ LeanStackUpgrader._run_upgrade = fixture_update
         with closing(sqlite3.connect(order)) as connection, connection:
             connection.execute("CREATE TABLE orders(id)")
             connection.execute("INSERT INTO orders VALUES (104)")
-        # Stub only earlier tuning stages and the real parser namespace in this fixture.
+        # Keep the real activation and rollback checks. Serve the old response until tuning is restored.
         self.inject_python("ls-upgrade", f"""
 from pathlib import Path
 deployment_helper()
 import recovery
-recovery.validate_angie_candidates = lambda *args: subprocess.CompletedProcess([], 0)
+import tenant_config
+recovery.validate_angie_candidates = tenant_config.validate_angie_candidates = lambda *args, **kw: subprocess.CompletedProcess([], 0)
+tenant_config._local_response = lambda path, host: (200, subprocess.check_output(['curl'])) if path == tenant_config.READY_PATH else None
+tenant_config._await_probe = lambda probe: probe()
 LeanStackUpgrader._live_configuration_root = lambda self, *a: Path({str(config.parent)!r})
 LeanStackUpgrader.reconcile_mariadb_tuning = lambda self, **kw: True
 LeanStackUpgrader.reconcile_valkey_tuning = lambda self: True

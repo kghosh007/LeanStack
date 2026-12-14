@@ -1403,9 +1403,12 @@ if __name__ == '__main__':
             elif action == 'create':
                 route = Path(value)
                 ready = route.with_suffix('.conf.ready')
-                creating = ready.exists()
-                publish_vhost(Path('/'), route, ready if creating else route, lease, creating=creating)
-                if creating:
+                staged = ready.exists()
+                if staged and route.exists():
+                    if content_metadata(signature(ready)) != content_metadata(signature(route)):
+                        raise ValueError('Angie activation files differ')
+                publish_vhost(Path('/'), route, ready if staged else route, lease, creating=not route.exists())
+                if staged:
                     ready.unlink()
                     sync_directory(route.parent)
             else:

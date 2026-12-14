@@ -462,7 +462,8 @@ class AngieConfigurationTests(unittest.TestCase):
         self.lock = MaintenanceLock(test_root=self.root)
         self.addCleanup(self.lock.close)
         self.config = self.root / 'etc/angie'
-        self.config.mkdir(parents=True)
+        self.config.parent.mkdir(mode=0o755)
+        self.config.mkdir(mode=0o755)
         self.main = self.config / 'angie.conf'
         self.main.write_text('events { worker_connections 1024; }\nhttp { ssl_ecdh_curve old; }\n')
         self.main.chmod(0o640)
@@ -476,6 +477,10 @@ class AngieConfigurationTests(unittest.TestCase):
         self.native = mock.patch.object(recovery, 'validate_angie_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
         self.native.start()
         self.addCleanup(self.native.stop)
+        self.restored = mock.patch('tenant_config.validate_angie_candidates',
+                                   return_value=subprocess.CompletedProcess([], 0, '', ''))
+        self.restored.start()
+        self.addCleanup(self.restored.stop)
         self.prior = mock.patch('tenant_config.active_angie_revision', return_value=True)
         self.prior.start()
         self.addCleanup(self.prior.stop)
@@ -939,8 +944,8 @@ class AngieCandidateViewTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='ls-native-view-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.config = self.root / 'etc/angie'
-        self.config.mkdir(parents=True)
+        self.config = self.root / 'angie'
+        self.config.mkdir()
         self.main = self.config / 'angie.conf'
         self.main.write_text('original\n')
         (self.config / 'relative.conf').symlink_to('angie.conf')

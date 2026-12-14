@@ -90,6 +90,31 @@ class TemplatePublicationTests(unittest.TestCase):
         self.assertEqual((self.target / 'a.tpl').stat().st_mode, old_mode)
         self.assertEqual((self.target / 'operator.tpl').read_text(), 'preserve operator extension')
 
+    def test_stock_page_cache_without_receipt_upgrades_and_preserves_edits(self):
+        name = 'leanstack-page-cache.php.tpl'
+        old = b'<?php // synthetic shipped cache module'
+        new = b'<?php // synthetic next cache module'
+        self.target.mkdir(parents=True)
+        live = self.target / name
+        live.write_bytes(old + b' with a local edit')
+        (self.templates / name).write_bytes(new)
+        with mock.patch.object(deployment, 'PRIVATE_ORDER_CACHE_TEMPLATE', hashlib.sha256(old).hexdigest()):
+            with self.assertRaisesRegex(RuntimeError, 'provenance'):
+                self.apply()
+            self.assertEqual(live.read_bytes(), old + b' with a local edit')
+            self.assertFalse(self.state.exists())
+            live.write_bytes(old)
+            self.assertTrue(self.apply())
+        self.assertEqual(live.read_bytes(), new)
+        self.assertEqual(json.loads(self.state.read_text())['templates'][name], hashlib.sha256(new).hexdigest())
+        receipt = self.state.read_bytes()
+        live.write_bytes(old)
+        with mock.patch.object(deployment, 'PRIVATE_ORDER_CACHE_TEMPLATE', hashlib.sha256(old).hexdigest()):
+            with self.assertRaisesRegex(RuntimeError, 'provenance'):
+                self.apply()
+        self.assertEqual(live.read_bytes(), old)
+        self.assertEqual(self.state.read_bytes(), receipt)
+
     def test_unknown_legacy_difference_stops_before_any_publication(self):
         self.target.mkdir(parents=True)
         (self.target / 'a.tpl').write_text('operator customization')

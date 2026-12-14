@@ -837,8 +837,8 @@ class LeanStackUpgrader:
             original = signature(path)
             content = source.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
-            accepted = (digest, previous.get(source.name), deployment.CRON_LEGACY_TEMPLATES.get(source.name),
-                        deployment.SETTINGS_LEGACY_TEMPLATES.get(source.name))
+            accepted = {previous[source.name]} if source.name in previous else deployment.prior_template_digests(source.name)
+            accepted.add(digest)
             if original is not None and original['sha256'] not in accepted:
                 raise RuntimeError('Template provenance is unknown or changed; preserve operator edits and review before updating')
             sources[str(source)] = digest

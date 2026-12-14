@@ -312,6 +312,21 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 ' "$LIB_DIR" "$SOCKET_PATH" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php" "$DOMAIN" "${PROD_CUSTOM}/.leanstack-status"
 }
 
+# Resolve the tenant job context for fresh and resumed WordPress commands.
+# Args: none. SITE_ID and PHP_VER come from the pending account.
+# Stdout: none. Set the slice, aggregate ceiling, PHP binary and WP-CLI path.
+# Returns: nonzero if the live host policy cannot be verified.
+create_job_context() {
+    local slice_policy
+    slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
+    read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
+    PHP_BIN="/usr/bin/php${PHP_VER}"
+    [ ! -x "$PHP_BIN" ] && PHP_BIN=$(type -P "php${PHP_VER}" 2>/dev/null || type -P php 2>/dev/null || echo "/usr/bin/php")
+    WP_BIN="/usr/local/bin/wp"
+    [ ! -x "$WP_BIN" ] && WP_BIN=$(type -P wp 2>/dev/null || echo "/usr/local/bin/wp")
+    return 0
+}
+
 # Insert one agency welcome draft or reconcile a previously issued insertion.
 # Args: none. The pending account binds the slug, job ceiling and administrator.
 # Stdout: none. Only the verified numeric post ID crosses the tenant boundary.
@@ -891,8 +906,8 @@ create_publish_webroot() {
             (umask 077; set -o noclobber; : > "$partial")
         fi
         CREATE_STAGE="WordPress core download for $DOMAIN"
-        CREATE_USER=1
-        CREATE_DIRS+=("$CREATE_HOME_SLOT")
+        # The home is still root-owned. Keep its account and private witness
+        # so a failed fetch or integrity check can restart in this same slot.
         if [[ -d "$WP_MASTER_TEMPLATE" && -f "$WP_MASTER_TEMPLATE/wp-settings.php" ]] &&
             [[ "$WP_VERSION" == latest || "$(create_core_version "$WP_MASTER_TEMPLATE")" == "$WP_VERSION" ]]; then
             leanstack_maintenance_external cp -a "${WP_MASTER_TEMPLATE}/"* "${staged}/"
@@ -910,9 +925,6 @@ create_publish_webroot() {
         fi
         create_core_digest "$staged" > "$partial"
         mv -T -- "$partial" "$ready"
-        # Retain the verified tree if a conflicting public path prevents the handoff.
-        CREATE_USER=0
-        unset 'CREATE_DIRS[-1]'
     fi
     local installed
     if installed=$(create_core_version "$directory"); then
@@ -2949,10 +2961,7 @@ EOF
                 if [[ "$WELCOME_DRAFT" == 1 ]]; then
                     CREATE_OWNER="$BASHPID"
                     SITE_ID=$(leanstack_maintenance_external python3 "${LIB_DIR}/db.py" creation-id "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN")
-                    slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
-                    read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
-                    PHP_BIN="/usr/bin/php${PHP_VER}"
-                    WP_BIN="/usr/local/bin/wp"
+                    create_job_context
                 fi
                 finish_shared_activation
                 echo "Resumed site activation and registered $DOMAIN."
@@ -3073,8 +3082,7 @@ except (OSError, ValueError) as error:
         if [[ "$POOL_TYPE" == tenant-master ]]; then
             command python3 -I "${LIB_DIR}/tenant_fpm.py" prepare "$DB_FILE" "$DOMAIN" "$USER_NAME" "$PHP_VER"
         fi
-        slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
-        read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
+        create_job_context
         if [[ "$CREATE_ACCOUNT_PRESENT" == 0 ]]; then
             CREATE_PENDING="system account and group for $USER_NAME"
             useradd -M -s /bin/false -U -G tenants -d "/home/${USER_NAME}" -c ",,,,LeanStack-$CREATE_ACCOUNT_TOKEN" "$USER_NAME"
@@ -3082,10 +3090,6 @@ except (OSError, ValueError) as error:
         CREATE_PENDING=
         CREATE_STAGE="home directory creation for $USER_NAME"
         create_publish_home "/home/${USER_NAME}"
-        PHP_BIN="/usr/bin/php${PHP_VER}"
-        [ ! -x "$PHP_BIN" ] && PHP_BIN=$(type -P "php${PHP_VER}" 2>/dev/null || type -P php 2>/dev/null || echo "/usr/bin/php")
-        WP_BIN="/usr/local/bin/wp"
-        [ ! -x "$WP_BIN" ] && WP_BIN=$(type -P wp 2>/dev/null || echo "/usr/local/bin/wp")
         CREATE_STAGE="document root publication for $USER_NAME"
         create_publish_webroot "$WEB_ROOT"
         rm -- "/home/${USER_NAME}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"

@@ -383,6 +383,24 @@ exec /usr/bin/getent "$@"''')
         self.assertFalse(slot.exists())
         self.unchanged_other()
 
+    def test_failed_core_download_keeps_the_witness_for_retry(self):
+        _, user = self.interrupt_account_creation()
+        self.fixture.stub("php", "exit 18")
+        args = ("lsctl", "site:create", "--domain=interrupted.example.test")
+        failed = self.fixture.control(*args)
+        self.assertEqual(failed.returncode, 18, failed.stderr)
+        self.assertIn("WordPress core download", failed.stderr)
+        self.assertFalse(self.user_deleted.exists())
+        self.assertFalse((self.host / "home" / user / "htdocs").exists())
+        slot, = (self.host / "home").glob(".leanstack-create-*")
+        self.assertTrue((slot / "core.partial").is_file())
+        self.assertEqual(self.rows(), [])
+        self.fixture.assert_ok(self.fixture.contender())
+        self.fixture.stub("php", "exit 0")
+        self.fixture.assert_ok(self.fixture.control(*args))
+        self.assertEqual(self.rows(), [("interrupted.example.test", user)])
+        self.unchanged_other()
+
     def test_interrupted_core_copy_retries_privately_and_keeps_the_completed_download(self):
         _, user = self.interrupt_account_creation()
         template = self.host / 'opt/templates/wordpress'
@@ -1351,9 +1369,6 @@ exit 0""")
         self.fixture.stub('useradd', '[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99\nexit 9')
         self.assert_rollback(9, 'system account creation', False)
         self.fixture.stub('useradd', 'exit 0')
-        self.fixture.stub('php', 'exit 18')
-        self.assert_rollback(18, 'WordPress core download', True)
-        self.fixture.stub('php', 'exit 0')
         self.fixture.stub('mariadb', '''[[ ! -v LEANSTACK_MAINTENANCE_FD ]] || exit 99
 [[ "$*" != *'CREATE DATABASE'* ]] || exit 19
 cat >/dev/null''')

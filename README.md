@@ -349,6 +349,51 @@ LeanStack comes with declarative profiles:
 * **`high_traffic`**: Optimized for high-volume publishing portals with aggressive 1s FastCGI microcache and soft throttles.
 * **`headless_wp`**: Decoupled headless WordPress serving GraphQL (`wp-graphql`) and REST APIs.
 
+### Host protection under pressure
+
+Host protection is opt-in. Without `tenant_mib`, `watcher:status` reports
+`unmanaged`. Existing per-site limits and admission checks still apply.
+
+1. Enable private PHP masters as described above. Check existing sites before
+   enabling protection. A legacy pool prevents protected admission.
+2. Provision separate local filesystems for `/home`, `/var/log/lsctl/sites`,
+   `/var/lib/mysql`, `/var/cache/angie`, `/var/backups/lsctl` and `/tmp`.
+   Each needs a distinct device, separate from `/` and `/var/lib/lsctl`.
+   Use persistent mounts and preserve ownership and permissions. On ext4,
+   mount a data subdirectory for MariaDB to exclude `lost+found`.
+   LeanStack does not format volumes or move existing data.
+3. Choose a ceiling that fits the host after service and control reservations.
+   The tested 12 GiB guest used this `/etc/systemd/system/lstenant.slice`.
+
+```ini
+[Slice]
+MemoryMax=4096M
+MemorySwapMax=0
+
+[Install]
+WantedBy=slices.target
+```
+
+Run `sudo systemctl daemon-reload` and `sudo systemctl enable --now lstenant.slice`.
+Set `tenant_mib=4096` in the root-owned mode `0600` version 1
+`/etc/lsctl/capacity.conf` to match this example. Check
+`sudo lsctl watcher:status --json` for `pressure.policy` equal to `matched`.
+Preview the intended site with `site:capacity` before creating it.
+
+Admission checks the live cgroup v2 memory and swap limits. The ceiling includes
+private FPM, cron and provisioning WP-CLI. Any unused portion stays reserved.
+The watcher samples limits, OOM kills, memory and I/O stalls, free bytes and
+inodes every minute. It reports drift and leaves operator settings intact.
+Restore the expected limit or mounts before retrying a refused operation.
+
+The byte and inode floors above also apply to backup and restore staging.
+Protected creation checks all listed volumes and control storage. A full
+`/home` can block uploads for all tenants. Separate volumes leave room for
+control writes and scoped database recovery. The checks estimate space at
+admission and cannot reserve it against concurrent writers. Backup and restore
+share the maintenance lock. Exit 75 means another operation owns it.
+[Tested configuration and limits](docs/implementation/evidence/Gate-4.md)
+
 ---
 
 ## Multi-Layer Security & Hardening Matrix

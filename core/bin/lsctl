@@ -902,7 +902,8 @@ create_publish_webroot() {
             echo ">>> Downloading WordPress Core via WP-CLI..."
             local -a version_args=()
             if [[ "$WP_VERSION" != latest ]]; then version_args+=("--version=$WP_VERSION"); fi
-            leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="$staged" "${version_args[@]}" --allow-root >/dev/null
+            # Angie needs group traversal and read access to the downloaded WordPress assets.
+            (umask 027; leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="$staged" "${version_args[@]}" --allow-root >/dev/null)
         fi
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
             CREATE_STAGE="WordPress core verification for $DOMAIN"

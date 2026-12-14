@@ -937,6 +937,11 @@ fi''')
                           'grep -Fxq -- "$2:www-data $1" ' + shlex.quote(str(assignments)))
         self.fixture.edit('lsctl', 'leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME"',
                           'leanstack_maintenance_external inspect-log-access "$LOG_DIR" "$USER_NAME"')
+        self.fixture.stub('php', '''if [[ "$2 $3" == "core download" ]]; then
+    dir="${4#--path=}/wp-includes/css"
+    mkdir -p "$dir"
+    echo 'body{}' > "$dir/dashicons.min.css"
+fi''')
         result = subprocess.run([self.fixture.bin / 'lsctl', 'site:create', '--domain=private.example.test',
                                  '--memory-limit=256M', '--admin-email=owner@example.test'],
                                 env=self.fixture.env, umask=0o077, capture_output=True, text=True, timeout=15)
@@ -944,6 +949,10 @@ fi''')
         [(domain, user)] = self.rows()
         self.assertEqual(domain, 'private.example.test')
         home = self.host / 'home' / user
+        css = home / 'htdocs/wp-includes/css/dashicons.min.css'
+        self.assertEqual(css.parent.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(css.stat().st_mode & 0o777, 0o640)
+        self.assertEqual((home / 'htdocs/wp-config.php').stat().st_mode & 0o777, 0o600)
         self.assertEqual((home / 'tmp').stat().st_mode & 0o777, 0o700)
         changes = assignments.read_text().splitlines()
         self.assertIn(f'{user}:{user} {home}/tmp', changes)

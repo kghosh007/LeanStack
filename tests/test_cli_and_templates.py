@@ -51,6 +51,21 @@ class TestProfilesAndTemplates(unittest.TestCase):
             with self.assertRaises(ValueError, msg=login):
                 profiles.creation_fields({"schema_version": 1, "admin_user": login}, versioned=True)
 
+    def test_agency_cache_and_action_inputs_are_bounded(self):
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        import profiles
+        for invalid in ({"object_cache": "on"}, {"object_cache": False}, {"page_cache": "auto"},
+                        {"post_install": ["create_welcome_draft", "close_comments"]},
+                        {"post_install": ["create_welcome_draft", "create_welcome_draft"]},
+                        {"post_install": ["run_command"]}):
+            with self.assertRaises(ValueError):
+                profiles.creation_fields({"schema_version": 1, **invalid}, versioned=True)
+        values = profiles.creation_fields({"schema_version": 1, "plugins": ["redis-cache"],
+                                            "object_cache": "on", "cache": "off",
+                                            "post_install": ["close_comments", "create_welcome_draft"]}, versioned=True)
+        self.assertEqual(values[9], "plugin\tredis-cache\t1")
+        self.assertEqual(values[-3:], ["close_comments\ncreate_welcome_draft", "off", "on"])
+
     def test_versioned_agency_file_is_portable_and_refuses_links(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:

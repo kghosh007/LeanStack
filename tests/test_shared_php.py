@@ -174,6 +174,36 @@ class SharedPhpTests(unittest.TestCase):
             (groups["8.3"] / "pids.current").write_text("1")
             self.assertEqual(ceilings(groups, ["8.4"], 4)["8.4"], 4)
 
+    def test_draft_intent_is_consumed_once_and_requires_matching_readback(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = str(root / "db")
+            paths = [root / (name + ".conf") for name in ("pool", "vhost", "zone")]
+            for path in paths:
+                path.write_text(path.name)
+                path.chmod(0o644)
+            with sqlite3.connect(registry) as conn:
+                conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation)")
+                conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL)")
+            args = ("site.test", "tenant", "token", paths)
+            shared_activation(registry, "stage", *args, ["site.test", "tenant", *["retained"] * 16, "134217728"])
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                shared_activation(registry, "confirm", *args, ["42"])
+            for expected in ("insert", "verify"):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    shared_activation(registry, "draft", *args, [])
+                self.assertEqual(output.getvalue().split()[:2], [expected, "134217728"])
+                with self.assertRaisesRegex(ValueError, "Unconfirmed"):
+                    shared_activation(registry, "finish", *args, [])
+            shared_activation(registry, "confirm", *args, ["42"])
+            shared_activation(registry, "confirm", *args, ["42"])
+            for invalid in ("43", "0", "-1", "42 42"):
+                with self.assertRaisesRegex(ValueError, "conflicts"):
+                    shared_activation(registry, "confirm", *args, [invalid])
+
     def test_resume_verifies_files_and_commits_original_fields_once(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -473,9 +473,9 @@ def shared_activation(db_path: str, action: str, domain: str, user: str, token: 
     Args: db_path selects the registry, action selects the phase, domain, user and token bind the account, paths identify its config files and fields holds the registration values.
     How: Bind the registration to administrator-owned config bytes and the existing pending account. On retry,
         accept either the staged or published pool, recheck all three files, then reuse the atomic registration.
-    Returns: None. Conflicting files, missing claims or incomplete fields abort before registration.
+    Returns: None. The draft phase prints the permitted operation, memory bytes and slug suffix. Conflicts stop registration.
     """
-    if len(paths) != 3 or action not in {"stage", "check", "finish"}:
+    if len(paths) != 3 or action not in {"stage", "check", "draft", "confirm", "finish"}:
         raise ValueError("Invalid shared activation checkpoint")
     signatures = []
     for index, path in enumerate(paths):
@@ -490,37 +490,72 @@ def shared_activation(db_path: str, action: str, domain: str, user: str, token: 
             raise ValueError(f"Unsafe shared activation file {path}")
         signatures.append(hashlib.sha256(path.read_bytes()).hexdigest())
     with closing(get_connection(db_path)) as conn, conn:
+        if action in {"draft", "confirm"}:
+            conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT activation FROM pending_site_accounts WHERE domain=? AND user=? AND token=?",
                            (domain, user, token)).fetchone()
         if row is None:
             raise ValueError("Shared activation has no matching pending account")
         if action == "stage":
+            extra = []
+            if len(fields) == 19:
+                limit = fields.pop()
+                if not re.fullmatch(r"[1-9][0-9]{0,17}", limit):
+                    raise ValueError("Invalid draft job memory limit")
+                extra.append({"bytes": limit, "state": "pending"})
             if (len(fields) != 18 or fields[:2] != [domain, user] or row[0] is not None):
                 raise ValueError("Shared activation registration conflicts with the pending account")
             conn.execute("UPDATE pending_site_accounts SET activation=? WHERE domain=? AND user=? AND token=?",
-                         (json.dumps([signatures, fields]), domain, user, token))
+                         (json.dumps([signatures, fields, *extra]), domain, user, token))
             return
         if row[0] is None:
             raise ValueError("Missing shared activation checkpoint")
-        expected, values = json.loads(row[0])
+        expected, values, *extra = json.loads(row[0])
         if (signatures != expected or not isinstance(values, list) or len(values) != 18
                 or not all(isinstance(v, str) for v in values) or values[:2] != [domain, user]):
             raise ValueError("Shared activation files or registration changed")
+        draft_id = 0
+        if extra or action in {"draft", "confirm"}:
+            if len(extra) != 1 or not isinstance(extra[0], dict):
+                raise ValueError("Missing draft checkpoint")
+            draft = extra[0]
+            state = draft.get("state")
+            if not isinstance(state, str) or not re.fullmatch(r"pending|issued|[1-9][0-9]{0,18}", state):
+                raise ValueError("Invalid draft checkpoint")
+            if action == "draft":
+                # Commit intent before the caller can send the insert to WordPress.
+                mode = "insert" if state == "pending" else "verify"
+                if state == "pending":
+                    draft["state"] = "issued"
+                print(mode, draft["bytes"], hashlib.sha256(token.encode()).hexdigest()[:24])
+            elif action == "confirm":
+                if (len(fields) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", fields[0])
+                        or state not in ("issued", fields[0])):
+                    raise ValueError("Draft receipt conflicts with the pending site")
+                draft["state"] = fields[0]
+            elif action == "finish":
+                if not state.isdigit():
+                    raise ValueError("Unconfirmed welcome draft")
+                draft_id = int(state)
+            if action in {"draft", "confirm"}:
+                conn.execute("UPDATE pending_site_accounts SET activation=? WHERE domain=? AND user=? AND token=?",
+                             (json.dumps([signatures, values, draft]), domain, user, token))
     if action == "finish":
         reserved = 0
-        if values[3] == "tenant-master":
+        if values[3] in ("tenant-master", "dedicated"):
             saved = dict(zip(CREATE_FIELDS, original_creation(db_path, domain, []), strict=True))
             if saved["placement"] == "dedicated":
                 if not re.fullmatch(r"[1-9][0-9]{0,8}", saved["max-children"]):
                     raise ValueError("Missing original dedicated worker reservation")
                 reserved = int(saved["max-children"])
-        finish_site_creation(db_path, token, values, reserved)
+        finish_site_creation(db_path, token, values, reserved, draft_id=draft_id)
 
 
-def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserved_workers: int = 0) -> None:
+def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserved_workers: int = 0, *,
+                         draft_id: int = 0) -> None:
     """Commit a new site registration under the caller's maintenance lease.
     Why: A failed insert or changed account reservation must leave the pending checkpoint available.
-    Args: db_path selects the registry, token binds the pending account, fields contains 18 registration values and reserved_workers is the admitted dedicated count or zero.
+    Args: db_path selects the registry, token binds the pending account, fields contains 18 registration values and reserved_workers is the admitted dedicated count or zero. draft_id is the verified WordPress post ID or zero without a draft.
     How: Consume the claim and insert its reserved ID in one transaction. A legacy activation with a null ID uses AUTOINCREMENT.
     Returns: None on commit. Invalid fields, a stale claim or a database error abort registration.
     """
@@ -548,7 +583,17 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
             document["max_children"] = int(saved["max-children"])
             for key in ("cf", "acme-staging", "wp_debug", "wp_debug_log"):
                 document[key.replace("-", "_")] = saved[key] == "1"
-            document["post_install"] = saved["post_install"].splitlines()
+            actions = saved["post_install"].splitlines()
+            if ("create_welcome_draft" in actions) != (draft_id > 0):
+                raise ValueError("Draft receipt does not match the original agency plan")
+            document["post_install"] = actions
+            receipts: dict[str, object] = {}
+            for action in actions:
+                if action == "create_welcome_draft":
+                    receipts[action] = {"post_id": draft_id, "retry": "verify_only"}
+                else:
+                    receipts[action] = {"verified": True, "retry": "idempotent"}
+            document["action_receipts"] = receipts
             document["components"] = saved["components"].splitlines()
             document["wp_version"] = fields[16]
             conn.execute("UPDATE sites SET creation_settings=? WHERE id=?", (json.dumps(document), site_id))
@@ -653,7 +698,7 @@ def main() -> None:
         try:
             shared_activation(db_path, sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6],
                               [Path(p) for p in sys.argv[7:]],
-                              create_input() if sys.argv[3] == "stage" else [])
+                              create_input() if sys.argv[3] in ("stage", "confirm") else [])
         except (OSError, ValueError, sqlite3.Error) as error:
             sys.exit(f"ERROR: {error}")
 

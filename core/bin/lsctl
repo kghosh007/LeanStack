@@ -312,7 +312,39 @@ verify_fpm_revision(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.
 ' "$LIB_DIR" "$SOCKET_PATH" "${WEB_ROOT}/wp-content/mu-plugins/leanstack-holepunch.php" "$DOMAIN" "${PROD_CUSTOM}/.leanstack-status"
 }
 
-# Activate a recoverable shared site under the host maintenance lease.
+# Insert one agency welcome draft or reconcile a previously issued insertion.
+# Args: none. The pending account binds the slug, job ceiling and administrator.
+# Stdout: none. Only the verified numeric post ID crosses the tenant boundary.
+# Returns: nonzero on uncertainty. Never send a second insert for this reservation.
+create_welcome_draft() {
+    local claim mode suffix observed
+    claim=$(shared_activation_record draft) || return 1
+    read -r mode PROVISIONING_BYTES suffix <<< "$claim"
+    [[ "$PROVISIONING_BYTES" =~ ^[1-9][0-9]{0,17}$ && "$suffix" =~ ^[a-f0-9]{24}$ ]] || return 1
+    if [[ "$mode" == insert ]]; then
+        run_provisioning_wp "$USER_NAME" post create --path="$WEB_ROOT" --user="$ADMIN_USER" \
+            --post_type=page --post_status=draft --post_title=Welcome --post_name="leanstack-welcome-$suffix" \
+            >/dev/null 2>&1 || return 1
+    elif [[ "$mode" != verify ]]; then
+        return 1
+    fi
+    # Read the database in a new process, including conflicting or trashed results.
+    observed=$(printf '%s' "leanstack-welcome-$suffix" | run_provisioning_wp "$USER_NAME" eval '
+        global $wpdb;
+        $slug = stream_get_contents(STDIN);
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT ID, post_type, post_title, post_status FROM $wpdb->posts WHERE post_name = %s LIMIT 2", $slug));
+        if (count($rows) !== 1 || $rows[0]->post_type !== "page" ||
+            $rows[0]->post_title !== "Welcome" || $rows[0]->post_status !== "draft") {
+            exit(1);
+        }
+        echo $rows[0]->ID;
+    ' --path="$WEB_ROOT" 2>/dev/null) || return 1
+    [[ "$observed" =~ ^[1-9][0-9]{0,18}$ ]] || return 1
+    printf '%s\0' "$observed" | shared_activation_record confirm
+}
+
+# Activate a recoverable site under the host maintenance lease.
 # Args: none. Uses the bound registration, version and pool from the original creation.
 # Stdout: native service diagnostics.
 # Returns: nonzero and retains the checkpoint on uncertain activation.
@@ -321,19 +353,27 @@ finish_shared_activation() {
     create_check_account || return $?
     [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || { echo "ERROR: Missing reserved PHP identity." >&2; return 1; }
     shared_activation_record check || return $?
-    if [[ "$POOL_TYPE" == tenant-master ]]; then
-        command python3 -I "${LIB_DIR}/tenant_fpm.py" activate "$DB_FILE" "$DOMAIN" "$USER_NAME" "$PHP_VER" || return $?
-    else
-        command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
+    if [[ "$WELCOME_DRAFT" == 1 ]]; then
+        create_welcome_draft || {
+            echo "ERROR: Cannot confirm create_welcome_draft. Site remains pending. Inspect the draft before retrying by domain." >&2
+            return 1
+        }
     fi
-    if [[ "$PLACEMENT" == shared ]]; then systemctl is-active --quiet ls-shared-php.service || return 1; fi
-    for attempt in {1..48}; do
-        if [[ -S "$SOCKET_PATH" ]] && { [[ "$POOL_TYPE" == tenant-master ]] || leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; }; then
-            break
+    if [[ "$MANAGED_SHARED" == 1 ]]; then
+        if [[ "$POOL_TYPE" == tenant-master ]]; then
+            command python3 -I "${LIB_DIR}/tenant_fpm.py" activate "$DB_FILE" "$DOMAIN" "$USER_NAME" "$PHP_VER" || return $?
+        else
+            command python3 "${LIB_DIR}/php_pool.py" activate-create "$POOL_FILE" || return $?
         fi
-        [[ "$attempt" != 48 ]] || { echo "ERROR: Shared PHP activation timed out." >&2; return 1; }
-        sleep 0.25
-    done
+        if [[ "$PLACEMENT" == shared ]]; then systemctl is-active --quiet ls-shared-php.service || return 1; fi
+        for attempt in {1..48}; do
+            if [[ -S "$SOCKET_PATH" ]] && { [[ "$POOL_TYPE" == tenant-master ]] || leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" verify "$PHP_VER"; }; then
+                break
+            fi
+            [[ "$attempt" != 48 ]] || { echo "ERROR: Shared PHP activation timed out." >&2; return 1; }
+            sleep 0.25
+        done
+    fi
     verify_create_php || return $?
     if [[ -f "${VHOST_FILE}.ready" ]]; then
         leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "$VHOST_FILE" || return $?
@@ -1051,7 +1091,7 @@ run_provisioning_wp() {
     local user="$1"
     shift
     local -a deadline=()
-    if [[ "$1" == option || "$1" == cache || "$1" == eval ]]; then deadline=(-p RuntimeMaxSec=60s); fi
+    if [[ "$1" == option || "$1" == cache || "$1" == eval || "$1" == post ]]; then deadline=(-p RuntimeMaxSec=60s); fi
     local -a payload=(/bin/sh -ec '
         IFS= read -r membership < /proc/self/cgroup
         group=/$2/ls-wp-provision.service
@@ -2898,11 +2938,24 @@ EOF
                 echo "ERROR: Install the managed shared PHP unit before creating a shared site." >&2
                 exit 1
             fi
+        fi
+        WELCOME_DRAFT=0
+        if [[ "${POST_INSTALL##*$'\n'}" == create_welcome_draft ]]; then WELCOME_DRAFT=1; fi
+        STAGE_VHOST=$((MANAGED_SHARED || WELCOME_DRAFT))
+        if [[ "$STAGE_VHOST" == 1 ]]; then
             VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
             PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
             if [[ -n "$ACCOUNT_BINDING" && $(db_query 'SELECT activation IS NOT NULL FROM pending_site_accounts WHERE domain=?;' "$DOMAIN") == 1 ]]; then
+                if [[ "$WELCOME_DRAFT" == 1 ]]; then
+                    CREATE_OWNER="$BASHPID"
+                    SITE_ID=$(leanstack_maintenance_external python3 "${LIB_DIR}/db.py" creation-id "$DB_FILE" "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN")
+                    slice_policy=$(leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" tenant-job-slice "${LEANSTACK_ROOT:-/}" "$SITE_ID")
+                    read -r PROVISIONING_SLICE TENANT_SLICE_BYTES <<< "$slice_policy"
+                    PHP_BIN="/usr/bin/php${PHP_VER}"
+                    WP_BIN="/usr/local/bin/wp"
+                fi
                 finish_shared_activation
-                echo "Resumed shared PHP activation and registered $DOMAIN."
+                echo "Resumed site activation and registered $DOMAIN."
                 exit 0
             fi
         fi
@@ -2987,7 +3040,7 @@ except (OSError, ValueError) as error:
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
         PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
         create_require_unused_paths "$VHOST_FILE" "$ZONE_FILE" "$SITE_CACHE_DIR" "$PROD_CUSTOM"
-        if [[ "$MANAGED_SHARED" == 1 ]]; then
+        if [[ "$STAGE_VHOST" == 1 ]]; then
             VHOST_FILE="${VHOST_FILE}.ready"
             create_require_unused_paths "$VHOST_FILE"
         fi
@@ -3329,6 +3382,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         while IFS= read -r action; do
             case "$action" in
                 "") continue ;;
+                create_welcome_draft) [[ "$WELCOME_DRAFT" == 1 ]] || exit 1; continue ;;
                 discourage_search) key=blog_public value=0 ;;
                 close_comments) key=default_comment_status value=closed ;;
                 *) echo "ERROR: Invalid saved WordPress action." >&2; exit 1 ;;
@@ -3406,7 +3460,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             CREATE_STAGE="Angie validation for $DOMAIN"
             # Keep the trailing diagnostic without buffering warnings from every configured site.
             ANGIE_STATUS=0
-            if [[ "$MANAGED_SHARED" == 1 ]]; then
+            if [[ "$STAGE_VHOST" == 1 ]]; then
                 ANGIE_DIAGNOSTIC=$(leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "${VHOST_FILE%.ready}" 2>&1) || ANGIE_STATUS=$?
             else
                 ANGIE_DIAGNOSTIC=$(angie -t 2>&1 | tail -c 16384) || ANGIE_STATUS=$?
@@ -3422,7 +3476,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 angie -t
             fi
             CREATE_STAGE="Angie reload for $DOMAIN"
-            if [[ "$MANAGED_SHARED" == 0 ]]; then
+            if [[ "$STAGE_VHOST" == 0 ]]; then
                 CREATE_ANGIE_RELOADED=1
                 systemctl reload angie
             fi
@@ -3431,11 +3485,14 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             exit 1
         fi
 
-        if [[ "$MANAGED_SHARED" == 1 ]]; then
+        if [[ "$STAGE_VHOST" == 1 ]]; then
             CREATE_STAGE="shared activation checkpoint for $DOMAIN"
             chmod go-w -- "$VHOST_FILE" "$ZONE_FILE"
             VHOST_FILE=${VHOST_FILE%.ready}
-            create_registration_fields | shared_activation_record stage
+            {
+                create_registration_fields
+                if [[ "$WELCOME_DRAFT" == 1 ]]; then printf '%s\0' "$PROVISIONING_BYTES"; fi
+            } | shared_activation_record stage
             # The private registry now owns every input needed to resume after SIGKILL.
             trap leanstack_maintenance_release EXIT
             finish_shared_activation
@@ -3457,7 +3514,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
 
         # Register in SQLite
         CREATE_STAGE="registration for $DOMAIN"
-        if [[ "$MANAGED_SHARED" == 0 ]]; then
+        if [[ "${STAGE_VHOST:-$MANAGED_SHARED}" == 0 ]]; then
             create_registration_fields |
                 leanstack_maintenance_external python3 "${LIB_DIR}/db.py" finish-site-creation "$DB_FILE" "$CREATE_ACCOUNT_TOKEN" "$RESERVED_WORKERS"
         fi

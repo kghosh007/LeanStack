@@ -305,10 +305,11 @@ def wordpress_fields(profile: dict[str, object], php_limit: str) -> list[str]:
     if not isinstance(debug, bool) or not isinstance(log, bool) or (debug and not log):
         raise ValueError("WordPress debug requires boolean settings and a private log")
     actions = profile.get("post_install", [])
-    if (not isinstance(actions, list) or len(actions) > 2
-            or any(item not in ("discourage_search", "close_comments") for item in actions)
+    if (not isinstance(actions, list) or len(actions) > 3
+            or any(item not in ("discourage_search", "close_comments", "create_welcome_draft") for item in actions)
+            or "create_welcome_draft" in actions[:-1]
             or len(set(actions)) != len(actions)):
-        raise ValueError("Unknown or repeated agency post-install action")
+        raise ValueError("Invalid agency post-install action list. Put create_welcome_draft last.")
     return [version, memory, maximum, str(int(debug)), str(int(log)), "\n".join(actions)]
 
 

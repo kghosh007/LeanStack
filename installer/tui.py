@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/lib"))
 
 from installer.telemetry import (
-    Style, render_banner, render_card, interactive_select,
+    Style, render_banner, render_card,
     interactive_confirm, ProgressSpinner, clear_screen
 )
 from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, format_summary_card
@@ -313,16 +313,8 @@ class LeanStackInstaller:
         if not self.non_interactive:
             print(f"\n{Style.BOLD}{Style.BRIGHT_CYAN}>>> Step 3/4: Core System Configuration{Style.RESET}\n")
             
-            php_options = [
-                ("8.5", "PHP 8.5 (Latest Stable — Peak performance & modern JIT compiler)"),
-                ("8.4", "PHP 8.4 (Established LTS — Rock-solid ecosystem stability)"),
-                ("8.3", "PHP 8.3 (Mature LTS — Wide plugin ecosystem support)"),
-                ("8.2", "PHP 8.2 (Legacy standard)"),
-                ("8.6", "PHP 8.6 (Cutting edge / Experimental development branch)")
-            ]
-            php_idx = interactive_select("Select Primary System PHP Runtime", php_options, 0)
-            self.selected_php = php_options[php_idx][0]
-
+            print(f"PHP (primary first): {self.selected_php}")
+            print(f"Database: {self.database or 'system default'}")
             print(f"\n{Style.DIM}Note: Site profiles, admin credentials, and themes are managed post-install via cpctl.{Style.RESET}")
             print("")
             proceed = interactive_confirm("Apply hardware auto-tuning and begin LeanStack deployment?", default=True)
@@ -405,7 +397,7 @@ class LeanStackInstaller:
             raise RuntimeError("Offline roots require installer.provision --root; the host TUI cannot certify an offline render as deployment.")
         cmd = [
             sys.executable, "-m", "installer.provision",
-            "--php", self.selected_php,
+            *(item for version in self.selected_php.split(",") for item in ("--php", version)),
             "--profile", "-",
         ]
         if self.database:
@@ -436,8 +428,11 @@ class LeanStackInstaller:
             warning = sanitized_detail(proc.stderr)
             self.warnings.append(warning)
             print(warning, file=sys.stderr)
-        if self.dry_run and f"php{self.selected_php}" not in proc.stdout:
-            raise RuntimeError(f"provision dry-run did not list php{self.selected_php}")
+        if self.dry_run:
+            for version in self.selected_php.split(","):
+                if f"php{version}" not in proc.stdout:
+                    raise RuntimeError(f"provision dry-run did not list php{version}")
+            print(proc.stdout, end="")
 
     def _run_phase6(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Publish the local control plane under recovery tracking.
@@ -622,7 +617,7 @@ class LeanStackInstaller:
         content = [
             f"{Style.BOLD}{Style.BRIGHT_GREEN}✔ LeanStack has been successfully provisioned and tuned!{Style.RESET}",
             "",
-            f"  {Style.BOLD}Primary System PHP:{Style.RESET} PHP {self.selected_php}",
+            f"  {Style.BOLD}PHP (primary first):{Style.RESET} PHP {self.selected_php}",
             f"  {Style.BOLD}Control Plane CLI:{Style.RESET}  /usr/local/bin/lsctl (alias: cpctl)",
             "",
             f"{Style.BOLD}{Style.BRIGHT_CYAN}⚡ QUICK START CLI COMMANDS:{Style.RESET}",
@@ -652,6 +647,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--retain-tuning", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
     args = parser.parse_args(argv)
+    versions = args.php.split(",")
+    if len(versions) != len(set(versions)) or any(v not in ("8.1", "8.2", "8.3", "8.4", "8.5") for v in versions):
+        parser.error("Expected distinct PHP 8.1–8.5 series, primary first")
     if args.retain_tuning and not args.non_interactive:
         parser.error("Retained bootstrap tuning requires the resolved non-interactive settings")
 

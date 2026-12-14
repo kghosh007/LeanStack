@@ -57,6 +57,34 @@ class BootstrapReliabilityTests(unittest.TestCase):
         self.assertFalse(self.calls())
         self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
 
+    def test_runtime_plan_uses_the_same_child_for_all_modes(self):
+        settings = self.root / 'host.conf'
+        settings.write_text('version=1\nphp=8.3,8.4\ndatabase=mariadb:10.11\n')
+        settings.chmod(0o600)
+        (self.root / 'no-controlling-tty').write_text('8.3,8.4\nmariadb:10.11\n')
+        prompted = subprocess.run(['bash', str(self.script), '--dry-run'], cwd=self.root,
+                                   env=dict(self.env, TEST_CHILD_EXIT='0'), text=True, capture_output=True)
+        self.assertEqual(prompted.returncode, 0, prompted.stderr)
+        child = self.root / 'child-args'
+        expected = child.read_text()
+        self.assertIn('8.3,8.4', json.loads(expected))
+        for args in (['--config', str(settings)], ['--php=8.3,8.4', '--database=mariadb:10.11']):
+            result = self.run_bootstrap('--dry-run', *args, TEST_CHILD_EXIT='0')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(child.read_text(), expected)
+            self.assertEqual(self.run_bootstrap('--print-config', *args).stdout, settings.read_text())
+        self.assertEqual(self.run_bootstrap('--config', str(settings)).returncode, 23)
+        settings.unlink()
+        self.assertEqual(self.run_bootstrap('--php=8.4,8.3').returncode, 2)
+        self.assertEqual(self.run_bootstrap(TEST_CHILD_EXIT='0').returncode, 0)
+        self.assertIn('8.3,8.4', json.loads(child.read_text()))
+
+    def test_unsupported_runtime_rejected_before_packages(self):
+        for php in ('8.6', '7.4', '8.30', '8.3,', '8.3,8.3', '8.3,8.6'):
+            self.assertEqual(self.run_bootstrap('--php', php).returncode, 2, php)
+        self.assertFalse(self.calls())
+        self.assertFalse((self.root / 'var/lib/leanstack').exists())
+
     def test_database_series_is_private_checked_and_retained(self):
         config = self.root / 'host.conf'
         settings = 'version=1\nphp=8.3\ndatabase=mariadb:10.11\n'
@@ -145,7 +173,7 @@ class BootstrapReliabilityTests(unittest.TestCase):
 
     def test_prompt_reaches_same_child_and_cancel_leaves_no_installation(self):
         tty = self.root / 'no-controlling-tty'
-        tty.write_text('8.4\n')
+        tty.write_text('8.4\n\n')
         env = dict(self.env, TEST_CHILD_EXIT='0')
         interactive = subprocess.run(['bash', str(self.script), '--dry-run'], env=env, cwd=self.root,
                                      text=True, capture_output=True, timeout=10)
@@ -154,7 +182,7 @@ class BootstrapReliabilityTests(unittest.TestCase):
         selected = child.read_text()
         self.assertEqual(self.run_bootstrap('--dry-run', '--php=8.4', TEST_CHILD_EXIT='0').returncode, 0)
         self.assertEqual(child.read_text(), selected)
-        tty.write_text('n\n')
+        tty.write_text('\nn\n')
         cancelled = subprocess.run(['bash', str(self.script), '--php=8.4'], env=env, cwd=self.root,
                                    text=True, capture_output=True, timeout=10)
         self.assertEqual(cancelled.returncode, 130, cancelled.stderr)

@@ -58,7 +58,7 @@ DATABASE=""
 DATABASE_PATTERN='^mariadb:10\.(6|11)$'
 PRINT_CONFIG=0
 DEFAULT_PHP="8.5"
-PHP_SERIES_PATTERN='^[1-9][0-9]?\.(0|[1-9][0-9]?)$'
+PHP_SERIES_PATTERN='^8\.[1-5](,8\.[1-5]){0,4}$'
 
 # ANSI Color Codes
 CYAN='\033[0;36m'
@@ -175,7 +175,7 @@ while (( $# )); do
         --config=*) [[ -z "$CONFIG_PATH" && -n ${arg#*=} ]] || bootstrap_input_error "Empty or repeated config path."
                     CONFIG_PATH=${arg#*=} ;;
         --php=*) [[ -z "$CLI_PHP" && ${arg#*=} =~ $PHP_SERIES_PATTERN ]] ||
-                     bootstrap_input_error "Expected a single numeric PHP series (for example 8.4)."
+                     bootstrap_input_error "Expected PHP 8.1–8.5, primary first (for example 8.4,8.3)."
                  CLI_PHP=${arg#*=} ;;
         --database=*) [[ -z "$CLI_DATABASE" && ${arg#*=} =~ $DATABASE_PATTERN ]] ||
             bootstrap_input_error "Select one database (mariadb:10.6 or mariadb:10.11)."
@@ -189,7 +189,7 @@ while (( $# )); do
                               CHECKPOINT=${arg#*=}; HAS_CHECKPOINT=1 ;;
         --exact-checkpoint) bootstrap_input_error "Use --exact-checkpoint=<verified-checkpoint-id>." ;;
         -h|--help)
-            echo 'Usage: install.sh [--config FILE] [--php SERIES] [--database mariadb:SERIES] [--non-interactive] [--print-config | --dry-run] [--exact-checkpoint=ID]'
+            echo 'Usage: install.sh [--config FILE] [--php SERIES[,SERIES...]] [--database mariadb:SERIES] [--non-interactive] [--print-config | --dry-run] [--exact-checkpoint=ID]'
             echo '       install.sh --recover [--accept-package-changes]'
             exit 0 ;;
         *) bootstrap_input_error "Unknown installer argument. See install.sh --help." ;;
@@ -219,10 +219,36 @@ if [ "$HAS_CHECKPOINT" -eq 1 ] && [ "$RECOVER" -eq 1 ]; then
     echo "ERROR: The checkpoint for recovery is read from the original installer receipt." >&2
     exit 2
 fi
+# Resolve the complete public selection once before preview, persistence or deployment.
+# Args: none. Reads pending choices under the live lease and missing answers from the terminal.
+# Stdout: none. Sets PRIMARY_PHP to the ordered series list and DATABASE to the selected pin.
+# Returns: zero on success. Missing input returns 130 and invalid settings exit 2.
+bootstrap_plan() {
+    local version seen=,
+    local -a versions
+    bootstrap_resume_settings
+    if (( !NON_INTERACTIVE && !PRINT_CONFIG )) && [[ ! -e "$PENDING_SETTINGS" ]]; then
+        if [[ -z "$PRIMARY_PHP" ]]; then
+            IFS= read -r -p "PHP series, primary first (comma-separated) [$DEFAULT_PHP]: " PRIMARY_PHP ||
+                { echo "ERROR: No interactive input. Use --non-interactive for unattended deployment." >&2; return 130; }
+        fi
+        if [[ -z "$DATABASE" ]]; then
+            IFS= read -r -p "Database (mariadb:10.11 or mariadb:10.6) [system default]: " DATABASE || return 130
+        fi
+    fi
+    PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
+    [[ "$PRIMARY_PHP" =~ $PHP_SERIES_PATTERN ]] || bootstrap_input_error "Invalid PHP series."
+    IFS=, read -ra versions <<< "$PRIMARY_PHP"
+    for version in "${versions[@]}"; do
+        [[ "$seen" != *",$version,"* ]] || bootstrap_input_error "Repeated PHP series."
+        seen+="$version,"
+    done
+    [[ -z "$DATABASE" || "$DATABASE" =~ $DATABASE_PATTERN ]] || bootstrap_input_error "Invalid database selection."
+}
+
 if (( PRINT_CONFIG )); then
     (( DRY_RUN == 0 )) || bootstrap_input_error "Choose either --print-config or --dry-run."
-    bootstrap_resume_settings
-    PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
+    bootstrap_plan
     bootstrap_print_settings
     exit 0
 fi
@@ -527,13 +553,7 @@ bootstrap_child() (
 # Returns: zero for a confirmed selection, 130 for cancellation, 2 for invalid input.
 bootstrap_confirm() {
     local answer
-    if [[ -z "$PRIMARY_PHP" && "$NON_INTERACTIVE" == 0 ]]; then
-        IFS= read -r -p "Primary PHP series [$DEFAULT_PHP]: " PRIMARY_PHP </dev/tty ||
-            { echo "ERROR: No interactive input. Use --non-interactive for unattended deployment." >&2; return 130; }
-    fi
-    PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
-    [[ "$PRIMARY_PHP" =~ $PHP_SERIES_PATTERN ]] || bootstrap_input_error "Invalid PHP series."
-    printf 'Selected primary PHP: %s\n' "$PRIMARY_PHP"
+    printf 'Selected PHP (primary first): %s\n' "$PRIMARY_PHP"
     if [[ -n "$DATABASE" ]]; then
         local installed
         if command -v mariadbd >/dev/null; then
@@ -547,6 +567,7 @@ bootstrap_confirm() {
         fi
         printf 'Selected database: %s\n' "$DATABASE"
     fi
+    if [[ -n "$CHECKPOINT" ]]; then printf 'Checkpoint: %s\n' "$CHECKPOINT"; fi
     if [[ "$NON_INTERACTIVE" == 0 && "$DRY_RUN" == 0 ]]; then
         IFS= read -r -p 'Prepare packages, deploy LeanStack and apply host tuning? [y/N] ' answer </dev/tty &&
             [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || return 130
@@ -590,7 +611,11 @@ if [ "$DRY_RUN" -eq 0 ]; then
     unset bootstrap_command
 fi
 
-bootstrap_resume_settings
+if (( NON_INTERACTIVE )); then
+    bootstrap_plan || exit $?
+else
+    bootstrap_plan </dev/tty || exit $?
+fi
 bootstrap_confirm || exit $?
 if [[ "$DRY_RUN" == 0 ]]; then
     bootstrap_begin || exit 1

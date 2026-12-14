@@ -34,7 +34,7 @@ import mariadb_runtime
 from php_extensions import PHP_SERIES
 from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
-                        verify_payload, preflight_cron_install)
+                        verify_payload, preflight_cron_install, preflight_install_templates)
 from install_recovery import JOIN_ENV, InstallReceipt, installation, unit_details as query_unit
 
 
@@ -344,6 +344,8 @@ class LeanStackInstaller:
         Returns: None on success. Contention and phase failures propagate.
         """
         with self._maintenance():
+            if not self.dry_run:
+                preflight_install_templates(Path(self.base_dir) / "core", HOST_ROOT)
             return self._execute_pipeline(tuning_data)
 
     def _execute_pipeline(self, tuning_data: TuningInput) -> None:
@@ -534,7 +536,9 @@ class LeanStackInstaller:
         tpl_dir = os.path.join(self.base_dir, "core", "templates")
         if os.path.exists(tpl_dir):
             for t in os.listdir(tpl_dir):
-                install_file(os.path.join(tpl_dir, t), os.path.join("/etc/lsctl/templates", t))
+                destination = Path("/etc/lsctl/templates") / t
+                if not os.path.lexists(destination):
+                    install_file(os.path.join(tpl_dir, t), destination)
         verify_payload(os.path.join(self.base_dir, "core"), "/usr/local/bin", "/etc/lsctl/lib",
                        template_target="/etc/lsctl/templates")
         _run([sys.executable, "/etc/lsctl/lib/log_rotation.py", "install"],

@@ -524,6 +524,22 @@ def verify_fpm_revision(address: Path, plugin: Path, domain: str, status_dir: Pa
     raise RuntimeError(f'{domain}: PHP-FPM did not serve the managed SSI revision and receipt sandbox')
 
 
+def preflight_install_templates(core: Path, root: Path) -> None:
+    """Keep existing host templates out of the installer's replacement path.
+    Why: Only the upgrade transaction can reconcile earlier releases and operator edits.
+    Args: core contains the selected payload and root anchors the target host.
+    How: Compare existing destinations with bounded reads under the maintenance lease.
+    Returns: None for absent or identical files. Redirects and differences stop installation.
+    """
+    target = root / "etc/lsctl/templates"
+    if target.resolve() != target:
+        raise RuntimeError("Review redirected template directory before installation")
+    for source in (core / "templates").iterdir():
+        live = target / source.name
+        if os.path.lexists(live) and (live.is_symlink() or _cron_read(live) != _cron_read(source)):
+            raise RuntimeError(f"Preserved {source.name}. Review local changes and use ls-upgrade before reinstalling.")
+
+
 def preflight_cron_install(core: Path, root: Path) -> bool:
     """Require ordered upgrade before the installer changes an unreconciled live queue.
     Why: Installation cannot safely replace a live unreconciled scheduler.

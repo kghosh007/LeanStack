@@ -732,6 +732,24 @@ class InstallerFailureTests(unittest.TestCase):
                             expected.append(["systemctl", "start", "cp-cron.timer"])
                         self.assertEqual(cron_calls, expected)
 
+    def test_repeat_install_preserves_template_edits_before_provisioning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installer = tui.LeanStackInstaller()
+            name = "leanstack-page-cache.php.tpl"
+            live = root / "etc/lsctl/templates" / name
+            live.parent.mkdir(parents=True)
+            stock = (Path(installer.base_dir) / "core/templates" / name).read_bytes()
+            live.write_bytes(stock + b" ")
+            with mock.patch.object(tui, "HOST_ROOT", root), mock.patch.object(installer, "_execute_pipeline") as pipeline:
+                with self.assertRaisesRegex(RuntimeError, "ls-upgrade"):
+                    installer.execute_pipeline({})
+                pipeline.assert_not_called()
+                self.assertEqual(live.read_bytes(), stock + b" ")
+                live.write_bytes(stock)
+                installer.execute_pipeline({})
+                pipeline.assert_called_once()
+
     def test_schema_failure_prevents_installed_version_record(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)

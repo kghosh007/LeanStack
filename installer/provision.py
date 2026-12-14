@@ -12,35 +12,48 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Protocol
 from functools import partial
 from pathlib import Path
 from contextlib import contextmanager, nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core/lib"))
-from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning
+from capacity import GLOBAL_ANGIE_ZONES_MIB, MIB, _angie_directives, guard_tuning, parse_memory_limit
 from angie_tls import MANAGED_WORKER, prepare_fallback
 from deployment import ANGIE_READINESS_CONF, install_angie_snippets
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
-from install_recovery import installation
+from install_recovery import InstallReceipt, installation, unit_details as query_unit
 from php_extensions import missing_extensions, require_extensions
 import valkey
 from valkey import TENANT_ACL_COMMANDS as TENANT_ACL_COMMANDS, tenant_acl_line as tenant_acl_line
-from installer.probe import HardwareProbe, TuningCalculator, update_php_capacity
+from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, update_php_capacity
 from installer import install_scope as scope
 
+# The recovery and cache modules predate the typed installer. Bind their installer interfaces here.
+unit_details: Callable[[str, str], dict[str, str]] = query_unit
 CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
 BROTLI_MODULE_DIR = Path('/usr/lib/angie/modules')
 BROTLI_MODULES = ('ngx_http_brotli_filter_module.so', 'ngx_http_brotli_static_module.so')
 BROTLI_LOADER = 'etc/angie/modules.d/leanstack-brotli.conf'
 
-def _load_profile(args):
+def _load_profile(args: argparse.Namespace) -> TuningDocument:
+    """Resolve the installer profile.
+    Why: Retry needs the original service settings.
+    Args: args selects a JSON source or a hardware probe with optional sizing overrides.
+    How: Read stdin or a file, or calculate defaults for the requested host.
+    Returns: A tuning document. Missing sections or invalid JSON raise ValueError.
+    """
     if args.profile:
-        raw = sys.stdin.read() if args.profile == "-" else open(args.profile, encoding="utf-8").read()
-        return json.loads(raw)
+        raw = sys.stdin.read() if args.profile == "-" else Path(args.profile).read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not all(isinstance(data.get(key), dict) for key in TuningDocument.__required_keys__):
+            raise ValueError("Incomplete tuning document")
+        return TuningDocument(hardware=data["hardware"], php=data["php"], mariadb=data["mariadb"],
+                              angie=data["angie"], kernel=data["kernel"], valkey=data["valkey"])
     probe = HardwareProbe(sim_ram_mb=args.simulate_ram, sim_cores=args.simulate_cores, root=args.root)
     hw = probe.probe_all()
     if args.simulate_avx2 is not None:
@@ -51,7 +64,13 @@ def _load_profile(args):
     return TuningCalculator(hw, root=args.root).to_document()
 
 
-def _php_versions(values):
+def _php_versions(values: Sequence[str] | None) -> list[str]:
+    """Select PHP releases in request order.
+    Why: Repeated series must not duplicate service work.
+    Args: values lists the requested series or is absent.
+    How: Keep the first occurrence of each version and supply the default if empty.
+    Returns: A nonempty list of PHP version strings.
+    """
     versions = values or ["8.5"]
     cleaned = []
     for ver in versions:
@@ -60,7 +79,13 @@ def _php_versions(values):
     return cleaned
 
 
-def _sysctl(profile):
+def _sysctl(profile: TuningDocument) -> str:
+    """Render sysctl settings.
+    Why: Socket buffers depend on the RAM tier.
+    Args: profile supplies RAM in MiB and kernel tuning.
+    How: Select the buffer tier and format the kernel limits.
+    Returns: Managed sysctl text.
+    """
     ram = profile["hardware"]["ram"]["total_mb"]
     kernel = profile["kernel"]
     if ram <= 2048:
@@ -106,7 +131,13 @@ vm.overcommit_memory = 1
 """
 
 
-def _valkey_conf(profile):
+def _valkey_conf(profile: TuningDocument) -> str:
+    """Render the local cache configuration.
+    Why: Admission and activation need the same memory cap.
+    Args: profile supplies the socket, memory limit and connection settings.
+    How: Combine Valkey settings with the managed ACL path.
+    Returns: Configuration text without credentials.
+    """
     valkey = profile["valkey"]
     return f"""# LeanStack Valkey. Values come from the tuning document.
 port {valkey["port"]}
@@ -134,7 +165,13 @@ tcp-keepalive 0
 """
 
 
-def _mariadb_cnf(profile):
+def _mariadb_cnf(profile: TuningDocument) -> str:
+    """Render the MariaDB tuning candidate.
+    Why: Admission and startup must agree on the selected buffers.
+    Args: profile contains MariaDB settings in server option units.
+    How: Check the isolation level and render both server groups.
+    Returns: Candidate text. Unsupported isolation raises ValueError.
+    """
     db = profile["mariadb"]
     if db["transaction_isolation"] != "READ-COMMITTED":
         raise ValueError("MariaDB profile must stay READ-COMMITTED")
@@ -210,7 +247,12 @@ innodb_flush_neighbors         = {db["innodb_flush_neighbors"]}
 
 
 def _angie_conf(profile: Mapping[str, object]) -> str:
-    """Render the managed worker identity and Angie tuning, including shared-zone sizes in MiB."""
+    """Render the managed worker identity and Angie tuning, including shared-zone sizes in MiB.
+    Why: Installed cache zones must match capacity accounting.
+    Args: profile supplies worker, TLS and shared zone settings.
+    How: Check the mappings and interpolate settings into the main configuration.
+    Returns: Angie configuration text. Invalid mappings raise ValueError.
+    """
     angie = profile["angie"]
     if not isinstance(angie, Mapping):
         raise ValueError("Expected Angie tuning settings")
@@ -319,7 +361,13 @@ http {{
 """
 
 
-def _opcache_ini(profile):
+def _opcache_ini(profile: TuningDocument) -> str:
+    """Render PHP opcode cache options.
+    Why: Every PHP master needs its admitted cache and JIT sizes.
+    Args: profile supplies the selected PHP settings.
+    How: Format directives for the installed PHP series.
+    Returns: PHP INI text.
+    """
     php = profile["php"]
     return f"""; LeanStack OPcache and JIT from the tuning document.
 opcache.enable = 1
@@ -341,7 +389,13 @@ opcache.jit_hot_loop = 1
 """
 
 
-def _php_runtime_ini(is_cli=False, apcu_size="64M"):
+def _php_runtime_ini(is_cli: bool = False, apcu_size: str = "64M") -> str:
+    """Render PHP runtime defaults.
+    Why: The CLI and FPM use different cache and function policies.
+    Args: is_cli selects command execution and apcu_size is the FPM cache quantity.
+    How: Apply runtime-specific options to the common limits.
+    Returns: PHP INI text.
+    """
     if is_cli:
         disable_funcs = "exec,passthru,shell_exec,system,dl,show_source,opcache_reset,opcache_flush,apcu_clear_cache,apc_clear_cache"
         apc_settings = "apc.enable_cli = 0\n"
@@ -364,7 +418,13 @@ session.cookie_samesite = Lax
 """
 
 
-def _whitelists():
+def _whitelists() -> str:
+    """Render the local CrowdSec exceptions.
+    Why: The installer ships a default set of trusted addresses.
+    Args: None.
+    How: Return the bundled local and infrastructure rules.
+    Returns: YAML text.
+    """
     return """name: leanstack/whitelists
 description: "LeanStack Trusted Whitelist (SSH Session, Local Subnets, Cloudflare)"
 filter: "evt.Meta.service == 'sshd' || evt.Meta.service == 'http'"
@@ -380,8 +440,14 @@ whitelist:
 """
 
 
-def render_files(profile, php_versions, *, policy=None):
-    """Return relative path to file body for one profile and the selected PHP versions."""
+def render_files(profile: TuningDocument, php_versions: Sequence[str], *,
+                 policy: db_policy.DatabasePolicy | None = None) -> dict[str, str]:
+    """Render the managed files.
+    Why: Preview and activation need identical candidates.
+    Args: profile supplies tuning, php_versions selects runtimes and policy identifies managed database files.
+    How: Combine service and per-version files, preserving operator ownership.
+    Returns: File bodies keyed by root-relative paths.
+    """
     kernel = profile["kernel"]
     angie = profile["angie"]
     files = {
@@ -449,7 +515,8 @@ def render_files(profile, php_versions, *, policy=None):
         "etc/angie/modules.d/cache-purge.conf": "load_module modules/ngx_http_cache_purge_module.so;\n",
         "etc/crowdsec/parsers/s02-enrich/whitelists.yaml": _whitelists(),
     }
-    policy = policy or db_policy.resolve_policy()
+    if policy is None:
+        policy = db_policy.resolve_policy()  # type: ignore[no-untyped-call]
     for directory in db_policy.PROFILE_DIRS:
         path = policy.mysql_dir / directory / db_policy.PROFILE_NAME
         body = policy.render(path, _mariadb_cnf(profile))
@@ -465,14 +532,25 @@ def render_files(profile, php_versions, *, policy=None):
     return files
 
 
-def dry_run_lines(php_versions, files):
+def dry_run_lines(php_versions: Sequence[str], files: Mapping[str, str]) -> list[str]:
+    """List the proposed installation.
+    Why: A dry run must describe the plan without exposing file contents.
+    Args: php_versions selects runtimes and files maps paths to rendered content.
+    How: List versions followed by sorted paths.
+    Returns: One string per entry.
+    """
     lines = [f"php{ver}" for ver in php_versions]
     lines.extend(sorted(files))
     return lines
 
 
-def _write_text(path, content, mode=None):
-    """Publish a complete file without truncating an existing file on write failure."""
+def _write_text(path: str, content: str, mode: int | None = None) -> None:
+    """Publish a complete text file.
+    Why: A failed write must preserve the prior file.
+    Args: path names the destination, content is UTF-8 text and mode optionally overrides permissions.
+    How: Write a sibling temporary file, preserve ownership and replace the destination.
+    Returns: None. Filesystem failures propagate after temporary cleanup.
+    """
     parent = os.path.dirname(path)
     os.makedirs(parent, exist_ok=True)
     previous = os.stat(path) if os.path.exists(path) else None
@@ -491,7 +569,13 @@ def _write_text(path, content, mode=None):
             os.unlink(temporary)
 
 
-def write_files(root, files):
+def write_files(root: str, files: Mapping[str, str]) -> None:
+    """Publish the rendered files under the chosen root.
+    Why: Existing cache identities must survive reinstall.
+    Args: root selects the filesystem and files maps relative names to content.
+    How: Skip existing ACLs and apply private permissions to cache files.
+    Returns: None. Live ownership and publication errors propagate.
+    """
     for rel, content in sorted(files.items()):
         dest = os.path.join(root, rel)
         if rel.endswith("users.acl") and os.path.exists(dest):
@@ -510,7 +594,13 @@ def write_files(root, files):
                     raise
 
 
-def sanitized_detail(value):
+def sanitized_detail(value: object) -> str:
+    """Limit diagnostic length, strip terminal escapes and redact recognized credentials.
+    Why: Child output can include sensitive inputs.
+    Args: value is an exception or command diagnostic.
+    How: Remove control sequences, mask credentials and collapse whitespace.
+    Returns: A diagnostic of at most 700 characters.
+    """
     text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", str(value))
     text = "".join(char for char in text if char.isprintable() or char in "\n\t")
     text = re.sub(r"(https?://)[^/\s@]+@", r"\1[redacted]@", text)
@@ -520,24 +610,41 @@ def sanitized_detail(value):
 
 
 class ProvisionError(RuntimeError):
-    def __init__(self, phase, action, detail):
+    def __init__(self, phase: str, action: str, detail: object) -> None:
+        """Identify the failed phase and action, retaining safe detail for the operator.
+        Why: The parent reports completed work and the exact point of failure.
+        Args: phase identifies the stage, action names the operation and detail provides the cause.
+        How: Initialize the completion list and format the sanitized exception.
+        Returns: None.
+        """
         self.phase = phase
-        self.completed = []
+        self.completed: list[str] = []
         super().__init__(f"[{phase}] {action}: {sanitized_detail(detail)}")
 
 
-def _run(cmd, *, phase="service activation", required=True, env=None, maintenance_lock=None, hold_lease=False):
-    options = maintenance_lock.child_options(env) if maintenance_lock is not None else {"env": env}
+def _run(cmd: list[str], *, phase: str = "service activation", required: bool = True,
+         env: Mapping[str, str] | None = None, maintenance_lock: MaintenanceLock | None = None,
+         hold_lease: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run one installer command.
+    Why: Required command failures must stop later phases.
+    Args: cmd is the argument vector, phase labels errors, required controls failure, env supplies variables, maintenance_lock owns the lease and hold_lease limits inheritance.
+    How: Capture text output and keep the lease in the waiting shell for package work.
+    Returns: The child result. Required failures raise ProvisionError and optional failures warn.
+    """
+    pass_fds: tuple[int, ...] = ()
+    if maintenance_lock is not None:
+        options = maintenance_lock.child_options(env)
+        env, pass_fds = options["env"], options["pass_fds"]
     invocation = cmd
     if hold_lease and maintenance_lock is not None:
         # Keep the lease in the waiting shell only. Package-started services must not inherit it.
         script = '(exec {LEANSTACK_MAINTENANCE_FD}>&-; exec "$@")\nexit $?'
         invocation = ['/bin/bash', '-c', script, 'leanstack-package', *cmd]
     try:
-        result = subprocess.run(invocation, **options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        result = subprocess.run(invocation, env=env, pass_fds=pass_fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, check=False)
-    except OSError as error:
-        result = subprocess.CompletedProcess(cmd, 127, "", str(error))
+    except OSError as cause:
+        result = subprocess.CompletedProcess(cmd, 127, "", str(cause))
     if result.returncode != 0:
         operation = cmd[1] if len(cmd) > 1 and cmd[1] in {
             "update", "install", "daemon-reload", "enable", "restart", "is-active", "rand", "req", "-t"
@@ -551,7 +658,13 @@ def _run(cmd, *, phase="service activation", required=True, env=None, maintenanc
     return result
 
 
-def _download(url, destination, *, phase, mode=0o644):
+def _download(url: str, destination: str, *, phase: str, mode: int = 0o644) -> None:
+    """Download one required artifact.
+    Why: An empty or failed transfer must preserve the prior file.
+    Args: url selects the source, destination the local path, phase the diagnostic label and mode the file permissions.
+    How: Fetch into a temporary file and replace the destination only after a nonempty transfer.
+    Returns: None. Download and filesystem failures propagate.
+    """
     os.makedirs(os.path.dirname(destination), exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".leanstack-download-", dir=os.path.dirname(destination))
     os.close(fd)
@@ -566,27 +679,55 @@ def _download(url, destination, *, phase, mode=0o644):
             os.unlink(temporary)
 
 
-def _repo_root():
+def _repo_root() -> str:
+    """Locate the installer checkout.
+    Why: The current directory can differ from the source tree.
+    Args: None.
+    How: Resolve the parent of the installer directory.
+    Returns: The absolute root path.
+    """
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _module_present(names):
+def _module_present(names: Sequence[str]) -> bool:
+    """Locate an optional Angie module.
+    Why: Distributions install modules in different directories.
+    Args: names lists candidate filesystem paths.
+    How: Check candidates until one exists.
+    Returns: True if a candidate exists.
+    """
     return any(os.path.exists(path) for path in names)
 
 
-def _missing_brotli_modules():
+def _missing_brotli_modules() -> list[str]:
+    """Identify missing Angie Brotli libraries.
+    Why: The configured filter and static modules must both load.
+    Args: None.
+    How: Check the required files under the package module directory.
+    Returns: Missing filenames, empty when both exist.
+    """
     return [module for module in BROTLI_MODULES if not (BROTLI_MODULE_DIR / module).is_file()]
 
 
 def _brotli_loader(modules: Sequence[str]) -> str:
-    """Render the managed Angie loader for the selected Brotli module filenames."""
+    """Render the managed Angie module loader.
+    Why: Only missing declarations should be added.
+    Args: modules lists the selected library filenames.
+    How: Prefix each filename with its package path and add the ownership marker.
+    Returns: Angie loader text.
+    """
     return "# Managed by LeanStack.\n" + "".join(
         f"load_module {BROTLI_MODULE_DIR / module};\n" for module in modules)
 
 
 def _brotli_declarations(root: Path, sources: list[Path], includes: Counter[Path],
                          owned_loader: Path | None) -> dict[str, Path]:
-    """Find operator modules and reject repeated declarations or aliases to a repeated managed loader."""
+    """Find existing Brotli declarations.
+    Why: Duplicate module loads prevent Angie startup.
+    Args: root anchors paths, sources lists entry files, includes collects patterns and owned_loader identifies the managed file.
+    How: Follow Angie includes and reject duplicate modules or repeated visits to the managed loader.
+    Returns: Library names mapped to source paths. Conflicts raise ProvisionError.
+    """
     loaded = {}
     visits: Counter[Path] = Counter()
     for config in sources:
@@ -605,7 +746,12 @@ def _brotli_declarations(root: Path, sources: list[Path], includes: Counter[Path
 
 
 def reconcile_brotli(root: str | Path, files: dict[str, str]) -> None:
-    """Adjust the rendered loader to complement declarations in the selected Angie config."""
+    """Reconcile the rendered loader with existing declarations.
+    Why: Operator-owned loaders must survive reinstall.
+    Args: root selects the host and files contains mutable candidate bodies.
+    How: Inspect includes and render only the missing libraries when the destination is owned.
+    Returns: None. Ambiguous ownership or duplicate loads raise ProvisionError.
+    """
     root = Path(root).resolve()
     loader = root / BROTLI_LOADER
     includes: Counter[Path] = Counter()
@@ -639,8 +785,13 @@ def reconcile_brotli(root: str | Path, files: dict[str, str]) -> None:
         files[BROTLI_LOADER] = body
 
 
-def adjust_angie_modules(root):
-    """Drop module loaders whose shared objects are absent. Fall back the PQC curve when OpenSSL lacks it."""
+def adjust_angie_modules(root: str) -> None:
+    """Adapt Angie options to installed modules.
+    Why: The native parser must accept the local package capabilities.
+    Args: root selects the installation tree.
+    How: Remove the optional loader if absent and use conventional curves when the OpenSSL probe requires it.
+    Returns: None. Configuration write errors propagate.
+    """
     purge_so = _module_present([
         "/usr/lib/angie/modules/ngx_http_cache_purge_module.so",
         "/etc/angie/modules/ngx_http_cache_purge_module.so",
@@ -661,8 +812,13 @@ def adjust_angie_modules(root):
         _write_text(angie_conf, text)
 
 
-def configure_sury_php_repo(target_root="/"):
-    """Configures the canonical Ondřej Surý PHP repository (https://packages.sury.org/php/) using modern keyrings."""
+def configure_sury_php_repo(target_root: str = "/") -> bool:
+    """Configure the PHP package repository.
+    Why: The installer needs a signed source for selected PHP versions.
+    Args: target_root anchors package lists, keyrings and OS metadata.
+    How: Read the codename, install the key and replace legacy lists with the signed source.
+    Returns: True on success. Repository failures raise ProvisionError.
+    """
     keyrings_dir = os.path.join(target_root, "etc/apt/keyrings")
     keyring_file = os.path.join(keyrings_dir, "sury-php.gpg")
     sources_dir = os.path.join(target_root, "etc/apt/sources.list.d")
@@ -700,8 +856,13 @@ def configure_sury_php_repo(target_root="/"):
         raise ProvisionError("repository setup", "repository file update failed", str(error)) from error
 
 
-def configure_angie_repo(target_root="/"):
-    """Configures the official Angie web server repository."""
+def configure_angie_repo(target_root: str = "/") -> bool:
+    """Configure the Angie package repository.
+    Why: Web packages must match the target distribution.
+    Args: target_root anchors package lists, keyrings and OS metadata.
+    How: Read OS metadata, install the signing key and publish the package source.
+    Returns: True on success. Repository failures raise ProvisionError.
+    """
     keyrings_dir = os.path.join(target_root, "etc/apt/trusted.gpg.d")
     keyring_file = os.path.join(keyrings_dir, "angie-signing.gpg")
     sources_dir = os.path.join(target_root, "etc/apt/sources.list.d")
@@ -733,14 +894,39 @@ def configure_angie_repo(target_root="/"):
         raise ProvisionError("repository setup", "repository file update failed", str(error)) from error
 
 
-def ensure_packages(apt, installed, packages, options, phase):
-    """Install missing dependencies without upgrading or remarking an existing stack."""
+class PackageCommand(Protocol):
+    """The package invocation after binding the environment and lease."""
+
+    def __call__(self, cmd: list[str], *, phase: str) -> subprocess.CompletedProcess[str]:
+        """Run a required package command.
+        Why: The caller supplies the operation while the installer owns the environment.
+        Args: cmd lists APT arguments and phase identifies the failed stage.
+        How: Execute the bound installer command under its selected lease policy.
+        Returns: A successful process result, or ProvisionError on failure.
+        """
+        ...
+
+
+def ensure_packages(apt: PackageCommand, installed: set[str], packages: Sequence[str],
+                    options: Sequence[str], phase: str) -> None:
+    """Install missing dependencies.
+    Why: Reinstall must preserve existing package selections.
+    Args: apt runs package commands, installed contains known package names, packages lists dependencies, options supplies APT flags and phase labels errors.
+    How: Filter installed names before calling APT.
+    Returns: None. A required package failure stops installation.
+    """
     missing = [package for package in packages if package not in installed]
     if missing:
         apt(["apt-get", "install", "-y", "-qq", *options, *missing], phase=phase)
 
 
-def installed_packages():
+def installed_packages() -> set[str]:
+    """Read the current dpkg inventory.
+    Why: Package selection depends on fully installed packages.
+    Args: None.
+    How: Query dpkg and strip architecture suffixes from installed package names.
+    Returns: A set of package names. Query failures raise ProvisionError.
+    """
     rows = _run(['dpkg-query', '-W', '-f=${binary:Package}\t${db:Status-Status}\n'],
                 phase='package inventory').stdout.splitlines()
     return {row.split()[0].split(':', 1)[0] for row in rows if row.endswith('\tinstalled')}
@@ -799,7 +985,12 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
 
 
 def prepare_host() -> None:
-    """Prepare service users, directories, TLS assets and packaged snippets under the installer lease."""
+    """Prepare installer accounts, service directories and TLS assets.
+    Why: Services require these resources before validation.
+    Args: None.
+    How: Create groups, check the cache account and install certificates and snippets.
+    Returns: None. Required command and publication failures propagate.
+    """
     _run(["groupadd", "-f", "valkey"], phase="host prerequisites")
     _run(["groupadd", "-f", "tenants"], phase="host prerequisites")
     _run(["id", "-u", "valkey"], phase="host prerequisites")
@@ -813,7 +1004,12 @@ def prepare_host() -> None:
 
 
 def prepare_tls_assets(angie_dir: str) -> None:
-    """Prepare the managed worker's fallback pair and publish a private 48-byte ticket key."""
+    """Prepare the worker-readable fallback pair and private ticket key.
+    Why: A failed certificate check must preserve existing TLS assets.
+    Args: angie_dir is the target web server directory.
+    How: Stage and check the 48-byte key before replacing it after certificate validation.
+    Returns: None. Invalid assets raise ProvisionError.
+    """
     directory = Path(angie_dir)
     directory.mkdir(parents=True, exist_ok=True)
     ticket = directory / "tls_session_ticket.key"
@@ -832,23 +1028,37 @@ def prepare_tls_assets(angie_dir: str) -> None:
             os.replace(candidate, ticket)
 
 
-def validate_host(php_versions):
+def validate_host(php_versions: Sequence[str]) -> None:
+    """Validate installed service configurations.
+    Why: A rejected candidate must stop activation.
+    Args: php_versions lists the selected FPM releases.
+    How: Run the Angie, MariaDB and FPM native checks in order.
+    Returns: None. The first failed command raises ProvisionError.
+    """
     _run(["angie", "-t"], phase="configuration validation")
     _run(["mariadbd", "--verbose", "--help"], phase="configuration validation")
     for ver in php_versions:
         _run([f"php-fpm{ver}", "-t"], phase="configuration validation")
 
 
-def host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile=None):
+def host_services(php_versions: Sequence[str], cache_before: Mapping[str, object], cache_socket: str,
+                  maintenance_lock: MaintenanceLock, profile: TuningDocument | None = None, *,
+                  fresh_database: bool = False) -> None:
+    """Activate validated services.
+    Why: The web stack depends on working cache and SQL services.
+    Args: php_versions selects FPM releases, cache_before records Valkey state, cache_socket selects its socket, maintenance_lock owns the host, profile supplies tuning and fresh_database records prior absence.
+    How: Prepare permissions, activate cache and database, then check each web service.
+    Returns: None. Required failures stop the activation phase.
+    """
     for path in ("/etc/valkey", "/var/lib/valkey", "/etc/valkey/valkey.conf", "/etc/valkey/users.acl"):
         _run(["chown", "valkey:valkey", path])
     _run(["chmod", "750", "/etc/valkey"])
     _run(["sysctl", "-p", "/etc/sysctl.d/99-leanstack.conf"], phase="optional kernel tuning", required=False)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "enable", "--now", "disable-thp.service"], phase="optional THP tuning", required=False)
-    valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)
+    valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)  # type: ignore[no-untyped-call]
     if profile is not None:
-        _install_database_policy(profile, maintenance_lock)
+        _install_database_policy(profile, maintenance_lock, fresh=fresh_database)
     for service in ["angie", *[f"php{ver}-fpm" for ver in php_versions]]:
         _run(["systemctl", "enable", service], phase=f"service activation: {service}")
         _run(["systemctl", "restart", service], phase=f"service activation: {service}")
@@ -856,8 +1066,13 @@ def host_services(php_versions, cache_before, cache_socket, maintenance_lock, pr
 
 
 @contextmanager
-def host_maintenance(existing=None, *, dry_run=False):
-    """Own the host mutation lease, or borrow validated same-process ownership."""
+def host_maintenance(existing: MaintenanceLock | None = None, *, dry_run: bool = False) -> Iterator[MaintenanceLock | None]:
+    """Own or borrow the installer maintenance lease.
+    Why: All host mutations must share one exclusive owner.
+    Args: existing is a held same-process lock and dry_run bypasses acquisition for previews.
+    How: Validate a borrowed owner or acquire a nonblocking host lease and restore the environment on exit.
+    Returns: Yield the lease, or None for dry runs. Contention raises MaintenanceBusy.
+    """
     if dry_run:
         yield None
         return
@@ -879,8 +1094,14 @@ def host_maintenance(existing=None, *, dry_run=False):
             os.environ["LEANSTACK_ROOT"] = root
 
 
-def apply_document(profile, php_versions, root, dry_run, *, transactional=False):
-    """Render a profile offline, or apply it under the live installer lease."""
+def apply_document(profile: TuningDocument, php_versions: Sequence[str], root: str, dry_run: bool, *,
+                   transactional: bool = False) -> list[str]:
+    """Apply or preview a tuning document.
+    Why: Only live installation needs a lease and a recovery receipt.
+    Args: profile supplies settings, php_versions selects runtimes, root is the target directory, dry_run requests preview and transactional enables recovery.
+    How: Require live privileges and wrap provisioning in the applicable ownership contexts.
+    Returns: The proposed file list. Provisioning and lease failures propagate.
+    """
     live = os.path.abspath(root) == "/"
     if live and not dry_run and os.geteuid() != 0:
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
@@ -889,8 +1110,15 @@ def apply_document(profile, php_versions, root, dry_run, *, transactional=False)
             return _apply_document(profile, php_versions, root, dry_run, lock, receipt)
 
 
-def preflight_cache(files, socket, lock):
-    state = valkey.cache_preflight('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+def preflight_cache(files: Mapping[str, str], socket: str, lock: MaintenanceLock) -> dict[str, object]:
+    """Check cache ownership before and after package work.
+    Why: A running cache must retain its service identity.
+    Args: files contains proposed configuration, socket selects Valkey and lock owns the host.
+    How: Inspect the cache and reject missing tools or unit changes while active.
+    Returns: The observed cache state. Unsafe changes raise AdminUnavailable.
+    """
+    inspect_cache: Callable[[str, str, str, str, str, MaintenanceLock], dict[str, object]] = valkey.cache_preflight
+    state = inspect_cache('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
                                    '/etc/valkey/valkey.conf', files['etc/valkey/valkey.conf'], socket, lock)
     if state['active']:
         if not shutil.which('valkey-server') or not shutil.which('valkey-cli'):
@@ -900,36 +1128,87 @@ def preflight_cache(files, socket, lock):
     return state
 
 
-def _install_database_policy(profile, lock):
+def _new_database(root: Path) -> bool:
+    """Identify a host without a previous MariaDB or MySQL installation.
+    Why: APT may start a new server before its managed configuration exists.
+    Args: root is the installation receipt's host root under the maintenance lease.
+    How: Exclude existing data, server binaries, sockets and installed service units before APT.
+    Returns: True only for a new server. Failed systemd inspection aborts the package phase.
+    """
+    if any(os.path.lexists(root / path) for path in (
+            'var/lib/mysql', 'usr/sbin/mariadbd', 'usr/sbin/mysqld', 'run/mysqld/mysqld.sock')):
+        return False
+    return all(unit_details(name, 'LoadState').get('LoadState') == 'not-found'
+               for name in ('mariadb.service', 'mysql.service'))
+
+
+def _install_database_policy(profile: TuningDocument, lock: MaintenanceLock, *, fresh: bool = False) -> None:
+    """Publish and activate the managed MariaDB configuration.
+    Why: Only a server newly started by package installation can be restarted automatically.
+    Args: profile supplies saved tuning, lock owns the host and fresh records database absence before APT.
+    How: Reject conflicting ownership, then verify the live buffer size inside the policy transaction.
+    Returns: None after successful activation. A failed start or SQL check rolls back the candidate.
+    """
     state = subprocess.run(['systemctl', 'is-active', '--quiet', 'mariadb'], timeout=30, check=False)
     if state.returncode not in (0, 3):
         raise db_policy.PolicyError('Determine MariaDB service state before applying configuration')
     active = state.returncode == 0
-    values, origins = db_policy.live_snapshot(required=active)
+    values, origins = db_policy.live_snapshot(required=active)  # type: ignore[no-untyped-call]
     if not active and values:
         raise db_policy.PolicyError('MariaDB socket belongs to a server outside the managed service')
-    policy = db_policy.resolve_policy(live=values, origins=origins)
+    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(live=values, origins=origins)  # type: ignore[no-untyped-call]
+    query: Callable[[str], list[list[str]] | None] = db_policy.default_query
+    if fresh and active:
+        schemas = ("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN "
+                   "('information_schema','mysql','performance_schema','sys') LIMIT 1;")
+        if (not policy.can_retune or values.get('datadir', '').rstrip('/') != '/var/lib/mysql'
+                or query(schemas) != []):
+            raise ProvisionError('database activation', 'MariaDB', 'Cannot verify an empty package-created server')
     body = _mariadb_cnf(profile)
     bodies = dict.fromkeys(policy.profiles, body)
 
-    def start():
-        _run(['systemctl', 'start', 'mariadb'], phase='database activation')
+    def start() -> None:
+        """Load the validated MariaDB candidate.
+        Why: A service can be active with package defaults.
+        Args: None.
+        How: Start the stopped server or restart the new package process and compare SQL bytes.
+        Returns: None. A failed readback aborts publication before later services start.
+        """
+        _run(['systemctl', 'restart' if active else 'start', 'mariadb'], phase='database activation')
         _run(['systemctl', 'is-active', '--quiet', 'mariadb'], phase='database activation')
+        if policy.can_retune:
+            expected = parse_memory_limit(profile['mariadb']['innodb_buffer_pool_size'], 'innodb_buffer_pool_size')
+            if query('SELECT @@GLOBAL.innodb_buffer_pool_size;') != [[str(expected)]]:
+                raise ProvisionError('database activation', 'MariaDB buffer pool', f'Expected {expected} bytes from SQL')
 
-    def stop():
+    def stop() -> bool:
+        """Stop a server activated by this installer.
+        Why: A failed candidate must not keep serving after disk rollback.
+        Args: None.
+        How: Ask systemd to stop MariaDB with a bounded wait.
+        Returns: True on successful stop, False on a nonzero exit.
+        """
         return subprocess.run(['systemctl', 'stop', 'mariadb'], timeout=30, check=False).returncode == 0
 
-    report = db_policy.apply_policy(policy, bodies, lambda: db_policy.open_transaction('/', lock), native=True,
-                                    query=db_policy.default_query, start=None if active else start,
-                                    stop=None if active else stop)
+    activate = fresh or not active
+    report = db_policy.apply_policy(policy, bodies, lambda: db_policy.open_transaction('/', lock), native=True,  # type: ignore[no-untyped-call]
+                                    query=query, start=start if activate else None,
+                                    stop=stop if activate else None)
     _run(['systemctl', 'enable', 'mariadb'], phase='database activation')
-    print('\n'.join(db_policy.status_lines(report)))
+    print('\n'.join(db_policy.status_lines(report)))  # type: ignore[no-untyped-call]
 
 
-def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None, receipt=None):
+def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: str, dry_run: bool,
+                    maintenance_lock: MaintenanceLock | None = None, receipt: InstallReceipt | None = None) -> list[str]:
+    """Provision one selected service configuration.
+    Why: A failed stage must report its own cause and leave recovery evidence.
+    Args: profile holds tuning, php_versions selects runtimes, root anchors output, dry_run requests preview, maintenance_lock owns live changes and receipt records recovery state.
+    How: Check capacity before packages, then publish, validate and activate under recorded stages.
+    Returns: The proposed file list. A stage failure raises ProvisionError with completed phases.
+    """
     if "hardware" in profile and "php" in profile:
         update_php_capacity(profile, php_versions)
-    policy = db_policy.resolve_policy(root)
+    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(root)  # type: ignore[no-untyped-call]
     files = render_files(profile, php_versions, policy=policy)
     lines = dry_run_lines(php_versions, files)
     if dry_run:
@@ -939,24 +1218,28 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
             surplus = php["capacity"]["surplus_bytes"] / MIB
             print(f"PHP estimate: {php['pm_max_children']} workers at {php['reference_worker_memory_limit']} "
                   f"plus native margin; {surplus:+.1f} MiB before site pools and cron.")
-        print("\n".join(db_policy.status_lines(policy.summary())))
+        print("\n".join(db_policy.status_lines(policy.summary())))  # type: ignore[no-untyped-call]
         return lines
     live = os.path.abspath(root) == "/"
     if live and os.geteuid() != 0:
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
-    completed = []
+    if live != (maintenance_lock is not None):
+        raise ProvisionError("preflight", "host ownership", "Live provisioning requires a maintenance lease")
+    completed: list[str] = []
     phase = "package setup"
     units = scope.native_units(php_versions)
     try:
-        if live:
+        if maintenance_lock is not None:
             phase = 'capacity preflight'
             registry = Path('/var/lib/lsctl/sites.db')
             if not registry.exists():
                 registry = Path('/var/lib/cpctl/sites.db')
-            if guard_tuning(Path('/'), registry,
-                            php_changes={Path('/') / path: body for path, body in files.items() if path.startswith('etc/php/')},
-                            database=files.get('etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf') if policy.can_retune else None,
-                            valkey_cap=profile['valkey'].get('maxmemory_mb', 0) * MIB or None):
+            populated = guard_tuning(
+                Path('/'), registry,
+                php_changes={Path('/') / path: body for path, body in files.items() if path.startswith('etc/php/')},
+                database=files.get('etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf') if policy.can_retune else None,
+                valkey_cap=profile['valkey'].get('maxmemory_mb', 0) * MIB or None)
+            if populated:
                 files.pop('etc/angie/angie.conf', None)
             phase = 'cache preflight'
             cache_socket = profile['valkey']['unixsocket']
@@ -966,6 +1249,11 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
                 CACHE_OPERATIONS.mkdir(mode=0o700, parents=True, exist_ok=True)
                 operation = Path(tempfile.mkdtemp(prefix='valkey-install-', dir=CACHE_OPERATIONS))
             phase = 'package setup'
+            fresh_database = False
+            if receipt is not None:
+                fresh_database = not populated and _new_database(receipt.root)
+                # The package step saves this observation together with the unit before-images before running APT.
+                receipt.record['fresh_mariadb'] = fresh_database
             package_paths = scope.repository_paths(receipt.root) if receipt else set()
             package_paths.update({'usr/local/bin/wp', 'usr/sbin/policy-rc.d'})
             with scope.record(receipt, phase, package_paths, units=units, packages=True):
@@ -997,16 +1285,16 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
                 phase = "Angie module setup"
                 reconcile_brotli(root, files)
             phase = "configuration publication"
-            db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()
+            db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()  # type: ignore[no-untyped-call]
                                                  if path.startswith('etc/mysql/')})
         with scope.record(receipt, phase, files):
             write_files(root, files)
         completed.append(phase)
-        if live:
-            if not cache_before['active']:
+        if maintenance_lock is not None:
+            if operation is not None:
                 phase = 'cache identity preparation'
                 with scope.record(receipt, phase, ('etc/valkey/users.acl', valkey.ADMIN_CREDENTIAL)):
-                    valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+                    valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,  # type: ignore[no-untyped-call]
                                          operation / 'identity', maintenance_lock)
                 completed.append(phase)
             phase = "configuration validation"
@@ -1022,9 +1310,10 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
                              for line in _sysctl(profile).splitlines() if '=' in line) if receipt else ()
             with scope.record(receipt, phase, activation_paths, units=units, tunables=(*tunables, *scope.THP),
                               database=True):
-                host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile)
+                host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile,
+                              fresh_database=fresh_database)
             completed.append(phase)
-    except (ProvisionError, OSError, RuntimeError, subprocess.TimeoutExpired, db_policy.PolicyError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "operation failed", str(error))
         failure.completed = completed
         if failure is error:
@@ -1034,7 +1323,13 @@ def _apply_document(profile, php_versions, root, dry_run, maintenance_lock=None,
     return lines
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the provisioner CLI.
+    Why: Bootstrap and direct invocation need consistent status and diagnostics.
+    Args: argv contains command arguments or defaults to the process arguments.
+    How: Validate PHP selections, resolve the profile and report busy or failed stages.
+    Returns: Zero on success, 75 on contention, 2 for invalid arguments and 1 for other failures.
+    """
     parser = argparse.ArgumentParser(description="Apply the LeanStack tuning document")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--php", action="append", default=None)

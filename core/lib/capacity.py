@@ -131,7 +131,7 @@ def service_reservations(total_bytes: int, cores: int, database: Mapping[str, in
     Returns: Named service reservations in bytes.
     """
     return {
-        "os_and_control": 128 * MIB,
+        "os_and_control": HostReserves.control_bytes,
         "safety_headroom": max(64 * MIB, total_bytes // 20),
         **database,
         "mariadb_working": max(96 * MIB, database["innodb_buffer_pool"] // 10),
@@ -690,6 +690,48 @@ def _cache_usage(path: Path, device: int, deadline: float) -> tuple[int, int]:
     return used_bytes, used_nodes
 
 
+@dataclass(frozen=True)
+class HostReserves:
+    """Minimum capacity kept available to the host across site admissions."""
+
+    control_bytes: int = 128 * MIB
+    cache_bytes: int = 256 * MIB
+    cache_inodes: int = 1024
+
+
+DEFAULT_RESERVES = HostReserves()
+
+
+def host_reserves(root: Path) -> HostReserves:
+    """Read the host's protected capacity floors.
+    Why: The same private policy must govern preview, placement and tuning.
+    Args: root selects the live or fixture filesystem.
+    How: Check the version and unique positive counts, converting MiB into bytes once.
+    Returns: Effective reserves with the shipped minima. Invalid files fail before allocation.
+    """
+    from recovery import read_private_file
+
+    path = root / "etc/lsctl/capacity.conf"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return DEFAULT_RESERVES
+    values: dict[str, int] = {}
+    for line in read_private_file(path, 4096).decode("ascii").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, separator, raw = line.partition("=")
+        if not separator or key in values or key not in {"version", "control_mib", "cache_mib", "cache_inodes"}:
+            raise ValueError(f"{path}: expected unique capacity settings")
+        values[key] = _positive_count(raw, f"{path}: {key}")
+    if values.get("version") != 1:
+        raise ValueError(f"{path}: expected version=1")
+    return HostReserves(max(HostReserves.control_bytes, values.get("control_mib", 0) * MIB),
+                        max(HostReserves.cache_bytes, values.get("cache_mib", 0) * MIB),
+                        max(HostReserves.cache_inodes, values.get("cache_inodes", 0)))
+
+
 class CacheStorageBudget(TypedDict):
     """Device-local capacity for the proposed cache after protecting host reserves."""
 
@@ -702,10 +744,11 @@ class CacheStorageBudget(TypedDict):
     required_inodes: int
 
 
-def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath) -> CacheStorageBudget:
+def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath,
+                         reserves: HostReserves = DEFAULT_RESERVES) -> CacheStorageBudget:
     """Measure space and inodes for a new cache.
     Why: Tenant caches must leave the host filesystem reserve available.
-    Args: caches lists existing configured caches and proposed is the requested cache.
+    Args: caches lists existing configured caches, proposed is the requested cache and reserves sets host minima.
     How: Reject overlapping paths, sum device-local reservations and scan actual blocks only for borderline proposals.
     Returns: Source, reserves, available capacity and outstanding costs. Ambiguous ownership raises ValueError.
     """
@@ -722,8 +765,8 @@ def cache_storage_budget(caches: Sequence[CachePath], proposed: CachePath) -> Ca
             local.append(cache)
     if sizes.f_frsize <= 0 or min(sizes.f_bavail, sizes.f_favail) < 0:
         raise ValueError(f"{parent}: filesystem byte or inode availability is unknown")
-    reserve_bytes = max(256 * MIB, sizes.f_blocks * sizes.f_frsize // 20)
-    reserve_nodes = max(1024, sizes.f_files // 100)
+    reserve_bytes = max(reserves.cache_bytes, sizes.f_blocks * sizes.f_frsize // 20)
+    reserve_nodes = max(reserves.cache_inodes, sizes.f_files // 100)
     free_bytes = max(0, sizes.f_bavail * sizes.f_frsize - reserve_bytes)
     free_nodes = max(0, sizes.f_favail - reserve_nodes)
     need_bytes = sum(cache.disk_bytes for cache in local)
@@ -1039,11 +1082,12 @@ def _inventory_pools(root: Path, directories: dict[str, Path], sites: dict[str, 
     return current
 
 
-def _host_services(root: Path, total: int, cores: int, profile: HostProfile, angie: Path, sites: Mapping[str, RegisteredSite]) -> tuple[
+def _host_services(root: Path, total: int, cores: int, profile: HostProfile, angie: Path,
+                   sites: Mapping[str, RegisteredSite], reserves: HostReserves) -> tuple[
         dict[str, int], AngieZones, list[CachePath], set[Path]]:
     """Calculate service reservations and inventory cache paths.
     Why: Placement needs the full host cost before committing a worker floor.
-    Args: root selects the host, total is RAM in bytes, cores is the CPU count, profile contains defaults, angie is the main config and sites identifies tenants.
+    Args: root selects the host, total is RAM in bytes, cores counts CPUs, profile supplies defaults, angie names the main config, sites identifies tenants and reserves sets the control floor.
     How: Verify cache includes and names, then combine database, Valkey and web server costs.
     Returns: Service bytes, shared zones, caches and include patterns. Inconsistent configuration raises ValueError.
     """
@@ -1064,6 +1108,7 @@ def _host_services(root: Path, total: int, cores: int, profile: HostProfile, ang
     database = _mariadb_reservations(root, profile["mariadb"])
     valkey_bytes = _valkey_reservation(root, _positive_count(str(profile["valkey"]["maxmemory_mb"]), "Valkey maxmemory MiB") * MIB)
     services = service_reservations(total, cores, database, valkey_bytes, sum(zone[0] for zone in zones.values()))
+    services["os_and_control"] = reserves.control_bytes
     services["tenant_fpm_allowance"] = admitted_shared_bytes(root)
     return services, zones, caches, includes
 
@@ -1333,7 +1378,7 @@ def reconcile_shared_bytes(root: Path, registry: Path, lock: Optional["Maintenan
     if current.errors:
         raise ValueError("; ".join(current.errors[:3]))
     total, cores, profile = host_profile(root)
-    services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
+    services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites, host_reserves(root))
     limits = [_cron_limit(root, directories[site.version], site.owner, {}) for site in sites.values()]
     pools = list(current.pools.values())
     _, pooled = pooled_runtime(root, registry, sites, current, previous)
@@ -1603,7 +1648,8 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
     _running_masters(root, directories)
     ram, cores, profile = _measure_host(root)
     total = ram["total_bytes"]
-    services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites)
+    reserves = host_reserves(root)
+    services, zones, caches, includes = _host_services(root, total, cores, profile, angie, sites, reserves)
     proposed_instances = _proposed_fpm(root, action, version, current, profile)
     tenant_bytes = 0
     if pool_path.parent.parent.parent.name == "leanstack-tenants":
@@ -1636,7 +1682,7 @@ def site_capacity(root: Path, registry: Path, action: str, domain: str, version:
         cache = site_cache(domain, _rooted(root, cache_path).resolve(), zone_path)
         if cache.name in zones or zone_path.exists() or cache_path.exists() or cache_path.is_symlink():
             raise ValueError(f"{zone_path} or {cache_path}: cache path or zone {cache.name} already exists")
-        storage = cache_storage_budget(caches, cache)
+        storage = cache_storage_budget(caches, cache, reserves)
         next_services["angie_shared_zones"] += cache.zone_bytes
     if action in {"create", "php"}:
         owner = None if action == "create" else pool_path.stem
@@ -1725,6 +1771,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
                           "tenant_fpm_bytes": plan.tenant_fpm_bytes, "tenant_ram": plan.tenant_ram,
                           "memory": plan.memory, "ram_source": plan.ram["source"],
                           "available_memory_bytes": plan.ram["available_bytes"],
+                          "memory_deficit_bytes": max(0, -plan.memory["surplus_bytes"]),
                           "cache_storage": plan.storage, "current_pools": pools, "current_fpm_masters": masters}))
     else:
         print(f"{domain} ({placement_mode}, {plan.workers} workers)")
@@ -1741,6 +1788,7 @@ def show_site_capacity(plan: SiteCapacity, domain: str, placement_mode: str, out
         disk = plan.storage
         print(f"Cache filesystem {disk['source']}: {disk['required_bytes']} bytes and {disk['required_inodes']} "
               f"inodes required, {disk['available_bytes']} bytes and {disk['available_inodes']} inodes after reserve.")
+        print(f"Filesystem reserve: {disk['reserve_bytes']} bytes and {disk['reserve_inodes']} inodes.")
         print(plan.refusal or "Capacity fits.")
     return int(bool(plan.refusal))
 
@@ -1817,7 +1865,7 @@ def placement(root: Path, registry: Path, angie: Path, arguments: Sequence[str],
     if floor > pool.children:
         raise ValueError(f"{options.domain}: site:pool must admit at least {floor} workers first (current cap {pool.children})")
     total, cores, profile = host_profile(root)
-    services, _, _, _ = _host_services(root, total, cores, profile, angie, sites)
+    services, _, _, _ = _host_services(root, total, cores, profile, angie, sites, host_reserves(root))
     instances = _proposed_fpm(root, "pool", site.version, current, profile)
     cron = [_cron_limit(root, directories[row.version], row.owner, {}) for row in sites.values()]
     _, pooled = pooled_runtime(root, registry, sites, current, services["tenant_fpm_allowance"])
@@ -1912,7 +1960,7 @@ def guard_tuning(root: Path, registry: Path, *, php_changes: Optional[Mapping[Pa
     if next(registry.parent.glob("php-switch-*/private.json"), None) is not None:
         raise ValueError("Resume the private PHP switch before changing host commitments")
     total, cores, profile = host_profile(root)
-    services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites)
+    services, _, _, _ = _host_services(root, total, cores, profile, root / "etc/angie/angie.conf", sites, host_reserves(root))
     directories = _version_directories(root / "etc/php")
     _running_masters(root, directories)
     before = _inventory_pools(root, directories, sites, {})
@@ -1968,6 +2016,7 @@ def _tuning_services(total: int, cores: int, services: dict[str, int], database:
                 buffers[key] = proposed[key]
     return {**service_reservations(total, cores, buffers,
             services["valkey_maxmemory"] if valkey_cap is None else valkey_cap, services["angie_shared_zones"]),
+            "os_and_control": services["os_and_control"],
             "tenant_fpm_allowance": services.get("tenant_fpm_allowance", 0)}
 
 

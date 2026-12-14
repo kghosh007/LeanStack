@@ -833,6 +833,12 @@ class PHPConfigurationTests(unittest.TestCase):
         self.assertEqual(json.loads(record.read_text())['phase'], 'configuration_restored')
 
     def test_valid_configuration_is_idempotent_and_dry_run_is_read_only(self):
+        pool = self.php / '8.5/fpm/pool.d/operator.conf'
+        pool.parent.mkdir()
+        original = b'[operator]\nuser=www-data\nlisten=/run/php/operator.sock\npm=ondemand\npm.max_children=5\n'
+        pool.write_bytes(original)
+        pool.chmod(0o640)
+        identity = pool.stat()
         self.upgrader.dry_run = True
         self.assertTrue(self.apply())
         self.assertEqual(self.main.read_bytes(), self.original)
@@ -845,6 +851,8 @@ class PHPConfigurationTests(unittest.TestCase):
         self.assertTrue(self.apply())
         self.validator.assert_not_called()
         self._verify_php_service.assert_not_called()
+        self.assertEqual(pool.read_bytes(), original)
+        self.assertEqual((pool.stat().st_ino, pool.stat().st_mode), (identity.st_ino, identity.st_mode))
 
     def test_failed_recovery_keeps_explicit_status(self):
         self._verify_php_service.return_value = False

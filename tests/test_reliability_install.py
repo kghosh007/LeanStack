@@ -134,6 +134,94 @@ class InstallerFailureTests(unittest.TestCase):
                 if diagnostics:
                     self.assertIn("--no-install-recommends", diagnostics[0])
 
+    def test_capacity_refusal_preserves_phase_and_deficit_after_acquisition(self):
+        message = ("Capacity migration required. Tuning adds 1491179930 bytes with 369772341 bytes available. "
+                   "Free 1121407589 bytes before retrying.")
+        errors = io.StringIO()
+        with mock.patch.object(provision, "_load_profile", return_value=self.profile), \
+                mock.patch.object(provision.os, "geteuid", return_value=0), \
+                mock.patch.object(provision, "installation", return_value=nullcontext()), \
+                mock.patch.object(provision, "render_files", return_value={}), \
+                mock.patch.object(provision, "guard_tuning", side_effect=ValueError(message)), \
+                mock.patch.object(provision, "install_packages") as packages, redirect_stderr(errors):
+            self.assertEqual(provision.main([]), 1)
+        packages.assert_not_called()
+        self.assertIn("[capacity preflight]", errors.getvalue())
+        self.assertIn(message, errors.getvalue())
+        self.assertNotIn("Maintenance ownership failed", errors.getvalue())
+
+    def test_package_started_database_loads_saved_tuning_and_verifies_live_bytes(self):
+        profile = {"mariadb": {"innodb_buffer_pool_size": "2369M"}}
+        policy = mock.Mock(profiles={}, can_retune=True)
+        live = {"datadir": "/var/lib/mysql/", "innodb_buffer_pool_size": "134217728"}
+
+        def publish(*args, start, stop, **kwargs):
+            if start:
+                try:
+                    start()
+                except Exception:
+                    self.assertTrue(stop())
+                    raise
+            return {}
+
+        for fresh, readback in ((False, "134217728"), (True, "2484076544"), (True, "134217728"), (True, None)):
+            with self.subTest(fresh=fresh, readback=readback), \
+                    mock.patch.object(provision.db_policy, "live_snapshot", return_value=(live, {})), \
+                    mock.patch.object(provision.db_policy, "resolve_policy", return_value=policy), \
+                    mock.patch.object(provision.db_policy, "apply_policy", side_effect=publish), \
+                    mock.patch.object(provision.db_policy, "status_lines", return_value=[]), \
+                    mock.patch.object(provision.db_policy, "default_query", side_effect=lambda sql:
+                                      [] if "SCHEMATA" in sql else ([[readback]] if readback else None)), \
+                    mock.patch.object(provision, "_mariadb_cnf", return_value="candidate"), \
+                    mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                    mock.patch.object(provision, "_run") as command, redirect_stdout(io.StringIO()):
+                failed = fresh and readback != "2484076544"
+                with self.assertRaisesRegex(provision.ProvisionError, "buffer pool") if failed else nullcontext():
+                    provision._install_database_policy(profile, mock.Mock(), fresh=fresh)
+                commands = [call.args[0] for call in command.call_args_list]
+                self.assertEqual(["systemctl", "restart", "mariadb"] in commands, fresh)
+                self.assertEqual(["systemctl", "enable", "mariadb"] in commands, not failed)
+                self.assertEqual(["systemctl", "stop", "mariadb"] in [call.args[0] for call in run.call_args_list], failed)
+
+    def test_database_baseline_is_durable_before_package_start(self):
+        import install_recovery
+
+        root = self.lock_root
+        for path in ("var", "var/lib"):
+            (root / path).mkdir(mode=0o755)
+        with maintenance.MaintenanceLock() as lock:
+            receipt = provision.InstallReceipt.create(root, lock)
+
+            def interrupt(*args, **kwargs):
+                saved = provision.InstallReceipt.open(root, lock, receipt.directory.name)
+                self.assertIs(saved.record["fresh_mariadb"], True)
+                self.assertEqual(saved.record["steps"][-1]["units"]["mariadb.service"]["before"],
+                                 {"ActiveState": "inactive"})
+                (root / "var/lib/mysql").mkdir()
+                raise KeyboardInterrupt
+
+            with mock.patch.object(provision, "os", wraps=os) as host, \
+                    mock.patch.object(provision, "render_files", return_value={}), \
+                    mock.patch.object(provision, "guard_tuning", return_value=False), \
+                    mock.patch.object(provision, "unit_details", return_value={"LoadState": "not-found"}), \
+                    mock.patch.object(install_recovery, "unit_state", return_value={"ActiveState": "inactive"}), \
+                    mock.patch.object(provision, "install_packages", side_effect=interrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                host.geteuid.return_value = 0
+                host.path = os.path
+                provision._apply_document(self.profile, ["8.5"], "/", False, lock, receipt)
+            self.assertFalse(provision._new_database(root))
+
+    def test_database_with_existing_schemas_never_restarts(self):
+        with mock.patch.object(provision.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch.object(provision.db_policy, "live_snapshot", return_value=({"datadir": "/var/lib/mysql/"}, {})), \
+                mock.patch.object(provision.db_policy, "resolve_policy", return_value=mock.Mock(can_retune=True)), \
+                mock.patch.object(provision.db_policy, "default_query", return_value=[["1"]]), \
+                mock.patch.object(provision, "_run") as command, \
+                self.assertRaisesRegex(provision.ProvisionError, "empty package-created server"):
+            provision._install_database_policy(self.profile, mock.Mock(), fresh=True)
+        command.assert_not_called()
+
     def test_partial_existing_stack_still_installs_required_components(self):
         for missing, package in (("mariadbd", "mariadb-server"), ("valkey-cli", "valkey-tools")):
             calls = []
@@ -372,7 +460,7 @@ class InstallerFailureTests(unittest.TestCase):
                 provision.host_services(["8.3"], {}, '/fixture/socket', None, self.profile)
         self.assertIn("optional kernel tuning", output.getvalue())
         cache.assert_called_once()
-        sql.assert_called_once_with(self.profile, None)
+        sql.assert_called_once_with(self.profile, None, fresh=False)
         self.assertFalse(any('valkey.service' in call or 'valkey-server.service' in call for call in calls))
         self.assertFalse(any('angie' in call or 'php8.3-fpm' in call or 'restart' in call for call in calls))
         self.assertIn('SQL readback failed', str(result.exception))
@@ -464,7 +552,7 @@ class InstallerFailureTests(unittest.TestCase):
              mock.patch.object(provision, "write_files", side_effect=lambda *a: events.append("write")), \
              mock.patch.object(provision, "adjust_angie_modules"), \
              mock.patch.object(provision, "validate_host", side_effect=lambda *a: events.append("validate")), \
-             mock.patch.object(provision, "host_services", side_effect=lambda *a: events.append("activate")), \
+             mock.patch.object(provision, "host_services", side_effect=lambda *a, **kw: events.append("activate")), \
              redirect_stdout(io.StringIO()):
             provision.apply_document(self.profile, ["8.3"], "/", False)
         self.assertEqual(events, ["packages", "prepare", "write", "validate", "activate"])

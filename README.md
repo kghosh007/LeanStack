@@ -287,6 +287,23 @@ exits 1 and gives the limiting resource. An unreadable or ambiguous inventory
 also exits 1 and writes the diagnostic to stderr. A preview allocates no tenant
 resources. Creation checks capacity again under the host maintenance lock.
 
+To reserve more RAM for the OS and control services or more space on the
+cache filesystem, create `/etc/lsctl/capacity.conf` as root with mode `0600`.
+Use `version=1` and any of these optional positive integer settings.
+
+```ini
+version=1
+control_mib=256
+cache_mib=1024
+cache_inodes=4096
+```
+
+Admission keeps at least 128 MiB for the OS and control services. It reserves
+the larger of 256 MiB and 5% of the cache filesystem, plus the larger of
+1,024 inodes and 1% of its inodes. Settings can raise each minimum. Preview
+the resulting commitments with `site:capacity --json`. The
+`memory_deficit_bytes` field is zero when the proposed RAM budget fits.
+
 Shared PHP defaults to four host-wide worker slots across PHP versions. Each site has its own Unix identity, FPM pool, socket and Angie configuration. Set the host policy in the root-owned `/etc/lsctl/shared-php.conf` with mode `0600`. This example funds private masters for new sites and lets the allocator keep idle masters warm within the admitted allowance.
 
 ```ini

@@ -455,6 +455,39 @@ class SiteAdmissionTests(unittest.TestCase):
         create = self.invoke("wp:create", *args[1:], "--admin-email=ops@example.net")
         self.assertIn(f'deficit {-projection["memory"]["surplus_bytes"]} bytes', create.stderr)
 
+    def test_host_reserves_apply_to_preview_admission_and_tuning(self):
+        path = self.root / "etc/lsctl/capacity.conf"
+        path.parent.mkdir(parents=True)
+        path.parent.chmod(0o755)
+        (self.root / "etc").chmod(0o755)
+        path.touch(mode=0o600)
+        args = ("--domain=reserve.example", "--max-children=1")
+        for bad in ("version=2", "version=1\nunknown=3", "version=1\ncontrol_mib=0",
+                    "version=1\ncontrol_mib=256\ncontrol_mib=512", "version=1\ncontrol_mib"):
+            path.write_text(bad)
+            self.assertNotEqual(self.invoke("site:capacity", *args, "--json").returncode, 0)
+        path.write_text("version=1\ncontrol_mib=8192\ncache_mib=1024\ncache_inodes=500000\n")
+        before = set(self.root.rglob("*"))
+        reply = self.invoke("site:capacity", *args, "--json")
+        self.assertTrue(reply.stdout, reply.stderr)
+        result = json.loads(reply.stdout)
+        self.assertEqual(reply.returncode, 1)
+        memory, disk = result["memory"], result["cache_storage"]
+        self.assertEqual(memory["current_reservations_bytes"]["os_and_control"], 8192 * MIB)
+        self.assertEqual(memory["reservations_bytes"]["os_and_control"], 8192 * MIB)
+        self.assertGreaterEqual(disk["reserve_bytes"], 1024 * MIB)
+        self.assertGreaterEqual(disk["reserve_inodes"], 500000)
+        self.assertEqual(result["memory_deficit_bytes"], -memory["surplus_bytes"])
+        self.assertEqual(set(self.root.rglob("*")), before)
+        rejected = self.invoke("wp:create", *args, "--admin-email=ops@example.net")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(result["reason"], rejected.stderr)
+        path.write_text("version=1\ncontrol_mib=256\n")
+        self.success(self.create("reserve.example", "--max-children=1"))
+        path.write_text("version=1\ncontrol_mib=8192\n")
+        with mock.patch.dict(os.environ, self.env), self.assertRaisesRegex(ValueError, "Tuning adds"):
+            capacity.guard_tuning(self.root, self.registry, valkey_cap=4096 * MIB)
+
     def test_create_prices_one_provisioning_job_beside_four_cron_jobs(self):
         self.env["LEANSTACK_SIMULATE_RAM"] = "16384"
         for version in ("8.3", "8.4"):

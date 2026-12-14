@@ -597,6 +597,8 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
             document["components"] = saved["components"].splitlines()
             document["wp_version"] = fields[16]
             conn.execute("UPDATE sites SET creation_settings=? WHERE id=?", (json.dumps(document), site_id))
+            if any(row[1] == "cache_enabled" for row in conn.execute("PRAGMA table_info(sites)")):
+                conn.execute("UPDATE sites SET cache_enabled=? WHERE id=?", (int(saved["page_cache"] == "on"), site_id))
         if fields[3] == "tenant-master":
             if claim[0] is None or not claim[1]:
                 raise ValueError("Missing admitted tenant runtime")

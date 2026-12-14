@@ -180,7 +180,7 @@ exec /usr/bin/getent "$@"''')
     def test_changed_agency_profile_keeps_original_wordpress_settings_and_private_password(self):
         policy = self.root / "agency.yaml"
         original = ('studio:\n  schema_version: 1\n  php: "8.5"\n  max_children: 1\n'
-                    '  placement: dedicated\n  wp_version: "6.8.1"\n  wp_memory_limit: 64M\n'
+                    '  placement: dedicated\n  page_cache: "off"\n  wp_version: "6.8.1"\n  wp_memory_limit: 64M\n'
                     '  wp_max_memory_limit: 128M\n  wp_debug: true\n  timezone: Asia/Kolkata\n'
                     '  post_install:\n    - close_comments\n')
         policy.write_text(original)
@@ -192,6 +192,8 @@ exec /usr/bin/getent "$@"''')
         secret = 'gate-one-private'
         _, user = self.interrupt_account_creation("--profile=studio", f"--site-config={policy}",
                                                   "--admin-pass-stdin", input_text=secret + "\n")
+        with closing(sqlite3.connect(self.fixture.env["LEANSTACK_DB"])) as db, db:
+            db.execute("ALTER TABLE sites ADD COLUMN cache_enabled INTEGER DEFAULT 1")
         policy.write_text(original.replace("64M", "32M").replace("true", "false")
                           .replace("close_comments", "discourage_search").replace("6.8.1", "6.8.2"))
         args = ("lsctl", "site:create", "--domain=interrupted.example.test")
@@ -207,7 +209,9 @@ exec /usr/bin/getent "$@"''')
         self.assertNotIn(secret, failed.stderr + failed.stdout + result.stdout + result.stderr)
         info = json.loads(result.stdout)
         self.assertEqual(info['wp_version'], '6.8.1')
+        self.assertEqual(info["cache_enabled"], 0)
         saved = info['creation_settings']
+        self.assertEqual(saved["page_cache"], "off")
         self.assertNotIn('admin_pass', saved)
         self.assertEqual(saved['wp_memory_limit'], '64M')
         self.assertEqual(saved['post_install'], ['close_comments'])

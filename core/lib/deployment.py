@@ -688,6 +688,49 @@ def validate_source(core: Path | str) -> None:
             raise ValueError(f"Required payload is not a regular file: {path.name}")
 
 
+def managed_php_state(root: Path, registry: Path, *, expected: object = None) -> dict[str, str]:
+    """Verify unchanged managed pools on each side of a host upgrade.
+    Why: Package FPM reloads do not validate the separate masters serving managed sites.
+    Args: root anchors the leased host, registry selects its sites and expected supplies the pre-upgrade hashes on activation.
+    How: Match every managed pool to capacity policy, hash its configuration and check the registered socket.
+    Returns: SHA-256 by path. Pending transitions, unmatched files or failed runtime checks stop the upgrade.
+    """
+    php = root / "etc/php"
+    found = {path for pattern in ("*/fpm/leanstack-shared/pool.d/*.conf*", "*/fpm/leanstack-tenants/*/pool.d/*.conf*")
+             for path in php.glob(pattern)}
+    if not found:
+        if expected:
+            raise ValueError("Managed PHP pools disappeared during upgrade")
+        return {}
+    from capacity import _registered_sites, guard_tuning
+    from tenant_config import registered_pool
+    from php_pool import reload_shared_master, verify_shared_pool
+    sites = _registered_sites(registry)
+    pools = {registered_pool(root, php / site.version / "fpm", site.owner): domain
+             for domain, site in sites.items() if site.managed_shared or site.tenant_master}
+    if found != set(pools) or not guard_tuning(root, registry):
+        raise ValueError("Review unregistered or pending managed PHP pools before upgrading")
+    masters = {pool.parent.parent for pool in pools}
+    files = found | {master / "php-fpm.conf" for master in masters}
+    state = {str(path): hashlib.sha256(_cron_read(path)).hexdigest() for path in files}
+    if expected is not None and state != expected:
+        raise ValueError("Managed PHP configuration changed during upgrade")
+    if root == Path("/"):
+        if expected is not None:
+            for master in sorted(masters):
+                if master.parent.name == "fpm":
+                    reload_shared_master(master)
+        for pool, domain in pools.items():
+            site = sites[domain]
+            if site.managed_shared:
+                verify_shared_pool(pool, domain)
+            else:
+                verify_fpm_revision(root / f"run/php/php{site.version}-{site.owner}.sock",
+                                    root / "home" / site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",
+                                    domain, root / "etc/angie/tenant-custom" / domain / ".leanstack-status")
+    return state
+
+
 def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Path]:
     """Inventory source and every registered installed command/helper location.
     Why: Backups must cover both canonical and historical install locations.
@@ -696,11 +739,6 @@ def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Pa
     Returns: Sorted distinct paths, including prospective missing destinations.
     """
     source, root = Path(source).resolve(), Path(root).resolve()
-    # The package-pool upgrader cannot restore the serving generation of a managed master.
-    # Stop before it publishes code or configuration. Standalone backup and restore keep their own paths.
-    if (any((root / "etc/php").glob("*/fpm/leanstack-shared/pool.d/*.conf*"))
-            or any((root / "etc/php").glob("*/fpm/leanstack-tenants/*/pool.d/*.conf*"))):
-        raise ValueError("Upgrade requires managed shared PHP lifecycle support before changing this host")
     paths: set[Path] = set()
     for directory in ("core", "installer", "systemd"):
         paths.update(path for path in (source / directory).rglob("*")

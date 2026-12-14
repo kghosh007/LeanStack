@@ -432,6 +432,33 @@ class UpgradeOperationTests(unittest.TestCase):
                 self.start()
         self.assertTrue((self.root / 'operation/upgrade.json').is_file())
 
+    def test_managed_php_requires_registered_unchanged_generation(self):
+        import capacity
+        import deployment
+        registry = self.root / 'sites.db'
+        master = self.root / 'etc/php/8.3/fpm/leanstack-shared'
+        pool = master / 'pool.d/iris.conf'
+        pool.parent.mkdir(parents=True)
+        pool.write_text('[iris]\n')
+        (master / 'php-fpm.conf').write_text('include = pool.d/*.conf\n')
+        with self.assertRaisesRegex(ValueError, 'unregistered'):
+            deployment.managed_php_state(self.root, registry)
+        with closing(sqlite3.connect(registry)) as db:
+            db.execute('CREATE TABLE sites(id, domain, user, php_version, pool_mode, memory_limit, pool_type)')
+            db.execute("INSERT INTO sites VALUES(1,'iris.test','iris','8.3','ondemand','128M','shared-master')")
+            db.commit()
+        with mock.patch.object(capacity, 'guard_tuning', return_value=True) as check:
+            saved = deployment.managed_php_state(self.root, registry)
+            check.assert_called_once_with(self.root, registry)
+            self.assertEqual(set(saved), {str(pool), str(master / 'php-fpm.conf')})
+            self.assertEqual(deployment.managed_php_state(self.root, registry, expected=saved), saved)
+            pool.write_text('[iris]\n; edited\n')
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                deployment.managed_php_state(self.root, registry, expected=saved)
+            pool.rename(pool.with_suffix('.conf.bak'))
+            with self.assertRaises(RuntimeError):
+                deployment.managed_php_state(self.root, registry)
+
     def test_payload_inventory_covers_source_installed_missing_and_extra_commands(self):
         import deployment
         core = self.root / 'source/core'

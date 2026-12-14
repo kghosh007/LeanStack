@@ -174,7 +174,10 @@ class LeanStackUpgrader:
         import deployment
         from recovery import UpgradeOperation
         from backup import sync_directory
-        paths = deployment.control_payload_paths(self.base_dir, os.environ.get("LEANSTACK_ROOT") or "/")
+        root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve()
+        self._held_lease()
+        managed = deployment.managed_php_state(root, Path(self.db_file))
+        paths = deployment.control_payload_paths(self.base_dir, root)
         if directory is None:
             operations = Path(self.backup_dir) / "operations"
             operations.mkdir(mode=0o700, exist_ok=True)
@@ -182,6 +185,9 @@ class LeanStackUpgrader:
             directory = operations / uuid.uuid4().hex
         self.recovery_operation = UpgradeOperation.create(
             directory, self._held_lease(), backup, self.base_dir, paths)
+        if managed:
+            self.recovery_operation.record['context']['managed_php'] = managed
+            self.recovery_operation.mark('prepared')
 
     # Record the next upgrade phase.
     # Why: An interruption must identify the last attempted operation.
@@ -2770,6 +2776,8 @@ www-data hard nofile 65535
             except ValueError as error:
                 self.log(f'{domain}: {error}. Existing daemon log paths retained.', Colors.YELLOW)
                 continue
+            if settings[index].pool.parent.parent.name != 'fpm' and pool_after != pool_before:
+                raise ValueError(f'{domain}: managed PHP log changes require the pool owner')
             prepared.append((domain, account))
             vhosts[vhost] = before, candidate
             settings[index] = replace(settings[index], pool_text=(pool_before, pool_after))
@@ -3987,6 +3995,10 @@ from           noreply@{domain}
                     if subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
                         self.log(f"Required PHP-FPM reload failed: {svc}", Colors.RED, prefix="❌")
                         return False
+            if self.recovery_operation is not None:
+                import deployment
+                expected = self.recovery_operation.record['context'].get('managed_php', {})
+                deployment.managed_php_state(Path('/'), Path(self.db_file), expected=expected)
             self.log("PHP-FPM pools reloaded.", Colors.GREEN, prefix="  ✔")
             try:
                 self.activate_background_units()

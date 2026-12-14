@@ -53,6 +53,16 @@ class CacheContractTests(unittest.TestCase):
         self.assertIn(b"set_real_ip_from 173.245.48.0/20;", body)
         self.assertIn(b"set_real_ip_from 2400:cb00::/32;", body)
 
+        seed = ROOT / "core/snippets/cloudflare-realip.conf"
+        self.assertEqual(module.managed_policy(seed), digest(seed.read_bytes()))
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / seed.name
+            path.write_bytes(body)
+            self.assertEqual(module.managed_policy(path), digest(body))
+            path.write_bytes(body + b"# operator policy\n")
+            with self.assertRaisesRegex(ValueError, "Review local edits"):
+                module.managed_policy(path)
+
     def test_ttl_parser_uses_bounded_positive_durations_and_exact_fields(self):
         for duration, seconds in [('1', 1), ('60s', 60), ('1m', 60), ('1h', 3600), ('1d', 86400), ('7d', 604800)]:
             with self.subTest(duration=duration):
@@ -128,20 +138,24 @@ class GatekeeperTests(unittest.TestCase):
         before, after = b"# prior dual stack\n", b"# new dual stack\n"
         target.write_bytes(before)
         target.chmod(0o644)
-        with MaintenanceLock(test_root=self.root) as lock:
+        with MaintenanceLock(test_root=self.root) as lock, \
+                mock.patch.object(config, '_old_angie_workers', return_value=((), set())):
+            with self.assertRaisesRegex(config.GateError, "changed during synchronization"):
+                config.publish_cloudflare_ranges(self.root, after, lock, digest(b"stale"))
+            self.assertEqual(target.read_bytes(), before)
             self.native.return_value = self.result(1)
             with self.assertRaisesRegex(RuntimeError, "validation failed"):
-                config.publish_cloudflare_ranges(self.root, after, lock)
+                config.publish_cloudflare_ranges(self.root, after, lock, digest(before))
             self.assertEqual(target.read_bytes(), before)
             self.assertEqual(self.reloads, [])
             self.native.return_value = self.result()
             with mock.patch.object(config, "reload_angie_revision", side_effect=[False, True]) as reload:
                 with self.assertRaisesRegex(RuntimeError, "activation failed"):
-                    config.publish_cloudflare_ranges(self.root, after, lock)
+                    config.publish_cloudflare_ranges(self.root, after, lock, digest(before))
                 self.assertEqual(reload.call_count, 2)
             self.assertEqual(target.read_bytes(), before)
             self.assertFalse(self.marker.exists())
-            config.publish_cloudflare_ranges(self.root, after, lock)
+            config.publish_cloudflare_ranges(self.root, after, lock, digest(before))
         self.assertEqual(target.read_bytes(), after)
         self.assertEqual(target.stat().st_mode & 0o777, 0o644)
         self.assertEqual(self.running, config.read_angie_revision(self.root, self.marker))

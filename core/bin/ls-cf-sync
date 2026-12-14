@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fetch Cloudflare's public IPv4 and IPv6 networks and activate a verified Angie generation."""
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -40,6 +41,28 @@ def render_ranges(body: bytes) -> bytes:
     return ("\n".join([*lines, "real_ip_header CF-Connecting-IP;", "real_ip_recursive on;", ""])).encode()
 
 
+def managed_policy(path: Path) -> str:
+    """Recognize the packaged seed, the historical seed or a canonical synchronization result.
+    Why: A timer must preserve locally maintained proxy policy.
+    Args: path is the installed trusted-range include.
+    How: Bound the read, compare the two shipped digests and round-trip current generated directives.
+    Returns: The accepted SHA-256. Unknown policy requires operator review.
+    """
+    with path.open("rb") as stream:
+        body = stream.read(MAX_FEED_BYTES + 1)
+    digest = hashlib.sha256(body).hexdigest()
+    if digest in {"51473e101853868cc31d0e5fbfc005b09c71ebf9eb7a6691fcb4d1fa9a17b837",
+                  "1c6cf85088d1777fd8cba86433a24fe2f6c118ef84b74458c4416bd175f3ffce"}:
+        return digest
+    networks = [line.removeprefix("set_real_ip_from ").removesuffix(";")
+                for line in body.decode("ascii").splitlines() if line.startswith("set_real_ip_from ")]
+    result = {"ipv4_cidrs": [item for item in networks if ":" not in item],
+              "ipv6_cidrs": [item for item in networks if ":" in item]}
+    if not all(result.values()) or render_ranges(json.dumps({"success": True, "result": result}).encode()) != body:
+        raise ValueError("Unrecognized Angie proxy policy. Review local edits before synchronizing.")
+    return digest
+
+
 def fetch_ranges() -> bytes:
     """Fetch Cloudflare's published network ranges.
     Why: Only a verified HTTPS response from the configured endpoint may update proxy trust.
@@ -75,13 +98,15 @@ def main() -> int:
             break
 
     from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
-    from tenant_config import publish_cloudflare_ranges
+    from tenant_config import _trusted, publish_cloudflare_ranges
 
     try:
         with MaintenanceLock() as lock:
             if os.environ.get("LEANSTACK_ROOT"):
                 raise ValueError("Cloudflare sync requires a running host")
-            publish_cloudflare_ranges(Path("/"), fetch_ranges(), lock)
+            policy = _trusted(Path("/"), Path("/etc/angie/snippets/cloudflare-realip.conf"))
+            previous = managed_policy(policy)
+            publish_cloudflare_ranges(Path("/"), fetch_ranges(), lock, previous)
     except MaintenanceBusy as error:
         print(error, file=sys.stderr)
         return BUSY_EXIT

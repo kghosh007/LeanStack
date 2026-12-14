@@ -671,8 +671,9 @@ def publish_angie(root: Path, angie: Path, transaction: ConfigTransaction, inclu
                 return False
         return all(signature(path) == before for path, before in transaction.record.get('unchanged_files', {}).items())
 
-    transaction.publish_checked(lambda: validate_angie_candidates(angie, {}, transaction.directory).returncode == 0,
-                                activate, rollback_on_activation_failure=not operator)
+    transaction.publish_checked(lambda: validate_angie_candidates(
+        angie, {}, transaction.directory, includes=tuple(path for path in includes if path.exists())).returncode == 0,
+        activate, rollback_on_activation_failure=not operator)
 
 
 def recover_angie(root: Path, name: str, lock: MaintenanceLock) -> None:
@@ -758,39 +759,21 @@ def reload_system_vhosts(root: Path, angie: Path, lock: MaintenanceLock) -> None
         publish_angie(root, angie, transaction, (), operator=True)
 
 
-def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) -> None:
+def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock, previous: str) -> None:
     """Publish the validated proxy policy and observe its serving Angie generation under the host lease.
     Why: A new proxy trust list affects traffic handled by old and new workers.
-    Args: root selects the host, body contains the verified proxy directives and lock is the held maintenance lease.
+    Args: root selects the host, body contains verified directives, lock is held and previous is the approved pre-fetch SHA-256.
     How: Stage the list and marker in one transaction, validate syntax, then observe reload or rollback.
     Returns: None after confirmed activation. Validation or recovery failures propagate.
     """
     angie = root / "etc/angie"
     target = _trusted(root, angie / "snippets/cloudflare-realip.conf")
-    marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
-    _check_outstanding(root, "angie")
-    prior = read_angie_revision(root, marker)
-    if not active_angie_revision(prior):
-        raise GateError("Current Angie generation could not be confirmed")
     with _operation(root, lock, "angie-cloudflare") as transaction:
-        token = uuid.uuid4().hex
         transaction.stage(target, body, mode=0o644)
-        transaction.stage(marker, render_angie_revision(token))
-        transaction.validate(lambda paths: validate_angie_candidates(
-            angie, paths, transaction.directory, includes=(target, marker)).returncode == 0)
-
-        def activate() -> bool:
-            """Check the published generation on activation and the previous generation during rollback.
-            Why: The expected token changes when the transaction rolls back.
-            Args: None.
-            How: Select the new or prior token from the transaction phase and verify the reload.
-            Returns: True if the serving generation matches.
-            """
-            expected = token.encode() if transaction.record["phase"] == "activating" else prior
-            return reload_angie_revision(root, marker, expected)
-
-        transaction.publish_checked(lambda: validate_angie_candidates(
-            angie, {}, transaction.directory, includes=(target,)).returncode == 0, activate)
+        captured = transaction.record['files'][0]['before']
+        if captured is None or captured['sha256'] != previous:
+            raise GateError('Angie proxy policy changed during synchronization')
+        publish_angie(root, angie, transaction, (target,), require_retirement=True)
 
 
 @contextmanager

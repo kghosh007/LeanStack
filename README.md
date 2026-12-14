@@ -100,24 +100,30 @@ sudo ./install.sh
 
 ### Non-Interactive / Scripted Deployments:
 ```bash
-sudo ./install.sh --non-interactive --php=8.4
+sudo ./install.sh --non-interactive --php=8.3,8.4 --database=mariadb:10.11
 ```
 
 To reuse host settings, save the following as a root-owned file with mode `0600` or `0400` in a protected directory. The installer reads literal `key=value` lines. Blank lines and lines beginning with `#` are allowed.
 
 ```ini
 version=1
-php=8.4
+php=8.3,8.4
+database=mariadb:10.11
 ```
 
 ```bash
 sudo ./install.sh --config /root/leanstack.conf --print-config
+sudo ./install.sh --config /root/leanstack.conf --non-interactive --dry-run
 sudo ./install.sh --config /root/leanstack.conf --non-interactive
 ```
 
-Version 1 selects the primary PHP series and accepts an optional `exact-checkpoint` identifier for a verified host checkpoint. Explicit flags override file values on a new installation. The preview prints the effective settings and exits before provisioning. An interactive install collects missing PHP input and asks for confirmation before deployment.
+Use one PHP series or a comma-separated list without spaces or duplicates. The installer accepts 8.1 through 8.5, subject to package availability. The first series becomes the default for newly seeded site profiles. Existing profiles keep their settings. Running `sudo ./install.sh` prompts for missing PHP and database choices and asks for confirmation before deployment.
+
+Explicit flags override file values on a new installation. Version 1 also accepts an optional `exact-checkpoint` identifier for a verified host checkpoint. Use `--print-config` to review the resolved input and `--dry-run` to preview provisioning.
 
 To pin the MariaDB series, add `database=mariadb:10.11` on Ubuntu 24.04 or `database=mariadb:10.6` on Ubuntu 22.04. The equivalent flag is `--database=mariadb:10.11`. The installer checks an existing server before deployment, pins both package candidates when installing and verifies the live SQL version. The pending file retains the selection and rejects conflicting retries. Omit the field to keep the original package selection behavior.
+
+Use `sudo lsctl stack-upgrade mariadb` to patch the running series. Add the series as a guard, for example `sudo lsctl stack-upgrade mariadb 10.11`. The command takes a verified backup, uses matching client and server candidates from configured APT sources, and checks the live patch, buffer size and durability setting. It refuses engine changes, series changes and downgrades. A patch can restart the database. Gate 3 covers Ubuntu 24.04 amd64 with MariaDB 10.11 and PHP 8.3 and 8.4.
 
 After an interruption, run the reported recovery command if requested. Retry with the original choices or omit the configuration. The bootstrap retains the selected PHP series and checkpoint through rollback. Before provisioning, it also saves the resolved hardware and service tuning in a private recovery record. A retry sends the original tuning to the provisioner and checks current package and service prerequisites. A conflicting PHP selection or damaged tuning record stops the retry. Successful bootstrap clears both pending records. An interruption before tuning is first selected leaves only the bootstrap choices to resume.
 

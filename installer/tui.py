@@ -424,8 +424,7 @@ class LeanStackInstaller:
                     print("Provisioning " + sanitized_detail(line), file=sys.stderr)
             raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "provision failed")
         if self.receipt:
-            # The legacy receipt reader checks the lease and reloads the child's durable journal.
-            self.receipt.reload()  # type: ignore[no-untyped-call]
+            self.receipt.reload()
         if proc.stderr.strip():
             warning = sanitized_detail(proc.stderr)
             self.warnings.append(warning)

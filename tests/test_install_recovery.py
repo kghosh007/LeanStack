@@ -2,6 +2,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 from pathlib import Path
 import signal
 import sqlite3
@@ -37,6 +38,40 @@ class InstallRecoveryTests(unittest.TestCase):
 
     def receipt(self):
         return recovery.InstallReceipt.create(self.root, self.lock)
+
+    def test_corrupt_receipt_stops_before_replay(self):
+        receipt = self.receipt()
+        with receipt.step('deploy', ('etc/config',)):
+            target = self.file('etc/config', 'installed')
+        path = receipt.directory / recovery.RECORD
+        for change in ({'version': True}, {'state': 'uninstalled'}, {'package_step': 0},
+                       {'steps': [{'files': {'etc/config': {'before': 0}}}]},
+                       {'kind': 'uninstall', 'sources': [], 'removal': [['files', 'etc/config', {}]]}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(receipt.record | change))
+                with self.assertRaises(ValueError):
+                    recovery.InstallReceipt.open(self.root, self.lock, receipt.directory.name)
+                self.assertEqual(target.read_text(), 'installed')
+
+    def test_preview_cannot_start_rollback(self):
+        receipt = self.receipt()
+        with receipt.step('deploy', ('etc/config',)):
+            target = self.file('etc/config', 'installed')
+        preview = recovery.InstallReceipt.open(self.root, None, receipt.directory.name)
+        with self.assertRaisesRegex(RuntimeError, 'maintenance lease'):
+            preview.recover()
+        self.assertEqual(target.read_text(), 'installed')
+        self.assertTrue(receipt.recover())
+        self.assertFalse(target.exists())
+
+    def test_missing_observation_fails_closed(self):
+        path = self.file('sys/kernel/mm/transparent_hugepage/enabled', 'always madvise never')
+        with self.assertRaises(ValueError):
+            recovery.kernel_state(path)
+        path.write_text('always [madvise] never')
+        self.assertEqual(recovery.kernel_state(path), 'madvise')
+        with mock.patch.object(recovery, 'signature', return_value=None), self.assertRaises(RuntimeError):
+            recovery.image(path)
 
     def test_standalone_runner_recognizes_managed_vhost_marker(self):
         marker = self.file(recovery.REVISION_MARKER, render_angie_revision("2" * 32).decode())

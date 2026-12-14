@@ -74,16 +74,17 @@ class HostAudit(TypedDict):
 
 class LeanStackInstaller:
     def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
-                 transactional: bool = False, retain_tuning: bool = False) -> None:
+                 transactional: bool = False, retain_tuning: bool = False, database: str = "") -> None:
         """Initialize one installer session.
         Why: Phases share the selected runtime, lease and recovery receipt.
-        Args: dry_run selects simulation, non_interactive selects unattended execution, php_ver is the primary series, transactional enables recovery and retain_tuning binds the public bootstrap plan.
+        Args: dry_run selects simulation, non_interactive selects unattended execution, php_ver is the primary series, database optionally pins MariaDB, transactional enables recovery and retain_tuning binds the public bootstrap plan.
         How: Initialize empty phase results and leave the host untouched.
         Returns: None.
         """
         self.dry_run = dry_run
         self.non_interactive = non_interactive
         self.selected_php = php_ver
+        self.database = database
         self.completed_phases: list[str] = []
         self.failed_phase: str | None = None
         self.warnings: list[str] = []
@@ -407,6 +408,8 @@ class LeanStackInstaller:
             "--php", self.selected_php,
             "--profile", "-",
         ]
+        if self.database:
+            cmd.append("--database=" + self.database)
         if self.dry_run:
             cmd.append("--dry-run")
         env = None
@@ -647,6 +650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
     parser.add_argument("--php", default="8.5", help="Default primary PHP runtime (Default: 8.5)")
     parser.add_argument("--retain-tuning", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
     args = parser.parse_args(argv)
     if args.retain_tuning and not args.non_interactive:
         parser.error("Retained bootstrap tuning requires the resolved non-interactive settings")
@@ -655,6 +659,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=args.dry_run,
         non_interactive=args.non_interactive,
         php_ver=args.php,
+        database=args.database,
         transactional=True,
         retain_tuning=args.retain_tuning,
     )

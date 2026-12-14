@@ -416,6 +416,27 @@ class SiteAdmissionTests(unittest.TestCase):
             rows = connection.execute("SELECT domain, php_version, memory_limit, reserved_workers FROM sites ORDER BY domain")
             self.assertEqual(list(rows), [("news.example", "8.4", "96M", 0), ("studio.example", "8.4", "128M", 2)])
 
+    def test_agency_rejects_conflicts_before_registry_initialization(self):
+        policy = self.root / "agency.yaml"
+        for extra, flags in (
+            ("", ["--php=8.4", "--php=8.5"]), ("", ["--cf=maybe"]),
+            ("", ["--pool-mode=static"]), ("", ["--php="]),
+            ("", ["--max-children=0"]), ("", ["--admin-pass=fixture-sensitive"]),
+            ("  wp_memory_limit: 96M\n", ["--memory-limit=64M"]),
+            ("  wp_memory_limit: 96M\n  wp_max_memory_limit: 64M\n", []),
+            ("  wp_debug: yes\n  wp_debug_log: false\n", []),
+            ("  wp_version: nightly\n", []), ("  post_install:\n    - run-shell\n", []),
+            ("  post_install:\n    - close_comments\n    - close_comments\n", []),
+            ("other:\n  schema_version: 1\n  unknown_field: true\n", []),
+        ):
+            with self.subTest(extra=extra, flags=flags):
+                policy.write_text("default:\n  schema_version: 1\n" + extra)
+                policy.chmod(0o600)
+                result = self.create("invalid.example", f"--site-config={policy}", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("fixture-sensitive", result.stdout + result.stderr)
+                self.assertFalse(self.registry.exists())
+
     def test_invalid_agency_files_stop_before_site_allocation(self):
         policy = self.root / "agency.yaml"
         for fields, mode in (("  max_children: 2\n  max_children: 1\n", 0o600),

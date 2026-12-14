@@ -57,6 +57,30 @@ class BootstrapReliabilityTests(unittest.TestCase):
         self.assertFalse(self.calls())
         self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
 
+    def test_database_series_is_private_checked_and_retained(self):
+        config = self.root / 'host.conf'
+        settings = 'version=1\nphp=8.3\ndatabase=mariadb:10.11\n'
+        config.write_text(settings)
+        config.chmod(0o600)
+        self.assertEqual(self.run_bootstrap('--config', str(config), '--print-config').stdout, settings)
+        for invalid in ('mysql:8.0', 'mariadb:latest', 'mariadb:10.11\ndatabase=mariadb:10.6'):
+            config.write_text(settings.replace('mariadb:10.11', invalid))
+            self.assertEqual(self.run_bootstrap('--config', str(config)).returncode, 2)
+        self.assertFalse(self.calls())
+        config.write_text(settings)
+        first = self.run_bootstrap('--config', str(config))
+        self.assertEqual(first.returncode, 23, first.stderr)
+        config.unlink()
+        pending = self.root / 'var/lib/leanstack/install-settings.pending'
+        self.assertEqual(pending.read_text(), settings)
+        conflict = self.run_bootstrap('--database=mariadb:10.6')
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn('conflict', conflict.stderr)
+        self.assertEqual(self.run_bootstrap('--print-config').stdout, settings)
+        retry = self.run_bootstrap(TEST_CHILD_EXIT='0')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn('--database=mariadb:10.11', json.loads((self.root / 'child-args').read_text()))
+
     def test_retry_uses_original_settings_after_config_disappears(self):
         config = self.root / 'host.conf'
         config.write_text('version=1\nphp=8.3\n')

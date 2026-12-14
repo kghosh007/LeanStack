@@ -932,14 +932,38 @@ def installed_packages() -> set[str]:
     return {row.split()[0].split(':', 1)[0] for row in rows if row.endswith('\tinstalled')}
 
 
-def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | None = None) -> None:
+def database_packages(database: str) -> list[str]:
+    """Resolve the exact Ubuntu database packages for a selected series.
+    Why: A different APT candidate must never silently switch the requested server.
+    Args: database is a validated mariadb:major.minor selection or empty for legacy installs.
+    How: Read the server and client candidates in the C locale and check each series after its optional epoch.
+    Returns: Two APT operands. A missing or incompatible candidate raises ProvisionError.
+    """
+    packages = ["mariadb-server", "mariadb-client"]
+    if not database:
+        return packages
+    selected = []
+    for package in packages:
+        policy = _run(["apt-cache", "policy", package], env={**os.environ, "LC_ALL": "C"}, phase="database selection")
+        match = re.search(r"^\s*Candidate: ((?:\d+:)?(\d+\.\d+)\.\d+[\w.+~-]*)\s*$", policy.stdout, re.MULTILINE)
+        if not match or "mariadb:" + match[2] != database:
+            raise ProvisionError("database selection", package, f"APT cannot provide {database}")
+        selected.append(f"{package}={match[1]}")
+    return selected
+
+
+def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | None = None, database: str = "") -> None:
     """Install host services and the extensions needed by each selected PHP series.
     Why: A diagnostic package must never select the host's database server through APT recommendations.
-    Args: php_versions lists requested PHP series. An optional held lock covers package operations.
+    Args: php_versions lists requested PHP series, database optionally pins MariaDB and lock covers package operations.
     How: Check administrator module settings, configure repositories and install the server before its diagnostics.
     Returns: None. A required command failure stops provisioning before later package phases.
     """
     # Refuse existing administrator disables or conflicts before APT touches any packages.
+    if database and (shutil.which("mariadbd") or shutil.which("mysqld")):
+        version = _run(["mariadbd", "--no-defaults", "--version"], phase="database selection").stdout
+        if "MariaDB" not in version or f"Ver {database.removeprefix('mariadb:')}." not in version:
+            raise ProvisionError("database selection", "installed server", f"Expected {database}")
     if shutil.which("phpquery"):
         for version in php_versions:
             if (Path("/etc/php") / version).is_dir():
@@ -962,7 +986,7 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
     if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages")
     if not shutil.which("mariadbd") or not shutil.which("mariadb"):
-        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "mariadb-server", "mariadb-client"], phase="database packages")
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, *database_packages(database)], phase="database packages")
     # Ubuntu recommends a default server even when the administrator supplies MariaDB outside dpkg.
     ensure_packages(apt, installed, ["mysqltuner"], [*dpkg_opts, "--no-install-recommends"], "database diagnostics")
     if not shutil.which("angie") or _missing_brotli_modules():
@@ -1095,10 +1119,10 @@ def host_maintenance(existing: MaintenanceLock | None = None, *, dry_run: bool =
 
 
 def apply_document(profile: TuningDocument, php_versions: Sequence[str], root: str, dry_run: bool, *,
-                   transactional: bool = False) -> list[str]:
+                   transactional: bool = False, database: str = "") -> list[str]:
     """Apply or preview a tuning document.
     Why: Only live installation needs a lease and a recovery receipt.
-    Args: profile supplies settings, php_versions selects runtimes, root is the target directory, dry_run requests preview and transactional enables recovery.
+    Args: profile supplies settings, php_versions selects runtimes, root is the target directory, dry_run requests preview, database optionally pins MariaDB and transactional enables recovery.
     How: Require live privileges and wrap provisioning in the applicable ownership contexts.
     Returns: The proposed file list. Provisioning and lease failures propagate.
     """
@@ -1107,7 +1131,7 @@ def apply_document(profile: TuningDocument, php_versions: Sequence[str], root: s
         raise ProvisionError("preflight", "root privileges", "Use a temporary --root for offline rendering")
     with host_maintenance(dry_run=dry_run) if live else nullcontext() as lock:
         with installation(lock) if live and transactional and not dry_run else nullcontext() as receipt:
-            return _apply_document(profile, php_versions, root, dry_run, lock, receipt)
+            return _apply_document(profile, php_versions, root, dry_run, lock, receipt, database)
 
 
 def preflight_cache(files: Mapping[str, str], socket: str, lock: MaintenanceLock) -> dict[str, object]:
@@ -1199,10 +1223,11 @@ def _install_database_policy(profile: TuningDocument, lock: MaintenanceLock, *, 
 
 
 def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: str, dry_run: bool,
-                    maintenance_lock: MaintenanceLock | None = None, receipt: InstallReceipt | None = None) -> list[str]:
+                    maintenance_lock: MaintenanceLock | None = None, receipt: InstallReceipt | None = None,
+                    database: str = "") -> list[str]:
     """Provision one selected service configuration.
     Why: A failed stage must report its own cause and leave recovery evidence.
-    Args: profile holds tuning, php_versions selects runtimes, root anchors output, dry_run requests preview, maintenance_lock owns live changes and receipt records recovery state.
+    Args: profile holds tuning, php_versions selects runtimes, root anchors output, dry_run requests preview, database optionally pins MariaDB, maintenance_lock owns live changes and receipt records recovery state.
     How: Check capacity before packages, then publish, validate and activate under recorded stages.
     Returns: The proposed file list. A stage failure raises ProvisionError with completed phases.
     """
@@ -1211,6 +1236,8 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
     policy: db_policy.DatabasePolicy = db_policy.resolve_policy(root)  # type: ignore[no-untyped-call]
     files = render_files(profile, php_versions, policy=policy)
     lines = dry_run_lines(php_versions, files)
+    if database:
+        lines.append(f"Database selection: {database}")
     if dry_run:
         print("\n".join(lines))
         php = profile.get("php", {})
@@ -1258,7 +1285,10 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
             package_paths.update({'usr/local/bin/wp', 'usr/sbin/policy-rc.d'})
             with scope.record(receipt, phase, package_paths, units=units, packages=True):
                 with valkey.package_start_policy('/usr/sbin/policy-rc.d', operation / 'package-policy', maintenance_lock) if operation else nullcontext():
-                    install_packages(php_versions, **({'lock': maintenance_lock} if receipt else {}))
+                    if receipt or database:
+                        install_packages(php_versions, lock=maintenance_lock, database=database)
+                    else:
+                        install_packages(php_versions)
             completed.append(phase)
             if BROTLI_LOADER in files:
                 phase = "Angie module setup"
@@ -1312,6 +1342,12 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
                               database=True):
                 host_services(php_versions, cache_before, cache_socket, maintenance_lock, profile,
                               fresh_database=fresh_database)
+                if database:
+                    query: Callable[[str], list[list[str]] | None] = db_policy.default_query
+                    rows = query("SELECT VERSION();")
+                    if (not rows or len(rows) != 1 or len(rows[0]) != 1 or "MariaDB" not in rows[0][0]
+                            or not rows[0][0].startswith(database.removeprefix("mariadb:") + ".")):
+                        raise ProvisionError("database selection", "live server", f"Expected {database}")
             completed.append(phase)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         failure = error if isinstance(error, ProvisionError) else ProvisionError(phase, "operation failed", str(error))
@@ -1333,6 +1369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Apply the LeanStack tuning document")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--php", action="append", default=None)
+    parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
     parser.add_argument("--root", default=os.environ.get("LEANSTACK_ROOT", "/"))
     parser.add_argument("--profile", default=None, help="Profile JSON path, or - for stdin")
     parser.add_argument("--simulate-ram", type=int, default=None)
@@ -1347,7 +1384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         profile = _load_profile(args)
         apply_document(profile, versions, args.root, args.dry_run or os.environ.get("LEANSTACK_DRY_RUN") == "1",
-                       transactional=True)
+                       transactional=True, database=args.database)
     except MaintenanceBusy as error:
         print(f"BUSY: {error}", file=sys.stderr)
         return 75

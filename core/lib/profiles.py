@@ -123,6 +123,7 @@ def flat_profiles(text: str) -> Profiles:
     current: dict[str, object] | None = None
     list_key: str | None = None
     items: list[ProfileScalar] | None = None
+    list_indent = 0
     for number, line in enumerate(text.splitlines(), 1):
         line = line.rstrip()
         if not line or line.lstrip().startswith("#"):
@@ -134,11 +135,14 @@ def flat_profiles(text: str) -> Profiles:
             if items is None:
                 items = []
                 current[list_key] = items
+                list_indent = indent
+            elif indent != list_indent:
+                raise ValueError(f"Inconsistent list indentation at line {number}")
             items.append(profile_scalar(entry[2:].strip()))
             continue
         list_key = None
         items = None
-        if not separator or not re.fullmatch(r"[\w.-]+", key):
+        if not separator or (raw and not raw.startswith(" ")) or not re.fullmatch(r"[\w.-]+", key):
             raise ValueError(f"Unsupported profile YAML at line {number}")
         raw = raw.strip()
         if indent == 0 and not raw and key not in profiles:
@@ -214,20 +218,58 @@ def private_profiles(path: Path) -> Profiles:
     Returns: Portable YAML mappings. Unsafe files and invalid documents raise ValueError or OSError.
     """
     from recovery import read_private_file
-    return flat_profiles(read_private_file(path, 65536).decode("utf-8"))
+    text = read_private_file(path, 65536).decode("utf-8")
+    portable = flat_profiles(text)
+    for name in portable:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}", name) or not isinstance(profile_scalar(name), str):
+            raise ValueError("Invalid or ambiguous agency profile name")
+    if yaml is not None and load_yaml(text) != portable:
+        raise ValueError("Ambiguous agency YAML")
+    return portable
 
 
-def creation_fields(profile: dict[str, object], *, versioned: bool) -> list[str]:
+def wordpress_fields(profile: dict[str, object], php_limit: str) -> list[str]:
+    """Resolve the portable WordPress settings before any site allocation.
+    Why: The selected PHP ceiling bounds both WordPress memory settings, including on a CLI override.
+    Args: profile is a versioned agency mapping and php_limit is the effective worker memory quantity.
+    How: Check stable releases, ordered byte limits, private debug logging and the closed set of tenant actions.
+    Returns: Six fields for the private creation pipe. Invalid or duplicate values raise ValueError.
+    """
+    version = profile.get("wp_version", "latest")
+    if not isinstance(version, str) or not re.fullmatch(r"latest|[1-9][0-9]?\.[0-9]{1,2}(?:\.[0-9]{1,3})?", version):
+        raise ValueError("Expected a stable WordPress version or latest")
+    ceiling = parse_memory_limit(php_limit, "PHP memory_limit")
+    maximum = profile.get("wp_max_memory_limit", php_limit)
+    if not isinstance(maximum, str):
+        raise ValueError("Expected a WordPress maximum memory string")
+    high = parse_memory_limit(maximum, "wp_max_memory_limit")
+    memory = profile.get("wp_memory_limit", "40M" if high >= 40 * 1024**2 else maximum)
+    if not isinstance(memory, str) or not parse_memory_limit(memory, "wp_memory_limit") <= high <= ceiling:
+        raise ValueError("Require wp_memory_limit <= wp_max_memory_limit <= memory_limit")
+    debug = profile.get("wp_debug", False)
+    log = profile.get("wp_debug_log", debug)
+    if not isinstance(debug, bool) or not isinstance(log, bool) or (debug and not log):
+        raise ValueError("WordPress debug requires boolean settings and a private log")
+    actions = profile.get("post_install", [])
+    if (not isinstance(actions, list) or len(actions) > 2
+            or any(item not in ("discourage_search", "close_comments") for item in actions)
+            or len(set(actions)) != len(actions)):
+        raise ValueError("Unknown or repeated agency post-install action")
+    return [version, memory, maximum, str(int(debug)), str(int(log)), "\n".join(actions)]
+
+
+def creation_fields(profile: dict[str, object], *, versioned: bool, php_limit: str = "") -> list[str]:
     """Resolve a selected agency profile into the fields consumed by site creation.
     Why: Both create aliases need the same component requirements and placement defaults.
-    Args: profile contains one named mapping. versioned selects the strict private-file contract.
+    Args: profile contains one named mapping, versioned selects the private-file contract and php_limit optionally overrides the worker ceiling.
     How: Validate the schema and component slugs, then serialize settings in the create command's field order.
     Returns: NUL-free strings suitable for a private pipe. Invalid settings raise ValueError.
     """
     if versioned:
         allowed = {"schema_version", "description", "php", "pool_mode", "placement", "max_children", "memory_limit",
                    "admin_user", "admin_email", "timezone", "cache", "cf", "plugins", "required_plugins",
-                   "theme", "require_theme"}
+                   "theme", "require_theme", "wp_version", "wp_memory_limit", "wp_max_memory_limit",
+                   "wp_debug", "wp_debug_log", "post_install"}
         if type(profile.get("schema_version")) is not int or profile["schema_version"] != 1:
             raise ValueError("Expected agency schema_version: 1")
         if profile.keys() - allowed:
@@ -246,6 +288,8 @@ def creation_fields(profile: dict[str, object], *, versioned: bool) -> list[str]
             if type(count) is not int or not 1 <= count <= 999999999:
                 raise ValueError("Agency max_children requires a positive integer of at most nine digits")
         if "memory_limit" in profile:
+            if not isinstance(profile["memory_limit"], str):
+                raise ValueError("Agency memory_limit requires a string")
             parse_memory_limit(profile["memory_limit"], "agency memory_limit")
         if not isinstance(profile.get("cf", False), bool) or profile.get("cache", "on") not in ("on", "off"):
             raise ValueError('Agency cf requires a boolean and cache requires "on" or "off"')
@@ -284,6 +328,10 @@ def creation_fields(profile: dict[str, object], *, versioned: bool) -> list[str]
     fields.extend([str(int(bool(profile.get("cf", False)))), "\n".join(components),
                    str(profile.get("placement", "shared")) if versioned else "shared",
                    str(profile.get("max_children", "")) if versioned else ""])
+    if versioned:
+        fields.extend(wordpress_fields(profile, php_limit or fields[5]))
+    else:
+        fields.extend(["latest", "", "", "0", "1", ""])
     if any("\0" in field for field in fields):
         raise ValueError("NUL in site profile settings")
     return fields
@@ -936,13 +984,21 @@ def main() -> NoReturn:
         json_mode = len(sys.argv) > 4 and (sys.argv[4] == "1" or sys.argv[4] == "--json")
         sys.exit(show_profile(profiles_path, name, json_mode))
 
-    elif cmd in ("creation-settings", "agency-settings") and len(sys.argv) == 4:
+    elif cmd in ("creation-settings", "agency-settings") and len(sys.argv) in (4, 5):
         try:
             versioned = cmd == "agency-settings"
             documents = private_profiles(Path(profiles_path)) if versioned else load_profiles(profiles_path)
             if sys.argv[3] not in documents:
                 raise ValueError("Selected site profile not found")
-            fields = creation_fields(documents[sys.argv[3]], versioned=versioned)
+            if versioned:
+                for name, profile in documents.items():
+                    if name != sys.argv[3]:
+                        creation_fields(profile, versioned=True)
+            elif documents[sys.argv[3]].get("admin_pass"):
+                from recovery import read_private_file
+                documents = load_yaml(read_private_file(Path(profiles_path), 65536).decode("utf-8"))
+            fields = creation_fields(documents[sys.argv[3]], versioned=versioned,
+                                     php_limit=sys.argv[4] if len(sys.argv) == 5 else "")
             sys.stdout.buffer.write(("\0".join(fields) + "\0").encode())
         except (OSError, ValueError) as error:
             sys.exit(f"ERROR: {error}")

@@ -114,6 +114,23 @@ class InstallerFailureTests(unittest.TestCase):
             write.assert_not_called()
             activate.assert_not_called()
 
+    def test_database_series_pins_both_packages_and_checks_existing_server(self):
+        with mock.patch.object(provision, "_run") as run:
+            run.return_value.stdout = "  Candidate: 1:10.11.14-0ubuntu0.24.04.1\n"
+            self.assertEqual(provision.database_packages("mariadb:10.11"),
+                             ["mariadb-server=1:10.11.14-0ubuntu0.24.04.1",
+                              "mariadb-client=1:10.11.14-0ubuntu0.24.04.1"])
+            for value in ("  Candidate: (none)", "  Candidate: 1:10.6.22-1", "  Candidate: 1:10.110.2-1"):
+                run.return_value.stdout = value
+                with self.assertRaises(provision.ProvisionError):
+                    provision.database_packages("mariadb:10.11")
+            run.reset_mock()
+            run.return_value.stdout = "mariadbd  Ver 10.6.18-MariaDB"
+            with mock.patch.object(provision.shutil, "which", return_value="/fixture/mariadbd"):
+                with self.assertRaises(provision.ProvisionError):
+                    provision.install_packages([], database="mariadb:10.11")
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["mariadbd"])
+
     def test_database_selection_precedes_optional_diagnostics(self):
         for server_present, tuner_present in ((False, False), (True, False), (True, True)):
             with self.subTest(server_present=server_present, tuner_present=tuner_present), \

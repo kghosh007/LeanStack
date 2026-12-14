@@ -70,6 +70,15 @@ class TestRegistrationState(unittest.TestCase):
                          (self.env["DOMAIN"], self.env["USER_NAME"], self.env["CREATE_ACCOUNT_TOKEN"]))
         return self.function("create_registration_fields") + self.source.split("# Register in SQLite\n", 1)[1].split("trap leanstack_maintenance_release EXIT", 1)[0]
 
+    def test_legacy_creation_settings_keep_their_original_defaults(self):
+        previous = ["studio", "owner", "owner@example.test", "fixture", "8.3", "ondemand", "128M",
+                    "1", "0", "Original site", "dedicated", "0", "off", "UTC", ""]
+        blob = b"v1\0" + "\0".join(previous).encode()
+        self.assertEqual(DB.creation_values(blob), previous + ["latest", "", "", "0", "1", "", ""])
+        for damaged in (blob[:-1], blob + b"\0more", b"v2" + blob[2:], b"v3" + blob[2:]):
+            with self.assertRaises(ValueError):
+                DB.creation_values(damaged)
+
     def test_pending_id_survives_interleaved_registration(self):
         finish = self.registration()
         path = self.env["DB_FILE"]
@@ -133,8 +142,16 @@ create_publish_wp_config template wp-config.php private
                      r"back\slash", "päss_密码", " \tpassword \t", "-starts-with-dash"]
         wp_install = self.source.split("# WP-CLI Core Installation\n", 1)[1].split("# Set Timezone", 1)[0]
         job_stub = """
+: >received
 run_provisioning_wp() {
-    python3 -c 'import json,sys; print(json.dumps({"argv":sys.argv[1:],"stdin":sys.stdin.read()}))' "$@"
+    python3 -c '
+import json, sys
+data = sys.stdin.read()
+with open("received", "a") as stream:
+    print(json.dumps({"argv":sys.argv[1:],"stdin":data}), file=stream)
+print(data)
+print(data, file=sys.stderr)
+' "$@"
 }
 """
         for number, password in enumerate(passwords):
@@ -176,7 +193,8 @@ run_provisioning_wp() {
                     self.assertEqual(data["db_pass"], expected)
                 prompt = self.bash(job_stub + wp_install)
                 self.assertEqual(prompt.returncode, 0, prompt.stderr)
-                received, verification = map(json.loads, prompt.stdout.splitlines())
+                self.assertEqual((prompt.stdout, prompt.stderr), ("", ""))
+                received, verification = map(json.loads, (self.work / "received").read_text().splitlines())
                 self.assertEqual(received["stdin"], password + "\n")
                 self.assertIn("--prompt=admin_password", received["argv"])
                 self.assertNotIn(password, received["argv"])

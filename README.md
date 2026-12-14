@@ -117,6 +117,8 @@ sudo ./install.sh --config /root/leanstack.conf --non-interactive
 
 Version 1 selects the primary PHP series and accepts an optional `exact-checkpoint` identifier for a verified host checkpoint. Explicit flags override file values on a new installation. The preview prints the effective settings and exits before provisioning. An interactive install collects missing PHP input and asks for confirmation before deployment.
 
+To pin the MariaDB series, add `database=mariadb:10.11` on Ubuntu 24.04 or `database=mariadb:10.6` on Ubuntu 22.04. The equivalent flag is `--database=mariadb:10.11`. The installer checks an existing server before deployment, pins both package candidates when installing and verifies the live SQL version. The pending file retains the selection and rejects conflicting retries. Omit the field to keep the original package selection behavior.
+
 After an interruption, run the reported recovery command if requested. Retry with the original choices or omit the configuration. The bootstrap retains the selected PHP series and checkpoint through rollback. Before provisioning, it also saves the resolved hardware and service tuning in a private recovery record. A retry sends the original tuning to the provisioner and checks current package and service prerequisites. A conflicting PHP selection or damaged tuning record stops the retry. Successful bootstrap clears both pending records. An interruption before tuning is first selected leaves only the bootstrap choices to resume.
 
 Choose site profiles through `lsctl` after installation. Bootstrap reuses an existing checkout. Use `lsctl update` for managed upgrades. If installation fails, read both the failed phase and the rollback result before retrying.
@@ -253,6 +255,12 @@ studio:
   placement: dedicated
   max_children: 2
   memory_limit: "128M"
+  wp_memory_limit: "64M"
+  wp_max_memory_limit: "96M"
+  wp_debug: false
+  wp_debug_log: false
+  post_install:
+    - close_comments
   admin_email: "ops@example.org"
   plugins:
     - "woocommerce"
@@ -274,6 +282,14 @@ versions and the `cache` values `"on"` and `"off"`. Other version 1 fields are
 Omit administrator credentials to generate them, or supply a password through
 `--admin-pass-stdin`. A dedicated profile needs an explicit worker count in the
 file or the command. Dedicated placement reserves the full pool cost. Verified private shared sites draw from the host allowance described below.
+
+Use a quoted `wp_version` such as `"7.1.5"` to require a specific stable release. The default `latest` uses the local master if available or the WP-CLI download otherwise. Registration records the observed release. Use an explicit version for reproducible downloads across interruptions.
+
+Set `wp_memory_limit` and `wp_max_memory_limit` in ascending order, up to the effective PHP `memory_limit`. The maximum defaults to the PHP limit. The normal limit defaults to the smaller of 40 MiB and the maximum. Debugging requires private logging at `/home/USER/logs/wp-debug.log`. Both settings default to false, and enabling `wp_debug` also enables logging unless a conflicting value is supplied. Error display stays off.
+
+The optional `post_install` list accepts `close_comments` for new posts and `discourage_search` for search visibility. Each action sets a fixed WordPress option as the tenant and checks the saved value. Each WP-CLI option command has a 60-second limit. Failure stops registration.
+
+Read the original settings with `sudo lsctl site:info DOMAIN --json` under `creation_settings`. Older registrations can lack this snapshot. After an interruption, retry by domain. The CLI keeps the reserved settings even if the profile is edited or removed. Use `--admin-pass-stdin` for private input with an agency file. For intentional local retrieval, use `sudo lsctl site:info DOMAIN --show-credentials` on a private terminal.
 
 `site:capacity` reports current and proposed RAM commitments in MiB and the
 cache filesystem's byte and inode budget. Each configured PHP pool lists its worker

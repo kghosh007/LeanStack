@@ -29,7 +29,16 @@ class TestProfilesAndTemplates(unittest.TestCase):
             outputs = [subprocess.check_output([sys.executable, *flags, helper, "agency-settings", path, "studio"])
                        for flags in ([], ["-S"])]
             self.assertEqual(outputs[0], outputs[1])
-            self.assertEqual(outputs[0].split(b"\0")[-4:], [b"plugin\twoocommerce\t1", b"dedicated", b"3", b""])
+            self.assertEqual(outputs[0].split(b"\0")[9:12], [b"plugin\twoocommerce\t1", b"dedicated", b"3"])
+            original = path.read_bytes()
+            for extra in (b"  wp_debug:true\n", b"  plugins: []\n",
+                          b"  post_install:\n    - close_comments\n  - discourage_search\n"):
+                path.write_bytes(original + extra)
+                for flags in ([], ["-S"]):
+                    result = subprocess.run([sys.executable, *flags, helper, "agency-settings", path, "studio"],
+                                            capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
+            path.write_bytes(original)
             alias = path.with_name("alias.yaml")
             alias.symlink_to(path)
             result = subprocess.run([sys.executable, helper, "agency-settings", alias, "studio"], capture_output=True)

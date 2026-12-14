@@ -164,6 +164,8 @@ def site_info(db_path: str, domain: str, json_mode: bool = False, show_credentia
             return 1
 
         d = dict(row)
+        if d.get("creation_settings") is not None:
+            d["creation_settings"] = json.loads(d["creation_settings"])
         if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'").fetchone():
             pending = cur.execute("SELECT dump_name FROM pending_site_deletions WHERE domain=? AND site_id=?",
                                   (domain, d.get("id"))).fetchone()
@@ -298,6 +300,8 @@ def ensure_site_columns(conn: sqlite3.Connection) -> None:
     Returns: None. SQLite errors propagate to the owning transaction.
     """
     columns = {row[1] for row in conn.execute("PRAGMA table_info(sites)")}
+    if "creation_settings" not in columns:
+        conn.execute("ALTER TABLE sites ADD COLUMN creation_settings TEXT")
     if "tenant_limits" not in columns:
         conn.execute("ALTER TABLE sites ADD COLUMN tenant_limits TEXT")
     if "cache_prefix" not in columns:
@@ -308,10 +312,11 @@ def ensure_site_columns(conn: sqlite3.Connection) -> None:
 
 
 # The CLI transports effective settings in this order through a private pipe. Only the
-# first twelve fields can be overridden explicitly. The rest come from the selected profile.
+# first twelve fields and the source path have corresponding create flags.
 CREATE_FIELDS = ("profile", "admin-user", "admin-email", "admin-pass", "php", "pool-mode",
                  "memory-limit", "max-children", "cf", "site-title", "placement", "acme-staging",
-                 "cache", "timezone", "components")
+                 "cache", "timezone", "components", "wp_version", "wp_memory_limit", "wp_max_memory_limit",
+                 "wp_debug", "wp_debug_log", "post_install", "site-config")
 CREATE_INPUT_LIMIT = 1024 * 1024
 
 
@@ -338,7 +343,7 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
     """
     if len(fields) != len(CREATE_FIELDS):
         raise ValueError("Incomplete site creation settings")
-    data = b"v1\0" + "\0".join(fields).encode()
+    data = b"v2\0" + "\0".join(fields).encode()
     with closing(get_connection(db_path)) as conn, conn:
         conn.execute("INSERT INTO pending_site_accounts(domain,user,token,settings) VALUES(?,?,?,?)",
                      (domain, user, token, data))
@@ -383,6 +388,24 @@ def creation_id(db_path: str, domain: str, user: str, token: str) -> int:
         return number
 
 
+def creation_values(data: object) -> list[str]:
+    """Decode a protected creation reservation before replay or registration.
+    Why: Existing v1 reservations used the stock WordPress configuration.
+    Args: data is the SQLite blob from the pending account.
+    How: Check the version and field count and expand only the historical layout with its original defaults.
+    Returns: Ordered creation fields or ValueError for a damaged or unsupported reservation.
+    """
+    if not isinstance(data, bytes) or len(data) > CREATE_INPUT_LIMIT + 3:
+        raise ValueError("Invalid pending site settings")
+    version, _, payload = data.partition(b"\0")
+    fields = payload.decode().split("\0")
+    if version == b"v1" and len(fields) == 15:
+        fields.extend(["latest", "", "", "0", "1", "", ""])
+    elif version != b"v2" or len(fields) != len(CREATE_FIELDS):
+        raise ValueError("Incomplete pending site settings")
+    return fields
+
+
 def original_creation(db_path: str, domain: str, options: list[str]) -> list[str]:
     """Read the original site settings or authorize profile resolution for a new site.
     Why: A changed profile or explicit override must not silently change a pending installation.
@@ -406,11 +429,9 @@ def original_creation(db_path: str, domain: str, options: list[str]) -> list[str
     data: object = rows[0][0]
     if data is None:
         raise ValueError(f"Legacy site {domain}: original settings are unavailable. Pending site preserved for operator review.")
-    if not isinstance(data, bytes) or not data.startswith(b"v1\0") or len(data) > CREATE_INPUT_LIMIT + 3:
+    if not isinstance(data, bytes):
         raise ValueError("Invalid pending site settings")
-    fields = data[3:].decode().split("\0")
-    if len(fields) != len(CREATE_FIELDS):
-        raise ValueError("Incomplete pending site settings")
+    fields = creation_values(data)
     saved = dict(zip(CREATE_FIELDS, fields, strict=True))
     supplied: dict[str, str] = {}
     for option in options:
@@ -419,7 +440,7 @@ def original_creation(db_path: str, domain: str, options: list[str]) -> list[str
             supplied[key] = "1"
         elif option == "--cf" or (key == "cf" and separator):
             supplied[key] = "1" if option == "--cf" or value == "on" else "0"
-        elif separator and key in CREATE_FIELDS[:12]:
+        elif separator and (key in CREATE_FIELDS[:12] or key == "site-config" and data.startswith(b"v2\0")):
             supplied[key] = value
     for key, value in supplied.items():
         if saved[key] != value:
@@ -507,6 +528,8 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
         raise ValueError("Expected all 18 site registration fields")
     with closing(get_connection(db_path)) as conn, conn:
         returning = "site_id,tenant_limits" if fields[3] == "tenant-master" else "site_id"
+        if any(row[1] == "settings" for row in conn.execute("PRAGMA table_info(pending_site_accounts)")):
+            returning += ",settings"
         claim = conn.execute(f"DELETE FROM pending_site_accounts WHERE domain=? AND user=? AND token=? RETURNING {returning}",
                              (fields[0], fields[1], token)).fetchone()
         if claim is None:
@@ -515,6 +538,18 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
             (id,domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,
              site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (claim[0], *fields)).lastrowid
+        if "settings" in claim.keys() and claim["settings"] is not None:
+            saved = dict(zip(CREATE_FIELDS, creation_values(claim["settings"]), strict=True))
+            document: dict[str, object] = {key.replace("-", "_"): saved[key] for key in (
+                "profile", "admin-user", "admin-email", "php", "pool-mode", "memory-limit", "site-title",
+                "placement", "cache", "timezone", "wp_memory_limit", "wp_max_memory_limit")}
+            document["max_children"] = int(saved["max-children"])
+            for key in ("cf", "acme-staging", "wp_debug", "wp_debug_log"):
+                document[key.replace("-", "_")] = saved[key] == "1"
+            document["post_install"] = saved["post_install"].splitlines()
+            document["components"] = saved["components"].splitlines()
+            document["wp_version"] = fields[16]
+            conn.execute("UPDATE sites SET creation_settings=? WHERE id=?", (json.dumps(document), site_id))
         if fields[3] == "tenant-master":
             if claim[0] is None or not claim[1]:
                 raise ValueError("Missing admitted tenant runtime")

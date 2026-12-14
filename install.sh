@@ -53,6 +53,9 @@ HAS_CHECKPOINT=0
 CONFIG_PATH=""
 CLI_PHP=""
 PRIMARY_PHP=""
+CLI_DATABASE=""
+DATABASE=""
+DATABASE_PATTERN='^mariadb:10\.(6|11)$'
 PRINT_CONFIG=0
 DEFAULT_PHP="8.5"
 PHP_SERIES_PATTERN='^[1-9][0-9]?\.(0|[1-9][0-9]?)$'
@@ -93,12 +96,12 @@ bootstrap_check_settings_directory() {
 
 # Read the private host policy once, including on base systems without Python.
 # Args: $1 is a path to a private, operator-owned settings file of at most 4096 bytes.
-# Stdout: none. Sets FILE_PHP and FILE_CHECKPOINT on success.
+# Stdout: none. Sets FILE_PHP, FILE_DATABASE and FILE_CHECKPOINT on success.
 # Returns: zero for a valid version 1 file. Invalid input exits before host mutation.
 bootstrap_read_settings() {
     local file line body version="" seen_checkpoint=0
     local LC_ALL=C
-    FILE_PHP="" FILE_CHECKPOINT=""
+    FILE_PHP="" FILE_DATABASE="" FILE_CHECKPOINT=""
     file=$1
     [[ "$file" == /* ]] || file="$PWD/$file"
     [[ -f "$file" && ! -L "$file" ]] ||
@@ -119,6 +122,9 @@ bootstrap_read_settings() {
             php=*) [[ -z "$FILE_PHP" && ${line#php=} =~ $PHP_SERIES_PATTERN ]] ||
                        bootstrap_input_error "Invalid or repeated PHP series in settings."
                    FILE_PHP=${line#php=} ;;
+            database=*) [[ -z "$FILE_DATABASE" && ${line#*=} =~ $DATABASE_PATTERN ]] ||
+                bootstrap_input_error "Invalid or repeated database selection."
+                FILE_DATABASE=${line#*=} ;;
             exact-checkpoint=*) [[ "$seen_checkpoint" == 0 && ${line#*=} =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ ]] ||
                                     bootstrap_input_error "Invalid or repeated checkpoint in settings."
                                 FILE_CHECKPOINT=${line#*=}; seen_checkpoint=1 ;;
@@ -134,6 +140,7 @@ bootstrap_read_settings() {
 # Returns: zero on success or a write failure from printf.
 bootstrap_print_settings() {
     printf 'version=1\nphp=%s\n' "$PRIMARY_PHP" || return 1
+    if [[ -n "$DATABASE" ]]; then printf 'database=%s\n' "$DATABASE" || return 1; fi
     if [[ -n "$CHECKPOINT" ]]; then printf 'exact-checkpoint=%s\n' "$CHECKPOINT"; fi
 }
 
@@ -146,9 +153,12 @@ bootstrap_resume_settings() {
     bootstrap_read_settings "$PENDING_SETTINGS"
     [[ -z "$PRIMARY_PHP" || "$PRIMARY_PHP" == "$FILE_PHP" ]] ||
         bootstrap_input_error "PHP selection conflicts with the unfinished installation."
+    [[ -z "$DATABASE" || "$DATABASE" == "$FILE_DATABASE" ]] ||
+        bootstrap_input_error "Database selection conflicts with the unfinished installation."
     [[ "$HAS_CHECKPOINT" == 0 || "$CHECKPOINT" == "$FILE_CHECKPOINT" ]] ||
         bootstrap_input_error "Checkpoint conflicts with the unfinished installation."
     PRIMARY_PHP=$FILE_PHP
+    DATABASE=$FILE_DATABASE
     CHECKPOINT=$FILE_CHECKPOINT
     if [[ -n "$CHECKPOINT" ]]; then HAS_CHECKPOINT=1; fi
 }
@@ -157,7 +167,7 @@ while (( $# )); do
     arg=$1
     shift
     case "$arg" in
-        --config|--php)
+        --config|--php|--database)
             [[ $# -gt 0 && -n "$1" && "$1" != --* ]] || bootstrap_input_error "Missing installer option value."
             arg="$arg=$1"; shift ;;
     esac
@@ -167,6 +177,9 @@ while (( $# )); do
         --php=*) [[ -z "$CLI_PHP" && ${arg#*=} =~ $PHP_SERIES_PATTERN ]] ||
                      bootstrap_input_error "Expected a single numeric PHP series (for example 8.4)."
                  CLI_PHP=${arg#*=} ;;
+        --database=*) [[ -z "$CLI_DATABASE" && ${arg#*=} =~ $DATABASE_PATTERN ]] ||
+            bootstrap_input_error "Select one database (mariadb:10.6 or mariadb:10.11)."
+            CLI_DATABASE=${arg#*=} ;;
         --dry-run) DRY_RUN=1 ;;
         --print-config) PRINT_CONFIG=1 ;;
         --non-interactive) NON_INTERACTIVE=1 ;;
@@ -176,21 +189,23 @@ while (( $# )); do
                               CHECKPOINT=${arg#*=}; HAS_CHECKPOINT=1 ;;
         --exact-checkpoint) bootstrap_input_error "Use --exact-checkpoint=<verified-checkpoint-id>." ;;
         -h|--help)
-            echo 'Usage: install.sh [--config FILE] [--php SERIES] [--non-interactive] [--print-config | --dry-run] [--exact-checkpoint=ID]'
+            echo 'Usage: install.sh [--config FILE] [--php SERIES] [--database mariadb:SERIES] [--non-interactive] [--print-config | --dry-run] [--exact-checkpoint=ID]'
             echo '       install.sh --recover [--accept-package-changes]'
             exit 0 ;;
         *) bootstrap_input_error "Unknown installer argument. See install.sh --help." ;;
     esac
 done
-if (( RECOVER )) && [[ -n "$CONFIG_PATH$CLI_PHP" || "$PRINT_CONFIG" == 1 ]]; then
+if (( RECOVER )) && [[ -n "$CONFIG_PATH$CLI_PHP$CLI_DATABASE" || "$PRINT_CONFIG" == 1 ]]; then
     bootstrap_input_error "Standalone recovery uses its original settings."
 fi
 if [[ -n "$CONFIG_PATH" ]]; then
     bootstrap_read_settings "$CONFIG_PATH"
     PRIMARY_PHP=$FILE_PHP
+    DATABASE=$FILE_DATABASE
     if [[ "$HAS_CHECKPOINT" == 0 && -n "$FILE_CHECKPOINT" ]]; then CHECKPOINT=$FILE_CHECKPOINT; HAS_CHECKPOINT=1; fi
 fi
 if [[ -n "$CLI_PHP" ]]; then PRIMARY_PHP=$CLI_PHP; fi
+if [[ -n "$CLI_DATABASE" ]]; then DATABASE=$CLI_DATABASE; fi
 if { [ "$ACCEPT_PACKAGES" -eq 1 ] && [ "$RECOVER" -eq 0 ]; } ||
    { [ "$RECOVER" -eq 1 ] && [ "$DRY_RUN" -eq 1 ]; }; then
     echo "ERROR: Package-state acceptance requires standalone recovery without --dry-run." >&2
@@ -519,6 +534,19 @@ bootstrap_confirm() {
     PRIMARY_PHP=${PRIMARY_PHP:-$DEFAULT_PHP}
     [[ "$PRIMARY_PHP" =~ $PHP_SERIES_PATTERN ]] || bootstrap_input_error "Invalid PHP series."
     printf 'Selected primary PHP: %s\n' "$PRIMARY_PHP"
+    if [[ -n "$DATABASE" ]]; then
+        local installed
+        if command -v mariadbd >/dev/null; then
+            installed=$(bootstrap_external mariadbd --no-defaults --version) ||
+                bootstrap_input_error "Cannot verify installed MariaDB."
+            [[ "$installed" == *"Ver ${DATABASE#*:}."*MariaDB* ]] ||
+                bootstrap_input_error "Selected series conflicts with installed database."
+        elif command -v mysqld >/dev/null || [[ -d /var/lib/mysql/mysql ]] ||
+            [[ "${VERSION_ID:-}:$DATABASE" != 24.04:mariadb:10.11 && "${VERSION_ID:-}:$DATABASE" != 22.04:mariadb:10.6 ]]; then
+            bootstrap_input_error "Cannot verify a compatible database on this host."
+        fi
+        printf 'Selected database: %s\n' "$DATABASE"
+    fi
     if [[ "$NON_INTERACTIVE" == 0 && "$DRY_RUN" == 0 ]]; then
         IFS= read -r -p 'Prepare packages, deploy LeanStack and apply host tuning? [y/N] ' answer </dev/tty &&
             [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || return 130
@@ -706,6 +734,7 @@ if [ -f "${INSTALL_DIR}/installer/tui.py" ]; then
     fi
     echo -e "${GREEN}🚀 Initializing LeanStack Hardware Prober & Installer TUI...${NC}\n"
     TUI_ARGS=()
+    if [[ -n "$DATABASE" ]]; then TUI_ARGS+=("--database=$DATABASE"); fi
     if [[ -f "$PENDING_SETTINGS" ]]; then TUI_ARGS+=(--retain-tuning); fi
     TUI_ARGS+=(--php "$PRIMARY_PHP" --non-interactive)
     if (( DRY_RUN )); then TUI_ARGS+=(--dry-run); fi

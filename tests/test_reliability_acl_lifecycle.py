@@ -33,6 +33,8 @@ class SiteAclLifecycleTests(unittest.TestCase):
         self.fixture.env['LEANSTACK_SIMULATE_RAM'] = '8192'
         self.fixture.env['LEANSTACK_SIMULATE_CORES'] = '8'
         self.root, self.host = self.fixture.root, self.fixture.host
+        # The public template retains its literal /home token in the remapped payload.
+        self.fixture.edit('lsctl', str(self.host) + '/home/{{USER_NAME}}/', '/home/{{USER_NAME}}/')
         (self.host / 'home').mkdir(mode=0o755)
         (self.host / 'var/lib/angie').mkdir(mode=0o755, parents=True)
         self.user_deleted = self.root / 'user-deleted'
@@ -131,7 +133,8 @@ exec /usr/bin/getent "$@"''')
         args = ('site:create', '--domain=interrupted.example.test')
         # Recovery must remain possible even when the source profile is removed.
         self.fixture.env['LEANSTACK_PROFILES'] = str(self.root / 'removed-profiles.yaml')
-        for option in ('--placement=shared', '--php=8.4', '--profile=woocommerce', '--admin-pass=fixture-changed'):
+        for option in ('--placement=shared', '--php=8.4', '--profile=woocommerce', '--site-config=/changed.yaml',
+                       '--admin-pass=fixture-changed'):
             result = self.fixture.control('lsctl', *args, option)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('conflict', result.stderr.lower())
@@ -155,6 +158,49 @@ exec /usr/bin/getent "$@"''')
         with closing(sqlite3.connect(self.fixture.env["LEANSTACK_DB"])) as db:
             row = db.execute("SELECT user,profile_used,admin_user,reserved_workers FROM sites").fetchone()
         self.assertEqual(row, (user, "studio", "original_operator", 1))
+        self.unchanged_other()
+
+    def test_changed_agency_profile_keeps_original_wordpress_settings_and_private_password(self):
+        policy = self.root / "agency.yaml"
+        original = ('studio:\n  schema_version: 1\n  php: "8.5"\n  max_children: 1\n'
+                    '  placement: dedicated\n  wp_version: "6.8.1"\n  wp_memory_limit: 64M\n'
+                    '  wp_max_memory_limit: 128M\n  wp_debug: true\n  timezone: Asia/Kolkata\n'
+                    '  post_install:\n    - close_comments\n')
+        policy.write_text(original)
+        policy.chmod(0o600)
+        master = self.host / 'opt/templates/wordpress'
+        (master / 'wp-includes').mkdir(parents=True)
+        (master / 'wp-settings.php').touch()
+        (master / 'wp-includes/version.php').write_text("$wp_version = '6.8.1';\n")
+        secret = 'gate-one-private'
+        _, user = self.interrupt_account_creation("--profile=studio", f"--site-config={policy}",
+                                                  "--admin-pass-stdin", input_text=secret + "\n")
+        policy.write_text(original.replace("64M", "32M").replace("true", "false")
+                          .replace("close_comments", "discourage_search").replace("6.8.1", "6.8.2"))
+        args = ("lsctl", "site:create", "--domain=interrupted.example.test")
+        self.fixture.stub('systemd-run', 'case "$*" in *"option get default_comment_status"*) echo open;; esac')
+        failed = self.fixture.control(*args)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("action verification failed", failed.stderr)
+        self.assertEqual(self.rows(), [])
+        self.fixture.stub('systemd-run', 'case "$*" in *"option get default_comment_status"*) echo closed;; esac')
+        self.fixture.assert_ok(self.fixture.control(*args))
+        result = self.fixture.control('lsctl', 'site:info', 'interrupted.example.test', '--json')
+        self.fixture.assert_ok(result)
+        self.assertNotIn(secret, failed.stderr + failed.stdout + result.stdout + result.stderr)
+        info = json.loads(result.stdout)
+        self.assertEqual(info['wp_version'], '6.8.1')
+        saved = info['creation_settings']
+        self.assertNotIn('admin_pass', saved)
+        self.assertEqual(saved['wp_memory_limit'], '64M')
+        self.assertEqual(saved['post_install'], ['close_comments'])
+        self.assertTrue(saved['wp_debug'])
+        self.assertEqual(saved['timezone'], 'Asia/Kolkata')
+        config = (self.host / 'home' / user / 'htdocs/wp-config.php').read_text()
+        self.assertIn("define( 'WP_MEMORY_LIMIT', '64M' );", config)
+        self.assertIn("define( 'WP_MAX_MEMORY_LIMIT', '128M' );", config)
+        self.assertIn("define( 'WP_DEBUG', true );", config)
+        self.assertIn("define( 'WP_DEBUG_DISPLAY', false );", config)
         self.unchanged_other()
 
     def test_private_password_input_survives_an_interrupted_creation(self):

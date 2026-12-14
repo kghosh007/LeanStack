@@ -286,7 +286,7 @@ require_package_pool() {
 create_registration_fields() {
     printf '%s\0' "$DOMAIN" "$USER_NAME" "$PHP_VER" "$POOL_TYPE" "$POOL_MODE" "$MEMORY_LIMIT" \
         "$TABLE_PREFIX" "$IS_CF" "$PROFILE" "$WEB_ROOT" "$DB_NAME" "$DB_USER" \
-        "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "latest" "$CACHE_KEY_SALT"
+        "$DB_PASS" "$ADMIN_USER" "$ADMIN_PASS" "$ADMIN_EMAIL" "${WP_VERSION:-latest}" "$CACHE_KEY_SALT"
 }
 
 # Bind a checked shared activation to the pending account and its three root-owned files.
@@ -578,13 +578,15 @@ create_resolve_settings() {
     local reader=creation-settings source="$PROFILES_FILE"
     if [[ -n "$SITE_CONFIG" ]]; then reader=agency-settings; source=$SITE_CONFIG; fi
     local -a values
-    mapfile -d '' -t values < <(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" "$reader" "$source" "$PROFILE")
-    (( ${#values[@]} == 12 )) || { echo "ERROR: Could not resolve site profile settings." >&2; return 1; }
+    mapfile -d '' -t values < <(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" "$reader" "$source" "$PROFILE" "${CLI_MEM_LIMIT-}")
+    (( ${#values[@]} == 18 )) || { echo "ERROR: Could not resolve site profile settings." >&2; return 1; }
     P_ADMIN_USER=${values[0]} P_ADMIN_EMAIL=${values[1]} P_ADMIN_PASS=${values[2]} P_PHP=${values[3]}
     P_POOL_MODE=${values[4]} P_MEM=${values[5]} P_TIMEZONE=${values[6]} P_CACHE=${values[7]}
     P_CF=${values[8]} COMPONENTS=${values[9]}
     PLACEMENT=${PLACEMENT-${values[10]}}
     CLI_MAX_CHILDREN=${CLI_MAX_CHILDREN:-${values[11]}}
+    WP_VERSION=${values[12]} WP_MEMORY=${values[13]} WP_MAX_MEMORY=${values[14]}
+    WP_DEBUG=${values[15]} WP_DEBUG_LOG=${values[16]} POST_INSTALL=${values[17]}
     case "$PLACEMENT" in
         shared) ;;
         dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; return 1; } ;;
@@ -596,12 +598,20 @@ create_resolve_settings() {
         ondemand|dynamic|static) ;;
         *) echo "ERROR: invalid pool mode '$POOL_MODE'." >&2; exit 1 ;;
     esac
+    if [[ -n "$SITE_CONFIG" && "$PLACEMENT" == shared && "$POOL_MODE" != ondemand ]]; then
+        echo "ERROR: Shared agency profiles require ondemand pools." >&2
+        return 1
+    fi
     MEMORY_LIMIT="${CLI_MEM_LIMIT-$P_MEM}"
     MEMORY_SOURCE="profile ${PROFILE} memory_limit"
     if [ "${CLI_MEM_LIMIT+x}" ]; then MEMORY_SOURCE="--memory-limit"; fi
     leanstack_maintenance_external python3 "${LIB_DIR}/capacity.py" memory-limit "$MEMORY_LIMIT" \
         "$MEMORY_SOURCE" >/dev/null || exit 1
     [[ "$COMMAND" != site:capacity ]] || return 0
+    if [[ "$WP_VERSION" == latest && -f "$WP_MASTER_TEMPLATE/wp-includes/version.php" ]]; then
+        WP_VERSION=$(create_core_version "$WP_MASTER_TEMPLATE") ||
+            { echo "ERROR: Cannot resolve the local WordPress release." >&2; return 1; }
+    fi
     ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
     if [[ -n "$ADMIN_USER" && ( "${ADMIN_USER,,}" == admin || ! "$ADMIN_USER" =~ ^[a-zA-Z0-9_.-]+$ ) ]]; then
         echo "ERROR: Select a valid WordPress administrator name other than admin." >&2
@@ -762,6 +772,18 @@ create_core_digest() {
     } | sha256sum
 }
 
+# Read a release declaration without executing PHP from the core tree.
+# Args: $1 is a protected master or staged WordPress directory.
+# Stdout: a single stable release number.
+# Returns: nonzero if the file or declaration is missing or ambiguous.
+create_core_version() {
+    local release
+    [[ -f "$1/wp-includes/version.php" ]] || return 1
+    release=$(sed -nE "s/^[$]wp_version[[:space:]]*=[[:space:]]*'([0-9.]+)';.*/\\1/p" "$1/wp-includes/version.php") || return 1
+    [[ "$release" =~ ^[1-9][0-9]?\.[0-9]{1,2}(\.[0-9]{1,3})?$ ]] || return 1
+    printf '%s\n' "$release"
+}
+
 # Prepare WordPress inside the private stage and publish the complete document root by rename.
 # Args: $1 is the absolute htdocs path under the verified home. The caller holds the maintenance lease.
 # Stdout: progress during download. Keep the directory identity and completed digest for replay.
@@ -827,17 +849,29 @@ create_publish_webroot() {
         CREATE_STAGE="WordPress core download for $DOMAIN"
         CREATE_USER=1
         CREATE_DIRS+=("$CREATE_HOME_SLOT")
-        if [[ -d "$WP_MASTER_TEMPLATE" && -f "$WP_MASTER_TEMPLATE/wp-settings.php" ]]; then
+        if [[ -d "$WP_MASTER_TEMPLATE" && -f "$WP_MASTER_TEMPLATE/wp-settings.php" ]] &&
+            [[ "$WP_VERSION" == latest || "$(create_core_version "$WP_MASTER_TEMPLATE")" == "$WP_VERSION" ]]; then
             leanstack_maintenance_external cp -a "${WP_MASTER_TEMPLATE}/"* "${staged}/"
         else
             echo ">>> Downloading WordPress Core via WP-CLI..."
-            leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="$staged" --allow-root >/dev/null
+            local -a version_args=()
+            if [[ "$WP_VERSION" != latest ]]; then version_args+=("--version=$WP_VERSION"); fi
+            leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="$staged" "${version_args[@]}" --allow-root >/dev/null
         fi
         create_core_digest "$staged" > "$partial"
         mv -T -- "$partial" "$ready"
         # Retain the verified tree if a conflicting public path prevents the handoff.
         CREATE_USER=0
         unset 'CREATE_DIRS[-1]'
+    fi
+    local installed
+    if installed=$(create_core_version "$directory"); then
+        [[ "$WP_VERSION" == latest || "$WP_VERSION" == "$installed" ]] ||
+            { echo "ERROR: WordPress release conflicts with the reservation." >&2; return 1; }
+        WP_VERSION=$installed
+    elif [[ "$WP_VERSION" != latest || -z "${LEANSTACK_ROOT:-}" ]]; then
+        echo "ERROR: Cannot verify the staged WordPress release." >&2
+        return 1
     fi
     if [[ "$published" == 0 ]]; then
         mv -nT -- "$staged" "$target"
@@ -976,6 +1010,18 @@ create_publish_wp_config() (
         [SALT_KEYS]="$SALT_KEYS"
     )
     template=$(<"$1") || return 1
+    if [[ -n "${WP_MEMORY:-}" ]]; then
+        local debug=false log=false memory
+        local stock_debug="define( 'WP_DEBUG', false );"
+        local stock_log="define( 'WP_DEBUG_LOG', '/home/{{USER_NAME}}/logs/wp-debug.log' );"
+        [[ "$template" == *"$stock_debug"* && "$template" == *"$stock_log"* ]] ||
+            { echo "ERROR: WordPress template lacks managed debug settings." >&2; return 1; }
+        if [[ "$WP_DEBUG" == 1 ]]; then debug=true; fi
+        if [[ "$WP_DEBUG_LOG" == 1 ]]; then log="'/home/$USER_NAME/logs/wp-debug.log'"; fi
+        printf -v memory "define( 'WP_MEMORY_LIMIT', '%s' );\ndefine( 'WP_MAX_MEMORY_LIMIT', '%s' );\n" "$WP_MEMORY" "$WP_MAX_MEMORY"
+        template=${template/"$stock_debug"/"${memory}define( 'WP_DEBUG', $debug );"}
+        template=${template/"$stock_log"/"define( 'WP_DEBUG_LOG', $log );"}
+    fi
     # Bash performs literal replacement in-process. A spawned renderer would expose
     # passwords and salts if they were supplied as command arguments.
     for key in "${!fields[@]}"; do
@@ -994,6 +1040,8 @@ create_publish_wp_config() (
 run_provisioning_wp() {
     local user="$1"
     shift
+    local -a deadline=()
+    if [[ "$1" == option ]]; then deadline=(-p RuntimeMaxSec=60s); fi
     local -a payload=(/bin/sh -ec '
         IFS= read -r membership < /proc/self/cgroup
         group=/$2/ls-wp-provision.service
@@ -1018,7 +1066,7 @@ run_provisioning_wp() {
         --unit=ls-wp-provision.service --slice="${PROVISIONING_SLICE##*/}" --uid="$user" --working-directory="$WEB_ROOT" \
         -p "ExecStartPre=+/usr/bin/test /proc/$CREATE_OWNER/fd/${_LEANSTACK_MAINTENANCE_OWNED_FD:?} -ef /run/ls-maintenance.lock" \
         -p "MemoryMax=$PROVISIONING_BYTES" -p MemorySwapMax=0 -p OOMPolicy=kill -p NoNewPrivileges=yes \
-        -- "${payload[@]//\$/\$\$}"
+        "${deadline[@]}" -- "${payload[@]//\$/\$\$}"
 }
 
 # Notify the validated administrator after the registration commits.
@@ -2650,7 +2698,18 @@ EOF
         CLI_CF=""
         CLI_TITLE=""
 
+        seen_options=" "
         for arg in "${@:2}"; do
+            option=${arg%%=*}
+            case "$arg" in
+                --php=|--pool-mode=|--profile=|--admin-user=|--admin-email=|--site-title=)
+                    echo "ERROR: Empty site option." >&2; exit 1 ;;
+            esac
+            if [[ "$seen_options" == *" $option "* ]]; then
+                echo "ERROR: Repeated site option." >&2
+                exit 1
+            fi
+            seen_options+="$option "
             if [[ "$COMMAND" == site:capacity ]]; then
                 case "$arg" in
                     --domain=*|--profile=*|--site-config=*|--placement=*|--php=*|--pool-mode=*|--memory-limit=*|--max-children=*|--json) ;;
@@ -2685,7 +2744,8 @@ EOF
                 --memory-limit=*) CLI_MEM_LIMIT="${arg#*=}" ;;
                 --max-children=*) CLI_MAX_CHILDREN="${arg#*=}"; [ -n "$CLI_MAX_CHILDREN" ] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
                 --cf) CLI_CF=1 ;;
-                --cf=*) [ "${arg#*=}" == "on" ] && CLI_CF=1 || CLI_CF=0 ;;
+                --cf=on) CLI_CF=1 ;;
+                --cf=off) CLI_CF=0 ;;
                 --site-title=*) CLI_TITLE="${arg#*=}" ;;
                 -*) printf "ERROR: Unknown site creation option '%s'.\n" "${arg%%=*}" >&2; exit 1 ;;
                 *) echo "ERROR: Unexpected positional argument for site creation. Use --domain=NAME." >&2; exit 1 ;;
@@ -2708,11 +2768,20 @@ EOF
             echo "ERROR: Invalid admin username format." >&2
             exit 1
         fi
+        if [[ -n "$SITE_CONFIG" && "$password_source" == argument ]]; then
+            echo "ERROR: Use --admin-pass-stdin with an agency file." >&2
+            exit 1
+        fi
+        if [[ -n "$CLI_MAX_CHILDREN" && ! "$CLI_MAX_CHILDREN" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "ERROR: --max-children requires a positive integer of at most nine digits." >&2
+            exit 1
+        fi
         if [[ "$password_source" == stdin ]]; then create_read_admin_password || exit 1; fi
 
         # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
         create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
-                       IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS)
+                       IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS
+                       WP_VERSION WP_MEMORY WP_MAX_MEMORY WP_DEBUG WP_DEBUG_LOG POST_INSTALL SITE_CONFIG)
         mapfile -d '' -t saved < <({
             printf '%s\0' "$@"
             if [[ "$password_source" == stdin ]]; then printf '%s\0' "--admin-pass=$CLI_ADMIN_PASS"; fi
@@ -3152,6 +3221,8 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
 
         # WP-CLI Core Installation
         CREATE_STAGE="WordPress installation for $DOMAIN"
+        # Some WP-CLI releases echo the completed prompt, including the password.
+        # Keep both credential-consuming commands private. The EXIT trap reports stage and status.
         run_provisioning_wp "$USER_NAME" core install \
             --path="${WEB_ROOT}" \
             --url="https://${DOMAIN}" \
@@ -3159,7 +3230,7 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             --admin_user="${ADMIN_USER}" \
             --prompt=admin_password \
             --admin_email="${ADMIN_EMAIL}" \
-            --skip-email <<< "${ADMIN_PASS}"
+            --skip-email <<< "${ADMIN_PASS}" >/dev/null 2>&1 || exit $?
 
         # WP-CLI can slash the prompted password before wp_install hashes it.
         # This database and administrator belong to the site just created. Read
@@ -3179,10 +3250,11 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                         WP_CLI::error("Fresh WordPress administrator password readback failed.");
                     }
                 }
-            '
+            ' >/dev/null 2>&1 || exit $?
 
         # Set Timezone
-        run_provisioning_wp "$USER_NAME" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}" 2>/dev/null || true
+        CREATE_STAGE="WordPress timezone for $DOMAIN"
+        run_provisioning_wp "$USER_NAME" option update timezone_string "$TIMEZONE" --path="${WEB_ROOT}"
 
         # A fresh WP-CLI process must see each required activation before registration.
         while IFS=$'\t' read -r kind slug required; do
@@ -3204,6 +3276,20 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 leanstack_maintenance_external python3 -I "${LIB_DIR}/tenant_file.py" --object-cache "$USER_NAME" "$WEB_ROOT"
             fi
         done <<< "$COMPONENTS"
+
+        # Only idempotent, fixed option writes may be selected by an agency.
+        while IFS= read -r action; do
+            case "$action" in
+                "") continue ;;
+                discourage_search) key=blog_public value=0 ;;
+                close_comments) key=default_comment_status value=closed ;;
+                *) echo "ERROR: Invalid saved WordPress action." >&2; exit 1 ;;
+            esac
+            CREATE_STAGE="WordPress $action for $DOMAIN"
+            run_provisioning_wp "$USER_NAME" option update "$key" "$value" --path="$WEB_ROOT"
+            observed=$(run_provisioning_wp "$USER_NAME" option get "$key" --path="$WEB_ROOT")
+            [[ "$observed" == "$value" ]] || { echo "ERROR: WordPress action verification failed." >&2; exit 1; }
+        done <<< "$POST_INSTALL"
 
         # Re-enforce tenant web root group permissions after WP-CLI plugins & theme installations
         chown -R "${USER_NAME}:www-data" "$WEB_ROOT"

@@ -22,6 +22,17 @@ from installer.probe import HardwareProbe, TuningCalculator
 
 
 class MemoryCapacityTests(unittest.TestCase):
+    def test_mariadb_reserves_larger_live_or_pending_buffers(self):
+        live = "".join(f"{name}\t{128*MIB}\n" for name in capacity.MARIADB_BUFFERS.values())
+        pending = "--innodb_buffer_pool_size=64M\n--innodb-buffer-pool-size=1G\n--aria_pagecache_buffer_size=64M\n"
+        with mock.patch.object(capacity.subprocess, "run", side_effect=[
+                SimpleNamespace(stdout=live), SimpleNamespace(stdout=pending)]) as run:
+            buffers = capacity._mariadb_reservations(Path("/"), {})
+        self.assertEqual(buffers["innodb_buffer_pool"], 1024*MIB)
+        self.assertEqual(buffers["aria_pagecache"], 128*MIB)
+        self.assertEqual(buffers["key_buffer"], 128*MIB)
+        self.assertEqual(run.call_args.args[0], ["my_print_defaults", "--mysqld"])
+
     def test_tenant_ceiling_preserves_service_floor_and_checks_all_jobs(self):
         services = {"os_and_control": 256*MIB, "tenant_ceiling": 1024*MIB, "tenant_fpm_allowance": 256*MIB}
         instances = {"8.3": FpmInstance(), "8.3-dedicated-one": FpmInstance()}

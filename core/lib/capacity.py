@@ -994,10 +994,10 @@ def _mariadb_buffer_bytes(options: Mapping[str, object], source: Path) -> dict[s
 
 def _mariadb_reservations(root: Path, defaults: Mapping[str, object]) -> dict[str, int]:
     """Read MariaDB buffer reservations for this host.
-    Why: The running service may supersede package defaults.
-    Args: root identifies the host and defaults supplies calculator values for fixtures.
-    How: Query effective variables locally or overlay the selected fixture configuration.
-    Returns: Global buffer sizes in bytes. Incomplete native output or failed queries propagate.
+    Why: A pending restart must not make already committed host memory appear available.
+    Args: root selects the host and defaults supplies calculator values for offline fixtures.
+    How: Compare live SQL buffers with MariaDB startup options or overlay offline configuration.
+    Returns: The larger byte count per buffer. Incomplete or invalid observations stop admission.
     """
     options = dict(defaults)
     source = root / "etc/mysql"
@@ -1008,6 +1008,16 @@ def _mariadb_reservations(root: Path, defaults: Mapping[str, object]) -> dict[st
         options = {key: value for key, value in (line.split("\t", 1) for line in result.stdout.splitlines())}
         if not all(name in options for name in MARIADB_BUFFERS.values()):
             raise ValueError(f"{source}: incomplete MariaDB effective buffer settings")
+        live = _mariadb_buffer_bytes(options, source)
+        startup = subprocess.run(["my_print_defaults", "--mysqld"], capture_output=True, text=True,
+                                 timeout=5, check=True)
+        for line in startup.stdout.splitlines():
+            key, separator, value = line.removeprefix("--").partition("=")
+            key = key.replace("-", "_")
+            if separator and key in MARIADB_BUFFERS.values():
+                options[key] = value
+        pending = _mariadb_buffer_bytes(options, source)
+        return {key: max(size, pending[key]) for key, size in live.items()}
     else:
         for directory in (source / "conf.d", source / "mariadb.conf.d"):
             for file in sorted(directory.glob("*.cnf")):

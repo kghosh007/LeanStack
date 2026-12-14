@@ -550,6 +550,19 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             self.changes['cp-cron.service'] = dict(DropInPaths=str(dropin))
             self.capture()
 
+    def test_running_cron_gets_one_fresh_observation_before_snapshot(self):
+        running = dict(ActiveState='activating', SubState='start', Job='42', MainPID='321', InvocationID='a' * 32)
+        self.changes['cp-cron.service'] = running
+        with mock.patch('time.sleep') as wait, self.assertRaises(RuntimeError):
+            self.capture()
+        wait.assert_called_once_with(1)
+        self.assertNotIn('manager_observations', self.transaction.record)
+        with mock.patch('time.sleep', side_effect=lambda _: self.changes.clear()) as wait:
+            observed = self.capture()
+        wait.assert_called_once_with(1)
+        self.assertEqual(observed['units']['cp-cron.service']['ActiveState'], 'inactive')
+        self.assertEqual(self.transaction.record['manager_observations'], [observed])
+
     def test_background_only_observation_skips_unrelated_running_cron_jobs(self):
         self.changes['cp-cron.service'] = dict(Job='42')
         observation = deployment.snapshot_background_units(self.transaction, background_only=True)

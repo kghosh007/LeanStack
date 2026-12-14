@@ -1768,11 +1768,12 @@ def read_background_runtime(directory: str | Path, lock: "MaintenanceLock") -> R
     return result
 
 
-def _read_background_units(transaction: "ConfigTransaction", *, background_only: bool = False) -> "ManagerObservation":
+def _read_background_units(transaction: "ConfigTransaction", *, background_only: bool = False,
+                           retry_cron: bool = False) -> "ManagerObservation":
     """Read bounded current manager facts without writing an operation journal.
     Why: Manager observations must correspond to the validated files and boot.
-    Args: transaction supplies the native scope and lease, and background_only limits the set to activation units.
-    How: Read bounded systemctl properties, validate each identity and recheck boot and file inputs.
+    Args: transaction supplies scope and lease, background_only selects activation units and retry_cron allows one fresh snapshot.
+    How: Read bounded systemctl properties and verify identities, files and boot. Discard a snapshot that overlaps a short cron job.
     Returns: Verified manager observation. A query error or changed scope raises.
     """
     import subprocess
@@ -1804,6 +1805,14 @@ def _read_background_units(transaction: "ConfigTransaction", *, background_only:
                     raise ValueError('Incomplete manager properties')
         except (OSError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f'Background manager query failed for {name}; activation refused') from None
+        if (retry_cron and name in ('cp-cron.service', 'ls-cron.service') and fields['Id'] == 'cp-cron.service'
+                and fields['ActiveState'] == 'activating' and fields['SubState'] == 'start' and fields['Job'].isdigit()):
+            import time
+            time.sleep(1)
+            fresh = _read_background_units(transaction)
+            if fresh['boot_id'] != boot:
+                raise RuntimeError('Manager boot changed during observation')
+            return fresh
         _validate_manager_unit(record, name, fields)
         observed[name] = fields
     require_lock(transaction.lock)
@@ -1830,7 +1839,7 @@ def snapshot_background_units(transaction: "ConfigTransaction", *, background_on
         raise RuntimeError('Manager observation requires the expected validated publication phase')
     if not isinstance(record.get('manager_observations', []), list):
         raise RuntimeError('Invalid prior manager observations')
-    observation = _read_background_units(transaction, background_only=background_only)
+    observation = _read_background_units(transaction, background_only=background_only, retry_cron=True)
     record.setdefault('manager_observations', []).append(observation)
     transaction._write_record()
     return observation

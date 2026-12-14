@@ -111,7 +111,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · AR-05, cumulative source checks and CI.** Target 9/20 local CLI and 35/53 overall. Resume the [source repairs](#ar-05-source-repairs) against `45bf5e4`. Run the source gate, Python discovery and all ten shell pillars on one candidate. Record native skips and the matching hosted CI run before counting AR-05. Gate 7 remains the integrated qualification after the remaining local CLI outcomes.
+**Next counted milestone · AR-05, cumulative source checks and CI.** Target 9/20 local CLI and 35/53 overall. All three local jobs passed at `5ef481d` against `45bf5e4`. The direct push to GitHub requires workflow write permission (#0390). Publish the verified candidate to `main` and confirm all three hosted jobs for the same revision before changing either count. [Local checks and native skips](docs/implementation/evidence/AR-05.md#cumulative-qualification-on-15-december-2026)
 
 **HO-02 passed on 14 December 2026.** The installed candidate `1d7c33d` advanced delivery to **34/53** overall and **8/20** local CLI. Alignment remains **6/7**. [Installed publication and recovery](docs/implementation/evidence/HO-02.md#installed-publication-and-recovery)
 

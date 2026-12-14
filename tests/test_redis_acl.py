@@ -10,8 +10,18 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer")))
+
+
+@contextmanager
+def without_host_valkey():
+    """Keep file and database upgrade fixtures independent of the runner's cache configuration."""
+    isfile, isdir = os.path.isfile, os.path.isdir
+    with mock.patch("os.path.isfile", lambda path: path != "/etc/valkey/users.acl" and isfile(path)), \
+         mock.patch("os.path.isdir", lambda path: path != "/etc/valkey" and isdir(path)):
+        yield
 
 
 @contextmanager

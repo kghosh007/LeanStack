@@ -19,6 +19,11 @@ import json
 import subprocess
 import re
 
+if __package__:
+    from .test_redis_acl import without_host_valkey
+else:
+    from test_redis_acl import without_host_valkey
+
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 UPGRADE_BIN = os.path.join(BASE_DIR, "core", "bin", "ls-upgrade")
 CPCTL_BIN = os.path.join(BASE_DIR, "core", "bin", "lsctl")
@@ -109,6 +114,7 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
         self.assertGreaterEqual(count, 2)
         conn.close()
 
+    @without_host_valkey()
     def test_tenant_reconciliation(self) -> None:
         """Verify sync_tenants pushes updated MU-plugins and scaffolding to all active sites."""
         # 1. Initialize schema and insert mock tenant site
@@ -699,6 +705,7 @@ server {
         self.assertFalse(changed2)
         self.assertEqual(reconciled, reconciled2)
 
+    @without_host_valkey()
     def test_sync_tenants_reconciles_qm_disable_in_wp_config(self):
         """Verify sync_tenants injects QM_DISABLE benchmark bypass into wp-config.php."""
         self.upgrader.run_migrations()

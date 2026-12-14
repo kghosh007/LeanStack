@@ -16,6 +16,11 @@ import unittest
 from unittest import mock
 from contextlib import redirect_stdout, redirect_stderr
 
+if __package__:
+    from .test_redis_acl import without_host_valkey
+else:
+    from test_redis_acl import without_host_valkey
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_loader('reliability_upgrade', SourceFileLoader('reliability_upgrade', str(ROOT / 'core/bin/ls-upgrade')))
 UPGRADE = importlib.util.module_from_spec(spec)
@@ -104,6 +109,7 @@ class DatabasePermissionsTests(unittest.TestCase):
                 self.upgrader.reconcile_database_permissions([{'db_name':'db', 'db_user':'user', 'db_pass':None}])
             run.assert_not_called()
 
+    @without_host_valkey()
     def test_tenant_sync_reuses_permission_gate_before_file_changes(self):
         self.insert(password='fixture')
         with closing(sqlite3.connect(self.database)) as connection, connection:

@@ -183,6 +183,76 @@ class GatekeeperTests(unittest.TestCase):
         self.assertEqual(len(self.reloads), 3)
         self.assertEqual(list(self.operations.iterdir()), [])
 
+    def test_vhost_validation_reload_and_named_route_must_all_pass(self):
+        original = self.root_vhost.read_bytes()
+        source = self.angie / "route"
+        source.write_bytes(original + b"# corrected\n")
+        source.chmod(0o600)
+        with MaintenanceLock(test_root=self.root) as lock, \
+                mock.patch.object(config, "reload_angie_revision") as reload, \
+                mock.patch.object(config, "named_https") as https:
+            self.native.return_value = self.result(43)
+            with self.assertRaisesRegex(RuntimeError, "validation failed"):
+                config.publish_vhost(self.root, self.root_vhost, source, lock)
+            self.assertEqual(self.root_vhost.read_bytes(), original)
+            reload.assert_not_called()
+            self.native.return_value = self.result()
+            reload.side_effect = [False, True, True, True, True]
+            https.side_effect = [True, False, True, True]
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "activation failed"):
+                    config.publish_vhost(self.root, self.root_vhost, source, lock)
+                self.assertEqual(self.root_vhost.read_bytes(), original)
+                self.assertFalse(self.marker.exists())
+            config.publish_vhost(self.root, self.root_vhost, source, lock)
+            self.assertEqual(self.root_vhost.read_bytes(), source.read_bytes())
+            self.assertEqual(reload.call_args.args[2], config.read_angie_revision(self.root, self.marker))
+            self.assertTrue(reload.call_args.kwargs['require_retirement'])
+            https.assert_called_with(self.site.domain)
+
+    def test_interrupted_retirement_requires_selected_journal_and_restores_both_files(self):
+        zone = self.angie / 'cache-zones' / self.root_vhost.name
+        zone.parent.mkdir(mode=0o755)
+        zone.write_bytes(b'# zone\n')
+        zone.chmod(0o644)
+        before = [path.read_bytes() for path in (self.root_vhost, zone)]
+        with MaintenanceLock(test_root=self.root) as lock, \
+                mock.patch.object(config, 'reload_angie_revision', side_effect=[KeyboardInterrupt, True, True]):
+            with self.assertRaises(KeyboardInterrupt):
+                config.withdraw_vhost(self.root, self.site.domain, lock)
+            operation, = self.operations.iterdir()
+            with self.assertRaises(config.RecoveryRequired):
+                config.withdraw_vhost(self.root, self.site.domain, lock)
+            with self.assertRaises(ValueError):
+                config.recover_angie(self.root, '../' + operation.name, lock)
+            config.recover_angie(self.root, operation.name, lock)
+            self.assertEqual(before, [path.read_bytes() for path in (self.root_vhost, zone)])
+            with self.assertRaises(ValueError):
+                config.recover_angie(self.root, operation.name, lock)
+            config.withdraw_vhost(self.root, self.site.domain, lock)
+            self.assertFalse(zone.exists())
+            self.assertFalse(self.root_vhost.exists())
+
+    def test_intervening_operator_edit_blocks_activation_and_recovery(self):
+        name = "custom-rules.conf"
+        (self.inbox / name).write_bytes(b"# requested\n")
+        live = self.live / name
+
+        def change(*args):
+            if args == ("reload", "angie"):
+                live.write_bytes(b"# operator edit\n")
+            return self.manager_effect(*args)
+
+        self.manager.side_effect = change
+        result = self.apply()
+        self.assertEqual(result["status"], "recovery_required")
+        self.assertEqual(live.read_bytes(), b"# operator edit\n")
+        operation, = self.operations.iterdir()
+        with MaintenanceLock(test_root=self.root) as lock:
+            with self.assertRaises(config.RecoveryRequired):
+                config.recover_angie(self.root, operation.name, lock)
+        self.assertEqual(live.read_bytes(), b"# operator edit\n")
+
     def test_validated_generation_failure_keeps_last_proven_bytes(self):
         target = self.inbox / 'custom-rules.conf'
         target.write_bytes(b'# active\n')

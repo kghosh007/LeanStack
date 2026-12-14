@@ -22,10 +22,10 @@ from maintenance import MaintenanceLock
 from package_drain import master, reload_package
 from php_pool import activate_shared_create, managed_master_process, site_route, validate_resize, verify_shared_pool, withdraw_shared_pool
 from php_switch import metadata
-from recovery import read_private_file, replace_file, validate_angie_candidates, write_operation
+from recovery import read_private_file, replace_file, write_operation
 from shared_php import drain_excess, loaded_tenant_masters, prepare, release_cold_master
 from tenant_fpm import publish_exact, serving_units
-from tenant_config import _old_angie_workers, _worker_title
+from tenant_config import _old_angie_workers, _worker_title, publish_vhost
 
 
 @dataclass(frozen=True)
@@ -326,10 +326,10 @@ def owns_socket(h: Handoff, shared: bool) -> bool:
     return False
 
 
-def show_route(h: Handoff, saved: Path, pause: bool) -> None:
+def show_route(h: Handoff, saved: Path, pause: bool, lock: MaintenanceLock) -> None:
     """Publish the verified maintenance or original route and confirm fresh ingress.
     Why: Renaming a vhost does not retire old worker connections or open the new route.
-    Args: h selects the site, saved holds verified candidate bytes, and pause requires accepted requests to drain before withdrawal.
+    Args: lock holds maintenance, h selects the site, saved holds verified candidate bytes, and pause requires accepted requests to drain before withdrawal.
     How: Take a worker snapshot, replace the reviewed vhost, validate and reload Angie, and probe HTTP and HTTPS. Before withdrawal wait for old workers to exit.
     Returns: None once the observed generation serves. Timeout preserves the journal and the accepted work.
     """
@@ -340,29 +340,35 @@ def show_route(h: Handoff, saved: Path, pause: bool) -> None:
             raise ValueError("Cannot verify Angie workers before placement")
         time.sleep(0.1)
         old = _old_angie_workers(include_udp=True)
-    with tempfile.TemporaryDirectory() as scratch:
-        checked = validate_angie_candidates(h.route.parent.parent, {str(h.route): str(saved)}, scratch, includes=(h.route,))
-        if checked.returncode:
-            raise ValueError("Placement vhost failed private Angie validation")
-    info = saved.stat()
-    replace_file(saved, h.route, (info.st_uid, info.st_gid))
-    subprocess.run(["angie", "-t"], check=True, timeout=15)
-    subprocess.run(["systemctl", "reload", "angie"], check=True, timeout=20)
+
+    def serving(forward: bool) -> bool:
+        """Observe the selected route while a failed activation can still be reversed.
+        Why: A placement handoff must not drain PHP before both listeners agree.
+        Args: forward selects the requested route. Rollback already checks the previous marker.
+        How: Probe the named origin over HTTP and HTTPS until the placement deadline.
+        Returns: True after both probes. A timeout aborts publication.
+        """
+        if not forward:
+            return True
+        deadline = time.monotonic() + 15
+        for scheme, port in (("http", 80), ("https", 443)):
+            while True:
+                result = subprocess.run(["curl", "--noproxy", "*", "-ksS", "-D", "-", "-o", "/dev/null", "--max-time", "3",
+                                         "--resolve", f"{h.domain}:{port}:127.0.0.1", f"{scheme}://{h.domain}/wp-includes/css/dashicons.min.css"],
+                                        capture_output=True, timeout=4)
+                lines = result.stdout.lower().splitlines()
+                if result.returncode == 0 and lines and len(lines[0].split()) >= 2:
+                    code = lines[0].split()[1]
+                    if ((pause and code == b"503" and b"retry-after: 5" in lines)
+                            or (not pause and code.startswith((b"2", b"3")))):
+                        break
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"Could not confirm {'maintenance' if pause else 'restored route'} on {scheme} for {h.domain}")
+                time.sleep(0.2)
+        return True
+
+    publish_vhost(Path("/"), h.route, saved, lock, probe=serving)
     deadline = time.monotonic() + 15
-    for scheme, port in (("http", 80), ("https", 443)):
-        while True:
-            result = subprocess.run(["curl", "--noproxy", "*", "-ksS", "-D", "-", "-o", "/dev/null", "--max-time", "3",
-                                     "--resolve", f"{h.domain}:{port}:127.0.0.1", f"{scheme}://{h.domain}/wp-includes/css/dashicons.min.css"],
-                                    capture_output=True, timeout=4)
-            lines = result.stdout.lower().splitlines()
-            if result.returncode == 0 and lines and len(lines[0].split()) >= 2:
-                code = lines[0].split()[1]
-                if ((pause and code == b"503" and b"retry-after: 5" in lines)
-                        or (not pause and code.startswith((b"2", b"3")))):
-                    break
-            if time.monotonic() >= deadline:
-                raise ValueError(f"Could not confirm {'maintenance' if pause else 'restored route'} on {scheme} for {h.domain}")
-            time.sleep(0.2)
     # Only package handoffs withdraw the listener. For a private handoff, old Angie workers
     # keep the same live socket, and move_private drains the selected FPM master with SIGQUIT.
     if pause and not h.site.tenant_master:
@@ -501,7 +507,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
     desired = old_shared if rollback else target_shared
     if not committed:
         if adoption is None:
-            show_route(h, paused, True)
+            show_route(h, paused, True, lock)
         if rollback and not h.site.tenant_master and adoption is None:
             # Discard only the verified, unpublished destination. Restore a withdrawn source on retry.
             abandoned = h.pool if desired else h.shared
@@ -553,7 +559,7 @@ def migrate(h: Handoff, floor: int, token: str, lock: MaintenanceLock, *, rollba
         else:
             verify_fpm_revision(h.socket, Path("/home") / h.site.owner / "htdocs/wp-content/mu-plugins/leanstack-holepunch.php",
                                 h.domain, Path("/etc/angie/tenant-custom") / h.domain / ".leanstack-status")
-    show_route(h, route, False)
+    show_route(h, route, False, lock)
     with tempfile.TemporaryDirectory(dir=h.registry.parent, prefix=".placement-") as tmp:
         h.journal.rename(Path(tmp) / "finished")
         sync_directory(h.registry.parent)

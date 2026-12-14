@@ -33,11 +33,11 @@ def checkpoint(action: str, registry: Path, site_id: str, domain: str, user: str
                requested: str, managed: str, lock: MaintenanceLock) -> str:
     """Start, inspect, unwind or finish the journal of one installed site:php operation.
     Why: SQLite, Angie and two PHP services acknowledge different steps; the committed PHP version selects the recovery direction.
-    Args: action selects begin, inspect, activate, withdraw, restore-route or finish. The registry, site_id, domain and user identify the locked site. The observed and requested values are PHP series, managed is the registry pool type, and lock owns host maintenance.
+    Args: action selects begin, inspect, activate, withdraw, publish-route, restore-route or finish. The registry, site_id, domain and user identify the locked site. The observed and requested values are PHP series, managed is the registry pool type, and lock owns host maintenance.
     How: Retain verified before and after files privately before publication. Rebuild all target paths from the registration and compare active and temporary files against the recorded generations on every replay.
     Returns: The original PHP version. Changed identities or files, incomplete service cleanup and conflicting retries raise without discarding the journal.
     """
-    if (action not in ("begin", "inspect", "activate", "withdraw", "restore-route", "finish") or not re.fullmatch(r"[1-9][0-9]*", site_id)
+    if (action not in ("begin", "inspect", "activate", "withdraw", "publish-route", "restore-route", "finish") or not re.fullmatch(r"[1-9][0-9]*", site_id)
             or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) or not re.fullmatch(r"[a-zA-Z0-9.-]+", domain)
             or any(not re.fullmatch(r"8\.[1-5]", v) for v in (observed, requested))):
         raise ValueError("Invalid registered PHP switch request.")
@@ -128,12 +128,16 @@ def checkpoint(action: str, registry: Path, site_id: str, domain: str, user: str
             kept, departed = (target, source) if committed else (source, target)
             verify_shared_pool(kept, domain)
             withdraw_shared_pool(departed, Path(sockets[0 if committed else 1]), kept)
-    elif action == "restore-route":
-        if committed:
+    elif action in ("publish-route", "restore-route"):
+        if action == "restore-route" and committed:
             raise ValueError("The destination PHP registration already committed.")
-        saved = journal / "old.route"
-        info = saved.stat()
-        replace_file(saved, vhost, (info.st_uid, info.st_gid))
+        saved = journal / ("old.route" if action == "restore-route" else "new.route")
+        if root == Path("/"):
+            from tenant_config import publish_vhost
+            publish_vhost(root, vhost, saved, lock)
+        else:
+            info = saved.stat()
+            replace_file(saved, vhost, (info.st_uid, info.st_gid))
     elif action == "finish":
         departed = source if committed else target
         if (departed.exists() or departed.with_suffix(".conf.retiring").exists()

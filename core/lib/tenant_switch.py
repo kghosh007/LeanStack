@@ -271,7 +271,7 @@ def switch(registry: Path, domain: str, requested: str, lock: MaintenanceLock) -
         workers = _old_angie_workers(include_udp=True)
         if not workers:
             raise ValueError("Cannot identify the Angie workers before continuous PHP cutover")
-        show_route(h, journal / ("route." + suffix), False)
+        show_route(h, journal / ("route." + suffix), False, lock)
         if forward and site.version == old:
             if "tenant_php_tag" not in {col[1] for col in db.execute("PRAGMA table_info(sites)")}:
                 db.execute("ALTER TABLE sites ADD COLUMN tenant_php_tag TEXT NOT NULL DEFAULT ''")

@@ -21,10 +21,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeGuard, TypedDict
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from backup import sync_directory
 from db import Site as Site, _valid_domain as _valid_domain, read_registry as read_registry, registry_path as registry_path
 from maintenance import MaintenanceLock
-from recovery import ConfigTransaction, RecoveryRequired, signature, validate_angie_candidates, validate_native_candidates
+from recovery import ConfigTransaction, RecoveryRequired, content_metadata, signature, validate_angie_candidates, validate_native_candidates
 
 ARTIFACTS = {"custom-early.conf": "rules", "custom-rules.conf": "rules", "security-headers.conf": "headers",
              "cache-config.conf": "cache", "php-hardening.json": "php"}
@@ -623,6 +626,127 @@ def vhost_fingerprint(root: Path, angie: Path) -> tuple[tuple[str, int, int, int
     return tuple(sorted(entries))
 
 
+def publish_angie(root: Path, angie: Path, transaction: ConfigTransaction, includes: tuple[Path, ...], *,
+                  require_retirement: bool = False, probe: Callable[[bool], bool] | None = None,
+                  validate: Callable[[dict[str, str]], bool] | None = None, operator: bool = False) -> None:
+    """Activate one staged configuration and verify its serving generation.
+    Why: A successful reload command cannot prove the new workers accepted the intended files.
+    Args: root and angie locate the host and configuration, transaction owns staged files, includes lists required consumers, require_retirement includes UDP, probe checks forward or restored routes, validate adds caller checks and operator protects external edits.
+    How: Bind a fresh marker to the transaction, validate privately, reload and compare the live inputs. Recheck the prior generation on rollback.
+    Returns: None on success. An unconfirmed rollback retains the journal for explicit recovery.
+    """
+    _check_outstanding(root, 'angie')
+    marker = _trusted(root, angie / 'http.d' / MARKER_FILE, missing=True)
+    prior = read_angie_revision(root, marker)
+    if not active_angie_revision(prior):
+        raise GateError('activation_failed')
+    token = uuid.uuid4().hex
+    transaction.stage(marker, render_angie_revision(token))
+    transaction.validate(validate or (lambda paths: validate_angie_candidates(
+        angie, paths, transaction.directory, includes=(*includes, marker)).returncode == 0))
+
+    def activate() -> bool:
+        """Confirm the live marker and the inputs that produced it.
+        Why: An operator may change a target after publication but before reload completes.
+        Args: None.
+        How: Match the transaction phase to the expected worker, route and file signatures.
+        Returns: True for the observed generation. A conflict leaves the operator's file intact.
+        """
+        forward = transaction.record['phase'] == 'activating'
+        if not reload_angie_revision(root, marker, token.encode() if forward else prior,
+                                     require_retirement=require_retirement):
+            return False
+        if probe and not probe(forward):
+            return False
+        for entry in transaction.record['files']:
+            expected = entry['before']
+            if forward:
+                expected = entry['candidate'].copy()
+                expected['uid'], expected['gid'] = entry['owner']
+            actual = signature(entry['path'])
+            if expected is None:
+                if actual is not None:
+                    return False
+            elif actual is None or content_metadata(actual) != content_metadata(expected):
+                return False
+        return all(signature(path) == before for path, before in transaction.record.get('unchanged_files', {}).items())
+
+    transaction.publish_checked(lambda: validate_angie_candidates(angie, {}, transaction.directory).returncode == 0,
+                                activate, rollback_on_activation_failure=not operator)
+
+
+def recover_angie(root: Path, name: str, lock: MaintenanceLock) -> None:
+    """Restore a selected interrupted Angie transaction under the host lease.
+    Why: A killed publisher can leave some files installed with the previous workers still serving.
+    Args: root is the host, name is a single Angie operation basename and lock is held.
+    How: Confine the private journal to the Angie namespace, verify ownership of every change and reload the restored marker.
+    Returns: None after confirmed rollback. Foreign records, intervening edits and unresolved service failures stop replay.
+    """
+    if not re.fullmatch(r'angie(?:-vhost|-operator|-cloudflare|-tls)?-[0-9a-f]{32}', name):
+        raise ValueError('Expected an Angie operation name')
+    directory = _trusted(root, root / 'var/backups/lsctl/operations/tenant-config' / name)
+    transaction = ConfigTransaction.load(directory, lock)
+    record = transaction.record
+    angie = root / 'etc/angie'
+    marker = angie / 'http.d' / MARKER_FILE
+    files = {Path(entry['path']) for entry in record['files']}
+    if (record.get('role') != 'tenant-config' or record.get('validation_scope') != 'native-angie'
+            or record.get('runtime_scope') != 'live' or record['links'] or marker not in files
+            or not all(path.is_relative_to(angie) for path in files)
+            or any(not Path(item['path']).resolve().is_relative_to(angie) for item in record['new_directories'])
+            or record['phase'] not in {'publishing', 'published', 'activating', 'publication_failed',
+                                       'restoring_configuration', 'recovery_required'}):
+        raise ValueError('Expected an interrupted Angie publication')
+    if not transaction.rollback(
+            lambda _: validate_angie_candidates(angie, {}, directory).returncode == 0,
+            lambda _: reload_angie_revision(root, marker, read_angie_revision(root, marker), require_retirement=True)):
+        raise RecoveryRequired('Angie recovery unconfirmed. Review retained files before retrying.')
+
+
+def named_https(domain: str) -> bool:
+    """Check the managed HTTPS route without running WordPress or requiring public issuance.
+    Why: A working readiness server does not prove that the named TLS listener accepts a request.
+    Args: domain identifies the managed site.
+    How: Use a fresh loopback connection with SNI and require the template's exact cron denial.
+    Returns: True only on HTTP 403. Transport failures and timeouts fail closed.
+    """
+    if not _valid_domain(domain):
+        return False
+    try:
+        result = subprocess.run(['curl', '-q', '--noproxy', '*', '-ks', '--max-time', '4', '--resolve',
+                                 f'{domain}:443:127.0.0.1', '-o', '/dev/null', '-w', '%{http_code}',
+                                 f'https://{domain}/wp-cron.php'], capture_output=True, timeout=5)
+        return result.returncode == 0 and result.stdout == b'403'
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def publish_vhost(root: Path, target: Path, source: Path, lock: MaintenanceLock, *,
+                  creating: bool = False, probe: Callable[[bool], bool] | None = None) -> None:
+    """Publish a reviewed site route through the host generation transaction.
+    Why: A failed reload must restore the original file or its original absence before releasing PHP.
+    Args: root anchors the host, target selects a vhost, source holds the reviewed route, lock is held, creating requires absence and probe selects the placement check.
+    How: Stage bounded host-owned bytes, require native inclusion and verify the named listener after reload.
+    Returns: None after activation. Unconfirmed recovery leaves the source and operation intact.
+    """
+    angie = root / 'etc/angie'
+    domain = target.stem
+    if target != angie / 'http.d' / (domain + '.conf') or not _valid_domain(domain):
+        raise ValueError('Invalid managed Angie route')
+    _trusted(root, target, missing=creating)
+    _trusted(root, source)
+    with source.open('rb') as stream:
+        content = stream.read(1024 * 1024 + 1)
+    if not content or len(content) > 1024 * 1024:
+        raise ValueError('Invalid managed Angie route size')
+    with _operation(root, lock, 'angie-vhost') as transaction:
+        transaction.stage(target, content, mode=stat.S_IMODE(source.stat().st_mode) if creating else None)
+        if creating != (transaction.record['files'][0]['before'] is None):
+            raise ValueError('Angie route ownership changed before publication')
+        publish_angie(root, angie, transaction, (target,), require_retirement=True,
+                      probe=probe or (lambda forward: (creating and not forward) or named_https(domain)))
+
+
 def reload_system_vhosts(root: Path, angie: Path, lock: MaintenanceLock) -> None:
     """Confirm activation of a direct root edit without replacing operator-authored files.
     Why: Direct operator edits still need observable activation.
@@ -630,18 +754,8 @@ def reload_system_vhosts(root: Path, angie: Path, lock: MaintenanceLock) -> None
     How: Validate the current generation, stage a new marker and verify its live response after reload.
     Returns: None on success. Unconfirmed activation leaves recovery evidence.
     """
-    marker = _trusted(root, angie / 'http.d' / MARKER_FILE, missing=True)
-    _check_outstanding(root, 'angie')
-    prior = read_angie_revision(root, marker)
-    if not active_angie_revision(prior):
-        raise GateError('activation_failed')
-    token = uuid.uuid4().hex
     with _operation(root, lock, 'angie-operator') as transaction:
-        transaction.stage(marker, render_angie_revision(token))
-        transaction.validate(lambda paths: not validate_angie_candidates(
-            angie, paths, transaction.directory, includes=(marker,)).returncode)
-        transaction.publish_checked(lambda: False, lambda: reload_angie_revision(root, marker, token.encode()),
-                                    rollback_on_activation_failure=False)
+        publish_angie(root, angie, transaction, (), operator=True)
 
 
 def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock) -> None:
@@ -720,9 +834,9 @@ def _check_outstanding(root: Path, service: str) -> None:
                 body = stream.read(128 * 1024 + 1)
             phase = json.loads(body).get('phase') if len(body) <= 128 * 1024 else None
         except (ValueError, OSError, AttributeError, RecursionError) as error:
-            raise RecoveryRequired('Gatekeeper operation requires review') from error
+            raise RecoveryRequired(f'Gatekeeper operation requires review: {operation.name}') from error
         if phase not in {'active', 'configuration_restored', 'validation_failed', 'validated', 'staging'}:
-            raise RecoveryRequired('Gatekeeper operation requires review')
+            raise RecoveryRequired(f'Gatekeeper operation requires review: {operation.name}')
 
 
 def _check_lint(snapshot: Path, linter: Path, site: Site, artifact: str) -> None:
@@ -811,29 +925,14 @@ def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes
         raise GateError("include_unconfirmed") from error
     marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
     expected = _angie_targets(root, angie, site, artifact, body, live_path, virtual_host)
-    prior = read_angie_revision(root, marker)
-    if not active_angie_revision(prior):
-        raise GateError("activation_failed")
     with _operation(root, lock, "angie") as transaction:
-        token = uuid.uuid4().hex
         transaction.record['unchanged_files'] = {str(virtual_host): signature(virtual_host)}
-        for target, content in {**expected, marker: render_angie_revision(token)}.items():
+        for target, content in expected.items():
             transaction.stage(target, content)
-        def activate() -> bool:
-            """Check the live generation for this publication or rollback.
-            Why: The activation probe must use the token for the current transaction phase.
-            Args: None.
-            How: Read the phase and verify a reload against the new or prior token.
-            Returns: True on confirmed activation.
-            """
-            expected_token = token.encode() if transaction.record['phase'] == 'activating' else prior
-            return reload_angie_revision(root, marker, expected_token)
-
-        transaction.validate(lambda paths: _validate_angie(angie, paths, transaction, virtual_host, marker,
-                                                           expected, live_path, linter, site, artifact))
         try:
-            transaction.publish_checked(lambda: validate_angie_candidates(angie, {}, transaction.directory).returncode == 0,
-                                        activate)
+            publish_angie(root, angie, transaction, (virtual_host, *expected),
+                          validate=lambda paths: _validate_angie(angie, paths, transaction, virtual_host, marker,
+                                                                 expected, live_path, linter, site, artifact))
         except (OSError, RuntimeError, ValueError) as error:
             if transaction.record['phase'] == 'configuration_restored':
                 raise GateError('activation_failed') from error
@@ -1282,3 +1381,51 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
         return _write_receipt(root, receipt, site, artifact, revision, previous, status, reason,
                               attempts=min(attempts + 1, MAX_APPLY_ATTEMPTS))
     return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", "applied")
+
+
+def withdraw_vhost(root: Path, domain: str, lock: MaintenanceLock) -> None:
+    """Withdraw one registered vhost and cache zone before releasing the tenant.
+    Why: Removing files first loses the last working route if reload fails.
+    Args: root anchors the host, domain selects the reviewed retirement and lock is held.
+    How: Validate and activate empty includes, then unlink only the verified placeholders.
+    Returns: None once the route has drained. A failed activation restores the original files.
+    """
+    if not _valid_domain(domain):
+        raise ValueError('Invalid retirement domain')
+    angie = root / 'etc/angie'
+    paths = [angie / part / (domain + '.conf') for part in ('http.d', 'cache-zones')]
+    with _operation(root, lock, 'angie-vhost') as transaction:
+        for path in paths:
+            if os.path.lexists(path):
+                transaction.stage(_trusted(root, path), b'# LeanStack retired route\n')
+        publish_angie(root, angie, transaction, (), require_retirement=True)
+        for path in paths:
+            if os.path.lexists(path):
+                if _trusted(root, path).read_bytes() != b'# LeanStack retired route\n':
+                    raise RecoveryRequired('Angie retirement changed during activation')
+                path.unlink()
+                sync_directory(path.parent)
+
+
+if __name__ == '__main__':
+    try:
+        if len(sys.argv) != 3 or os.environ.get('LEANSTACK_ROOT'):
+            raise ValueError('Expected a live Angie operation and target')
+        with MaintenanceLock() as lease:
+            action, value = sys.argv[1:]
+            if action == 'recover':
+                recover_angie(Path('/'), value, lease)
+            elif action == 'withdraw':
+                withdraw_vhost(Path('/'), value, lease)
+            elif action == 'create':
+                route = Path(value)
+                ready = route.with_suffix('.conf.ready')
+                creating = ready.exists()
+                publish_vhost(Path('/'), route, ready if creating else route, lease, creating=creating)
+                if creating:
+                    ready.unlink()
+                    sync_directory(route.parent)
+            else:
+                raise ValueError('Unknown Angie operation')
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f'Angie publication failed: {error}')

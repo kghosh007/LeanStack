@@ -390,11 +390,7 @@ finish_shared_activation() {
         done
     fi
     verify_create_php || return $?
-    if [[ -f "${VHOST_FILE}.ready" ]]; then
-        leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "$VHOST_FILE" || return $?
-        mv -nT -- "${VHOST_FILE}.ready" "$VHOST_FILE" && [[ ! -e "${VHOST_FILE}.ready" ]] || return 1
-    fi
-    angie -t && leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" reload-vhost "$VHOST_FILE" &&
+    command python3 -I "${LIB_DIR}/tenant_config.py" create "$VHOST_FILE" &&
         shared_activation_record finish
 }
 
@@ -476,18 +472,6 @@ switch_record() {
     command python3 "${LIB_DIR}/php_switch.py" "$1" "$DB_FILE" "$SITE_ID" "$DOMAIN" "$USER_NAME" "$2" "$NEW_PHP" "$POOL_TYPE"
 }
 
-# Confirm the accepted Angie generation before withdrawing a socket used by its prior workers.
-# Args: none. VHOST_FILE points at the switch's registered virtual host.
-# Stdout: service diagnostics.
-# Returns: zero after reload and native worker retirement, or the remapped service result in fixtures.
-reload_switch_route() {
-    if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
-        systemctl reload angie
-    else
-        leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" reload-vhost "$VHOST_FILE"
-    fi
-}
-
 # Release the PHP allocation opposite the committed registration, including an interrupted withdrawal.
 # Args: $1 is the PHP series read back from the registration.
 # Stdout: native activation diagnostics.
@@ -539,8 +523,11 @@ recover_php_switch() {
             echo "ERROR: Cannot confirm registered PHP listener $serving." >&2; return 1;
         }
     fi
-    angie -t || return $?
-    reload_switch_route || return $?
+    if [[ -n "${LEANSTACK_ROOT:-}" ]]; then
+        angie -t && systemctl reload angie || return $?
+    elif [[ "$registered" == "$NEW_PHP" ]]; then
+        switch_record publish-route "$registered" >/dev/null || return $?
+    fi
     release_switch_pool "$registered" || return $?
     if [[ "$registered" == "$NEW_PHP" && -d "$SITE_CACHE_DIR" ]]; then
         find "$SITE_CACHE_DIR" -type f -delete || return $?
@@ -558,7 +545,7 @@ restore_config_revision() {
         echo "ERROR: Could not restore $active. Previous configuration retained at $backup." >&2
         return 1
     fi
-    if [[ -n "$unit" ]] && ! reload_switch_route; then
+    if [[ -n "$unit" ]] && ! systemctl reload angie; then
         echo "ERROR: Previous configuration restored but $unit reload failed. Retained $backup." >&2
         return 1
     fi
@@ -1437,17 +1424,21 @@ wait_pool_withdrawal() {
 withdraw_site_services() {
     local php_root version pool retiring socket status
     # The verified retirement checkpoint requires Angie validation and reload on every replay.
-    rm -f -- "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "$ZONE_FILE"
-    angie -t || {
-        status=$?
-        echo "ERROR: Angie validation failed during retirement of $DOMAIN. Correct the configuration and retry site:delete." >&2
-        return "$status"
-    }
-    systemctl reload angie || {
-        status=$?
-        echo "ERROR: Angie reload failed during retirement of $DOMAIN. Registration retained for retry." >&2
-        return "$status"
-    }
+    if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+        command python3 -I "${LIB_DIR}/tenant_config.py" withdraw "$DOMAIN" || return $?
+    else
+        rm -f -- "${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf" "$ZONE_FILE"
+        angie -t || {
+            status=$?
+            echo "ERROR: Angie validation failed during retirement of $DOMAIN. Correct the configuration and retry site:delete." >&2
+            return "$status"
+        }
+        systemctl reload angie || {
+            status=$?
+            echo "ERROR: Angie reload failed during retirement of $DOMAIN. Registration retained for retry." >&2
+            return "$status"
+        }
+    fi
     if [[ "${SITE_ROW##*|}" == tenant-master ]]; then
         command python3 -I "${LIB_DIR}/tenant_retirement.py" withdraw "$DB_FILE" "$DOMAIN" "$SITE_ID" || return $?
     fi
@@ -1607,6 +1598,7 @@ Commands:
   bridge:inventory  Inspect legacy bridge locations and ownership (read-only JSON)
   bridge:backup     Save private, verified before-images of installed bridge copies
   bridge:retire     Retire one qualified site (--domain=example.com --origin-only)
+  angie:recover <operation>  Restore one interrupted Angie publication
   site:tls        Report the named origin certificate, UTC expiry and system trust as JSON
   site:info       Display site configuration (--json, --show-credentials)
   profile:list    List all available operational profiles (--json supported)
@@ -1678,7 +1670,7 @@ require_root() {
 # Decide ownership before any state-dependent mutation read.
 MAINTENANCE_REQUIRED=0
 case "$COMMAND" in
-    wp:create|site:create|site:delete|site:php|site:pool|site:placement|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup|bridge:retire)
+    angie:recover|wp:create|site:create|site:delete|site:php|site:pool|site:placement|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup|bridge:retire)
         MAINTENANCE_REQUIRED=1 ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
@@ -2276,6 +2268,11 @@ for r in rows:
         exit 0
         ;;
 
+    angie:recover)
+        require_root "$@"
+        [[ "$#" == 2 ]] || { echo "Usage: lsctl angie:recover <operation>" >&2; exit 1; }
+        exec python3 -I "${LIB_DIR}/tenant_config.py" recover "$2"
+        ;;
     site:tls)
         [[ "$#" == 2 ]] || { echo "Usage: lsctl site:tls <registered-domain>" >&2; exit 1; }
         validate_domain "$2" || exit 1
@@ -2482,30 +2479,34 @@ else:
             exit 1
         fi
 
-        cp -aT -- "$VHOST_FILE" "$VHOST_BAK"
-        cp -aT -- "$VHOST_FILE" "$VHOST_STAGED"
-        if ! leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" route-stage "$VHOST_STAGED" "$OLD_SOCKET" "$NEW_SOCKET"; then
-            echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
-            release_switch_pool "$OLD_PHP"
-            rm -- "$VHOST_STAGED" "$VHOST_BAK"
-            switch_record finish "$OLD_PHP" >/dev/null
-            exit 1
-        fi
-        mv -fT -- "$VHOST_STAGED" "$VHOST_FILE"
         SWITCH_STATUS=0
-        RESTORE_UNIT=""
-        angie -t || SWITCH_STATUS=$?
-        if (( SWITCH_STATUS == 0 )); then
-            # A failed reload can still have signalled the master.
-            RESTORE_UNIT=angie
-            reload_switch_route || SWITCH_STATUS=$?
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+            switch_record publish-route "$OLD_PHP" >/dev/null || SWITCH_STATUS=$?
+        else
+            cp -aT -- "$VHOST_FILE" "$VHOST_BAK"
+            cp -aT -- "$VHOST_FILE" "$VHOST_STAGED"
+            if ! leanstack_maintenance_external python3 "${LIB_DIR}/php_pool.py" route-stage "$VHOST_STAGED" "$OLD_SOCKET" "$NEW_SOCKET"; then
+                echo "ERROR: Failed to update fastcgi_pass in staged vhost for ${DOMAIN}." >&2
+                release_switch_pool "$OLD_PHP"
+                rm -- "$VHOST_STAGED" "$VHOST_BAK"
+                switch_record finish "$OLD_PHP" >/dev/null
+                exit 1
+            fi
+            mv -fT -- "$VHOST_STAGED" "$VHOST_FILE"
+            RESTORE_UNIT=""
+            angie -t || SWITCH_STATUS=$?
+            if (( SWITCH_STATUS == 0 )); then
+                # A failed reload can still have signalled the master.
+                RESTORE_UNIT=angie
+                systemctl reload angie || SWITCH_STATUS=$?
+            fi
         fi
         if (( SWITCH_STATUS == 0 )); then
             db_exec 'UPDATE sites SET php_version=? WHERE id=? AND domain=? AND php_version=?;' \
                 "$NEW_PHP" "$SITE_ID" "$DOMAIN" "$OLD_PHP" || SWITCH_STATUS=$?
             if ! OBSERVED_PHP=$(db_query 'SELECT php_version FROM sites WHERE id=? AND domain=?;' "$SITE_ID" "$DOMAIN") ||
                     [[ "$OBSERVED_PHP" != "$NEW_PHP" && "$OBSERVED_PHP" != "$OLD_PHP" ]]; then
-                echo "ERROR: Cannot confirm the registration for $DOMAIN. Retained both pools and $VHOST_BAK for recovery." >&2
+                echo "ERROR: Cannot confirm the registration for $DOMAIN. Retained both pools and $SWITCH_RECORD for recovery." >&2
                 exit 1
             fi
             if [[ "$OBSERVED_PHP" == "$NEW_PHP" ]]; then
@@ -2517,12 +2518,16 @@ else:
         fi
         if (( SWITCH_STATUS != 0 )); then
             echo "ERROR: Rolling back PHP migration for $DOMAIN." >&2
-            restore_config_revision "$VHOST_FILE" "$VHOST_BAK" "$RESTORE_UNIT"
+            if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+                switch_record restore-route "$OLD_PHP" >/dev/null
+            else
+                restore_config_revision "$VHOST_FILE" "$VHOST_BAK" "$RESTORE_UNIT"
+            fi
             release_switch_pool "$OLD_PHP"
             switch_record finish "$OLD_PHP" >/dev/null
             exit "$SWITCH_STATUS"
         fi
-        rm -- "$VHOST_BAK"
+        if [[ -n "${LEANSTACK_ROOT:-}" ]]; then rm -- "$VHOST_BAK"; fi
 
         # Retain the old allocation in the inventory if its release fails.
         release_switch_pool "$NEW_PHP"
@@ -3085,6 +3090,7 @@ EOF
         WELCOME_DRAFT=0
         if [[ "${POST_INSTALL##*$'\n'}" == create_welcome_draft ]]; then WELCOME_DRAFT=1; fi
         STAGE_VHOST=$((MANAGED_SHARED || WELCOME_DRAFT))
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then STAGE_VHOST=1; fi
         if [[ "$STAGE_VHOST" == 1 ]]; then
             VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
             PROD_CUSTOM="${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}"
@@ -3677,7 +3683,11 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                     exit "$ANGIE_STATUS"
                 fi
                 sed -i "s|^\([[:space:]]*\)fastcgi_cache_purge CACHE_${ZONE_KEY} \"ls-v2:httpsGET\\\$host\\\$1\";[[:space:]]*\$|\1return 204;|" "$VHOST_FILE"
-                angie -t
+                if [[ "$STAGE_VHOST" == 1 ]]; then
+                    leanstack_maintenance_external python3 -I "${LIB_DIR}/shared_php.py" validate-vhost "${VHOST_FILE%.ready}"
+                else
+                    angie -t
+                fi
                 VHOST_DIGEST=$(create_file_digest "$VHOST_FILE")
                 create_checkpoint route
             fi

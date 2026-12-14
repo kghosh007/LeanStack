@@ -75,7 +75,7 @@ def transfer(h: Handoff, floor: int, limits: tuple[int, int], mark: str,
             raise MaintenanceBusy(Path("/run/ls-cron.lock")) from error
         if unit_body(parent) not in (None, parent_body):
             raise ValueError("Private promotion parent differs from its reviewed limit")
-        show_route(h, h.journal / "paused", True)
+        show_route(h, h.journal / "paused", True, lock)
         if rollback:
             if dst.pool.parent.parent.exists():
                 withdraw_generation(dst, units, saved)

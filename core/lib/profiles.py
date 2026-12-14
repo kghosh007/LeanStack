@@ -323,7 +323,7 @@ def creation_fields(profile: dict[str, object], *, versioned: bool, php_limit: s
         allowed = {"schema_version", "description", "php", "pool_mode", "placement", "max_children", "memory_limit",
                    "admin_user", "admin_email", "timezone", "cache", "cf", "plugins", "required_plugins",
                    "theme", "require_theme", "wp_version", "wp_memory_limit", "wp_max_memory_limit",
-                   "wp_debug", "wp_debug_log", "post_install"}
+                   "wp_debug", "wp_debug_log", "post_install", "page_cache", "object_cache"}
         if type(profile.get("schema_version")) is not int or profile["schema_version"] != 1:
             raise ValueError("Expected agency schema_version: 1")
         if profile.keys() - allowed:
@@ -374,6 +374,14 @@ def creation_fields(profile: dict[str, object], *, versioned: bool, php_limit: s
     if not isinstance(require_theme, bool) or not isinstance(theme, str) or (
             (theme or require_theme) and not slug.fullmatch(theme)):
         raise ValueError("Expected a theme slug and a boolean require_theme")
+    page_cache = profile.get("page_cache", profile.get("cache", "on")) if versioned else "on"
+    object_cache = profile.get("object_cache", "auto") if versioned else "auto"
+    if page_cache not in ("on", "off") or object_cache not in ("on", "off", "auto"):
+        raise ValueError("Expected page_cache on or off and object_cache on, off or auto")
+    if object_cache == "on":
+        if "redis-cache" not in plugins:
+            raise ValueError("Object caching requires the redis-cache plugin")
+        required = [*required, "redis-cache"]
     components = [f"plugin\t{item}\t{int(item in required)}" for item in dict.fromkeys(plugins)]
     if theme:
         components.append(f"theme\t{theme}\t{int(require_theme)}")
@@ -387,6 +395,7 @@ def creation_fields(profile: dict[str, object], *, versioned: bool, php_limit: s
         fields.extend(wordpress_fields(profile, php_limit or fields[5]))
     else:
         fields.extend(["latest", "", "", "0", "1", ""])
+    fields.extend([str(page_cache), str(object_cache)])
     if any("\0" in field for field in fields):
         raise ValueError("NUL in site profile settings")
     return fields

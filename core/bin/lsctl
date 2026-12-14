@@ -579,7 +579,7 @@ create_resolve_settings() {
     if [[ -n "$SITE_CONFIG" ]]; then reader=agency-settings; source=$SITE_CONFIG; fi
     local -a values
     mapfile -d '' -t values < <(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" "$reader" "$source" "$PROFILE" "${CLI_MEM_LIMIT-}")
-    (( ${#values[@]} == 18 )) || { echo "ERROR: Could not resolve site profile settings." >&2; return 1; }
+    (( ${#values[@]} == 20 )) || { echo "ERROR: Could not resolve site profile settings." >&2; return 1; }
     P_ADMIN_USER=${values[0]} P_ADMIN_EMAIL=${values[1]} P_ADMIN_PASS=${values[2]} P_PHP=${values[3]}
     P_POOL_MODE=${values[4]} P_MEM=${values[5]} P_TIMEZONE=${values[6]} P_CACHE=${values[7]}
     P_CF=${values[8]} COMPONENTS=${values[9]}
@@ -587,6 +587,7 @@ create_resolve_settings() {
     CLI_MAX_CHILDREN=${CLI_MAX_CHILDREN:-${values[11]}}
     WP_VERSION=${values[12]} WP_MEMORY=${values[13]} WP_MAX_MEMORY=${values[14]}
     WP_DEBUG=${values[15]} WP_DEBUG_LOG=${values[16]} POST_INSTALL=${values[17]}
+    PAGE_CACHE=${values[18]} OBJECT_CACHE=${values[19]}
     case "$PLACEMENT" in
         shared) ;;
         dedicated) [[ -n "$CLI_MAX_CHILDREN" ]] || { echo "ERROR: Dedicated placement requires --max-children." >&2; return 1; } ;;
@@ -1050,7 +1051,7 @@ run_provisioning_wp() {
     local user="$1"
     shift
     local -a deadline=()
-    if [[ "$1" == option ]]; then deadline=(-p RuntimeMaxSec=60s); fi
+    if [[ "$1" == option || "$1" == cache || "$1" == eval ]]; then deadline=(-p RuntimeMaxSec=60s); fi
     local -a payload=(/bin/sh -ec '
         IFS= read -r membership < /proc/self/cgroup
         group=/$2/ls-wp-provision.service
@@ -2808,7 +2809,7 @@ EOF
         # Keep the order in sync with db.py's CREATE_FIELDS. Credentials travel over private pipes.
         create_fields=(PROFILE ADMIN_USER ADMIN_EMAIL ADMIN_PASS PHP_VER POOL_MODE MEMORY_LIMIT SITE_MAX_CHILDREN
                        IS_CF SITE_TITLE PLACEMENT ACME_STAGING CACHE_ARG TIMEZONE COMPONENTS
-                       WP_VERSION WP_MEMORY WP_MAX_MEMORY WP_DEBUG WP_DEBUG_LOG POST_INSTALL SITE_CONFIG)
+                       WP_VERSION WP_MEMORY WP_MAX_MEMORY WP_DEBUG WP_DEBUG_LOG POST_INSTALL SITE_CONFIG PAGE_CACHE OBJECT_CACHE)
         mapfile -d '' -t saved < <({
             printf '%s\0' "$@"
             if [[ "$password_source" == stdin ]]; then printf '%s\0' "--admin-pass=$CLI_ADMIN_PASS"; fi
@@ -3048,6 +3049,9 @@ except (OSError, ValueError) as error:
         # Logrotate validates application logs as the tenant before PHP starts.
         mkdir -m 750 -- "$LOG_DIR"
         chown "${USER_NAME}:www-data" "$LOG_DIR"
+        if [[ "$WP_DEBUG_LOG" == 1 ]]; then
+            (umask 077; set -o noclobber; : > "$LOG_DIR/wp-debug.log")
+        fi
         DAEMON_LOG_DIR="$LOG_DIR"
         if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
             CREATE_STAGE="log rotation setup for $DOMAIN"
@@ -3098,7 +3102,10 @@ EOF
             printf -v SALT_KEYS "%sdefine( '%s', '%s' );\n" "$SALT_KEYS" "$SALT_NAME" "$SALT_VALUE"
         done
 
-        [ "$CACHE_ARG" == "on" ] && CACHE_LINE="define( 'WP_CACHE', true );" || CACHE_LINE="// define( 'WP_CACHE', false );"
+        [ "$CACHE_ARG" == "on" ] && CACHE_LINE="define( 'WP_CACHE', true );" || CACHE_LINE="define( 'WP_CACHE', false );"
+        if [[ "$OBJECT_CACHE" == off ]]; then
+            CACHE_LINE+=" define( 'WP_REDIS_DISABLED', true );"
+        fi
 
         # Valkey ACL user. Every site stays on DB 0; the key prefix is the boundary.
         VALKEY_PASS=$(openssl rand -hex 16)
@@ -3190,6 +3197,9 @@ EOF
 set $site_cache_enabled 1;
 set $site_cache_ttl 3600s;
 EOF
+        if [[ "$PAGE_CACHE" == off ]]; then
+            sed -i 's/site_cache_enabled 1;/site_cache_enabled 0;/' "${TENANT_NGINX}/cache-config.conf"
+        fi
 
         cat > "${TENANT_NGINX}/security-headers.conf" << 'EOF'
 # ==============================================================================
@@ -3299,10 +3309,21 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
                 CREATE_STAGE="required profile $kind $slug for $DOMAIN"
                 run_provisioning_wp "$USER_NAME" "$kind" is-active "$slug" --path="$WEB_ROOT"
             fi
-            if [[ "$kind" == plugin && "$slug" == redis-cache ]]; then
+            if [[ "$kind" == plugin && "$slug" == redis-cache && "$OBJECT_CACHE" != off ]]; then
                 leanstack_maintenance_external python3 -I "${LIB_DIR}/tenant_file.py" --object-cache "$USER_NAME" "$WEB_ROOT"
             fi
         done <<< "$COMPONENTS"
+
+        if [[ "$OBJECT_CACHE" != auto ]]; then
+            CREATE_STAGE="WordPress object cache verification for $DOMAIN"
+            observed=$(run_provisioning_wp "$USER_NAME" eval 'echo wp_using_ext_object_cache() ? "on" : "off";' --path="$WEB_ROOT")
+            [[ "$observed" == "$OBJECT_CACHE" ]] || { echo "ERROR: WordPress object cache policy mismatch." >&2; exit 1; }
+            if [[ "$OBJECT_CACHE" == on ]]; then
+                run_provisioning_wp "$USER_NAME" cache set ls-provision "$SITE_ID" leanstack 60 --path="$WEB_ROOT" >/dev/null
+                observed=$(run_provisioning_wp "$USER_NAME" cache get ls-provision leanstack --path="$WEB_ROOT")
+                [[ "$observed" == "$SITE_ID" ]] || { echo "ERROR: WordPress object cache is not persistent." >&2; exit 1; }
+            fi
+        fi
 
         # Only idempotent, fixed option writes may be selected by an agency.
         while IFS= read -r action; do

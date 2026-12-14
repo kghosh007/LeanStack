@@ -160,6 +160,23 @@ exec /usr/bin/getent "$@"''')
         self.assertEqual(row, (user, "studio", "original_operator", 1))
         self.unchanged_other()
 
+    def test_agency_distinguishes_wordpress_page_and_object_cache(self):
+        policy = self.root / "agency.yaml"
+        policy.write_text('studio:\n  schema_version: 1\n  cache: "on"\n  page_cache: "off"\n'
+                          '  object_cache: "off"\n  wp_debug: true\n  plugins:\n    - redis-cache\n')
+        policy.chmod(0o600)
+        self.fixture.stub("systemd-run", 'case "$*" in *wp_using_ext_object_cache*) echo off;; esac')
+        self.fixture.assert_ok(self.fixture.control("lsctl", "wp:create", "--domain=cache.example.test",
+                                                  "--profile=studio", f"--site-config={policy}"))
+        home = self.host / "home" / self.rows()[0][1]
+        config = (home / "htdocs/wp-config.php").read_text()
+        self.assertIn("define( 'WP_CACHE', true );", config)
+        self.assertIn("define( 'WP_REDIS_DISABLED', true );", config)
+        self.assertEqual((home / "logs/wp-debug.log").stat().st_mode & 0o777, 0o600)
+        for directory in (home / "nginx", self.host / "etc/angie/tenant-custom/cache.example.test"):
+            self.assertIn("set $site_cache_enabled 0;", (directory / "cache-config.conf").read_text())
+        self.unchanged_other()
+
     def test_changed_agency_profile_keeps_original_wordpress_settings_and_private_password(self):
         policy = self.root / "agency.yaml"
         original = ('studio:\n  schema_version: 1\n  php: "8.5"\n  max_children: 1\n'

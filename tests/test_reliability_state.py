@@ -74,7 +74,9 @@ class TestRegistrationState(unittest.TestCase):
         previous = ["studio", "owner", "owner@example.test", "fixture", "8.3", "ondemand", "128M",
                     "1", "0", "Original site", "dedicated", "0", "off", "UTC", ""]
         blob = b"v1\0" + "\0".join(previous).encode()
-        self.assertEqual(DB.creation_values(blob), previous + ["latest", "", "", "0", "1", "", ""])
+        version_two = previous + ["latest", "", "", "0", "1", "", ""]
+        self.assertEqual(DB.creation_values(blob), version_two + ["on", "auto"])
+        self.assertEqual(DB.creation_values(b"v2\0" + "\0".join(version_two).encode()), version_two + ["on", "auto"])
         for damaged in (blob[:-1], blob + b"\0more", b"v2" + blob[2:], b"v3" + blob[2:]):
             with self.assertRaises(ValueError):
                 DB.creation_values(damaged)

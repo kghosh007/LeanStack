@@ -316,7 +316,7 @@ def ensure_site_columns(conn: sqlite3.Connection) -> None:
 CREATE_FIELDS = ("profile", "admin-user", "admin-email", "admin-pass", "php", "pool-mode",
                  "memory-limit", "max-children", "cf", "site-title", "placement", "acme-staging",
                  "cache", "timezone", "components", "wp_version", "wp_memory_limit", "wp_max_memory_limit",
-                 "wp_debug", "wp_debug_log", "post_install", "site-config")
+                 "wp_debug", "wp_debug_log", "post_install", "site-config", "page_cache", "object_cache")
 CREATE_INPUT_LIMIT = 1024 * 1024
 
 
@@ -343,7 +343,7 @@ def reserve_creation(db_path: str, domain: str, user: str, token: str, fields: l
     """
     if len(fields) != len(CREATE_FIELDS):
         raise ValueError("Incomplete site creation settings")
-    data = b"v2\0" + "\0".join(fields).encode()
+    data = b"v3\0" + "\0".join(fields).encode()
     with closing(get_connection(db_path)) as conn, conn:
         conn.execute("INSERT INTO pending_site_accounts(domain,user,token,settings) VALUES(?,?,?,?)",
                      (domain, user, token, data))
@@ -400,8 +400,10 @@ def creation_values(data: object) -> list[str]:
     version, _, payload = data.partition(b"\0")
     fields = payload.decode().split("\0")
     if version == b"v1" and len(fields) == 15:
-        fields.extend(["latest", "", "", "0", "1", "", ""])
-    elif version != b"v2" or len(fields) != len(CREATE_FIELDS):
+        fields.extend(["latest", "", "", "0", "1", "", "", "on", "auto"])
+    elif version == b"v2" and len(fields) == 22:
+        fields.extend(["on", "auto"])
+    elif version != b"v3" or len(fields) != len(CREATE_FIELDS):
         raise ValueError("Incomplete pending site settings")
     return fields
 
@@ -440,7 +442,7 @@ def original_creation(db_path: str, domain: str, options: list[str]) -> list[str
             supplied[key] = "1"
         elif option == "--cf" or (key == "cf" and separator):
             supplied[key] = "1" if option == "--cf" or value == "on" else "0"
-        elif separator and (key in CREATE_FIELDS[:12] or key == "site-config" and data.startswith(b"v2\0")):
+        elif separator and (key in CREATE_FIELDS[:12] or key == "site-config" and data.startswith((b"v2\0", b"v3\0"))):
             supplied[key] = value
     for key, value in supplied.items():
         if saved[key] != value:
@@ -542,7 +544,7 @@ def finish_site_creation(db_path: str, token: str, fields: Sequence[str], reserv
             saved = dict(zip(CREATE_FIELDS, creation_values(claim["settings"]), strict=True))
             document: dict[str, object] = {key.replace("-", "_"): saved[key] for key in (
                 "profile", "admin-user", "admin-email", "php", "pool-mode", "memory-limit", "site-title",
-                "placement", "cache", "timezone", "wp_memory_limit", "wp_max_memory_limit")}
+                "placement", "cache", "page_cache", "object_cache", "timezone", "wp_memory_limit", "wp_max_memory_limit")}
             document["max_children"] = int(saved["max-children"])
             for key in ("cf", "acme-staging", "wp_debug", "wp_debug_log"):
                 document[key.replace("-", "_")] = saved[key] == "1"

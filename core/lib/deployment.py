@@ -27,6 +27,8 @@ BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service"
 REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
                   "ls-watcher.service", "ls-autoupdate.service")
 SHARED_MASTER_UNIT = "ls-shared-fpm@.service"
+# The efca226 installer shipped this oneshot before recording unit provenance.
+LEGACY_UNIT_DIGESTS = {"ls-autoupdate.service": "e8f858a33c1bd898129398d36a04562b236f53ca8baf3e30d5a8cc1730901302"}
 UNIT_ALIASES = {"cp-gatekeeper.service": "ls-gatekeeper.service",
                 "ls-cron.service": "cp-cron.service", "ls-cron.timer": "cp-cron.timer"}
 
@@ -1317,7 +1319,7 @@ def publish_unit_files(source: Path | str, destination: Path | str, state: Path 
         before = signature(path)
         content = source_path.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
-        if before is not None and before['sha256'] not in (digest, previous.get(name)):
+        if before is not None and before['sha256'] not in (digest, previous.get(name, LEGACY_UNIT_DIGESTS.get(name))):
             raise RuntimeError('Unknown or modified systemd file requires operator review')
         before_files[path] = before
         modes[path] = before['mode'] if before is not None else stat.S_IMODE(source_path.stat().st_mode)

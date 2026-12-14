@@ -66,6 +66,26 @@ class SystemdFileTests(unittest.TestCase):
     def records(self):
         return list((self.root / 'backups').glob('systemd-*/operation.json'))
 
+    def test_nightly_updater_migrates_only_the_shipped_oneshot_without_receipt(self):
+        name = 'ls-autoupdate.service'
+        candidate = (self.source.parent / name).read_bytes()
+        self.assertIn(b'Type=exec\n', candidate)
+        self.assertIn(b'RuntimeMaxSec=1800\n', candidate)
+        old = candidate.replace(b'Type=exec', b'Type=oneshot').replace(b'RuntimeMaxSec=1800\n', b'')
+        self.target.mkdir(parents=True)
+        live = self.target / name
+        live.write_bytes(old + b'# operator\n')
+        with self.assertRaisesRegex(RuntimeError, 'operator review'):
+            self.apply()
+        self.assertFalse(self.state.exists())
+        self.assertEqual(live.read_bytes(), old + b'# operator\n')
+        live.write_bytes(old)
+        self.assertTrue(self.apply())
+        self.assertEqual(live.read_bytes(), candidate)
+        live.write_bytes(old)
+        with self.assertRaisesRegex(RuntimeError, 'operator review'):
+            self.apply()
+
     def test_publish_adopt_repeat_and_update_known_bytes(self):
         self.target.mkdir(parents=True)
         legacy = self.target / self.source.name

@@ -1256,7 +1256,10 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
     """
     if "hardware" in profile and "php" in profile:
         update_php_capacity(profile, php_versions)
-    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(root)  # type: ignore[no-untyped-call]
+    # An explicit unknown version skips the host probe and rejects version-specific options.
+    preview_version = database.removeprefix("mariadb:") or "unknown"
+    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(  # type: ignore[no-untyped-call]
+        root, version=preview_version if dry_run else None)
     files = render_files(profile, php_versions, policy=policy)
     lines = dry_run_lines(php_versions, files)
     if database:

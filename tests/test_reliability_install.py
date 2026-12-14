@@ -335,10 +335,15 @@ class InstallerFailureTests(unittest.TestCase):
             self.assertEqual((Path(root) / "etc/example").read_text(), "candidate")
 
     def test_dry_run_has_no_writes_or_commands(self):
-        with mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}), \
+        with mock.patch.object(provision.shutil, "which", return_value="/fixture/mariadbd"), \
+             mock.patch.object(provision, "render_files", return_value={"etc/example": "candidate"}) as render, \
              mock.patch.object(provision, "write_files") as write, \
-             mock.patch.object(provision.subprocess, "run") as command, redirect_stdout(io.StringIO()):
-            provision.apply_document({}, ["8.3"], "/", True)
+             mock.patch.object(provision.subprocess, "run", side_effect=AssertionError("host command")) as command, \
+             redirect_stdout(io.StringIO()):
+            for database, version in (("", None), ("mariadb:10.11", "10.11")):
+                with self.subTest(database=database):
+                    provision.apply_document({}, ["8.3"], "/", True, database=database)
+                    self.assertEqual(render.call_args.kwargs["policy"].version, version)
             write.assert_not_called()
             command.assert_not_called()
 

@@ -24,13 +24,19 @@ import argparse
 import json
 import importlib.util
 from contextlib import closing, nullcontext, contextmanager, suppress
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from types import ModuleType
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Tuple, Optional
+from typing import TYPE_CHECKING, List, Tuple, Optional, TypedDict
 
 if TYPE_CHECKING:
     from deployment import SiteSettings
-    from recovery import ConfigTransaction
+    from maintenance import ChildOptions, MaintenanceLock
+    from recovery import ConfigTransaction, KernelAttempt, ManagerObservation, UpgradeOperation
+
+
+class EmptyOptions(TypedDict):
+    """No descriptor transfer for a read-only subprocess."""
 
 
 ANGIE_READINESS = ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
@@ -39,13 +45,23 @@ ANGIE_READINESS = ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*
 ANGIE_READY_BODY = "leanstack-angie-ready\n"
 
 
-def angie_http_ready():
+# Check the Angie origin.
+# Why: A running service might not serve traffic.
+# Args: None.
+# How: Compare the loopback response and exit status under a timeout.
+# Returns: True only for the exact readiness body.
+def angie_http_ready() -> bool:
     """Check the local Angie listener and its expected response body."""
     ready = subprocess.run(ANGIE_READINESS, capture_output=True, text=True, timeout=10)
     return ready.returncode == 0 and ready.stdout == ANGIE_READY_BODY
 
 
-def deployment_helper():
+# Load the deployment module.
+# Why: Installed commands and checkouts use different import paths.
+# Args: None.
+# How: Select the first directory containing deployment.py and import it.
+# Returns: The module, or an import error if unavailable.
+def deployment_helper() -> ModuleType:
     for directory in (os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
                       "/opt/leanstack/core/lib", "/etc/lsctl/lib"):
         if os.path.isfile(os.path.join(directory, "deployment.py")):
@@ -53,6 +69,13 @@ def deployment_helper():
             break
     import deployment
     return deployment
+
+
+class FileMetadata(TypedDict, total=False):
+    """Installation metadata for a staged file which needs explicit access checks."""
+    mode: int
+    owner: tuple[int, int]
+    read_uid: int
 
 
 class Colors:
@@ -67,10 +90,15 @@ class Colors:
 
 class LeanStackUpgrader:
 
-    def __init__(self, repo_dir: str = None, db_file: str = None, dry_run: bool = False, force: bool = False, quiet: bool = False, no_git_pull: bool = False, allow_cache_eviction: bool = False):
+    # Bind the upgrade to its sources and registry.
+    # Why: Every phase must use the same roots and mutation policy.
+    # Args: repo_dir and db_file override discovery, dry_run previews, force selects forced work, quiet suppresses progress, no_git_pull preserves sources and allow_cache_eviction permits eviction.
+    # How: Resolve the paths and initialize empty lease and operation state.
+    # Returns: None. No mutation occurs here.
+    def __init__(self, repo_dir: str | None = None, db_file: str | None = None, dry_run: bool = False, force: bool = False, quiet: bool = False, no_git_pull: bool = False, allow_cache_eviction: bool = False) -> None:
         self.dry_run = dry_run
         self.allow_cache_eviction = allow_cache_eviction
-        self.maintenance_lock = None
+        self.maintenance_lock: MaintenanceLock | None = None
         self.force = force
         self.quiet = quiet
         self.no_git_pull = no_git_pull
@@ -93,8 +121,8 @@ class LeanStackUpgrader:
 
         if db_file:
             self.db_file = db_file
-        elif os.environ.get("LEANSTACK_DB"):
-            self.db_file = os.environ.get("LEANSTACK_DB")
+        elif configured_db := os.environ.get("LEANSTACK_DB"):
+            self.db_file = configured_db
         elif os.path.exists("/var/lib/lsctl/sites.db"):
             self.db_file = "/var/lib/lsctl/sites.db"
         elif os.path.exists("/var/lib/cpctl/sites.db"):
@@ -104,23 +132,48 @@ class LeanStackUpgrader:
 
         self.backup_dir = os.path.join(os.environ.get("LEANSTACK_ROOT") or "/", "var/backups/lsctl")
         self.version_file = "/etc/leanstack/version.json"
-        self.failed_stage = None
-        self.upgrade_stage = None
+        self.failed_stage: str | None = None
+        self.upgrade_stage: str | None = None
         self.package_changes_started = False
-        self.recovery_operation = None
-        self._systemd_publication = None
+        self.recovery_operation: UpgradeOperation | None = None
+        self._systemd_publication: ConfigTransaction | None = None
 
-    def log(self, msg: str, color: str = Colors.RESET, prefix: str = ">>>"):
+    def _held_lease(self) -> MaintenanceLock:
+        """Return the host lease for a mutation that requires the upgrade owner.
+        Why: The dry-run dispatcher can legitimately lack a lease.
+        Args: None.
+        How: Check the owning descriptor before passing it to a resource writer.
+        Returns: The held lease. Missing ownership aborts the mutation.
+        """
+        lock = self.maintenance_lock
+        if lock is None:
+            raise RuntimeError("Host maintenance lease required")
+        lock.require_held()
+        return lock
+
+    # Print one progress message.
+    # Why: Machine output must honor quiet mode.
+    # Args: msg is display text, color selects styling and prefix labels the line.
+    # How: Skip quiet output or print one styled line.
+    # Returns: None.
+    def log(self, msg: str, color: str = Colors.RESET, prefix: str = ">>>") -> None:
         if self.quiet:
             return
         print(f"{color}{prefix} {msg}{Colors.RESET}")
 
-    def begin_recovery(self, backup, directory=None):
+    # Bind an operation to a verified backup.
+    # Why: Recovery needs an unambiguous inventory before publication.
+    # Args: backup identifies the snapshot and directory optionally selects the journal path.
+    # How: Capture controlled paths and create the leased operation.
+    # Returns: None. Journal failures stop work.
+    def begin_recovery(self, backup: Path | str, directory: Path | None = None) -> None:
         """Create an operation for a verified backup, optionally at a caller-owned path."""
         from pathlib import Path
         import uuid
-        deployment = deployment_helper()
-        from recovery import UpgradeOperation, sync_directory
+        deployment_helper()
+        import deployment
+        from recovery import UpgradeOperation
+        from backup import sync_directory
         paths = deployment.control_payload_paths(self.base_dir, os.environ.get("LEANSTACK_ROOT") or "/")
         if directory is None:
             operations = Path(self.backup_dir) / "operations"
@@ -128,21 +181,36 @@ class LeanStackUpgrader:
             sync_directory(operations.parent)
             directory = operations / uuid.uuid4().hex
         self.recovery_operation = UpgradeOperation.create(
-            directory, self.maintenance_lock, backup, self.base_dir, paths)
+            directory, self._held_lease(), backup, self.base_dir, paths)
 
-    def record_recovery_stage(self, phase, **flags):
+    # Record the next upgrade phase.
+    # Why: An interruption must identify the last attempted operation.
+    # Args: phase names the boundary and flags describe irreversible effects.
+    # How: Update local state and mark the open recovery operation.
+    # Returns: None. Persistence errors propagate.
+    def record_recovery_stage(self, phase: str, **flags: bool) -> None:
         self.upgrade_stage = phase
         if self.recovery_operation is not None:
             self.recovery_operation.mark(phase, **flags)
 
-    def record_recovery_failure(self):
+    # Retain the failing phase.
+    # Why: Secondary write failures must not obscure the original error.
+    # Args: None.
+    # How: Mark the failure and warn when the journal cannot be updated.
+    # Returns: None.
+    def record_recovery_failure(self) -> None:
         try:
             self.record_recovery_stage("failed: " + str(self.failed_stage))
         except Exception:
             print("ERROR: Could not persist failure status; retain the last durable recovery record.", file=sys.stderr)
 
+    # Guard a scoped upgrade.
+    # Why: Individual commands also need a verified backup.
+    # Args: command names the scope, require_mariadb selects SQL protection and untracked marks external changes.
+    # How: Prepare or verify the operation and record completion or failure around the caller.
+    # Returns: Yields None and propagates command errors.
     @contextmanager
-    def specialized_operation(self, command, *, require_mariadb=False, untracked=False):
+    def specialized_operation(self, command: str, *, require_mariadb: bool = False, untracked: bool = False) -> Iterator[None]:
         """Record a verified recovery boundary before specialized mutations."""
         self._systemd_publication = None
         if self.dry_run:
@@ -152,9 +220,8 @@ class LeanStackUpgrader:
                 self._systemd_publication = None
             return
         deployment_helper()
-        from recovery import require_lock
         from backup import verify_backup
-        require_lock(self.maintenance_lock)
+        self._held_lease()
         self.failed_stage = None
         try:
             if self.recovery_operation is None:
@@ -165,7 +232,10 @@ class LeanStackUpgrader:
             else:
                 self.upgrade_stage = command + " backup verification"
                 verify_backup(self.recovery_operation.record['backup'])
-            self.recovery_operation.record['command_scope'] = command
+            operation = self.recovery_operation
+            if operation is None:
+                raise RuntimeError('Missing recovery operation')
+            operation.record['command_scope'] = command
             self.record_recovery_stage(command + " prepared", **({'untracked_mutations_started':True} if untracked else {}))
             yield
             self.record_recovery_stage("complete")
@@ -176,7 +246,12 @@ class LeanStackUpgrader:
         finally:
             self._systemd_publication = None
 
-    def _verify_angie_service(self):
+    # Check the Angie reload.
+    # Why: Reload acknowledgment alone cannot verify traffic.
+    # Args: None.
+    # How: Request a bounded reload, check active state and probe HTTP.
+    # Returns: True if all checks pass.
+    def _verify_angie_service(self) -> bool:
         for command in (["systemctl", "--no-ask-password", "reload", "angie"],
                         ["systemctl", "is-active", "--quiet", "angie"]):
             result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
@@ -184,7 +259,12 @@ class LeanStackUpgrader:
                 return False
         return angie_http_ready()
 
-    def _live_configuration_root(self, directory, paths, standard):
+    # Detect live service paths.
+    # Why: Remapped configuration must not activate host services.
+    # Args: directory is the target, paths lists affected entries and standard is the live root.
+    # How: Compare resolved directories and files with the service root.
+    # Returns: The live root or None for offline work.
+    def _live_configuration_root(self, directory: str | Path, paths: Iterable[str | Path], standard: str) -> Path | None:
         from pathlib import Path
         root = Path(standard).resolve()
         if (Path(directory).resolve().is_relative_to(root)
@@ -192,18 +272,24 @@ class LeanStackUpgrader:
             return root
         return None
 
-    def _configuration_transaction(self, name, scope, services, live):
+    # Start a journaled configuration change.
+    # Why: Independent file updates need a recoverable parent.
+    # Args: name labels the journal, scope identifies validation, services lists affected units and live selects host activation.
+    # How: Create a private operation under the lease and register it with the upgrade.
+    # Returns: The transaction or a setup exception.
+    def _configuration_transaction(self, name: str, scope: str, services: list[str], live: bool) -> ConfigTransaction:
         from pathlib import Path
         import uuid
         deployment_helper()
-        from recovery import ConfigTransaction, require_lock, sync_directory
-        require_lock(self.maintenance_lock)
+        from recovery import ConfigTransaction
+        from backup import sync_directory
+        self._held_lease()
         parent = (self.recovery_operation.directory if self.recovery_operation is not None
                   else Path(self.backup_dir))
         if not parent.exists():
             parent.mkdir(mode=0o700)
             sync_directory(parent.parent)
-        transaction = ConfigTransaction(parent / (name + '-' + uuid.uuid4().hex), self.maintenance_lock)
+        transaction = ConfigTransaction(parent / (name + '-' + uuid.uuid4().hex), self._held_lease())
         transaction.record['validation_scope'] = scope
         transaction.record['services'] = services
         transaction.record['runtime_scope'] = 'live' if live else 'offline'
@@ -211,8 +297,15 @@ class LeanStackUpgrader:
             self.recovery_operation.add_configuration(transaction.directory)
         return transaction
 
-    def _apply_angie_configuration(self, directory, changes, check_syntax=None, owner_file=None, metadata=None,
-                                   *, completed=None, includes=(), reload_check=None):
+    # Publish checked Angie files.
+    # Why: Reloading an invalid candidate can break all tenants.
+    # Args: directory anchors changes, check_syntax selects native validation, owner_file holds curves, metadata supplies permissions, completed collects transactions, includes lists dependencies and reload_check verifies activation.
+    # How: Stage files and validate syntax before publication and service readback.
+    # Returns: True on success. Failed changes retain recovery evidence.
+    def _apply_angie_configuration(self, directory: str | Path, changes: Mapping[str, bytes | str],
+                                   check_syntax: bool | None = None, owner_file: str | None = None,
+                                   metadata: Mapping[str, FileMetadata] | None = None, *, completed: list[ConfigTransaction] | None = None,
+                                   includes: Sequence[Path] = (), reload_check: Callable[[ConfigTransaction], bool] | None = None) -> bool:
         """Publish only validated recorded paths; retain artifacts after failure."""
         deployment_helper()
         from recovery import validate_angie_candidates
@@ -231,7 +324,12 @@ class LeanStackUpgrader:
             for path, content in changes.items():
                 transaction.stage(path, content, **(metadata or {}).get(path, {}))
             results = []
-            def validate(candidates):
+            # Validate staged Angie files.
+            # Why: A failed TLS curve may permit a checked fallback.
+            # Args: candidates maps destinations to staged files.
+            # How: Run native parsing when required and retain diagnostics for the caller.
+            # Returns: True when accepted.
+            def validate(candidates: dict[str, str]) -> bool:
                 if not native:
                     return True
                 result = (validate_angie_candidates(directory, candidates, transaction.directory, includes=includes)
@@ -241,10 +339,11 @@ class LeanStackUpgrader:
             try:
                 transaction.validate(validate)
             except RuntimeError:
-                if (not results or not owner_file or 'SSL_CTX_set1_curves_list' not in (results[-1].stderr or '')
-                        or self.TARGET_SSL_CURVES_PQC not in changes.get(owner_file, '')):
+                body = changes.get(owner_file) if owner_file else None
+                if (not results or not owner_file or not isinstance(body, str) or 'SSL_CTX_set1_curves_list' not in (results[-1].stderr or '')
+                        or self.TARGET_SSL_CURVES_PQC not in body):
                     raise
-                transaction.stage(owner_file, changes[owner_file].replace(
+                transaction.stage(owner_file, body.replace(
                     self.TARGET_SSL_CURVES_PQC, self.TARGET_SSL_CURVES_FALLBACK))
                 transaction.validate(validate)
                 self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
@@ -272,6 +371,11 @@ class LeanStackUpgrader:
     TARGET_SSL_CURVES_PQC = "X25519MLKEM768:x25519:prime256v1:secp384r1"
     TARGET_SSL_CURVES_FALLBACK = "x25519:prime256v1:secp384r1"
 
+    # Check upgrade prerequisites.
+    # Why: A broken baseline must be identified before changes.
+    # Args: None.
+    # How: Inspect the environment and available native validators.
+    # Returns: True for a usable baseline.
     def preflight_check(self) -> bool:
         """Verifies system syntax and environment readiness before modifying state."""
         self.log("Running pre-flight system integrity checks...", Colors.CYAN)
@@ -291,6 +395,11 @@ class LeanStackUpgrader:
 
         return True
 
+    # Snapshot the control registry.
+    # Why: Migrations must preserve committed SQLite state.
+    # Args: None.
+    # How: Load the installed database helper and request a private snapshot unless previewing.
+    # Returns: Snapshot path or an empty string for an absent registry.
     def backup_database(self) -> str:
         """Creates a verified, immutable SQLite snapshot prior to migrations."""
         if not os.path.exists(self.db_file):
@@ -314,6 +423,8 @@ class LeanStackUpgrader:
             if helper is None:
                 raise FileNotFoundError("SQLite backup helper db.py is not installed")
             spec = importlib.util.spec_from_file_location("leanstack_snapshot_db", helper)
+            if spec is None or spec.loader is None:
+                raise ImportError("Cannot load selected Python source")
             db_helper = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(db_helper)
             db_helper.backup(self.db_file, backup_path)
@@ -323,6 +434,11 @@ class LeanStackUpgrader:
 
         return backup_path
 
+    # Refresh the selected checkout.
+    # Why: Reexecution is needed only when source changes.
+    # Args: None.
+    # How: Check update policy and compare revisions around a fast-forward pull.
+    # Returns: True when the checkout advances.
     def git_pull_latest(self) -> bool:
         """Checks for git updates and pulls fast-forward from origin if in a git repository."""
         git_dir = os.path.join(self.base_dir, ".git")
@@ -400,6 +516,11 @@ class LeanStackUpgrader:
             self.log(f"Git check skipped ({e}); proceeding with local files.", Colors.DIM, prefix="  ℹ")
             return False
 
+    # Advance the registry schema.
+    # Why: Already applied migrations must not run again.
+    # Args: None.
+    # How: Compare recorded versions and execute pending SQL or Python migrations in order.
+    # Returns: Count applied on success, with failure reported to the dispatcher.
     def run_migrations(self) -> int:
         """Executes pending forward SQLite migrations non-destructively."""
         self.log("Checking database schema migrations...", Colors.CYAN)
@@ -473,6 +594,8 @@ class LeanStackUpgrader:
                     cur.executescript(statements)
                 elif fname.endswith(".py"):
                     spec = importlib.util.spec_from_file_location(f"mig_{ver}", full_path)
+                    if spec is None or spec.loader is None:
+                        raise ImportError("Cannot load selected Python source")
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
                     if hasattr(mod, "migrate"):
@@ -493,17 +616,28 @@ class LeanStackUpgrader:
             self.log("Database schema is fully up to date.", Colors.GREEN, prefix="  ✔")
         return applied_count
 
-    def _sync_control_payload(self):
+    # Publish the control payload.
+    # Why: Compatibility links and executable bytes must agree.
+    # Args: None.
+    # How: Check inventory and stage changed files and aliases in a transaction.
+    # Returns: True on success. Conflicts stop publication.
+    def _sync_control_payload(self) -> bool:
         """Stage exact payload bytes and create only verified compatibility aliases."""
         from pathlib import Path
         import hashlib
         import stat
-        deployment = deployment_helper()
-        from recovery import link_signature, require_lock, signature
+        deployment_helper()
+        import deployment
+        from recovery import link_signature, signature
         deployment.validate_source(self.core_dir)
         target_dir = "/usr/local/bin"
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
-        def rooted(path):
+        # Resolve a payload path.
+        # Why: Offline installs must stay in their fixture.
+        # Args: path is the command or helper destination.
+        # How: Apply the target root only when needed.
+        # Returns: The destination Path.
+        def rooted(path: Path | str) -> Path:
             path = Path(path)
             return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
         binary_target = rooted(target_dir)
@@ -515,22 +649,22 @@ class LeanStackUpgrader:
         if self.dry_run:
             self.log('[Dry-Run] Would verify and publish control payload/compatibility aliases; nothing written.', Colors.YELLOW)
             return True
-        require_lock(self.maintenance_lock)
-        items = [(Path(self.core_dir) / 'lib' / name, target / name, None)
+        self._held_lease()
+        items: list[tuple[Path, Path, int | None]] = [(Path(self.core_dir) / 'lib' / name, target / name, None)
                  for target in helper_targets for name in deployment.HELPERS]
         items += [(entry, binary_target / entry.name, 0o755) for entry in sorted(Path(self.bin_dir).iterdir())
                   if entry.is_file() and not entry.is_symlink() and not entry.name.startswith(('.', 'cp-')) and entry.name != 'cpctl']
         contents, sources, changes, before_files = {}, {}, {}, {}
-        for source, target, mode in items:
-            if source.is_symlink() or not source.is_file() or target.is_symlink():
+        for source, destination, mode in items:
+            if source.is_symlink() or not source.is_file() or destination.is_symlink():
                 raise RuntimeError('Unknown source/installed payload symlink; controlled reconciliation required')
-            before_files[target.resolve()] = signature(target.resolve())
+            before_files[destination.resolve()] = signature(destination.resolve())
             content = source.read_bytes()
             sources[str(source)] = hashlib.sha256(content).hexdigest()
-            contents[target.resolve()] = content
+            contents[destination.resolve()] = content
             desired_mode = stat.S_IMODE(source.stat().st_mode) if mode is None else mode
-            if not target.exists() or target.read_bytes() != content or stat.S_IMODE(target.stat().st_mode) != desired_mode:
-                changes[target.resolve()] = (content, desired_mode)
+            if not destination.exists() or destination.read_bytes() != content or stat.S_IMODE(destination.stat().st_mode) != desired_mode:
+                changes[destination.resolve()] = (content, desired_mode)
 
         unchanged = {path:value for path,value in before_files.items() if path not in changes}
 
@@ -546,7 +680,12 @@ class LeanStackUpgrader:
             else:
                 new_links.append(str(path))
 
-        def verify_sources():
+        # Check source stability.
+        # Why: Source changes invalidate staged hashes.
+        # Args: None.
+        # How: Compare the selected source bytes with recorded digests.
+        # Returns: None. A mismatch raises.
+        def verify_sources() -> None:
             if any(signature(path) != before for path,before in unchanged.items()):
                 raise RuntimeError('Unchanged installed payload changed externally')
             deployment.validate_source(self.core_dir)
@@ -555,7 +694,12 @@ class LeanStackUpgrader:
             if any(link_signature(path) != before for path,before in known_links.items()):
                 raise RuntimeError('Operator compatibility alias changed')
 
-        def verify_payload():
+        # Check installed files.
+        # Why: Partial deployment must not pass verification.
+        # Args: None.
+        # How: Compare the installed payload with the selected sources.
+        # Returns: None. Invalid files raise.
+        def verify_payload() -> None:
             verify_sources()
             for target in helper_targets:
                 deployment.verify_payload(self.core_dir, binary_target, target)
@@ -570,9 +714,10 @@ class LeanStackUpgrader:
         transaction = None
         try:
             transaction = self._configuration_transaction('payload', 'source-hashes-and-required-set', [], False)
-            transaction.record.update(role='control-payload', runtime_scope='payload-only',
-                                      source_hashes=sources,
-                                      unchanged_files={str(p):value for p,value in unchanged.items()})
+            transaction.record['role'] = 'control-payload'
+            transaction.record['runtime_scope'] = 'payload-only'
+            transaction.record['source_hashes'] = sources
+            transaction.record['unchanged_files'] = {str(p): value for p, value in unchanged.items()}
             transaction._write_record()
             for path,(content,mode) in changes.items():
                 transaction.stage(path, content, mode=mode)
@@ -582,16 +727,21 @@ class LeanStackUpgrader:
             for name,target in aliases:
                 path = binary_target / name
                 transaction.stage_link(path, target, before=known_links.get(str(path)))
-            def validate(candidates):
+            # Validate control candidates.
+            # Why: Staged bytes must match the reviewed inventory.
+            # Args: candidates maps final names to temporary files.
+            # How: Recheck sources and compare every payload byte string.
+            # Returns: True on agreement.
+            def validate(candidates: dict[str, str]) -> bool:
                 verify_sources()
                 return all(Path(candidate).read_bytes() == contents[Path(path)] for path,candidate in candidates.items())
             transaction.validate(validate)
             transaction.publish()
-            require_lock(self.maintenance_lock)
+            self._held_lease()
             verify_payload()
-            for entry in transaction.record['links']:
-                expected = entry['before'] if entry['before'] is not None else entry['created']
-                if link_signature(entry['path']) != expected:
+            for link in transaction.record['links']:
+                expected = link['before'] if link['before'] is not None else link['created']
+                if link_signature(link['path']) != expected:
                     raise RuntimeError('Published compatibility alias changed')
             transaction.record['phase'] = 'payload_active'
             transaction._write_record()
@@ -607,6 +757,11 @@ class LeanStackUpgrader:
                 raise RuntimeError('Control payload recovery required; retain operation artifacts') from None
             raise RuntimeError('Control payload publication failed; prior selected files and owned aliases restored') from None
 
+    # Publish managed templates.
+    # Why: Existing operator profiles must survive an upgrade.
+    # Args: target_tpl selects the templates and target_prof selects the profile path.
+    # How: Plan file changes and validate inputs around transactional publication.
+    # Returns: True after verification. Unsafe state raises.
     def _sync_template_files(self, target_tpl: str | Path = "/etc/lsctl/templates",
                              target_prof: str | Path = "/etc/lsctl/profiles.yaml") -> bool:
         """Publish selected source bytes only when installed provenance is known."""
@@ -616,11 +771,17 @@ class LeanStackUpgrader:
         from pathlib import Path
         import hashlib
         import stat
-        deployment = deployment_helper()
-        from recovery import require_lock, signature
-        require_lock(self.maintenance_lock)
+        deployment_helper()
+        import deployment
+        from recovery import signature
+        self._held_lease()
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
-        def rooted(value):
+        # Resolve a template destination.
+        # Why: An offline upgrade must avoid live templates.
+        # Args: value is the destination path.
+        # How: Remap the path beneath the selected root once.
+        # Returns: The destination Path.
+        def rooted(value: Path | str) -> Path:
             path = Path(value)
             return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
         target, profile = rooted(target_tpl), rooted(target_prof)
@@ -698,8 +859,13 @@ class LeanStackUpgrader:
         if state_before is None or state.read_bytes() != content:
             planned[path] = content
         unchanged = {path:value for path,value in before.items() if path not in planned}
-        def verify_inputs():
-            require_lock(self.maintenance_lock)
+        # Recheck template inputs.
+        # Why: A concurrent edit invalidates the plan.
+        # Args: None.
+        # How: Compare source and destination identities with their recorded values.
+        # Returns: None. Drift aborts publication.
+        def verify_inputs() -> None:
+            self._held_lease()
             if any(hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest for path,digest in sources.items()):
                 raise RuntimeError('Template source changed during publication')
             if any(signature(path) != value for path,value in unchanged.items()):
@@ -710,15 +876,24 @@ class LeanStackUpgrader:
         transaction = None
         try:
             transaction = self._configuration_transaction('templates', 'source-byte-integrity-and-template-provenance', [], False)
-            transaction.record.update(role='template-files', runtime_scope='files-only', source_hashes=sources,
-                profiles_action=profile_action, rendered_validation='pending', profile_semantics='unchecked')
+            transaction.record['role'] = 'template-files'
+            transaction.record['runtime_scope'] = 'files-only'
+            transaction.record['source_hashes'] = sources
+            transaction.record['profiles_action'] = profile_action
+            transaction.record['rendered_validation'] = 'pending'
+            transaction.record['profile_semantics'] = 'unchecked'
             transaction._write_record()
             for path,content in planned.items():
                 transaction.stage(path, content, mode=modes[path])
                 entry = transaction.record['files'][-1]
                 if entry['path'] != str(path) or entry['before'] != before[path]:
                     raise RuntimeError('Template/provenance changed before staging')
-            def validate(candidates):
+            # Validate template candidates.
+            # Why: Published templates must match selected inputs.
+            # Args: candidates maps destinations to staged paths.
+            # How: Verify inputs and compare staged content before publishing.
+            # Returns: True on successful verification.
+            def validate(candidates: dict[str, str]) -> bool:
                 verify_inputs()
                 return all(Path(candidate).read_bytes() == planned[Path(path)] for path,candidate in candidates.items())
             transaction.validate(validate)
@@ -733,7 +908,7 @@ class LeanStackUpgrader:
             if transaction is None or not any(e['publish_attempted'] for e in transaction.record['files']):
                 raise RuntimeError('Template files failed before publication; retain operation artifacts') from None
             try:
-                require_lock(self.maintenance_lock)
+                self._held_lease()
                 if any(signature(path) != value for path,value in unchanged.items()):
                     raise RuntimeError('Operator template/provenance changed; recovery refused')
                 if not transaction.rollback(lambda paths: True, lambda paths: True):
@@ -747,9 +922,15 @@ class LeanStackUpgrader:
                 raise RuntimeError('Template file recovery required; retain operation artifacts') from None
             raise RuntimeError('Template publication failed; prior selected files restored') from None
 
-    def _observe_before_unit_publication(self, transaction):
+    # Record manager state.
+    # Why: Stale systemd state would make later checks ambiguous.
+    # Args: transaction owns the unit inventory.
+    # How: Snapshot units, require complete fresh observations and persist them.
+    # Returns: True on success. Incomplete state raises.
+    def _observe_before_unit_publication(self, transaction: ConfigTransaction) -> bool:
         """Retain known prior manager state before replacing any unit files."""
-        deployment = deployment_helper()
+        deployment_helper()
+        import deployment
         observation = deployment.snapshot_background_units(transaction, before_publication=True)
         if (set(observation['units']) != set((*deployment.REQUIRED_UNITS, *deployment.UNIT_ALIASES))
                 or any(fields['NeedDaemonReload'] != 'no' for fields in observation['units'].values())):
@@ -758,7 +939,12 @@ class LeanStackUpgrader:
         transaction._write_record()
         return True
 
-    def _sync_systemd_files(self):
+    # Publish systemd files.
+    # Why: Activation needs a verified publication receipt.
+    # Args: None.
+    # How: Use deployment validation and retain the transaction for later activation.
+    # Returns: True on success, including preview.
+    def _sync_systemd_files(self) -> bool:
         """Publish recorded unit bytes and aliases without manager actions."""
         self._systemd_publication = None
         if self.dry_run:
@@ -766,21 +952,38 @@ class LeanStackUpgrader:
             return True
         from pathlib import Path
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
-        def rooted(value):
+        # Resolve the unit destination.
+        # Why: Offline unit publication must stay under the target root.
+        # Args: value is the unit path.
+        # How: Remap live paths once and keep already rooted paths.
+        # Returns: The destination Path.
+        def rooted(value: Path | str) -> Path:
             path = Path(value)
             return root / path.relative_to('/') if root != Path('/') and not path.is_relative_to(root) else path
         publication = None
-        def factory(*args):
+        # Create a unit publication transaction.
+        # Why: Activation must reference the same operation.
+        # Args: name labels the change, scope describes validation, services lists units and live selects runtime checks.
+        # How: Open the configuration transaction and retain the reference.
+        # Returns: The new transaction.
+        def factory(name: str, scope: str, services: list[str], live: bool) -> ConfigTransaction:
             nonlocal publication
-            publication = self._configuration_transaction(*args)
+            publication = self._configuration_transaction(name, scope, services, live)
             return publication
-        result = deployment_helper().publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
-            rooted('/etc/lsctl/systemd-state.json'), self.maintenance_lock, factory, native=root == Path('/'),
+        deployment_helper()
+        import deployment
+        result = deployment.publish_unit_files(self.systemd_dir, rooted('/etc/systemd/system'),
+            rooted('/etc/lsctl/systemd-state.json'), self._held_lease(), factory, native=root == Path('/'),
             observe_before_publish=self._observe_before_unit_publication if root == Path('/') else None)
         if result is True and root == Path('/'):
             self._systemd_publication = publication
         return result
 
+    # Reconcile installed templates.
+    # Why: Legacy and operator files require distinct ownership checks.
+    # Args: None.
+    # How: Publish templates, inspect retired assets and apply live integration only on the host.
+    # Returns: True for an offline check or None on live completion.
     def sync_templates_and_profiles(self) -> bool | None:
         """Publish templates and profiles, withdraw owned legacy templates and retain operator files for review."""
         self.log("Synchronizing templates & operational profiles...", Colors.CYAN)
@@ -790,7 +993,7 @@ class LeanStackUpgrader:
             from pathlib import Path
             from bridge_retirement import retire_installed_templates
             for row in retire_installed_templates(Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve(),
-                                                  self.maintenance_lock):
+                                                  self._held_lease()):
                 self.log(f'Legacy template retained at {row.path}: {row.reason}', Colors.YELLOW)
         if os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/':
             self.log('Offline template/profile files checked; remaining host effects are not applied.', Colors.YELLOW)
@@ -856,7 +1059,9 @@ class LeanStackUpgrader:
         target_snip = "/etc/angie/snippets"
         if os.path.exists(snippets_dir) and os.path.isdir("/etc/angie"):
             if not self.dry_run:
-                deployment_helper().install_angie_snippets(Path(snippets_dir), Path(target_snip))
+                deployment_helper()
+                import deployment
+                deployment.install_angie_snippets(Path(snippets_dir), Path(target_snip))
                 self.log(f"Synchronized Angie snippets in {target_snip}", Colors.GREEN, prefix="  ✔")
             else:
                 self.log(f"[Dry-Run] Would synchronize snippets to {target_snip}", Colors.YELLOW, prefix="  [DRY-RUN]")
@@ -899,7 +1104,13 @@ class LeanStackUpgrader:
                     os.remove(purge_conf)
                 except Exception:
                     pass
+        return None
 
+    # Remove redundant TLS settings.
+    # Why: Repeated global directives can invalidate Angie syntax.
+    # Args: content is a secondary configuration and owner_content supplies the authoritative directives.
+    # How: Remove duplicate managed directives and track edits.
+    # Returns: Updated text and a change flag.
     def _strip_duplicate_tls_directives(self, content: str, owner_content: str = "") -> Tuple[str, bool]:
         """Removes duplicate global TLS, HTTP/2, and QUIC directives from secondary config files."""
         always_strip = [
@@ -926,6 +1137,11 @@ class LeanStackUpgrader:
         new_content = re.sub(pattern, "", content, flags=re.M)
         return new_content, (new_content != content)
 
+    # Reconcile global TLS settings.
+    # Why: Only one file should own each managed directive.
+    # Args: content is the owner text, curve is the selected group list and is_angie_conf identifies the main file.
+    # How: Update matching directives and insert missing defaults at the appropriate scope.
+    # Returns: Updated text and a change flag.
     def _update_tls_owner_content(self, content: str, curve: str, is_angie_conf: bool = True) -> Tuple[str, bool]:
         """Updates or injects hardened TLS 1.2/1.3 ECDHE ciphers, curves, and http2 on in the owner config."""
         orig = content
@@ -935,6 +1151,11 @@ class LeanStackUpgrader:
         else:
             indent = "    " if (is_angie_conf or "http {" in content) else ""
 
+        # Normalize one TLS directive.
+        # Why: The caller must distinguish absent settings from existing ones.
+        # Args: text is the configuration, directive is the key and value is the selected setting.
+        # How: Replace the first occurrence and remove duplicates.
+        # Returns: Updated text and a presence flag.
         def replace_or_dedup(text: str, directive: str, value: str) -> Tuple[str, bool]:
             pat = rf"^[ \t]*{directive}\s+[^;\n]+;[ \t]*(?:#[^\r\n]*)?$"
             matches = list(re.finditer(pat, text, flags=re.M))
@@ -992,6 +1213,11 @@ class LeanStackUpgrader:
 
         return content, (content != orig)
 
+    # Reconcile HTTP/2 syntax.
+    # Why: HTTPS vhosts need an explicit protocol policy.
+    # Args: content is the current virtual host text.
+    # How: Inspect listener blocks and update applicable directives.
+    # Returns: Updated text and a change flag.
     def _reconcile_vhost_http2_content(self, content: str) -> Tuple[str, bool]:
         """Injects http2 on; into HTTPS 443 server blocks and removes legacy weak cipher overrides."""
         orig = content
@@ -1110,6 +1336,11 @@ class LeanStackUpgrader:
 
         return content, (content != orig)
 
+    # Reconcile host TLS files.
+    # Why: Runtime upgrades can change supported curves and permissions.
+    # Args: angie_dir anchors configuration and check_syntax selects native parsing.
+    # How: Identify the owner, plan changes and validate publication.
+    # Returns: True if reconciliation succeeds.
     def reconcile_angie_tls(self, angie_dir: str = "/etc/angie", check_syntax: bool | None = None) -> bool:
         """
         Reconciles Angie TLS configuration and vhosts with bounded file recovery:
@@ -1172,7 +1403,7 @@ class LeanStackUpgrader:
             opt_has_tls = bool(re.search(r"^[ \t]*ssl_(?:protocols|ciphers|ecdh_curve)\s+[^;\n]+;", original_contents[opt_conf], re.M))
 
         owner_file = None
-        modified_files: dict[str, str] = {}
+        modified_files: dict[str, str | bytes] = {}
 
         if angie_has_tls or (angie_conf in original_contents and not opt_has_tls):
             owner_file = angie_conf
@@ -1207,15 +1438,19 @@ class LeanStackUpgrader:
             if os.path.realpath(fp) in infrastructure:
                 continue
             curr = modified_files.get(fp, original_contents[fp])
+            if not isinstance(curr, str):
+                raise ValueError("Expected text vhost")
             new_vhost, v_changed = self._reconcile_vhost_http2_content(curr)
             if v_changed:
                 modified_files[fp] = new_vhost
 
-        readiness_text = deployment_helper().ANGIE_READINESS_CONF
+        deployment_helper()
+        import deployment
+        readiness_text = deployment.ANGIE_READINESS_CONF
         if original_contents.get(readiness_conf) != readiness_text:
             modified_files[readiness_conf] = readiness_text
 
-        metadata = {}
+        metadata: dict[str, FileMetadata] = {}
         key = os.path.join(angie_dir, 'ssl/default.key')
         if os.path.isfile(key):
             try:
@@ -1244,14 +1479,24 @@ class LeanStackUpgrader:
             self.log(f"Reconciled Angie TLS 1.2/1.3 ECDHE ciphers, curves & HTTP/2 across {len(modified_files)} file(s)", Colors.GREEN, prefix="  ✔")
         return True
 
-    def _mariadb_service_identity(self):
+    # Find the active database service.
+    # Why: Compatible installations use different unit aliases.
+    # Args: None.
+    # How: Probe the known MariaDB and MySQL unit names.
+    # Returns: The active name or None.
+    def _mariadb_service_identity(self) -> str | None:
         for service in ('mariadb', 'mysql'):
             if subprocess.run(['systemctl', 'is-active', '--quiet', service],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0:
                 return service
         return None
 
-    def _apply_mariadb_configuration(self, conf_dir, content, check_syntax):
+    # Apply database policy.
+    # Why: Durability overrides must survive tuning.
+    # Args: conf_dir anchors the policy, content is proposed text and check_syntax selects native validation.
+    # How: Resolve effective policy and apply checked changes under recovery tracking.
+    # Returns: True for a successful preview or application.
+    def _apply_mariadb_configuration(self, conf_dir: str, content: str, check_syntax: bool | None) -> bool:
         from pathlib import Path
         deployment_helper()
         import db_policy
@@ -1268,21 +1513,26 @@ class LeanStackUpgrader:
         if live and not self.dry_run and not service:
             raise db_policy.PolicyError('No active MariaDB service identity. Active files remain unchanged.')
         root = Path('/') if mysql_dir == Path('/etc/mysql') else Path(os.environ.get('LEANSTACK_ROOT') or mysql_dir)
-        values, origins = db_policy.live_snapshot(required=True) if service else ({}, {})
+        values, origins = db_policy.live_snapshot(required=True) if service else ({}, {})  # type: ignore[no-untyped-call]  # Legacy DB policy API.
         paths = [mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS] if (
             directory.name in db_policy.PROFILE_DIRS) else [path]
-        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)
+        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)  # type: ignore[no-untyped-call]  # Legacy DB policy API.
         if service and policy.can_retune:
             from capacity import guard_tuning
             guard_tuning(root, Path(self.db_file), database=content)
-        report = policy.summary() if self.dry_run else db_policy.apply_policy(
+        report = policy.summary() if self.dry_run else db_policy.apply_policy(  # type: ignore[no-untyped-call]  # Legacy DB policy API.
             policy, dict.fromkeys(paths, content), lambda: self._configuration_transaction(
                 'mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live),
             native=native, query=db_policy.default_query if service else None)
-        for line in db_policy.status_lines(report):
+        for line in db_policy.status_lines(report):  # type: ignore[no-untyped-call]  # Legacy DB policy API.
             self.log(line, Colors.YELLOW)
         return True
 
+    # Reconcile database settings.
+    # Why: The running engine must keep its durability policy.
+    # Args: conf_dir selects configuration and check_syntax controls native parsing.
+    # How: Render host tuning and use the database policy transaction.
+    # Returns: True when accepted.
     def reconcile_mariadb_tuning(self, conf_dir: str = "/etc/mysql/mariadb.conf.d", check_syntax: bool | None = None) -> bool:
         """
         Reconciles MariaDB 99-leanstack-highqps.cnf with the latest High-QPS engine profile:
@@ -1508,14 +1758,24 @@ innodb_flush_neighbors         = {flush_neighbors}
             self.log(f"Notice: MariaDB tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
             return False
 
-    def _php_service_active(self, version):
+    # Observe PHP-FPM state.
+    # Why: Inactive versions must not be started by reconciliation.
+    # Args: version is the selected major.minor series.
+    # How: Query the versioned service through systemctl.
+    # Returns: True for an active service.
+    def _php_service_active(self, version: str) -> bool:
         result = subprocess.run(['systemctl', 'is-active', '--quiet', f'php{version}-fpm'],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         if result.returncode not in (0, 3):
             raise RuntimeError('PHP-FPM service state cannot be determined')
         return result.returncode == 0
 
-    def _verify_php_service(self, version, active):
+    # Verify FPM activation.
+    # Why: Reloads must preserve prior service state.
+    # Args: version selects FPM and active records its previous state.
+    # How: Check the unit after any required reload.
+    # Returns: True if the service meets its expected state.
+    def _verify_php_service(self, version: str, active: bool) -> bool:
         if not active:
             return True
         service = f'php{version}-fpm'
@@ -1525,7 +1785,12 @@ innodb_flush_neighbors         = {flush_neighbors}
                 return False
         return True
 
-    def _apply_php_configuration(self, root, version, changes, check_syntax):
+    # Publish versioned PHP configuration.
+    # Why: Shared ini targets can conflict across SAPIs.
+    # Args: root anchors the PHP tree, version selects FPM, changes maps destinations to text and check_syntax selects native parsing.
+    # How: Check capacity and canonical targets before validating and activating the transaction.
+    # Returns: True on success. Failed publication retains diagnostics.
+    def _apply_php_configuration(self, root: str, version: str, changes: Mapping[str, str], check_syntax: bool | None) -> bool:
         from pathlib import Path
         deployment_helper()
         from recovery import validate_php_candidates
@@ -1541,7 +1806,7 @@ innodb_flush_neighbors         = {flush_neighbors}
             if live:
                 from capacity import guard_tuning
                 guard_tuning(Path('/'), Path(self.db_file), php_changes={Path(path): body for path, body in changes.items()})
-            canonical = {}
+            canonical: dict[str, str] = {}
             for path, content in changes.items():
                 target = str(Path(path).resolve())
                 if target in canonical and canonical[target] != content:
@@ -1565,7 +1830,12 @@ innodb_flush_neighbors         = {flush_neighbors}
             self.log(f'PHP configuration failed ({detail}); operation phase={phase}. Retain recovery artifacts.', Colors.RED)
             return False
 
-    def reconcile_php_opcache(self, php_root: str = '/etc/php', check_syntax: bool = None) -> bool:
+    # Reconcile PHP modules and caches.
+    # Why: Package and runtime module state can differ.
+    # Args: php_root anchors the runtime tree and check_syntax controls native checks.
+    # How: Inspect supported releases, repair missing packages and validate changed settings.
+    # Returns: True if the required runtime checks pass.
+    def reconcile_php_opcache(self, php_root: str = '/etc/php', check_syntax: bool | None = None) -> bool:
         """
         Reconciles OPcache & JIT and global date.timezone across all installed PHP versions:
         - Drops /etc/php/{p_ver}/fpm/conf.d/99-leanstack-opcache.ini ensuring JIT is active.
@@ -1734,7 +2004,12 @@ opcache.jit_hot_loop = 1
             self.log(f"Reconciled PHP OPcache ({opcache_mb}M) & date.timezone=UTC across installed PHP versions.", Colors.GREEN, prefix="  ✔")
         return True
 
-    def reconcile_valkey_tuning(self, valkey_conf: str = "/etc/valkey/valkey.conf", check_syntax: bool = None) -> bool:
+    # Reconcile Valkey memory.
+    # Why: A smaller cache limit can evict live keys.
+    # Args: valkey_conf selects the file and check_syntax requests validation.
+    # How: Check the memory budget and apply the candidate under the host lease.
+    # Returns: True on verified application or accepted preview.
+    def reconcile_valkey_tuning(self, valkey_conf: str = "/etc/valkey/valkey.conf", check_syntax: bool | None = None) -> bool:
         """Apply computed cache caps through recorded file/runtime transactions."""
         if self.dry_run:
             self.log("[Dry-Run] Would validate and reconcile Valkey memory; no files or runtime changed.", Colors.YELLOW)
@@ -1754,8 +2029,10 @@ opcache.jit_hot_loop = 1
             if not path.is_file():
                 return False
             megabytes = host_profile(root)[2]["valkey"]["maxmemory_mb"]
+            if type(megabytes) is not int or megabytes <= 0:
+                raise ValueError("Invalid Valkey memory budget")
             content = path.read_bytes().decode('utf-8')
-            candidate = valkey.maxmemory_candidate(content, megabytes)
+            candidate = valkey.maxmemory_candidate(content, megabytes)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
             live = root == Path("/") and self._live_configuration_root(path.parent, [path], "/etc/valkey") is not None
             if not live:
                 if candidate == content:
@@ -1766,8 +2043,8 @@ opcache.jit_hot_loop = 1
                     'isolated-maxmemory-remapped-io' if native else 'offline-structure-only', [], False)
                 operation = transaction.directory
                 transaction.stage(path, candidate)
-                transaction.validate(lambda paths: not native or valkey.validate_maxmemory_candidate(
-                    paths[str(path.resolve())], transaction.directory, self.maintenance_lock))
+                transaction.validate(lambda paths: not native or valkey.validate_maxmemory_candidate(  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                    paths[str(path.resolve())], transaction.directory, self._held_lease()))
                 transaction.publish_checked(lambda: True, lambda: True)
                 self.log("Offline Valkey memory file reconciled; runtime unchecked.", Colors.YELLOW)
                 return True
@@ -1776,15 +2053,15 @@ opcache.jit_hot_loop = 1
             register = self.recovery_operation.add_configuration if self.recovery_operation is not None else None
             socket = next((name for name in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                              "/var/run/valkey/valkey.sock") if os.path.exists(name)), "/run/valkey/valkey.sock")
-            valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
-                parent / ('valkey-capability-' + uuid.uuid4().hex), self.maintenance_lock, on_prepared=register)
-            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")
-            current_cap = valkey.get_maxmemory(credentials, socket)
+            valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                parent / ('valkey-capability-' + uuid.uuid4().hex), self._held_lease(), on_prepared=register)
+            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            current_cap = valkey.get_maxmemory(credentials, socket)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
             if current_cap and megabytes * MIB > current_cap:
                 guard_tuning(root, Path(self.db_file), valkey_cap=megabytes * MIB)
             operation = parent / ('valkey-memory-' + uuid.uuid4().hex)
-            result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
-                megabytes, operation, self.maintenance_lock,
+            result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                megabytes, operation, self._held_lease(),
                 allow_eviction=self.allow_cache_eviction, on_prepared=register)
             self.log(f"Verified Valkey memory ({megabytes}mb), status={result['status']}.", Colors.GREEN, prefix="  ✔")
             return True
@@ -1792,7 +2069,12 @@ opcache.jit_hot_loop = 1
             self.log(f"Valkey memory reconciliation failed ({type(error).__name__}); {error}; operation={operation}. Retain recovery artifacts.", Colors.RED)
             return False
 
-    def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf", check_syntax: bool = None) -> bool:
+    # Reconcile Angie worker limits.
+    # Why: Connection budgets depend on host resources.
+    # Args: angie_conf selects the configuration and check_syntax controls parsing.
+    # How: Render managed limits and apply checked Angie changes.
+    # Returns: True when accepted.
+    def reconcile_angie_tuning(self, angie_conf: str = "/etc/angie/angie.conf", check_syntax: bool | None = None) -> bool:
         """Reconcile worker connection limits while preserving existing cache allocations."""
         if not os.path.isfile(angie_conf):
             return False
@@ -1822,6 +2104,11 @@ opcache.jit_hot_loop = 1
             self.log(f"Notice: Angie tuning reconciliation: {e}", Colors.DIM, prefix="  ℹ")
             return False
 
+    # Reconcile host kernel limits.
+    # Why: Live sysctls and future login limits have different lifetimes.
+    # Args: conf_path selects sysctl settings and limits_path selects PAM limits.
+    # How: Build managed defaults and submit both files for checked publication.
+    # Returns: True when accepted.
     def reconcile_kernel_tuning(self, conf_path: str = "/etc/sysctl.d/99-leanstack.conf", limits_path: str = "/etc/security/limits.d/99-leanstack.conf") -> bool:
         """
         Reconciles Linux kernel sysctl (/etc/sysctl.d/99-leanstack.conf)
@@ -1893,17 +2180,22 @@ www-data hard nofile 65535
             self.log(f"Kernel tuning failed ({type(error).__name__}); retain operation artifacts.", Colors.RED)
             return False
 
-    def _apply_kernel_configuration(self, conf_path, limits_path, sysctl_content, limits_content):
+    # Commit managed kernel settings.
+    # Why: Interruption may leave a partially updated runtime.
+    # Args: conf_path and limits_path are destinations, sysctl_content and limits_content are candidate texts.
+    # How: Record prior values and verify each write before continuing or rolling back.
+    # Returns: True on success. Uncertain state retains recovery data.
+    def _apply_kernel_configuration(self, conf_path: str, limits_path: str, sysctl_content: str, limits_content: str) -> bool:
         """Apply only recorded kernel keys; PAM limits affect future sessions."""
         from pathlib import Path
         deployment_helper()
-        from recovery import content_metadata, require_lock, signature
+        from recovery import content_metadata, signature
         if self.dry_run:
             self.log("[Dry-Run] Would reconcile managed kernel files/keys; session limits remain pending.", Colors.YELLOW)
             return True
         transaction = None
         try:
-            require_lock(self.maintenance_lock)
+            self._held_lease()
             root = Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve()
             paths = [Path(conf_path), Path(limits_path)]
             paths = [root / p.relative_to('/') if root != Path('/') and p.is_relative_to(Path('/etc'))
@@ -1946,8 +2238,13 @@ www-data hard nofile 65535
             if limits_rules != expected_rules:
                 raise RuntimeError('Unsupported managed session limits')
 
-            def runtime(key, value=None):
-                require_lock(self.maintenance_lock)
+            # Read or update one kernel key.
+            # Why: Runtime writes require exact readback.
+            # Args: key identifies a supported setting and value optionally supplies a new value.
+            # How: Execute the scoped sysctl command and check status.
+            # Returns: Normalized command output.
+            def runtime(key: str, value: str | None = None) -> str:
+                self._held_lease()
                 arguments = ['sysctl', '-n', key] if value is None else ['sysctl', '-w', key + '=' + value]
                 result = subprocess.run(arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
                 if result.returncode:
@@ -1966,10 +2263,12 @@ www-data hard nofile 65535
                          else 'Offline kernel files match; runtime unchecked.', Colors.YELLOW)
                 return True
             transaction = self._configuration_transaction('kernel', 'managed-syntax-and-supported-keys' if live else 'offline-managed-syntax', [], live)
-            transaction.record.update(runtime_scope='kernel-keys-only' if live else 'offline',
-                                      runtime_before=before, runtime_target=desired,
-                                      runtime_attempts=[], limits_effect='future-sessions-pending',
-                                      unchanged_files={str(p):value for p,value in unchanged.items()})
+            transaction.record['runtime_scope'] = 'kernel-keys-only' if live else 'offline'
+            transaction.record['runtime_before'] = before
+            transaction.record['runtime_target'] = desired
+            transaction.record['runtime_attempts'] = []
+            transaction.record['limits_effect'] = 'future-sessions-pending'
+            transaction.record['unchanged_files'] = {str(p): value for p, value in unchanged.items()}
             transaction._write_record()
             for path, content in changes.items():
                 transaction.stage(path, content)
@@ -1979,7 +2278,12 @@ www-data hard nofile 65535
                 raise RuntimeError('Kernel state changed before publication')
             transaction.publish()
 
-            def verify_files():
+            # Verify managed kernel files.
+            # Why: Concurrent edits must stop runtime changes.
+            # Args: None.
+            # How: Compare recorded metadata and current signatures.
+            # Returns: None. Drift raises.
+            def verify_files() -> None:
                 if any(signature(p) != value for p,value in unchanged.items()):
                     raise RuntimeError('Operator kernel file changed')
                 for entry in transaction.record['files']:
@@ -1987,11 +2291,16 @@ www-data hard nofile 65535
                     if content_metadata(signature(entry['path'])) != content_metadata(expected):
                         raise RuntimeError('Managed kernel file changed')
 
-            def set_runtime(key, value, expected, purpose):
+            # Apply one recorded sysctl.
+            # Why: Rollback must distinguish owned changes from later operator edits.
+            # Args: key selects the knob, value is the target, expected is the prior state and purpose labels the attempt.
+            # How: Verify inputs, journal the attempt and read back the applied value.
+            # Returns: None. Failed verification raises.
+            def set_runtime(key: str, value: str, expected: str, purpose: str) -> None:
                 verify_files()
                 if runtime(key) != expected:
                     raise RuntimeError('Kernel state changed externally: ' + key)
-                attempt = {'key':key, 'value':value, 'purpose':purpose, 'verified':False}
+                attempt: KernelAttempt = {'key':key, 'value':value, 'purpose':purpose, 'verified':False}
                 transaction.record['runtime_attempts'].append(attempt)
                 transaction._write_record()
                 runtime(key, value)
@@ -2016,7 +2325,7 @@ www-data hard nofile 65535
             if transaction is not None and (any(e['publish_attempted'] for e in transaction.record['files'])
                                             or transaction.record.get('runtime_attempts')):
                 try:
-                    require_lock(self.maintenance_lock)
+                    self._held_lease()
                     if any(signature(p) != value for p,value in unchanged.items()):
                         raise RuntimeError('Operator kernel file changed; recovery refused')
                     for entry in transaction.record['files']:
@@ -2036,12 +2345,12 @@ www-data hard nofile 65535
                         attempts = list(transaction.record['runtime_attempts'])
                         for attempt in reversed(attempts):
                             key = attempt['key']
-                            current = runtime(key)
-                            if current == before[key]:
+                            observed = runtime(key)
+                            if observed == before[key]:
                                 continue
-                            if current != desired[key]:
+                            if observed != desired[key]:
                                 raise RuntimeError('Operator kernel value changed; recovery refused')
-                            set_runtime(key, before[key], current, 'recovery')
+                            set_runtime(key, before[key], observed, 'recovery')
                     if not transaction.rollback(lambda paths: True,
                             lambda paths: not live or all(runtime(key) == value for key,value in before.items())):
                         raise RuntimeError('Kernel restoration failed')
@@ -2055,6 +2364,11 @@ www-data hard nofile 65535
             self.log(f'Kernel tuning failed ({type(error).__name__}); phase={phase}; retain operation artifacts.', Colors.RED)
             return False
 
+    # Normalize one PHP pool.
+    # Why: Existing tenants must receive managed limits and private paths.
+    # Args: content is pool text, user is the tenant account and domain identifies its site when available.
+    # How: Inspect existing directives and reconcile managed values.
+    # Returns: Revised pool text and a change flag.
     def reconcile_pool_content(self, content: str, user: str, domain: str | None = None) -> tuple[str, bool]:
         """
         Reconciles PHP-FPM pool configuration for tenant sandboxing:
@@ -2117,8 +2431,7 @@ www-data hard nofile 65535
         if "max_input_vars" not in p_content:
             p_content = p_content.strip() + "\nphp_admin_value[max_input_vars] = 5000\n"
             p_changed = True
-        elif re.search(r"php_admin_value\[max_input_vars\]\s*=\s*(\d+)", p_content):
-            m_vars = re.search(r"php_admin_value\[max_input_vars\]\s*=\s*(\d+)", p_content)
+        elif m_vars := re.search(r"php_admin_value\[max_input_vars\]\s*=\s*(\d+)", p_content):
             if int(m_vars.group(1)) < 3000:
                 p_content = re.sub(r"php_admin_value\[max_input_vars\]\s*=\s*\d+", "php_admin_value[max_input_vars] = 5000", p_content)
                 p_changed = True
@@ -2151,21 +2464,24 @@ www-data hard nofile 65535
         if "max_execution_time" not in p_content:
             p_content = p_content.strip() + "\nphp_admin_value[max_execution_time] = 300\n"
             p_changed = True
-        elif re.search(r"php_admin_value\[max_execution_time\]\s*=\s*(\d+)", p_content):
-            m_time = re.search(r"php_admin_value\[max_execution_time\]\s*=\s*(\d+)", p_content)
+        elif m_time := re.search(r"php_admin_value\[max_execution_time\]\s*=\s*(\d+)", p_content):
             if int(m_time.group(1)) < 300:
                 p_content = re.sub(r"php_admin_value\[max_execution_time\]\s*=\s*\d+", "php_admin_value[max_execution_time] = 300", p_content)
                 p_changed = True
 
         # 8. request_terminate_timeout (300s)
-        if re.search(r"request_terminate_timeout\s*=\s*(\d+)s?", p_content):
-            m_req = re.search(r"request_terminate_timeout\s*=\s*(\d+)s?", p_content)
+        if m_req := re.search(r"request_terminate_timeout\s*=\s*(\d+)s?", p_content):
             if int(m_req.group(1)) < 300:
                 p_content = re.sub(r"request_terminate_timeout\s*=\s*\d+s?", "request_terminate_timeout = 300s", p_content)
                 p_changed = True
 
         return p_content, p_changed
 
+    # Verify tenant database grants.
+    # Why: Schema names must never grant access to sibling tenants.
+    # Args: sites optionally provides registered identities instead of a registry query.
+    # How: Use the tenant grant checks and fail on incompatible scope.
+    # Returns: Count of reconciled registrations.
     def reconcile_database_permissions(self, sites: Sequence[sqlite3.Row | Mapping[str, object]] | None = None) -> int:
         """Reconcile tenant database permissions without replacing operator-owned grants.
         Why: Every upgrade entry point must use the same exact database scope and ownership evidence.
@@ -2200,8 +2516,13 @@ www-data hard nofile 65535
                 raise RuntimeError("Required MariaDB permission client unavailable")
             return reconcile_grants(client, tenants, lock, selected=selected)
 
-    def reconcile_valkey_acls(self, updates, acl_file="/etc/valkey/users.acl",
-                              credential_file="/etc/leanstack/valkey-admin.json", socket=None):
+    # Publish tenant cache access rules.
+    # Why: A candidate must preserve administrative access and tenant isolation.
+    # Args: updates maps users to passwords and prefixes, acl_file and credential_file name protected inputs and socket selects the local service.
+    # How: Check current privileges and reload the candidate under recovery tracking.
+    # Returns: True on verified completion.
+    def reconcile_valkey_acls(self, updates: Mapping[str, tuple[str, str]], acl_file: str = "/etc/valkey/users.acl",
+                              credential_file: str = "/etc/leanstack/valkey-admin.json", socket: str | None = None) -> bool:
         """Publish one verified candidate for registered tenants and legacy INFO fixes."""
         if self.dry_run:
             return True
@@ -2212,11 +2533,11 @@ www-data hard nofile 65535
         self.upgrade_stage = "tenant ACL reconciliation"
         socket = socket or next((path for path in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                                   "/var/run/valkey/valkey.sock") if os.path.exists(path)), "/run/valkey/valkey.sock")
-        credentials = valkey.check_acl(acl_file, credential_file, socket, self.maintenance_lock)
-        content = valkey.default_off_acl(Path(acl_file).read_bytes().decode('utf-8'))
-        expected = {'default': {'enabled': False}}
+        credentials = valkey.check_acl(acl_file, credential_file, socket, self._held_lease())  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+        content = valkey.default_off_acl(Path(acl_file).read_bytes().decode('utf-8'))  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+        expected: dict[str, dict[str, object]] = {'default': {'enabled': False}}
         for user, (password, prefix) in updates.items():
-            content, checks = valkey.tenant_acl_update(content, user, password=password, prefix=prefix)
+            content, checks = valkey.tenant_acl_update(content, user, password=password, prefix=prefix)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
             expected.update(checks)
         lines = []
         for line in content.splitlines(keepends=True):
@@ -2225,7 +2546,7 @@ www-data hard nofile 65535
             if (len(fields) >= 3 and fields[0] == 'user' and fields[1] not in ('default', credentials['username'])
                     and '-@admin' in body and body.rfind('+info') < body.rfind('-@admin')):
                 user = fields[1]
-                state = valkey.get_user(credentials, socket, user)
+                state = valkey.get_user(credentials, socket, user)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
                 if state is None:
                     raise valkey.AdminUnavailable('Legacy ACL user is absent from live cache; controlled recovery required')
                 expected[user] = {key: value for key, value in state.items() if key != 'commands'}
@@ -2237,8 +2558,8 @@ www-data hard nofile 65535
         operation = parent / ('valkey-acl-' + uuid.uuid4().hex)
         register = self.recovery_operation.add_configuration if self.recovery_operation is not None else None
         try:
-            result = valkey.reload_acl(acl_file, credential_file, socket, ''.join(lines), expected,
-                                       operation, self.maintenance_lock, on_prepared=register)
+            result = valkey.reload_acl(acl_file, credential_file, socket, ''.join(lines), expected,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                                       operation, self._held_lease(), on_prepared=register)
         except Exception:
             self.log(f"Valkey ACL reconciliation failed; retain recovery artifacts at {operation}", Colors.RED)
             raise
@@ -2247,6 +2568,11 @@ www-data hard nofile 65535
         self.reconcile_valkey_socket()
         return True
 
+    # Prepare tenant cron changes.
+    # Why: Shared destinations or nonprivate groups would leak receipts.
+    # Args: root identifies the host and sites lists registered domains, accounts, paths and PHP series.
+    # How: Verify templates and accounts and collect per-site file and settings changes.
+    # Returns: Planned files, vhosts and settings. Unsafe identities raise.
     def _plan_tenant_cron(self, root: Path, sites: list[tuple[str, str, str, str]]
                           ) -> tuple[dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]],
                                      dict[Path, tuple[str, str]], list[SiteSettings]]:
@@ -2254,10 +2580,12 @@ www-data hard nofile 65535
         import grp
         import pwd
         from pathlib import Path
-        deployment = deployment_helper()
+        deployment_helper()
+        import deployment
         deployment.require_site_settings_templates(Path(self.templates_dir))
         sources, accepted = deployment.cron_sources(Path(self.templates_dir), root)
-        files, vhosts, settings, groups = {}, {}, [], set()
+        files: dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]] = {}
+        vhosts, settings, groups = {}, [], set()
         for domain, user, site_path, version in sites:
             try:
                 planned, vhost, contents = deployment.cron_site_plan(root, domain, user, site_path, sources, accepted)
@@ -2283,8 +2611,14 @@ www-data hard nofile 65535
             groups.add(account.pw_gid)
         return files, vhosts, settings
 
-    def _restore_tenant_cron_files(self, entries):
-        deployment = deployment_helper()
+    # Restore published cron files.
+    # Why: Failed activation must leave prior callers usable.
+    # Args: entries supplies saved bytes, ownership and tenant identities.
+    # How: Reconcile recorded files with their previous state.
+    # Returns: None. Unrecoverable changes raise.
+    def _restore_tenant_cron_files(self, entries: Sequence[tuple[Path, bytes | None, bytes, tuple[int, int], str]]) -> None:
+        deployment_helper()
+        import deployment
         failed = []
         for path, before, after, owner, domain in reversed(entries):
             try:
@@ -2296,11 +2630,17 @@ www-data hard nofile 65535
         if failed:
             raise RuntimeError('Tenant cron recovery required for ' + ', '.join(failed))
 
+    # Publish cron helpers and callers.
+    # Why: Updating a caller before its helper would break scheduled tasks.
+    # Args: files maps paths to prior and target bytes, ownership and domains.
+    # How: Write the selected changes in dependency order.
+    # Returns: The updates needed for rollback.
     def _publish_tenant_cron_files(
         self, files: dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]]
     ) -> list[tuple[Path, bytes | None, bytes, tuple[int, int], str]]:
         """Publish helpers before their callers. Return before-images or restore on failure."""
-        deployment = deployment_helper()
+        deployment_helper()
+        import deployment
         order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'leanstack-page-cache.php': 2,
                  'wp-config.php': 3}
         updated = []
@@ -2317,7 +2657,12 @@ www-data hard nofile 65535
                 raise RuntimeError(f'Managed cron rollout for {domain} could not publish {path.name} ({type(error).__name__})') from None
         return updated
 
-    def _reload_cron_php(self, root, versions):
+    # Refresh affected PHP pools.
+    # Why: New cron code requires a live FPM refresh.
+    # Args: root selects the target and versions lists affected PHP series.
+    # How: Reload the selected services on the live host.
+    # Returns: None. Required reload failures raise.
+    def _reload_cron_php(self, root: Path, versions: Collection[str]) -> None:
         """Request a graceful refresh for the live pools whose dashboard code changed."""
         if str(root) != '/' or not os.path.isdir('/run/systemd/system'):
             return
@@ -2332,7 +2677,12 @@ www-data hard nofile 65535
                     ['systemctl', '--no-ask-password', 'reload', service], timeout=30).returncode:
                 raise RuntimeError(f'Failed to refresh {service} for managed cron rollout')
 
-    def _validate_settings_php(self, root, versions):
+    # Check the affected FPM configurations.
+    # Why: Changing settings must leave every selected pool valid.
+    # Args: root anchors configuration and versions lists the affected PHP series.
+    # How: Run the applicable validation for each series.
+    # Returns: True if the checks pass.
+    def _validate_settings_php(self, root: Path, versions: Collection[str]) -> bool:
         if str(root) != '/':
             return True
         for version in sorted(versions):
@@ -2342,8 +2692,14 @@ www-data hard nofile 65535
                 return False
         return True
 
-    def _publish_settings_pools(self, root, settings):
-        deployment = deployment_helper()
+    # Publish checked pool settings.
+    # Why: Pool and site settings must refer to the same rollout.
+    # Args: root anchors the target and settings supplies the planned changes.
+    # How: Stage changed pools and validate them through the configuration transaction.
+    # Returns: The transaction or None for unchanged pools.
+    def _publish_settings_pools(self, root: Path, settings: Sequence[SiteSettings]) -> ConfigTransaction | None:
+        deployment_helper()
+        import deployment
         changed = [site for site in settings if site.pool_text[0] != site.pool_text[1]]
         if not changed:
             return None
@@ -2361,7 +2717,14 @@ www-data hard nofile 65535
                                     lambda: self._validate_settings_php(root, versions))
         return transaction
 
-    def _restore_settings_rollout(self, root, updated, versions, angie_change, pool_change, activation):
+    # Undo a failed site settings rollout.
+    # Why: Partial activation can route traffic to inconsistent revisions.
+    # Args: root selects the host, updated lists writes, versions identifies PHP releases, angie_change and pool_change hold transactions and activation checks reloads.
+    # How: Restore recorded changes and refresh affected services.
+    # Returns: None. Unconfirmed recovery raises.
+    def _restore_settings_rollout(self, root: Path, updated: Sequence[tuple[Path, bytes | None, bytes, tuple[int, int], str]],
+                                  versions: Collection[str], angie_change: ConfigTransaction | None, pool_change: ConfigTransaction | None,
+                                  activation: Callable[[ConfigTransaction], bool] | None) -> None:
         from recovery import validate_angie_candidates
         live = str(root) == '/'
         if angie_change and not angie_change.rollback(
@@ -2373,19 +2736,25 @@ www-data hard nofile 65535
             raise RuntimeError('Tenant PHP pool recovery required; retain rollout artifacts')
         self._reload_cron_php(root, versions)
 
-    def _plan_log_rotation(self, root, sites, vhosts, settings):
+    # Prepare managed log rotation.
+    # Why: New sites need writable private logs before switching paths.
+    # Args: root anchors the host, sites supplies registrations and vhosts and settings receive the planned paths.
+    # How: Build and validate rotation rules and prepare site access.
+    # Returns: Managed rule text by destination.
+    def _plan_log_rotation(self, root: Path, sites: Sequence[tuple[str, str, str, str]],
+                           vhosts: dict[Path, tuple[str, str]], settings: list[SiteSettings]) -> dict[str, str]:
         """Fold managed log paths into the checked tenant configuration rollout."""
         from dataclasses import replace
         import log_rotation as logs
-        changes = {logs.HOST_RULE: logs.effective_host_rule(root)}
+        changes = {logs.HOST_RULE: logs.effective_host_rule(root)}  # type: ignore[no-untyped-call]  # Legacy log rotation API.
         prepared = []
         for index, ((domain, user, _, _), vhost) in enumerate(zip(sites, vhosts, strict=True)):
-            account = logs.account_identity(user)
-            changes[logs.SITE_PREFIX + user] = logs.site_rule(root, user)
+            account = logs.account_identity(user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+            changes[logs.SITE_PREFIX + user] = logs.site_rule(root, user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
             before, candidate = vhosts[vhost]
             pool_before, pool_after = settings[index].pool_text
             try:
-                candidate, pool_after = logs.migrate_site_logs(candidate, pool_after, user)
+                candidate, pool_after = logs.migrate_site_logs(candidate, pool_after, user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
             except ValueError as error:
                 self.log(f'{domain}: {error}. Existing daemon log paths retained.', Colors.YELLOW)
                 continue
@@ -2394,18 +2763,27 @@ www-data hard nofile 65535
             settings[index] = replace(settings[index], pool_text=(pool_before, pool_after))
             if before != candidate and f'/home/{user}/logs/' in before:
                 self.log(f'{domain}: historical daemon logs remain in /home/{user}/logs.', Colors.CYAN)
-        logs.publish(root, changes, check=True)
+        logs.publish(root, changes, check=True)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
         for domain, account in prepared:
-            logs.prepare_site(root, domain, account)
+            logs.prepare_site(root, domain, account)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
         return changes
 
-    def _activate_cron_rollout(self, root, files, vhosts, settings, *, log_rules=None):
+    # Activate a verified tenant rollout.
+    # Why: Cache keys must not switch before PHP can serve the revision.
+    # Args: root selects the host, files and vhosts hold changes, settings supplies site proofs and log_rules optionally supplies rotation policy.
+    # How: Publish helpers and check FPM before activating Angie or restoring prior files.
+    # Returns: None. Activation and recovery errors propagate.
+    def _activate_cron_rollout(self, root: Path, files: dict[Path, tuple[bytes | None, bytes, tuple[int, int], str]],
+                               vhosts: dict[Path, tuple[str, str]], settings: Sequence[SiteSettings], *,
+                               log_rules: dict[str, str] | None = None) -> None:
         """Verify new PHP code and receipt access before switching a site's cache key."""
-        deployment = deployment_helper()
+        deployment_helper()
+        import deployment
         angie = str(root / 'etc/angie')
         ttl = {str(site.ttl): site.ttl_text[1] for site in settings if site.ttl_text[0] != site.ttl_text[1]}
-        changes = {**ttl, **{str(path): after for path, (before, after) in vhosts.items() if before != after}}
-        includes, activation = (), None
+        changes: dict[str, str | bytes] = {**ttl, **{str(path): after for path, (before, after) in vhosts.items() if before != after}}
+        includes: tuple[Path, ...] = ()
+        activation = None
         if changes and str(root) == '/':
             from pathlib import Path
             import uuid
@@ -2420,7 +2798,12 @@ www-data hard nofile 65535
             includes = (marker, *vhosts, *(site.ttl for site in settings))
             switches_key = any(site.switches_key for site in settings)
 
-            def activation(transaction):
+            # Verify an Angie revision change.
+            # Why: An acknowledged reload may leave old workers serving.
+            # Args: transaction supplies the activation or restoration phase.
+            # How: Check the requested revision and any required worker retirement.
+            # Returns: True if the selected revision is active.
+            def activation(transaction: ConfigTransaction) -> bool:
                 forward = transaction.record['phase'] == 'activating'
                 return reload_angie_revision(root, marker, token.encode() if forward else prior,
                                              require_retirement=forward and switches_key)
@@ -2429,7 +2812,8 @@ www-data hard nofile 65535
         proof = [site for site in settings if (site.switches_key or site.domain in changed_sites
                                                or site.pool_text[0] != site.pool_text[1])]
         versions = {site.version for site in proof}
-        completed, pool_change = [], None
+        completed: list[ConfigTransaction] = []
+        pool_change = None
         try:
             for site in settings:
                 deployment.prepare_receipt_access(site)
@@ -2448,14 +2832,19 @@ www-data hard nofile 65535
                 raise RuntimeError('Could not publish managed host cron queue')
             if log_rules is not None:
                 import log_rotation
-                log_rotation.publish(root, log_rules)
-                log_rotation.report_schedule()
+                log_rotation.publish(root, log_rules)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+                log_rotation.report_schedule()  # type: ignore[no-untyped-call]  # Legacy log rotation API.
         except Exception:
             self._restore_settings_rollout(root, updated, versions, completed[0] if completed else None, pool_change,
                                            activation)
             raise
 
-    def sync_binaries(self):
+    # Deploy the control commands.
+    # Why: Scheduled callers need matching helpers and rotation policy.
+    # Args: None.
+    # How: Prepare dependent site changes and publish the controlled payload.
+    # Returns: True on success. Failed checks stop publication.
+    def sync_binaries(self) -> bool:
         """Deploy the shared WordPress runner before switching the host and dashboard callers."""
         from pathlib import Path
         deployment_helper()
@@ -2472,7 +2861,7 @@ www-data hard nofile 65535
             deployed = self._sync_control_payload()
             if deployed is not False and live_logs:
                 import log_rotation
-                log_rotation.install_host(root)
+                log_rotation.install_host(root)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
             return deployed
         domains = ', '.join(site[0] for site in sites)
         try:
@@ -2491,6 +2880,11 @@ www-data hard nofile 65535
         self.log(f'Verified managed cron rollout for {len(sites)} site(s).', Colors.GREEN)
         return True
 
+    # Reconcile registered WordPress sites.
+    # Why: Host upgrades must preserve each site and its access boundaries.
+    # Args: reconcile_host enables follow-up service reconciliation.
+    # How: Read the registry and reconcile grants, templates and managed files for each site.
+    # Returns: Number of sites reconciled.
     def sync_tenants(self, *, reconcile_host: bool = True) -> int:
         """Reconcile registered tenant files, pools and ACLs. Return the site count or raise on failure.
 
@@ -2527,7 +2921,7 @@ www-data hard nofile 65535
             try:
                 socket = next((path for path in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                                 "/var/run/valkey/valkey.sock") if os.path.exists(path)), "/run/valkey/valkey.sock")
-                valkey.check_acl(acl_file, "/etc/leanstack/valkey-admin.json", socket, self.maintenance_lock)
+                valkey.check_acl(acl_file, "/etc/leanstack/valkey-admin.json", socket, self._held_lease())  # type: ignore[no-untyped-call]  # Legacy Valkey API.
             except Exception:
                 conn.close()
                 raise
@@ -2712,8 +3106,8 @@ from           noreply@{domain}
                                 dp = os.path.join(walk_root, d)
                                 os.chown(dp, u_info.pw_uid, w_info.gr_gid)
                                 os.chmod(dp, 0o2770)
-                            for f in files:
-                                fp = os.path.join(walk_root, f)
+                            for filename in files:
+                                fp = os.path.join(walk_root, filename)
                                 os.chown(fp, u_info.pw_uid, w_info.gr_gid)
                                 os.chmod(fp, 0o660)
                         os.chown(site_cache_dir, u_info.pw_uid, w_info.gr_gid)
@@ -3102,7 +3496,9 @@ from           noreply@{domain}
                 # An existing drop-in belongs to the site, including a broken or customized one.
                 rc_plugin = os.path.join(site_path, "wp-content/plugins/redis-cache")
                 if os.path.isdir(rc_plugin):
-                    worker = Path(deployment_helper().__file__).with_name("tenant_file.py")
+                    deployment_helper()
+                    import deployment
+                    worker = Path(deployment.__file__).with_name("tenant_file.py")
                     subprocess.run([sys.executable, "-I", str(worker), "--object-cache", user, site_path],
                                    cwd="/", stdin=subprocess.DEVNULL, check=True, timeout=15)
 
@@ -3226,7 +3622,12 @@ from           noreply@{domain}
         self.log(f"Reconciled {synced_count} registered tenant sites.", Colors.GREEN, prefix="  ✔")
         return synced_count
 
-    def sanitize_cron_logs(self):
+    # Inspect cron logs for obsolete entries.
+    # Why: Historical output can obscure current status.
+    # Args: None.
+    # How: Select managed log paths and apply the log cleanup routine.
+    # Returns: None.
+    def sanitize_cron_logs(self) -> None:
         """Sanitizes cron log files by stripping obsolete sudo '--chdir' errors while preserving real open_basedir errors."""
         self.sanitize_cron_log_paths(["/var/log/lsctl/cron.log", "/var/log/cpctl/cron.log"])
 
@@ -3239,7 +3640,12 @@ from           noreply@{domain}
             except Exception:
                 pass
 
-    def sanitize_cron_log_paths(self, log_paths: List[str] = None):
+    # Filter obsolete cron messages.
+    # Why: Selected logs must retain other operational evidence.
+    # Args: log_paths optionally selects specific files.
+    # How: Read the target logs and filter recognized obsolete lines.
+    # Returns: None.
+    def sanitize_cron_log_paths(self, log_paths: list[str] | None = None) -> None:
         """Sanitizes specific cron log file paths."""
         if self.dry_run:
             return
@@ -3265,6 +3671,11 @@ from           noreply@{domain}
                 except Exception:
                     pass
 
+    # Reconcile local cache socket access.
+    # Why: Tenant processes need access to the shared socket.
+    # Args: None.
+    # How: Locate the active socket and reconcile its group permissions.
+    # Returns: None.
     def reconcile_valkey_socket(self) -> None:
         """Give group tenants access to the live Valkey socket.
 
@@ -3288,7 +3699,12 @@ from           noreply@{domain}
         subprocess.run(["bash", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         self.log("Granted group tenants access to the Valkey socket.", Colors.GREEN, prefix="  ✔")
 
-    def run_background_command(self, command):
+    # Run a bounded manager command.
+    # Why: An unresponsive client must not hold maintenance indefinitely.
+    # Args: command is a systemctl argument vector.
+    # How: Capture each stream in a temporary file with a 30 second deadline and 8192 byte read limit.
+    # Returns: Text process result. Failed or oversized output raises.
+    def run_background_command(self, command: list[str]) -> subprocess.CompletedProcess[str]:
         import tempfile
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=30,
@@ -3302,23 +3718,30 @@ from           noreply@{domain}
                 raise subprocess.CalledProcessError(result.returncode, command, stdout, stderr)
             return subprocess.CompletedProcess(command, result.returncode, stdout, stderr)
 
-    def _verify_background_publication(self):
+    # Verify the active unit inventory.
+    # Why: Only this operation may activate the files it published.
+    # Args: None.
+    # How: Check journal ownership and compare file and link signatures.
+    # Returns: Verified transaction. Unowned or modified state raises.
+    def _verify_background_publication(self) -> ConfigTransaction:
         """Require this workflow's still-installed native publication before host effects."""
         from pathlib import Path
-        from recovery import ConfigTransaction, content_metadata, link_signature, require_lock, signature
+        from recovery import ConfigTransaction, content_metadata, link_signature, signature
         publication, parent = self._systemd_publication, self.recovery_operation
-        require_lock(self.maintenance_lock)
-        if (publication.lock is not self.maintenance_lock or parent is None
+        self._held_lease()
+        if (publication is None or publication.lock is not self.maintenance_lock or parent is None
                 or parent.lock is not self.maintenance_lock or publication.directory.parent != parent.directory
                 or str(publication.directory) not in parent.record.get('configurations', [])):
             raise RuntimeError('Background activation requires the current registered unit publication')
-        transaction = ConfigTransaction.load(publication.directory, self.maintenance_lock)
+        transaction = ConfigTransaction.load(publication.directory, self._held_lease())
         record = transaction.record
         if (record.get('phase') != 'unit_files_active'
                 or record.get('unit_directory') != str(Path('/etc/systemd/system').resolve())
                 or record.get('unit_provenance') != str(Path('/etc/lsctl/systemd-state.json').resolve())):
             raise RuntimeError('Background activation requires a successful publication in this namespace')
-        deployment_helper().verify_unit_record(record)
+        deployment_helper()
+        import deployment
+        deployment.verify_unit_record(record)
         for entry in record['files']:
             current = signature(entry['path'])
             expected = dict(entry['candidate'], uid=entry['owner'][0], gid=entry['owner'][1])
@@ -3326,26 +3749,42 @@ from           noreply@{domain}
                 raise RuntimeError('Published systemd file changed before activation')
         if any(signature(path) != before for path,before in record['unchanged_files'].items()):
             raise RuntimeError('Unchanged systemd file changed before activation')
-        for entry in record['links']:
-            expected = entry['before'] if entry['before'] is not None else entry['created']
-            if expected is None or link_signature(entry['path']) != expected:
+        for link in record['links']:
+            expected_link = link['before'] if link['before'] is not None else link['created']
+            if expected_link is None or link_signature(link['path']) != expected_link:
                 raise RuntimeError('Published systemd alias changed before activation')
         return transaction
 
-    def _publish_background_enablement(self):
+    # Publish service enablement links.
+    # Why: A conflicting administrator entry must survive.
+    # Args: None.
+    # How: Plan owned links and check prior publication before staging.
+    # Returns: The verified enablement transaction.
+    def _publish_background_enablement(self) -> ConfigTransaction:
         """Publish only recorded wants links; no manager actions run in this phase."""
         from recovery import link_signature
         current = self._verify_background_publication()
-        links = deployment_helper().plan_background_enablement(current)
+        deployment_helper()
+        import deployment
+        links = deployment.plan_background_enablement(current)
         transaction = None
         try:
             transaction = self._configuration_transaction('systemd-enablement', 'bounded-background-wants', [], False)
-            transaction.record.update(role='systemd-enablement-links', runtime_scope='files-only',
-                                      source_publication=str(current.directory))
+            transaction.record['role'] = 'systemd-enablement-links'
+            transaction.record['runtime_scope'] = 'files-only'
+            transaction.record['source_publication'] = str(current.directory)
             transaction._write_record()
             for path,target in links.items():
-                transaction.stage_link(path, target, before=link_signature(path))
-            def validate(candidates):
+                before = link_signature(path)
+                if before is not None and before["kind"] != "symlink":
+                    raise RuntimeError("Unmanaged entry at enablement link")
+                transaction.stage_link(path, target, before=before)
+            # Validate a links-only publication.
+            # Why: A file candidate indicates an unexpected write.
+            # Args: candidates maps proposed regular file changes.
+            # How: Recheck the unit publication and require an empty mapping.
+            # Returns: True if no regular file would change.
+            def validate(candidates: dict[str, str]) -> bool:
                 self._verify_background_publication()
                 return not candidates
             transaction.validate(validate)
@@ -3368,35 +3807,51 @@ from           noreply@{domain}
                 raise RuntimeError('Background enablement recovery required; retain operation artifacts') from None
             raise RuntimeError('Background enablement publication failed; prior links restored') from None
 
-    def _run_background_runtime(self, enablement: ConfigTransaction, before: dict[str, Any]) -> None:
+    # Activate the selected systemd units.
+    # Why: Uncertain manager calls require durable evidence.
+    # Args: enablement holds the checked links and before records manager state.
+    # How: Journal each bounded action and compare the resulting unit states.
+    # Returns: None. Unverified state stops activation.
+    def _run_background_runtime(self, enablement: ConfigTransaction, before: ManagerObservation) -> None:
         """Record attempts and observed active states; uncertain jobs require recovery review."""
         from pathlib import Path
         from recovery import ConfigTransaction, link_signature, write_operation
-        deployment = deployment_helper()
+        deployment_helper()
+        import deployment
         publication = self._verify_background_publication()
         cron = publication.record['manager_before_publication']['units']['cp-cron.timer']
         selected = deployment.background_activation_units(cron)
-        durable_expected = None
+        durable_expected: str | None = None
         journal_writable = True
-        def check_history():
+        # Check journal continuity.
+        # Why: Overwriting conflicting history would lose recovery evidence.
+        # Args: None.
+        # How: Compare the last durable manager record with the expected JSON.
+        # Returns: None. A mismatch prevents more writes.
+        def check_history() -> None:
             nonlocal journal_writable
             if durable_expected is None:
                 return
             try:
-                durable = deployment.read_background_runtime(enablement.directory, self.maintenance_lock)
+                durable = deployment.read_background_runtime(enablement.directory, self._held_lease())
                 if json.dumps(durable, sort_keys=True) != durable_expected:
                     raise RuntimeError('Background runtime history changed')
             except Exception:
                 journal_writable = False
                 raise RuntimeError('Background runtime history is inconsistent; preserve it for review') from None
+        # Verify manager action prerequisites.
+        # Why: An intervening change can invalidate an earlier check.
+        # Args: None.
+        # How: Recheck the publication, links and action history under the lease.
+        # Returns: The current publication transaction.
         def verify() -> ConfigTransaction:
             """Require the same published files, links and durable history before each manager action."""
             current = self._verify_background_publication()
             parent = self.recovery_operation
-            if (enablement.lock is not self.maintenance_lock or enablement.directory.parent != parent.directory
+            if (parent is None or enablement.lock is not self.maintenance_lock or enablement.directory.parent != parent.directory
                     or str(enablement.directory) not in parent.record.get('configurations', [])):
                 raise RuntimeError('Background runtime requires current registered enablement')
-            linked = ConfigTransaction.load(enablement.directory, self.maintenance_lock)
+            linked = ConfigTransaction.load(enablement.directory, self._held_lease())
             record = linked.record
             directory = Path(current.record['unit_directory'])
             expected = {str(path): target for path, target in deployment.background_wants(directory, selected).items()}
@@ -3415,16 +3870,24 @@ from           noreply@{domain}
         current = verify()
         if os.path.lexists(enablement.directory / 'background-runtime.json'):
             raise RuntimeError('Background runtime journal already exists; review recorded attempts')
-        record = {'schema_version':3, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
-                  'phase':'prepared', 'parent':str(self.recovery_operation.directory),
+        parent = self.recovery_operation
+        if parent is None:
+            raise RuntimeError("Missing background operation")
+        record: deployment.RuntimeReceipt = {'schema_version':3, 'kind':'background-runtime', 'scope':'attempts-and-selected-state-only',
+                  'phase':'prepared', 'parent':str(parent.directory),
                   'source_publication':str(current.directory), 'enablement':str(enablement.directory),
                   'boot_id':deployment.manager_boot_id(), 'units':list(deployment.BACKGROUND_UNITS), 'before':before, 'attempts':[]}
-        def persist():
+        # Write one runtime observation.
+        # Why: Recovery depends on the exact order of attempts.
+        # Args: None.
+        # How: Check journal continuity and persist the updated record.
+        # Returns: None. Failed durability checks raise.
+        def persist() -> None:
             nonlocal durable_expected
             if not journal_writable:
                 raise RuntimeError('Refusing to overwrite inconsistent background history')
             check_history()
-            write_operation(enablement.directory, 'background-runtime.json', record, self.maintenance_lock)
+            write_operation(enablement.directory, 'background-runtime.json', record, self._held_lease())
             durable_expected = json.dumps(record, sort_keys=True)
         try:
             persist()
@@ -3457,11 +3920,13 @@ from           noreply@{domain}
             after = deployment.snapshot_background_units(current, background_only=True)
             deployment.verify_selected_background_state(before, after, cron if 'cp-cron.timer' not in selected else None)
             verify()
-            record.update(phase='selected_active_verified', after=after)
+            record['phase'] = 'selected_active_verified'
+            record['after'] = after
             persist()
             check_history()
         except Exception as error:
-            record.update(phase='manager_uncertain', error_type=type(error).__name__)
+            record['phase'] = 'manager_uncertain'
+            record['error_type'] = type(error).__name__
             if record['attempts'] and record['attempts'][-1]['outcome'] == 'attempting':
                 record['attempts'][-1].update(outcome='uncertain', error_type=type(error).__name__)
                 if isinstance(error, subprocess.CalledProcessError):
@@ -3472,7 +3937,12 @@ from           noreply@{domain}
                 pass
             raise RuntimeError('Background manager state is uncertain; retain journals and review pending jobs before retry') from None
 
-    def activate_background_units(self):
+    # Activate installed background services.
+    # Why: Unit files alone cannot establish active state.
+    # Args: None.
+    # How: Verify publication and prepare enablement before manager actions on live hosts.
+    # Returns: None. Unconfirmed activation raises.
+    def activate_background_units(self) -> None:
         if (self.dry_run or os.path.abspath(os.environ.get('LEANSTACK_ROOT') or '/') != '/'
                 or self._systemd_publication is None):
             return
@@ -3490,11 +3960,18 @@ from           noreply@{domain}
             if not shutil.which("inotifywait"):
                 raise FileNotFoundError("Required gatekeeper dependency inotifywait is missing")
         transaction = self._verify_background_publication()
-        before = deployment_helper().snapshot_background_units(transaction)
+        deployment_helper()
+        import deployment
+        before = deployment.snapshot_background_units(transaction)
         self._verify_background_publication()
         enablement = self._publish_background_enablement()
         self._run_background_runtime(enablement, before)
 
+    # Reload active host services.
+    # Why: The upgrade must establish that affected services accept the new files.
+    # Args: None.
+    # How: Check configuration and reload applicable web and FPM units.
+    # Returns: True when required actions succeed.
     def reload_services(self) -> bool:
         """Validates configuration syntax and reloads services gracefully."""
         self.log("Validating syntax and reloading services...", Colors.CYAN)
@@ -3531,7 +4008,12 @@ from           noreply@{domain}
 
         return True
 
-    def record_version(self, applied_count: int):
+    # Record the completed upgrade.
+    # Why: Subsequent checks need a version and migration count.
+    # Args: applied_count is the number of applied migrations.
+    # How: Write deployment metadata and a timestamp.
+    # Returns: None.
+    def record_version(self, applied_count: int) -> None:
         """Records version information and timestamp into /etc/leanstack/version.json."""
         if not self.dry_run:
             os.makedirs(os.path.dirname(self.version_file), exist_ok=True)
@@ -3564,6 +4046,11 @@ from           noreply@{domain}
                 json.dump(data, f, indent=2)
 
 
+    # Reconcile recommended utilities.
+    # Why: The host needs its operational command set after an upgrade.
+    # Args: None.
+    # How: Check installed packages and request missing utilities when permitted.
+    # Returns: True if the package stage succeeds.
     def reconcile_recommended_packages(self) -> bool:
         """
         Ensures recommended packages (such as msmtp for email relay and mysqltuner for database diagnostics)
@@ -3615,6 +4102,11 @@ from           noreply@{domain}
                     return False
         return False
 
+    # Configure the PHP package source.
+    # Why: Versioned packages require the correct distribution suite.
+    # Args: target_root anchors package configuration.
+    # How: Read OS metadata and install the signed PHP source and key.
+    # Returns: True for a configured source or accepted preview.
     def configure_sury_php_repo(self, target_root: str = "/") -> bool:
         """Configures official Ondřej Surý PHP repository (https://packages.sury.org/php/) with modern keyrings."""
         keyrings_dir = os.path.join(target_root, "etc/apt/keyrings") if target_root != "/" else "/etc/apt/keyrings"
@@ -3678,7 +4170,12 @@ from           noreply@{domain}
             self.log(f"Notice: Failed to configure Sury PHP repository: {e}", Colors.YELLOW, prefix="  ⚠️")
             return False
 
-    def create_upgrade_backup(self, label, require_mariadb=None):
+    # Capture a verified recovery snapshot.
+    # Why: Package changes may invalidate previous database and configuration state.
+    # Args: label identifies the operation and require_mariadb overrides database discovery.
+    # How: Collect control registries and configuration roots and invoke the shared backup writer.
+    # Returns: The backup directory. Required backup failures raise.
+    def create_upgrade_backup(self, label: str, require_mariadb: bool | None = None) -> str:
         """Use the deployed backup contract before repository/package mutation."""
         if self.dry_run:
             self.log("[Dry-Run] No upgrade backup created.", Colors.YELLOW)
@@ -3692,7 +4189,7 @@ from           noreply@{domain}
         controls = {"sites.db": self.db_file} if os.path.isfile(self.db_file) else {}
         legacy = root / "var/lib/cpctl/sites.db"
         if legacy.is_file() and (not controls or not os.path.samefile(legacy, self.db_file)):
-            controls["sites_cpctl.db"] = legacy
+            controls["sites_cpctl.db"] = str(legacy)
         if require_mariadb is None:
             require_mariadb = "mysql" in roots
         import uuid
@@ -3701,15 +4198,25 @@ from           noreply@{domain}
                                     require_mariadb=require_mariadb, full_server=True,
                                     consistency=os.environ.get("LEANSTACK_BACKUP_CONSISTENCY", "transactional"))
 
-    def run_upgrade_command(self, stage, command, **options):
+    # Run one required component command.
+    # Why: The journal must identify the command that failed.
+    # Args: stage identifies the phase, command holds arguments and env optionally selects the process environment.
+    # How: Record the stage and run with captured output and a 600 second deadline.
+    # Returns: Text process result. Nonzero status or timeout aborts the upgrade.
+    def run_upgrade_command(self, stage: str, command: Sequence[str], *, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         self.upgrade_stage = stage
         self.record_recovery_stage(stage)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=600, **options)
+                                text=True, timeout=600, env=env)
         if result.returncode:
             raise RuntimeError(f"Required command exited {result.returncode}")
         return result
 
+    # Apply a checked component upgrade.
+    # Why: Package selection must never silently migrate the database engine or series.
+    # Args: component selects a service or all and version optionally restricts the installed MariaDB series.
+    # How: Verify identity and backup before selecting packages and checking live services.
+    # Returns: True on success or valid preview. Failure records the last stage.
     def stack_upgrade(self, component: str = "mariadb", version: Optional[str] = None) -> bool:
         """Check each required stage; a backup is not a zero-loss guarantee."""
         self._systemd_publication = None
@@ -3717,7 +4224,7 @@ from           noreply@{domain}
         self.upgrade_stage = "component validation"
         self.package_changes_started = False
         raw = (component or "mariadb").strip()
-        if re.match(r"^\d+\.\d+", raw):
+        if version is None and re.match(r"^\d+\.\d+", raw):
             version, raw = raw, "mariadb"
         aliases = {"db": "mariadb", "mysql": "mariadb", "web": "angie", "nginx": "angie",
                    "redis": "valkey", "cache": "valkey", "php-fpm": "php"}
@@ -3725,9 +4232,12 @@ from           noreply@{domain}
         try:
             if target not in ("mariadb", "angie", "valkey", "php", "all"):
                 raise ValueError("Unknown stack component")
-            requested = (version or "12.3.3").removeprefix("mariadb-")
-            if target in ("mariadb", "all") and not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", requested):
-                raise ValueError("Invalid MariaDB version")
+            deployment_helper()
+            import mariadb_runtime
+            requested = version.removeprefix("mariadb-") if version is not None else None
+            if requested is not None and (target not in ("mariadb", "all") or
+                    "mariadb:" + requested not in mariadb_runtime.DATABASES):
+                raise ValueError("Select the installed MariaDB series for a patch upgrade")
             if self.dry_run:
                 self.log(f"[Dry-Run] Would require preflight, verified backup and checked upgrade stages for {target}; nothing applied.", Colors.YELLOW)
                 return True
@@ -3737,6 +4247,17 @@ from           noreply@{domain}
             self.upgrade_stage = "preflight"
             if not self.preflight_check():
                 raise RuntimeError("Preflight failed")
+            if target in ("mariadb", "all"):
+                query = ["mariadb", "--user=root", "--batch", "--skip-column-names", "-e", "SELECT VERSION();"]
+                current = mariadb_runtime.server_version(self.run_upgrade_command("MariaDB identity", query).stdout)
+                settings = [*query[:-1], "SELECT @@innodb_buffer_pool_size, @@innodb_flush_log_at_trx_commit;"]
+                series = current.rsplit(".", 1)[0]
+                if requested is not None and requested != series:
+                    raise ValueError("Refusing to change the installed MariaDB series")
+                baseline = self.run_upgrade_command("MariaDB settings", settings).stdout.strip()
+                if not re.fullmatch(r"[1-9]\d*\t[0123]", baseline):
+                    raise RuntimeError("Cannot verify current MariaDB buffer and durability settings")
+                self.run_upgrade_command("MariaDB configuration", ["mariadbd", "--verbose", "--help"])
             self.upgrade_stage = "upgrade backup"
             backup = self.create_upgrade_backup("stack_" + target,
                                                require_mariadb=True if target in ("mariadb", "all") else None)
@@ -3751,25 +4272,25 @@ from           noreply@{domain}
                        "-o", "Dpkg::Options::=--force-confdef"]
             metadata = ["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"]
             if target in ("mariadb", "all"):
-                series = ".".join(requested.split(".")[:2])
-                with tempfile.TemporaryDirectory(prefix="ls-mariadb-repo-") as temporary:
-                    script = Path(temporary) / "repo-setup"
-                    self.run_upgrade_command("MariaDB repository download", ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", str(script), "https://r.mariadb.com/downloads/mariadb_repo_setup"])
-                    if not script.is_file() or not script.stat().st_size:
-                        raise RuntimeError("Empty repository setup download")
-                    self.upgrade_stage = "MariaDB repository setup"
-                    for relative in ("etc/apt/keyrings/mariadb-keyring.pgp", "etc/apt/sources.list.d/mariadb.list", "etc/apt/sources.list.d/mariadb.list.save"):
-                        (root / relative).unlink(missing_ok=True)
-                    self.record_recovery_stage("MariaDB repository setup", package_changes_started=True)
-                    self.package_changes_started = True
-                    self.run_upgrade_command("MariaDB repository setup", ["bash", str(script), "--skip-maxscale", "--mariadb-server-version=mariadb-" + series], env=env)
                 self.run_upgrade_command("MariaDB apt metadata", metadata, env=env)
+                packages = []
+                for package in mariadb_runtime.PACKAGES:
+                    policy = self.run_upgrade_command("MariaDB candidates", ["apt-cache", "policy", package],
+                                                      env={**env, "LC_ALL": "C"})
+                    package_version = mariadb_runtime.package_candidate(policy.stdout, "mariadb:" + series)
+                    packages.append(f"{package}={package_version}")
+                if packages[0].split("=")[1] != packages[1].split("=")[1]:
+                    raise RuntimeError("MariaDB client and server candidates disagree")
+                expected = package_version.split(":")[-1].split("-")[0]
+                if not re.fullmatch(r"\d+\.\d+\.\d+", expected) or int(expected.split(".")[-1]) < int(current.split(".")[-1]):
+                    raise RuntimeError("Cannot downgrade MariaDB or install an unknown patch")
+                self.run_upgrade_command("MariaDB package check",
+                                         ["apt-get", "--simulate", "--no-remove", "install", *packages], env=env)
                 self.record_recovery_stage("MariaDB packages", package_changes_started=True, database_format_changed=True)
                 self.package_changes_started = True
-                self.run_upgrade_command("MariaDB packages", install + ["mariadb-server", "mariadb-client"], env=env)
-                self.upgrade_stage = "MariaDB tuning"
-                if not self.reconcile_mariadb_tuning():
-                    raise RuntimeError("MariaDB tuning failed")
+                self.run_upgrade_command("MariaDB packages", install + ["--no-remove", *packages], env=env)
+                # Patching must not retune the host or increase its admitted memory budget.
+                self.run_upgrade_command("MariaDB patched configuration", ["mariadbd", "--verbose", "--help"])
                 try:
                     self.run_upgrade_command("MariaDB restart", ["systemctl", "--no-ask-password", "restart", "mariadb"])
                 except RuntimeError:
@@ -3779,14 +4300,14 @@ from           noreply@{domain}
                 if not tool:
                     raise RuntimeError("Catalog upgrade tool unavailable")
                 self.run_upgrade_command("MariaDB catalogs", [tool, "-u", "root"])
+                observed = self.run_upgrade_command("MariaDB settings readback", settings).stdout.strip()
+                if observed != baseline:
+                    raise RuntimeError("MariaDB buffer or durability setting changed during patch")
                 self.upgrade_stage = "MariaDB permissions"
                 self.reconcile_database_permissions()
-                client = shutil.which("mariadb") or shutil.which("mysql")
-                if not client:
-                    raise RuntimeError("MariaDB readiness client unavailable")
-                ready = self.run_upgrade_command("MariaDB readiness", [client, "--user=root", "--batch", "--skip-column-names", "-e", "SELECT 1;"])
-                if ready.stdout.strip() != "1":
-                    raise RuntimeError("MariaDB SQL readiness response is invalid")
+                ready = self.run_upgrade_command("MariaDB readiness", query)
+                if mariadb_runtime.server_version(ready.stdout) != expected:
+                    raise RuntimeError("MariaDB did not start the selected patch")
             if target in ("angie", "all"):
                 self.upgrade_stage = "Angie repository"
                 key = root / "etc/apt/trusted.gpg.d/angie-signing.gpg"
@@ -3797,7 +4318,9 @@ from           noreply@{domain}
                         self.run_upgrade_command("Angie repository download", ["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "60", "-o", str(candidate), "https://angie.software/keys/angie-signing.gpg"])
                         if not candidate.is_file() or not candidate.stat().st_size:
                             raise RuntimeError("Empty Angie key download")
-                        deployment_helper().install_file(candidate, key, mode=0o644)
+                        deployment_helper()
+                        import deployment
+                        deployment.install_file(candidate, key, mode=0o644)
                 os_info = {"ID": "ubuntu", "VERSION_ID": "24.04", "VERSION_CODENAME": "noble"}
                 release = root / "etc/os-release"
                 if release.is_file():
@@ -3830,16 +4353,18 @@ from           noreply@{domain}
                 saved = self.run_upgrade_command("Valkey snapshot", connection + ["save"])
                 if saved.stdout.strip() != "OK":
                     raise RuntimeError("Valkey snapshot was not acknowledged")
-                deployment_helper().install_file(root / "var/lib/valkey/dump.rdb", Path(self.backup_dir) / ("valkey_" + uuid.uuid4().hex + ".rdb"), mode=0o600)
+                deployment_helper()
+                import deployment
+                deployment.install_file(root / "var/lib/valkey/dump.rdb", Path(self.backup_dir) / ("valkey_" + uuid.uuid4().hex + ".rdb"), mode=0o600)
                 self.run_upgrade_command("Valkey apt metadata", metadata, env=env)
                 self.record_recovery_stage("Valkey packages", package_changes_started=True)
                 self.package_changes_started = True
                 self.run_upgrade_command("Valkey packages", install + ["valkey-server", "valkey-tools"], env=env)
                 self.upgrade_stage = "Valkey service discovery"
                 service = None
-                for candidate in ("valkey-server", "valkey", "redis-server"):
-                    if subprocess.run(["systemctl", "is-active", "--quiet", candidate], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                        service = candidate
+                for unit in ("valkey-server", "valkey", "redis-server"):
+                    if subprocess.run(["systemctl", "is-active", "--quiet", unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                        service = unit
                         break
                 if not service:
                     raise RuntimeError("No active Valkey service identity found")
@@ -3880,7 +4405,7 @@ from           noreply@{domain}
             self.record_recovery_failure()
             if self.package_changes_started:
                 state = "Package state may be partial; recovery review is required."
-            elif self.failed_stage in ("component validation", "privilege/tool preflight", "preflight", "upgrade backup"):
+            elif self.failed_stage in ("component validation", "privilege/tool preflight", "preflight", "MariaDB identity", "upgrade backup"):
                 state = "No repository or package mutation started."
             else:
                 state = "Repository/configuration state may be partial; no package stage was started."
@@ -3890,6 +4415,11 @@ from           noreply@{domain}
         finally:
             self._systemd_publication = None
 
+    # Coordinate upgrade recovery.
+    # Why: Incomplete work must not be recorded as complete.
+    # Args: None.
+    # How: Run the workflow and record failure or the applicable completion phase.
+    # Returns: True on success or preview.
     def run_upgrade(self) -> bool:
         self._systemd_publication = None
         self.failed_stage = None
@@ -3911,6 +4441,11 @@ from           noreply@{domain}
         finally:
             self._systemd_publication = None
 
+    # Execute the ordered upgrade stages.
+    # Why: Host changes depend on a verified backup and matching source revision.
+    # Args: None.
+    # How: Check prerequisites, prepare recovery and apply migrations, payloads and service changes.
+    # Returns: True on success. Required failures propagate to the coordinator.
     def _run_upgrade(self) -> bool:
         """Master orchestrator for the complete autonomous upgrade process."""
         if not self.quiet:
@@ -3940,7 +4475,7 @@ from           noreply@{domain}
                 if os.path.isfile(new_script):
                     self.log("Re-executing upgrade with updated code...", Colors.CYAN, prefix="  🔄")
                     try:
-                        options = self.maintenance_lock.child_options() if self.maintenance_lock else {}
+                        options: ChildOptions | EmptyOptions = self.maintenance_lock.child_options() if self.maintenance_lock else EmptyOptions()
                         recovery_args = (["--recovery-operation", str(self.recovery_operation.directory)]
                                          if self.recovery_operation is not None else [])
                         self.record_recovery_stage("reexecution")
@@ -4008,7 +4543,12 @@ from           noreply@{domain}
         return True
 
 
-def dispatch_nightly(args, upgrader):
+# Continue the nightly upgrade.
+# Why: The scheduled updater owns the backup and maintenance lease.
+# Args: args supplies the nightly phase and upgrader owns the operation.
+# How: Check the parent binding and execute the selected phase.
+# Returns: Exit status for the scheduled command.
+def dispatch_nightly(args: argparse.Namespace, upgrader: LeanStackUpgrader) -> int:
     """Continue the shell updater's backup-bound run under its inherited lease."""
     from pathlib import Path
     from recovery import UpgradeOperation
@@ -4031,6 +4571,8 @@ def dispatch_nightly(args, upgrader):
     if args.nightly_stage == "prepare":
         upgrader.begin_recovery(backup, directory)
         operation = upgrader.recovery_operation
+        if operation is None:
+            raise RuntimeError("Missing nightly recovery operation")
         operation.record["nightly_parent"] = os.getppid()
         operation.mark("nightly repository, packages or optional updates",
                        package_changes_started=True, untracked_mutations_started=True)
@@ -4053,7 +4595,12 @@ def dispatch_nightly(args, upgrader):
     return 0 if upgrader.run_upgrade() else 1
 
 
-def main():
+# Dispatch the upgrade CLI.
+# Why: Live work needs one maintenance owner across delegation.
+# Args: None.
+# How: Parse options, acquire or inherit the lease and route the command.
+# Returns: Process status or None on normal completion. Argument errors exit.
+def main() -> int | None:
     parser = argparse.ArgumentParser(description="LeanStack Autonomous Upgrade & Migration Engine")
     parser.add_argument("--dry-run", action="store_true", help="Simulate upgrade steps without altering system files")
     parser.add_argument("--allow-cache-eviction", action="store_true", help="Allow Valkey cap reductions and potentially evicting rollback; evicted entries cannot be restored")
@@ -4068,7 +4615,7 @@ def main():
     parser.add_argument("--migrate-only", action="store_true", help="Execute database schema migrations only")
     parser.add_argument("--sync-tenants-only", action="store_true", help="Reconcile tenant MU-plugins & configs only")
     parser.add_argument("--reconcile-tuning", "--tune", "--auto-tune", action="store_true", dest="reconcile_tuning", help="Reconcile hardware-aware auto-tuning profiles across MariaDB, Valkey, Angie, PHP OPcache, Kernel")
-    parser.add_argument("--stack-upgrade", nargs="*", default=None, metavar=("COMPONENT", "VERSION"), help="Upgrade stack component (mariadb, angie, valkey, or all) [version]")
+    parser.add_argument("--stack-upgrade", nargs="*", default=None, metavar=("COMPONENT", "VERSION"), help="Patch a stack component (mariadb, php, angie, valkey, or all) [installed MariaDB series]")
     parser.add_argument("--component", default=None, help="Component to upgrade")
     parser.add_argument("--component-version", default=None, help="Target component version")
     parser.add_argument("--quiet", "-q", action="store_true", help="Suppress non-essential stdout progress messages")
@@ -4123,7 +4670,7 @@ def main():
         if "--delegated" not in sys.argv and os.path.exists("/opt/leanstack/core/bin/ls-upgrade"):
             opt_real = os.path.realpath("/opt/leanstack/core/bin/ls-upgrade")
             if opt_real != os.path.realpath(__file__) and os.path.isfile(opt_real):
-                options = lock.child_options() if lock else {}
+                options: ChildOptions | EmptyOptions = lock.child_options() if lock else EmptyOptions()
                 result = subprocess.run([sys.executable, opt_real, "--delegated"] + sys.argv[1:], **options)
                 return result.returncode if result.returncode >= 0 else 128 - result.returncode
         try:
@@ -4131,10 +4678,11 @@ def main():
                 if args.dry_run or not args.post_pull:
                     raise ValueError("Recovery operation is only valid for an owned post-pull continuation")
                 from recovery import UpgradeOperation
-                upgrader.recovery_operation = UpgradeOperation.load(args.recovery_operation, lock)
+                upgrader.recovery_operation = UpgradeOperation.load(args.recovery_operation, upgrader._held_lease())
                 if "nightly_parent" in upgrader.recovery_operation.record:
                     raise ValueError("Nightly operation requires the nightly updater")
-            return dispatch_upgrade(args, upgrader)
+            dispatch_upgrade(args, upgrader)
+            return None
         except Exception as error:
             stage = upgrader.failed_stage or upgrader.upgrade_stage or "dispatch"
             if args.json:
@@ -4144,7 +4692,12 @@ def main():
             return 1
 
 
-def dispatch_upgrade(args, upgrader):
+# Select the requested upgrade workflow.
+# Why: Specialized commands need narrower effects than a full upgrade.
+# Args: args holds parsed flags and upgrader owns the selected host state.
+# How: Invoke the requested operation and format the requested output.
+# Returns: None or a command exit carrying the workflow status.
+def dispatch_upgrade(args: argparse.Namespace, upgrader: LeanStackUpgrader) -> None:
     if args.reconcile_tuning:
         results = dict(mariadb=False, valkey=False, angie=False, php_opcache=False, kernel=False)
         success = False
@@ -4153,19 +4706,21 @@ def dispatch_upgrade(args, upgrader):
                 from pathlib import Path
                 root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
                 offline = root != Path('/') and not args.dry_run
-                for key, stage, action, options in (
-                        ('mariadb', 'MariaDB tuning', upgrader.reconcile_mariadb_tuning,
-                         {'conf_dir':str(root / 'etc/mysql/mariadb.conf.d')}),
-                        ('valkey', 'Valkey tuning', upgrader.reconcile_valkey_tuning, {}),
-                        ('angie', 'Angie tuning', upgrader.reconcile_angie_tuning,
-                         {'angie_conf':str(root / 'etc/angie/angie.conf')}),
-                        ('php_opcache', 'PHP tuning', upgrader.reconcile_php_opcache,
-                         {'php_root':str(root / 'etc/php')}),
-                        ('kernel', 'kernel tuning', upgrader.reconcile_kernel_tuning, {})):
+                from functools import partial
+                stages: tuple[tuple[str, str, Callable[[], bool]], ...] = (
+                    ('mariadb', 'MariaDB tuning', partial(upgrader.reconcile_mariadb_tuning,
+                     conf_dir=str(root / 'etc/mysql/mariadb.conf.d')) if offline else upgrader.reconcile_mariadb_tuning),
+                    ('valkey', 'Valkey tuning', upgrader.reconcile_valkey_tuning),
+                    ('angie', 'Angie tuning', partial(upgrader.reconcile_angie_tuning,
+                     angie_conf=str(root / 'etc/angie/angie.conf')) if offline else upgrader.reconcile_angie_tuning),
+                    ('php_opcache', 'PHP tuning', partial(upgrader.reconcile_php_opcache,
+                     php_root=str(root / 'etc/php')) if offline else upgrader.reconcile_php_opcache),
+                    ('kernel', 'kernel tuning', upgrader.reconcile_kernel_tuning))
+                for key, stage, action in stages:
                     upgrader.upgrade_stage = stage
                     if not args.dry_run:
                         upgrader.record_recovery_stage(stage)
-                    results[key] = bool(action(**(options if offline else {})))
+                    results[key] = bool(action())
                     if not results[key]:
                         raise RuntimeError('Required tuning failed: ' + stage)
                 if not args.dry_run and not offline:
@@ -4176,7 +4731,7 @@ def dispatch_upgrade(args, upgrader):
         except Exception:
             success = False
         if args.json:
-            result = dict(status=("planned" if args.dry_run else "ok") if success else "failed", **results)
+            result: dict[str, object] = dict(status=("planned" if args.dry_run else "ok") if success else "failed", **results)
             if not success:
                 result['failed_stage'] = upgrader.failed_stage or upgrader.upgrade_stage
             print(json.dumps(result))
@@ -4188,6 +4743,8 @@ def dispatch_upgrade(args, upgrader):
     if args.stack_upgrade is not None:
         comp = "mariadb"
         ver = None
+        if len(args.stack_upgrade) > 2:
+            sys.exit("Expected a component and optional installed MariaDB series")
         if len(args.stack_upgrade) >= 1:
             comp = args.stack_upgrade[0]
         elif args.component:

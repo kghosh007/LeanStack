@@ -618,6 +618,36 @@ class InstallerFailureTests(unittest.TestCase):
         self.assertIn("package setup", errors.getvalue())
         self.assertIn("No automatic retry", errors.getvalue())
 
+    def test_private_installer_umask_preserves_receipt_traversal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tenant-custom"
+            prior = os.umask(0o077)
+            try:
+                provision.prepare_receipt_root(path)
+            finally:
+                os.umask(prior)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o711)
+            provision.prepare_receipt_root(path)
+            path.chmod(0o700)
+            with self.assertRaises(provision.ProvisionError):
+                provision.prepare_receipt_root(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+            link = path.parent / "alias"
+            link.symlink_to(path)
+            with self.assertRaises(provision.ProvisionError):
+                provision.prepare_receipt_root(link)
+
+    def test_primary_runtime_seeds_only_new_profiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "profiles.yaml"
+            installer = tui.LeanStackInstaller(php_ver="8.3,8.4")
+            installer._seed_profiles(target)
+            versions = [line.strip() for line in target.read_text().splitlines() if line.strip().startswith("php:")]
+            self.assertEqual(versions, ['php: "8.3"'] * 4)
+            target.write_text('agency:\n  php: "8.4"\n')
+            installer._seed_profiles(target)
+            self.assertEqual(target.read_text(), 'agency:\n  php: "8.4"\n')
+
     def test_tui_stops_failed_phase_including_dry_run(self):
         for dry_run in (False, True):
             installer = tui.LeanStackInstaller(dry_run=dry_run)
@@ -711,6 +741,7 @@ class InstallerFailureTests(unittest.TestCase):
             with mock.patch.object(tui, "_run", side_effect=command), \
                  mock.patch.object(tui, "install_helpers"), mock.patch.object(tui, "install_file"), \
                  mock.patch.object(tui, "verify_payload"), \
+                 mock.patch.object(installer, "_seed_profiles"), \
                  mock.patch.object(tui, "_write_text") as version_write, \
                  mock.patch.object(tui.os, "makedirs"), mock.patch.object(tui.os, "symlink"), \
                  mock.patch.object(tui.os, "remove"), \

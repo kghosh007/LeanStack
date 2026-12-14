@@ -341,8 +341,12 @@ find() { :; }
         with mock.patch.object(backup, 'create_backup', side_effect=OSError('disk full')) as create, \
              mock.patch.object(module.os, 'geteuid', return_value=0), \
              mock.patch.object(upgrader, 'preflight_check', return_value=True), \
+             mock.patch.object(upgrader, 'run_upgrade_command', side_effect=[
+                 mock.Mock(stdout='10.11.13-MariaDB'), mock.Mock(stdout='5150605312\t1'), mock.Mock()]) as read, \
              mock.patch.object(module.subprocess, 'run') as run:
             self.assertFalse(upgrader.stack_upgrade('mariadb'))
+        self.assertEqual([call.args[0] for call in read.call_args_list],
+                         ['MariaDB identity', 'MariaDB settings', 'MariaDB configuration'])
         create.assert_called_once()
         run.assert_not_called()
 

@@ -965,11 +965,11 @@ class TestHardwareTuning(unittest.TestCase):
             self.assertIn(unit, enable)
         self.assertNotIn("ls-cron.timer", enable)
 
-        provision_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer", "provision.py"))
-        with open(provision_path, "r", encoding="utf-8") as f:
-            prov_content = f.read()
-        for ext in ["redis", "igbinary", "apcu", "imagick", "gd", "intl", "bcmath", "soap"]:
-            self.assertIn(f"php{{ver}}-{ext}", prov_content)
+        from php_extensions import PHP_SERIES, php_packages
+        for version in PHP_SERIES:
+            packages = php_packages(version)
+            for ext in ["redis", "igbinary", "apcu", "imagick", "gd", "intl", "bcmath", "soap"]:
+                self.assertIn(f"php{version}-{ext}", packages)
 
         from provision import _php_runtime_ini
         cli_ini = _php_runtime_ini(is_cli=True)

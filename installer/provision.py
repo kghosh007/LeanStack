@@ -26,6 +26,7 @@ from deployment import ANGIE_READINESS_CONF, install_angie_snippets
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
 from install_recovery import InstallReceipt, installation, unit_details as query_unit
+import mariadb_runtime
 from php_extensions import PHP_SERIES, missing_extensions, php_packages, require_extensions
 import valkey
 from valkey import TENANT_ACL_COMMANDS as TENANT_ACL_COMMANDS, tenant_acl_line as tenant_acl_line
@@ -939,16 +940,18 @@ def database_packages(database: str) -> list[str]:
     How: Read the server and client candidates in the C locale and check each series after its optional epoch.
     Returns: Two APT operands. A missing or incompatible candidate raises ProvisionError.
     """
-    packages = ["mariadb-server", "mariadb-client"]
     if not database:
-        return packages
-    selected = []
-    for package in packages:
+        return list(mariadb_runtime.PACKAGES)
+    selected: list[str] = []
+    for package in mariadb_runtime.PACKAGES:
         policy = _run(["apt-cache", "policy", package], env={**os.environ, "LC_ALL": "C"}, phase="database selection")
-        match = re.search(r"^\s*Candidate: ((?:\d+:)?(\d+\.\d+)\.\d+[\w.+~-]*)\s*$", policy.stdout, re.MULTILINE)
-        if not match or "mariadb:" + match[2] != database:
-            raise ProvisionError("database selection", package, f"APT cannot provide {database}")
-        selected.append(f"{package}={match[1]}")
+        try:
+            candidate = mariadb_runtime.package_candidate(policy.stdout, database)
+        except ValueError as error:
+            raise ProvisionError("database selection", package, str(error)) from error
+        if selected and selected[0].split("=")[1] != candidate:
+            raise ProvisionError("database selection", package, "MariaDB client and server candidates disagree")
+        selected.append(f"{package}={candidate}")
     return selected
 
 
@@ -1009,6 +1012,24 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
                   dest, phase="WP-CLI installation", mode=0o755)
 
 
+def prepare_receipt_root(directory: Path) -> None:
+    """Provide traversal to per-site Angie receipt directories.
+    Why: A private installer umask must not lock FPM out of its own receipt directory.
+    Args: directory is the common tenant-custom parent under the leased Angie configuration.
+    How: Grant search without listing on a new directory and reject unsafe or inaccessible existing roots.
+    Returns: None. An existing operator policy is never changed implicitly.
+    """
+    try:
+        directory.mkdir(mode=0o711)
+    except FileExistsError:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022 or not info.st_mode & 0o001):
+            raise ProvisionError("host prerequisites", str(directory), "Expected an owned, traversable receipt root") from None
+    else:
+        directory.chmod(0o711)
+
+
 def prepare_host() -> None:
     """Prepare installer accounts, service directories and TLS assets.
     Why: Services require these resources before validation.
@@ -1020,8 +1041,9 @@ def prepare_host() -> None:
     _run(["groupadd", "-f", "tenants"], phase="host prerequisites")
     _run(["id", "-u", "valkey"], phase="host prerequisites")
     for directory in ("/etc/valkey", "/var/lib/valkey", "/etc/angie/http.d",
-                      "/etc/angie/cache-zones", "/etc/angie/tenant-custom", "/var/log/angie"):
+                      "/etc/angie/cache-zones", "/var/log/angie"):
         os.makedirs(directory, exist_ok=True)
+    prepare_receipt_root(Path("/etc/angie/tenant-custom"))
     prepare_tls_assets("/etc/angie")
     snippets = os.path.join(_repo_root(), "core", "snippets")
     if os.path.isdir(snippets):
@@ -1346,8 +1368,8 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
                 if database:
                     query: Callable[[str], list[list[str]] | None] = db_policy.default_query
                     rows = query("SELECT VERSION();")
-                    if (not rows or len(rows) != 1 or len(rows[0]) != 1 or "MariaDB" not in rows[0][0]
-                            or not rows[0][0].startswith(database.removeprefix("mariadb:") + ".")):
+                    if (not rows or len(rows) != 1 or len(rows[0]) != 1
+                            or not mariadb_runtime.server_version(rows[0][0]).startswith(database.removeprefix("mariadb:") + ".")):
                         raise ProvisionError("database selection", "live server", f"Expected {database}")
             completed.append(phase)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
@@ -1370,7 +1392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Apply the LeanStack tuning document")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--php", action="append", default=None)
-    parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
+    parser.add_argument("--database", choices=mariadb_runtime.DATABASES, default="")
     parser.add_argument("--root", default=os.environ.get("LEANSTACK_ROOT", "/"))
     parser.add_argument("--profile", default=None, help="Profile JSON path, or - for stdin")
     parser.add_argument("--simulate-ram", type=int, default=None)

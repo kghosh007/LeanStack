@@ -30,6 +30,7 @@ from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, for
 from installer.provision import (_run as provision_command, _write_text as publish_text, sanitized_detail as redact_detail,
                                  host_maintenance, ProvisionError)
 from installer import install_scope as scope
+import mariadb_runtime
 from php_extensions import PHP_SERIES
 from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
@@ -435,6 +436,23 @@ class LeanStackInstaller:
                     raise RuntimeError(f"provision dry-run did not list php{version}")
             print(proc.stdout, end="")
 
+    def _seed_profiles(self, destination: Path) -> None:
+        """Seed fresh WordPress profiles with the reviewed primary PHP version.
+        Why: The package default may be absent when a host selects a different runtime.
+        Args: destination is the mutable host profile file under the installation lease.
+        How: Preserve existing entries and replace only the stock PHP setting before atomic publication.
+        Returns: None. Unreadable or unsafe package sources and failed writes abort deployment.
+        """
+        if os.path.lexists(destination):
+            return
+        source = Path(self.base_dir) / "core/config/profiles.yaml"
+        if source.is_symlink() or not source.is_file():
+            raise ValueError("Expected a regular profiles.yaml in the installer payload")
+        primary = self.selected_php.split(",")[0]
+        content = source.read_text(encoding="utf-8")
+        seeded = content.replace(f'\n  php: "{PHP_SERIES[0]}"\n', f'\n  php: "{primary}"\n')
+        _write_text(str(destination), seeded)
+
     def _run_phase6(self, tuning: TuningInput, spinner: ProgressSpinner) -> None:
         """Publish the local control plane under recovery tracking.
         Why: Command and template changes must be attributable to the installation.
@@ -523,9 +541,7 @@ class LeanStackInstaller:
         _run([sys.executable, "/etc/lsctl/lib/log_rotation.py", "install"],
              phase="host log rotation", maintenance_lock=self.maintenance_lock)
 
-        prof_src = os.path.join(self.base_dir, "core", "config", "profiles.yaml")
-        if os.path.exists(prof_src) and not os.path.exists("/etc/lsctl/profiles.yaml"):
-            install_file(prof_src, "/etc/lsctl/profiles.yaml")
+        self._seed_profiles(Path("/etc/lsctl/profiles.yaml"))
 
         # Load centralized version configuration
         v_file = os.path.join(self.base_dir, "core", "version.json")
@@ -646,7 +662,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
     parser.add_argument("--php", default=PHP_SERIES[0], help="Default primary PHP runtime (Default: 8.5)")
     parser.add_argument("--retain-tuning", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
+    parser.add_argument("--database", choices=mariadb_runtime.DATABASES, default="")
     args = parser.parse_args(argv)
     versions = args.php.split(",")
     if len(versions) != len(set(versions)) or any(v not in PHP_SERIES for v in versions):

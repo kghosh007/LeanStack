@@ -125,9 +125,26 @@ class ManagerObservation(TypedDict):
     units: dict[str, dict[str, str]]
 
 
+class KernelAttempt(TypedDict):
+    """One recorded kernel setting write and its readback status."""
+
+    key: str
+    value: str
+    purpose: str
+    verified: bool
+
+
 class ConfigurationRecord(ConfigurationInventory, total=False):
     """Additional fields used by the shared reader and native validation owner."""
 
+    services: list[str]
+    profiles_action: str
+    rendered_validation: str
+    profile_semantics: str
+    runtime_before: dict[str, str]
+    runtime_target: dict[str, str]
+    runtime_attempts: list[KernelAttempt]
+    limits_effect: str
     role: str
     runtime_scope: str
     validation_scope: str
@@ -162,6 +179,8 @@ class UpgradeInventory(TypedDict):
 class UpgradeRecord(UpgradeInventory, total=False):
     """Configuration transaction directories registered by this upgrade."""
 
+    command_scope: str
+    nightly_parent: int
     configurations: list[str]
 
 

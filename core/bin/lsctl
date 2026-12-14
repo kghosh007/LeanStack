@@ -1434,7 +1434,7 @@ Commands:
   update          Autonomous zero-downtime upgrade & migration engine
   migrate         Run database schema migrations only
   sync-tenants    Reconcile MU-plugins and configs across all sites
-  stack-upgrade   Upgrade server stack component (mariadb|angie|valkey|all) [version]
+  stack-upgrade   Patch a stack component (mariadb|php|angie|valkey|all) [installed MariaDB series]
   site:capacity   Preview a new site's RAM and cache filesystem costs using create options. Add --json for bytes and inodes.
   db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)

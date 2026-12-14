@@ -744,7 +744,7 @@ server {
         self.assertTrue(res)
 
     def test_stack_upgrade_mariadb_default_and_versioned(self):
-        """Verify stack_upgrade handles default (12.3.3) and custom version (13.0.2) in dry-run."""
+        """Dry runs accept a supported series and reject an unqualified target."""
         dry_upgrader = LeanStackUpgrader(
             repo_dir=BASE_DIR,
             db_file=self.db_file,
@@ -757,10 +757,10 @@ server {
 
         # Version specified MariaDB upgrade
         res_ver = dry_upgrader.stack_upgrade(component="mariadb", version="13.0.2")
-        self.assertTrue(res_ver)
+        self.assertFalse(res_ver)
 
         # Version as first argument
-        res_arg = dry_upgrader.stack_upgrade(component="12.3.3")
+        res_arg = dry_upgrader.stack_upgrade(component="10.11")
         self.assertTrue(res_arg)
 
         # Angie & Valkey & All

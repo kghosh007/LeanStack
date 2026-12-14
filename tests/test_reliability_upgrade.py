@@ -167,9 +167,17 @@ class StackUpgradeTests(unittest.TestCase):
         if '-o' in args and args[0].endswith('curl') and not result:
             Path(args[args.index('-o') + 1]).write_bytes(b'fixture download')
         output = '1\n'
-        if args[0].endswith('valkey-cli'):
+        if stage == 'MariaDB identity':
+            output = '10.11.13-MariaDB-0ubuntu0.24.04.1\n'
+        elif stage in ('MariaDB settings', 'MariaDB settings readback'):
+            output = '5150605312\t1\n'
+        elif stage == 'MariaDB candidates':
+            output = '  Candidate: 1:10.11.14-0ubuntu0.24.04.1\n'
+        elif stage == 'MariaDB readiness':
+            output = '10.11.14-MariaDB-0ubuntu0.24.04.1\n'
+        elif args[0].endswith('valkey-cli'):
             output = 'PONG\n' if args[-1] == 'ping' else 'OK\n'
-        if args[0].endswith('apt-cache'):
+        elif args[0].endswith('apt-cache'):
             output = 'Package: valkey-server\n'
         if args[-1] == 'http://127.0.0.1:9089/__leanstack_ready':
             output = 'leanstack-angie-ready\n'
@@ -199,19 +207,42 @@ class StackUpgradeTests(unittest.TestCase):
                 raise OSError('record disk full')
         self.operation.mark.side_effect = failed
         self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
-        self.assertEqual(self.upgrader.failed_stage, 'MariaDB repository setup')
+        self.assertEqual(self.upgrader.failed_stage, 'MariaDB packages')
         self.assertNotIn('MariaDB repository setup', self.events)
         self.assertNotIn('MariaDB packages', self.events)
 
+    def test_engine_series_and_patch_refusals_preserve_packages(self):
+        for requested, stage, output in (
+            ('10.6', 'MariaDB identity', '10.11.13-MariaDB'),
+            ('10.11', 'MariaDB identity', '8.0.43-0ubuntu0'),
+            (None, 'MariaDB candidates', ' Candidate: 1:10.6.22-1'),
+            (None, 'MariaDB candidates', ' Candidate: 1:10.11.12-1'),
+            (None, 'MariaDB candidates', ' Candidate: (none)'),
+        ):
+            self.events.clear()
+            self.output_by_stage = {stage: output}
+            self.assertFalse(self.upgrader.stack_upgrade('mariadb', requested))
+            self.assertNotIn('MariaDB packages', self.events)
+            self.assertNotIn('permissions', self.events)
+            self.assertFalse(self.upgrader.package_changes_started)
+        self.output_by_stage = {'MariaDB settings readback': '8589934592\t2'}
+        self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+        self.assertEqual(self.upgrader.failed_stage, 'MariaDB settings readback')
+        self.output_by_stage = {'MariaDB readiness': '10.11.13-MariaDB'}
+        self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
+
     def test_mariadb_order_reaches_narrow_permission_path(self):
-        self.assertTrue(self.upgrader.stack_upgrade('mysql', '13.0.2'))
-        self.assertEqual(self.events[:2], ['preflight', 'backup'])
+        self.assertTrue(self.upgrader.stack_upgrade('mysql', '10.11'))
+        self.assertEqual(self.events[:5], ['preflight', 'MariaDB identity', 'MariaDB settings',
+                                           'MariaDB configuration', 'backup'])
+        self.upgrader.reconcile_mariadb_tuning.assert_not_called()
         self.assertLess(self.events.index('MariaDB packages'), self.events.index('permissions'))
         self.assertLess(self.events.index('permissions'), self.events.index('MariaDB readiness'))
         self.upgrader.sync_tenants.assert_not_called()
 
     def test_each_required_mariadb_command_stops_downstream_stages(self):
-        stages = ['MariaDB repository download', 'MariaDB repository setup', 'MariaDB apt metadata',
+        stages = ['MariaDB identity', 'MariaDB settings', 'MariaDB configuration', 'MariaDB candidates',
+                  'MariaDB package check', 'MariaDB apt metadata', 'MariaDB patched configuration', 'MariaDB settings readback',
                   'MariaDB packages', 'MariaDB catalogs', 'MariaDB readiness']
         for stage in stages:
             with self.subTest(stage=stage):
@@ -231,8 +262,8 @@ class StackUpgradeTests(unittest.TestCase):
         self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
         self.assertNotIn('permissions', self.events)
 
-    def test_failed_preflight_backup_tuning_and_permissions_are_fatal(self):
-        for method in ('preflight_check', 'create_upgrade_backup', 'reconcile_mariadb_tuning', 'reconcile_database_permissions'):
+    def test_failed_preflight_backup_and_permissions_are_fatal(self):
+        for method in ('preflight_check', 'create_upgrade_backup', 'reconcile_database_permissions'):
             with self.subTest(method=method), mock.patch.object(self.upgrader, method, side_effect=RuntimeError('injected')):
                 self.assertFalse(self.upgrader.stack_upgrade('mariadb'))
         self.upgrader.create_upgrade_backup.assert_called()

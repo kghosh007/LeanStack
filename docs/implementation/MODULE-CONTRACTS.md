@@ -33,6 +33,24 @@ After verified teardown, one SQLite transaction removes the registration, clears
 
 On 4 December 2026 a staged CLI based on `74c90da` on the marked Ubuntu 24.04 amd64 host received one stock shop's domain and the other shop's ID. It returned 1 before prompting for confirmation. Both registrations matched their original readbacks. The test supplied neither confirmation nor a force flag.
 
+### Angie publication and recovery
+
+Under the maintenance lease, `tenant_config.publish_angie` binds live vhost,
+TLS and trusted-range changes to a new loopback generation. The native parser
+checks the private view and required includes. Activation checks worker
+turnover, the serving marker and target contents and metadata. Site creation
+also checks the named HTTPS cron denial. Placement checks HTTP and HTTPS
+for the maintenance response or the restored static asset.
+
+An unconfirmed activation restores recorded files and checks the prior
+generation. An external vhost edit remains operator-owned. Only the marker
+belongs to that transaction. A killed publisher can leave an unresolved
+operation that blocks later Angie publication. `angie:recover` accepts one
+reviewed operation in the tenant configuration directory, verifies the
+retained files and restores the previous generation. The original lifecycle
+command owns registration, PHP and SQL recovery. Upgrade transactions remain
+in the upgrade journal. [Installed checks](evidence/HO-02.md#installed-publication-and-recovery)
+
 ### Interrupted account creation
 
 Under the maintenance lease, `lsctl site:create` and `wp:create` reserve a domain, Unix name and random operation token in `pending_site_accounts` before calling `useradd`. A retry checks admission again. An unused reservation permits account allocation. An existing account must have the expected login, home, disabled shell, private primary group, tenant membership and operation marker in the root-managed fifth GECOS field. An unexpected account, group or occupied home stops the command before it claims or removes those resources.
@@ -49,7 +67,7 @@ New reservations retain their effective settings. Core acquisition uses the acco
 
 After core verification, the same private directory holds a mode `0600` allocation receipt. It contains credentials and must stay private. The CLI verifies the reserved account, home and document root, MariaDB schema comment, authenticated local login, literal grant and Valkey identity before continuing. The comment binds the database to the reservation when MariaDB creates it. Only the absent SQL steps run on retry.
 
-The handoff receipt covers the prepared files before removing the witness links. A second digest covers the installed WordPress tree. The CLI checks the recorded PHP pool, Angie zone, cache directory and vhost as publication progresses. A managed activation transfers responsibility to the existing registry checkpoint. A package pool keeps its receipt until registration. A mismatch or an interruption that leaves unverified files requires operator review. Preserve the original evidence and never adopt an unrelated resource by name. [Installed lifecycle qualification](evidence/HO-01.md#installed-lifecycle-qualification)
+The handoff receipt covers the prepared files before removing the witness links. A second digest covers the installed WordPress tree. The CLI checks the recorded PHP pool, Angie zone, cache directory and vhost as publication progresses. On a live host, package and managed pools both transfer the reviewed route to the registry checkpoint before activation. A retry accepts matching staged and published vhost bytes only after checking both files and the saved digest. Final registration requires a single route. A mismatch or an interruption that leaves unverified files requires operator review. Preserve the original evidence and never adopt an unrelated resource by name. [Installed lifecycle qualification](evidence/HO-01.md#installed-lifecycle-qualification)
 
 A legacy reservation can identify the Unix account without recording the original settings. Either create alias reports the missing settings and preserves the reservation and tenant for operator review. Supplying fresh flags cannot establish the historical settings.
 

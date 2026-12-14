@@ -453,6 +453,34 @@ share the maintenance lock. Exit 75 means another operation owns it.
 
 ---
 
+## Recover an interrupted Angie publication
+
+If the CLI reports an unresolved Angie operation, keep the directory under
+`/var/backups/lsctl/operations/tenant-config/` private. Inspect its
+`operation.json` as root. Confirm the affected paths, operation name and
+phase. Keep the before-images and candidates in place. TLS workspaces can
+contain private keys.
+
+For a reviewed interrupted publication, pass the directory **basename** to
+`sudo lsctl angie:recover <operation>` or `sudo cpctl angie:recover <operation>`.
+This restores recorded files and verifies the previous generation on a new
+connection. Exit 75 means the maintenance lease is busy. An intervening edit
+or an unconfirmed reload requires review. Never remove a journal to clear a
+conflict. Installer and upgrade journals retain their own recovery procedures.
+
+After recovery, retry the original command. For a pending site, retry
+`sudo lsctl site:create --domain=shop.example.com` with its original domain.
+Keep the reviewed registration ID for a retirement and the original review
+for a placement change. Verify the named HTTPS route and check the origin
+certificate with `sudo lsctl site:tls shop.example.com`. A fallback certificate
+can serve traffic before public trust is established.
+
+`sudo lsctl cf:sync` and the scheduled command preserve unrecognized local
+proxy rules. Review the differences before restoring a managed policy.
+[Installed recovery results](docs/implementation/evidence/HO-02.md#installed-publication-and-recovery)
+
+---
+
 ## Fleet Upgrade & Automated Migration Subsystem
 
 LeanStack includes an autonomous upgrade engine (`lsctl update` / `update.sh`) engineered for painless multi-server fleet management:

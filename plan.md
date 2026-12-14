@@ -111,7 +111,9 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · AR-05, cumulative source checks and CI.** Target 9/20 local CLI and 35/53 overall. All three local jobs passed at `5ef481d` against `45bf5e4`. The direct push to GitHub requires workflow write permission (#0390). Publish the verified candidate to `main` and confirm all three hosted jobs for the same revision before changing either count. [Local checks and native skips](docs/implementation/evidence/AR-05.md#cumulative-qualification-on-15-december-2026)
+**Next counted milestone · HO-04, installation and upgrade.** Target 10/20 local CLI and 36/53 overall. Start with exact recognition of the historical host cache template and preserve operator edits (#0280). Then verify fresh and repeat installation, upgrade, rollback and tenant-preserving uninstall. [Installer and upgrade evidence](docs/implementation/evidence/HO-04.md)
+
+**AR-05 passed on 15 December 2026.** All three local checks and all three [hosted jobs](https://github.com/kghosh007/LeanStack/actions/runs/49411890078) passed at `a18620d`. Delivery stands at **9/20** local CLI and **35/53** overall. Alignment remains **6/7**. [Cumulative checks and native skips](docs/implementation/evidence/AR-05.md#cumulative-qualification-on-15-december-2026)
 
 **HO-02 passed on 14 December 2026.** The installed candidate `1d7c33d` advanced delivery to **34/53** overall and **8/20** local CLI. Alignment remains **6/7**. [Installed publication and recovery](docs/implementation/evidence/HO-02.md#installed-publication-and-recovery)
 
@@ -129,22 +131,22 @@ The verification plan started at `4529524`.
 2. Exercise cancellation during runtime publication and tenant reconciliation through both installed commands. Verify one registration, exact ownership and grants, and uninterrupted service for the neighboring site.
 3. Recheck retirement and replay, run focused and full regression checks, then record the installed evidence before changing either count.
 
-**Work that can proceed independently.** Continue AR-05 source repairs while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. HO-02 clears the Angie prerequisite for SC-03. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
+**Work that can proceed independently.** Apply the cumulative source checks to HO-04 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. HO-02 clears the Angie prerequisite for SC-03. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
 
 **Revisit already delivered behavior before depending on it.** AR-02/03/04 provide identity, deployment and engineering checks. Extend them at the owning boundary. FX-02 supplies required component checks for gate 6. FX-04 and PL-01 cover conservative admission and dedicated floors. Recheck them in gates 2 and 5. FX-05 supplies retention protection for gate 4. HO-05 covers one MariaDB patch. Gate 3 requalified the MariaDB 10.11 path. Keep HO-06, OP-02, WP-04/05/06 and SC-01/02 as regression evidence for both aliases, restore, cron, caches and TLS. Reopen an original outcome if a regression invalidates its recorded scope.
 
 **Code quality is a per-commit prerequisite.** Apply LeanStack Engineering 1.1.0 to each touched owner before building its next caller. Prioritize installer recovery and provisioning for gate 1, DB policy for gate 3, and runtime, watcher and storage writers for gates 4–5. Require source-level types, callable contracts, native validation and public failure/retry coverage. Retain one commit per original outcome, with smaller prerequisite commits as needed. Follow the existing AR-05 cumulative gate and full-repository audit. [Current source measurements](docs/audits/2026-12-06/PRODUCT-ALIGNMENT.md#source-quality-baseline)
 
-### 1. Make tenant retirement and runtime changes recoverable · 1 remaining · target 35/53
+### 1. Make tenant retirement and runtime changes recoverable · complete · 35/53
 
-HO-01, HO-02 and HO-03 passed on Ubuntu 24.04 amd64. Only AR-05 remains open in this group. The [recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation) distinguishes automatic replay from operator review of unverified changes.
+HO-01, HO-02 and HO-03 passed on Ubuntu 24.04 amd64. AR-05 completes this group with local and hosted verification. The [recovery contract](docs/implementation/MODULE-CONTRACTS.md#settings-for-an-interrupted-site-installation) distinguishes automatic replay from operator review of unverified changes.
 
 | Task | Proposed commit sequence | Evidence to close |
 | --- | --- | --- |
 | HO-01 | Completed at `7861aa4` with installed evidence in `241285a`. | [Creation, reconciliation, retirement and replay](docs/implementation/evidence/HO-01.md#installed-lifecycle-qualification) |
 | HO-02 | Completed at `1d7c33d` with installed evidence in `5ed4b81`. | [Vhosts, fallback TLS, trusted ranges and recovery](docs/implementation/evidence/HO-02.md#installed-publication-and-recovery) |
 | HO-03 | `refactor(php): publish site pools through one runtime owner`. Route create, pool resize and version switch through the same admission, validation and activation path. | Reject excessive limits before publishing. A failed reload preserves the last serving pool. A fresh request reaches the expected version and socket after retry. |
-| AR-05 | Repair cumulative Ruff, mypy and callable findings against the adoption base. Run all three local jobs on the same candidate before recording hosted CI. | Link the run and exact candidate. All three jobs must pass. Record native skips and their reasons. [Workflow](.github/workflows/ci.yml) |
+| AR-05 | Completed at `a18620d` against adoption base `45bf5e4`. | [Local checks, hosted run and native skips](docs/implementation/evidence/AR-05.md#cumulative-qualification-on-15-december-2026) |
 
 ### 2. Route host entry points through their owners · 2 remaining · target 37/53
 

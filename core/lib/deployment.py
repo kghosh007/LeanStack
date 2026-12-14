@@ -438,7 +438,7 @@ def site_settings_plan(root: Path, domain: str, user: str, site_path: Path | str
     Returns: Vhost text plus a SiteSettings plan. Inconsistent inputs raise ValueError.
     """
     from capacity import site_cache
-    from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR, parse_cache_config, render_cache_ttl
+    from tenant_config import CACHE_NAMESPACE, RECEIPT_DIR, GateError, parse_cache_config, registered_pool, render_cache_ttl
     if not re.fullmatch(r'8\.[1-5]', version):
         raise ValueError('Unrecognized registered PHP version')
     angie = root / 'etc/angie'
@@ -464,9 +464,15 @@ def site_settings_plan(root: Path, domain: str, user: str, site_path: Path | str
     if tenant.resolve() != tenant or not vhost.is_relative_to(angie):
         raise ValueError('Tenant cache configuration path was redirected')
     socket = root / f'run/php/php{version}-{user}.sock'
-    pool = root / f'etc/php/{version}/fpm/pool.d/{user}.conf'
+    fpm = root / f'etc/php/{version}/fpm'
+    try:
+        pool = registered_pool(root, fpm, user)
+    except GateError:
+        raise ValueError('Review missing, ambiguous or unsafe registered PHP pool') from None
     pool_before = _cron_read(pool).decode()
     pool_after = tenant_receipt_pool(pool_before, user, domain, status, socket)
+    if pool.parent.parent != fpm and pool_before != pool_after:
+        raise ValueError('Review managed master settings before changing the registered PHP pool')
     desired = managed_cache_vhost(content, domain, zone, socket)
     return desired, SiteSettings(domain, version, owner, Path(site_path) / 'wp-content/mu-plugins/leanstack-holepunch.php',
                                  socket, status, pool, (pool_before, pool_after), ttl, (ttl_before, ttl_after),

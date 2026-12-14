@@ -226,6 +226,22 @@ server {{
                 ROOT / 'core/bin/ls-cron-queue', queue)):
             self.assertTrue(self.upgrader.sync_binaries())
         self.assertTrue(deployment.preflight_cron_install(ROOT / 'core', self.root))
+        reconciled = self.pool.read_text()
+        for master in ('leanstack-tenants/' + self.account.pw_name, 'leanstack-shared'):
+            managed = self.pool.parents[1] / master / 'pool.d' / self.pool.name
+            managed.parent.mkdir(parents=True)
+            self.pool.rename(managed)
+            self.assertTrue(deployment.preflight_cron_install(ROOT / 'core', self.root))
+            shutil.copyfile(managed, self.pool)
+            with self.assertRaisesRegex(RuntimeError, 'Use ls-upgrade'):
+                deployment.preflight_cron_install(ROOT / 'core', self.root)
+            self.pool.unlink()
+            managed.write_text(self.original_pool)
+            with self.assertRaisesRegex(RuntimeError, 'managed master'):
+                self.upgrader.sync_binaries()
+            self.assertEqual(managed.read_text(), self.original_pool)
+            managed.write_text(reconciled)
+            managed.rename(self.pool)
 
     def test_upgrade_recognizes_original_generated_template_without_provenance(self):
         target = self.root / 'etc/lsctl/templates/vhost.conf.tpl'

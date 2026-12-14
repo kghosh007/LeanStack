@@ -1070,6 +1070,22 @@ def _parse_hardening(body: bytes, now: int) -> tuple[str, int, str]:
 _DISABLE_LINE = re.compile(rb"(?m)^[ \t]*php_admin_value\[disable_functions\][ \t]*=[ \t]*([A-Za-z_, \t0-9]*)[ \t]*$")
 
 
+def registered_pool(root: Path, fpm: Path, user: str) -> Path:
+    """Select the single trusted PHP pool for a registered account.
+    Why: Installer, upgrade and live settings must agree on which master owns a site.
+    Args: root anchors the host, fpm selects its PHP version and user is the registered account.
+    How: Check all three layouts and verify the unique candidate and its parent directories.
+    Returns: The pool path. Missing, ambiguous or unsafe entries raise GateError.
+    """
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user):
+        raise GateError("php_pool_unavailable")
+    masters = (fpm / "leanstack-tenants" / user, fpm / "leanstack-shared", fpm)
+    sources = [path for master in masters if os.path.lexists(path := master / "pool.d" / (user + ".conf"))]
+    if len(sources) != 1:
+        raise GateError("php_pool_unavailable")
+    return _trusted(root, sources[0])
+
+
 def _pool_identity(root: Path, site: Site) -> tuple[Path, Path, bytes, Path]:
     """Bind a PHP pool to one registration and socket.
     Why: A tenant setting must never reload or probe a different site's pool.
@@ -1080,13 +1096,7 @@ def _pool_identity(root: Path, site: Site) -> tuple[Path, Path, bytes, Path]:
     if not isinstance(site.php, str) or not re.fullmatch(r"8\.[1-5]", site.php):
         raise GateError("php_pool_unavailable")
     fpm = root / "etc/php" / site.php / "fpm"
-    package = fpm / "pool.d" / (site.user + ".conf")
-    shared = fpm / "leanstack-shared/pool.d" / (site.user + ".conf")
-    tenant = fpm / "leanstack-tenants" / site.user / "pool.d" / (site.user + ".conf")
-    sources = [path for path in (tenant, shared, package) if os.path.lexists(path)]
-    if len(sources) != 1:
-        raise GateError("php_pool_unavailable")
-    pool = _trusted(root, sources[0])
+    pool = registered_pool(root, fpm, site.user)
     body = pool.read_bytes()
     socket_path = root / "run/php" / f"php{site.php}-{site.user}.sock"
     accepted_sockets = {str(socket_path), str(Path("/") / socket_path.relative_to(root))}

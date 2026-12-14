@@ -1542,7 +1542,7 @@ CREATE TABLE IF NOT EXISTS pending_site_accounts (
 # Returns: nonzero if TLS assets or required snippets cannot be prepared.
 ensure_ssl_fallback() {
     local snippets="${SCRIPT_DIR}/../snippets"
-    leanstack_maintenance_external python3 "${LIB_DIR}/angie_tls.py" "$ANGIE_CONF_DIR" || return $?
+    command python3 -I "${LIB_DIR}/angie_tls.py" "$ANGIE_CONF_DIR" || return $?
     if [ -d "${LEANSTACK_ROOT:-}/opt/leanstack/core/snippets" ]; then
         snippets="${LEANSTACK_ROOT:-}/opt/leanstack/core/snippets"
     fi

@@ -12,7 +12,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from maintenance import MaintenanceLock
 
 
 MANAGED_WORKER = "www-data"
@@ -157,6 +160,52 @@ def prepare_fallback(directory: Path, uid: int, *, defer_existing_acl: bool = Fa
         raise ValueError("Fallback certificate and private key do not match; restore the matching pair")
     if not defer_existing_acl and not worker_key_access(key, uid) and not worker_key_access(key, uid, apply=True):
         raise RuntimeError("Fallback key ACL verification failed")
+
+
+def publish_fallback(root: Path, uid: int, lock: "MaintenanceLock") -> None:
+    """Prepare a live fallback pair in private storage and publish only missing or unsafe assets.
+    Why: A failed certificate generation or reload must preserve the surviving key, ACL and certificate.
+    Args: root anchors the live host, uid identifies the unprivileged Angie worker and lock is the maintenance lease.
+    How: Validate the existing files and build a matching pair privately. Stage only required changes with the generation marker.
+    Returns: None for an unchanged or activated pair. Invalid assets and failed recovery prevent further publication.
+    """
+    from recovery import signature
+    from tenant_config import _operation, _trusted, publish_angie
+
+    directory = root / "etc/angie"
+    ssl_dir = _trusted(root, directory / "ssl", missing=True)
+    cert, key = ssl_dir / "default.crt", ssl_dir / "default.key"
+    for path in (cert, key):
+        if os.path.lexists(path):
+            info = _trusted(root, path).lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 1024 * 1024:
+                raise ValueError(f"Unsafe Angie fallback file at {path}")
+    if cert.exists() and key.exists():
+        prepare_fallback(directory, uid, defer_existing_acl=True)
+        if worker_key_access(key, uid):
+            return
+    if cert.exists() and not key.exists():
+        raise ValueError("The fallback certificate has no private key; restore the matching key")
+    if not ssl_dir.exists():
+        ssl_dir.mkdir(mode=0o755)
+        ssl_dir.chmod(0o755)
+    before = {str(path): signature(path) for path in (key, cert)}
+    with _operation(root, lock, "angie-tls") as transaction:
+        scratch = transaction.directory / "pair"
+        for path in (key, cert):
+            if path.exists():
+                (scratch / "ssl").mkdir(parents=True, exist_ok=True)
+                (scratch / "ssl" / path.name).write_bytes(path.read_bytes())
+        prepare_fallback(scratch, uid)
+        if not key.exists() or not worker_key_access(key, uid):
+            transaction.stage(key, (scratch / "ssl/default.key").read_bytes(), mode=0o640, read_uid=uid)
+        if not cert.exists():
+            transaction.stage(cert, (scratch / "ssl/default.crt").read_bytes(), mode=0o644)
+        for entry in transaction.record["files"]:
+            if before.pop(entry["path"]) != entry["before"]:
+                raise RuntimeError("Angie fallback changed during preparation")
+        transaction.record["unchanged_files"] = before
+        publish_angie(root, directory, transaction, ())
 
 
 def private_directory(directory: Path) -> bool:
@@ -326,7 +375,13 @@ if __name__ == "__main__":
             manage_acme_state(sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
         elif len(sys.argv) == 2:
             root = Path(sys.argv[1])
-            prepare_fallback(root, worker_uid(root))
+            if root == Path("/etc/angie"):
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from maintenance import MaintenanceLock
+                with MaintenanceLock() as lease:
+                    publish_fallback(Path("/"), worker_uid(root), lease)
+            else:
+                prepare_fallback(root, worker_uid(root))
         else:
             raise ValueError("Expected the fallback directory or a site ACME operation")
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

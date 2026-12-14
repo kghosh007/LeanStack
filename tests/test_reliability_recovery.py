@@ -461,8 +461,8 @@ class AngieConfigurationTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.lock = MaintenanceLock(test_root=self.root)
         self.addCleanup(self.lock.close)
-        self.config = self.root / 'angie'
-        self.config.mkdir()
+        self.config = self.root / 'etc/angie'
+        self.config.mkdir(parents=True)
         self.main = self.config / 'angie.conf'
         self.main.write_text('events { worker_connections 1024; }\nhttp { ssl_ecdh_curve old; }\n')
         self.main.chmod(0o640)
@@ -476,7 +476,10 @@ class AngieConfigurationTests(unittest.TestCase):
         self.native = mock.patch.object(recovery, 'validate_angie_candidates', return_value=subprocess.CompletedProcess([], 0, '', ''))
         self.native.start()
         self.addCleanup(self.native.stop)
-        self.service = mock.patch.object(self.upgrader, '_verify_angie_service', return_value=True)
+        self.prior = mock.patch('tenant_config.active_angie_revision', return_value=True)
+        self.prior.start()
+        self.addCleanup(self.prior.stop)
+        self.service = mock.patch('tenant_config.reload_angie_revision', return_value=True)
         self.check_service = self.service.start()
         self.addCleanup(self.service.stop)
 
@@ -549,15 +552,20 @@ class AngieConfigurationTests(unittest.TestCase):
         transaction.assert_not_called()
 
     def test_native_activation_checks_reload_process_and_http(self):
-        for statuses, body, expected in (([19], '', False), ([0, 20], '', False),
-                                         ([0, 0, 22], '', False), ([0, 0, 0], 'wrong\n', False),
-                                         ([0, 0, 0], 'leanstack-angie-ready\n', True)):
-            with self.subTest(statuses=statuses, body=body):
-                results = [subprocess.CompletedProcess([], status, stdout=body) for status in statuses]
-                with mock.patch.object(self.module.subprocess, 'run', side_effect=results) as run:
-                    self.assertEqual(self.module.LeanStackUpgrader._verify_angie_service(self.upgrader), expected)
-                    self.assertEqual(run.call_count, len(statuses))
-                    self.assertEqual(run.call_args.kwargs['timeout'], 10 if len(statuses) == 3 else 30)
+        import tenant_config
+        token = b'a' * 32
+        self.service.stop()
+        self.prior.stop()
+        for reload, active, served in ((False, True, True), (True, False, True), (True, True, False), (True, True, True)):
+            with (mock.patch.object(tenant_config, 'read_angie_revision', return_value=token),
+                  mock.patch.object(tenant_config, '_old_angie_workers', return_value=((), set())),
+                  mock.patch.object(tenant_config, '_service_call', side_effect=[reload, active]) as service,
+                  mock.patch.object(tenant_config, '_await_probe', side_effect=lambda probe: probe()),
+                  mock.patch.object(tenant_config, 'active_angie_revision', return_value=served) as observed):
+                self.assertEqual(self.upgrader._verify_angie_service(), reload and active and served)
+                self.assertEqual(service.call_count, 2 if reload else 1)
+                if reload and active:
+                    observed.assert_called_once_with(token)
 
     def test_invalid_encoding_is_preserved_without_publication(self):
         raw = self.original + b'# operator byte \xff\n'
@@ -931,8 +939,8 @@ class AngieCandidateViewTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='ls-native-view-')
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.config = self.root / 'angie'
-        self.config.mkdir()
+        self.config = self.root / 'etc/angie'
+        self.config.mkdir(parents=True)
         self.main = self.config / 'angie.conf'
         self.main.write_text('original\n')
         (self.config / 'relative.conf').symlink_to('angie.conf')

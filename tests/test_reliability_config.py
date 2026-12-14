@@ -183,6 +183,45 @@ class GatekeeperTests(unittest.TestCase):
         self.assertEqual(len(self.reloads), 3)
         self.assertEqual(list(self.operations.iterdir()), [])
 
+    def test_live_fallback_generation_preserves_key_and_rolls_back_failed_activation(self):
+        import angie_tls
+        uid = 65534
+        key = self.angie / 'ssl/default.key'
+        cert = key.with_suffix('.crt')
+        with MaintenanceLock(test_root=self.root) as lock:
+            self.native.return_value = self.result(43)
+            with self.assertRaisesRegex(RuntimeError, 'validation failed'):
+                angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertFalse(key.exists())
+            self.assertFalse(cert.exists())
+            self.native.return_value = self.result()
+            with mock.patch.object(config, 'reload_angie_revision', side_effect=[False, True]):
+                with self.assertRaisesRegex(RuntimeError, 'activation failed'):
+                    angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertFalse(key.exists())
+            self.assertFalse(cert.exists())
+            angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertTrue(angie_tls.worker_key_access(key, uid))
+            before = key.read_bytes()
+            cert.unlink()
+            with mock.patch.object(config, 'reload_angie_revision', side_effect=[False, True]):
+                with self.assertRaisesRegex(RuntimeError, 'activation failed'):
+                    angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertEqual(key.read_bytes(), before)
+            self.assertFalse(cert.exists())
+            angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertEqual(key.read_bytes(), before)
+            self.assertTrue(cert.exists())
+            with mock.patch.object(config, 'publish_angie') as publish:
+                angie_tls.publish_fallback(self.root, uid, lock)
+                publish.assert_not_called()
+            key.unlink()
+            retained = cert.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'private key'):
+                angie_tls.publish_fallback(self.root, uid, lock)
+            self.assertEqual(cert.read_bytes(), retained)
+            self.assertFalse(key.exists())
+
     def test_vhost_validation_reload_and_named_route_must_all_pass(self):
         original = self.root_vhost.read_bytes()
         source = self.angie / "route"

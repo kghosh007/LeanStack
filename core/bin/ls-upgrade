@@ -246,18 +246,15 @@ class LeanStackUpgrader:
         finally:
             self._systemd_publication = None
 
-    # Check the Angie reload.
-    # Why: Reload acknowledgment alone cannot verify traffic.
+    # Verify the restored Angie generation after a later upgrade stage fails.
+    # Why: A static health response cannot distinguish the restored generation.
     # Args: None.
-    # How: Request a bounded reload, check active state and probe HTTP.
-    # Returns: True if all checks pass.
+    # How: Read the rollback marker and require its response from fresh workers.
+    # Returns: True only after the restored generation serves.
     def _verify_angie_service(self) -> bool:
-        for command in (["systemctl", "--no-ask-password", "reload", "angie"],
-                        ["systemctl", "is-active", "--quiet", "angie"]):
-            result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            if result.returncode:
-                return False
-        return angie_http_ready()
+        from tenant_config import MARKER_FILE, read_angie_revision, reload_angie_revision
+        marker = Path('/etc/angie/http.d') / MARKER_FILE
+        return reload_angie_revision(Path('/'), marker, read_angie_revision(Path('/'), marker))
 
     # Detect live service paths.
     # Why: Remapped configuration must not activate host services.
@@ -299,13 +296,13 @@ class LeanStackUpgrader:
 
     # Publish checked Angie files.
     # Why: Reloading an invalid candidate can break all tenants.
-    # Args: directory anchors changes, check_syntax selects native validation, owner_file holds curves, metadata supplies permissions, completed collects transactions, includes lists dependencies and reload_check verifies activation.
+    # Args: directory anchors changes, check_syntax selects native validation, owner_file holds curves, metadata supplies permissions, completed collects transactions, includes lists dependencies and require_retirement selects strict worker checks.
     # How: Stage files and validate syntax before publication and service readback.
     # Returns: True on success. Failed changes retain recovery evidence.
     def _apply_angie_configuration(self, directory: str | Path, changes: Mapping[str, bytes | str],
                                    check_syntax: bool | None = None, owner_file: str | None = None,
                                    metadata: Mapping[str, FileMetadata] | None = None, *, completed: list[ConfigTransaction] | None = None,
-                                   includes: Sequence[Path] = (), reload_check: Callable[[ConfigTransaction], bool] | None = None) -> bool:
+                                   includes: Sequence[Path] = (), require_retirement: bool = False) -> bool:
         """Publish only validated recorded paths; retain artifacts after failure."""
         deployment_helper()
         from recovery import validate_angie_candidates
@@ -323,6 +320,9 @@ class LeanStackUpgrader:
             transaction = self._configuration_transaction('angie', 'native-angie' if native else 'offline-structure-only', ['angie'] if live else [], live)
             for path, content in changes.items():
                 transaction.stage(path, content, **(metadata or {}).get(path, {}))
+            from tenant_config import MARKER_FILE, publish_angie
+            if live:
+                includes = (*includes, Path(directory) / 'http.d' / MARKER_FILE)
             results = []
             # Validate staged Angie files.
             # Why: A failed TLS curve may permit a checked fallback.
@@ -336,20 +336,33 @@ class LeanStackUpgrader:
                           if includes else validate_angie_candidates(directory, candidates, transaction.directory))
                 results.append(result)
                 return result.returncode == 0
+
+            # Publish an upgrade generation through the live owner or the offline file transaction.
+            # Why: The upgrade journal must retain its own before-images for later phases.
+            # Args: None.
+            # How: Reuse private validation and require marker readback only on the installed host.
+            # Returns: None on activation. Validation and recovery errors propagate to the upgrade.
+            def publish() -> None:
+                if live:
+                    publish_angie(Path(directory).parent.parent, Path(directory), transaction, tuple(includes),
+                                  validate=validate, require_retirement=require_retirement)
+                else:
+                    transaction.validate(validate)
+                    transaction.publish_checked(
+                        lambda: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
+                        lambda: True)
+
             try:
-                transaction.validate(validate)
+                publish()
             except RuntimeError:
                 body = changes.get(owner_file) if owner_file else None
-                if (not results or not owner_file or not isinstance(body, str) or 'SSL_CTX_set1_curves_list' not in (results[-1].stderr or '')
+                if (transaction.record['phase'] != 'validation_failed' or not results or not owner_file or not isinstance(body, str) or 'SSL_CTX_set1_curves_list' not in (results[-1].stderr or '')
                         or self.TARGET_SSL_CURVES_PQC not in body):
                     raise
                 transaction.stage(owner_file, body.replace(
                     self.TARGET_SSL_CURVES_PQC, self.TARGET_SSL_CURVES_FALLBACK))
-                transaction.validate(validate)
+                publish()
                 self.log('Validated fallback TLS curve for the installed OpenSSL runtime.', Colors.YELLOW)
-            transaction.publish_checked(
-                lambda: not native or validate_angie_candidates(directory, {}, transaction.directory).returncode == 0,
-                lambda: not live or (reload_check(transaction) if reload_check else self._verify_angie_service()))
             if completed is not None:
                 completed.append(transaction)
             if not live:
@@ -1031,12 +1044,12 @@ class LeanStackUpgrader:
                             pass
                     subprocess.run(["systemctl", "--no-ask-password", "reset-failed", "grub2-common.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-        # Existing key permissions are published by the recorded Angie transaction below.
+        # Activate missing fallback assets and worker access under the maintenance lease.
         angie_directory = Path("/etc/angie")
         if not self.dry_run and angie_directory.is_dir():
             deployment_helper()
-            from angie_tls import prepare_fallback, worker_uid
-            prepare_fallback(angie_directory, worker_uid(angie_directory), defer_existing_acl=True)
+            from angie_tls import publish_fallback, worker_uid
+            publish_fallback(Path("/"), worker_uid(angie_directory), self._held_lease())
 
         # Ensure global PHP INI files enforce max_input_vars = 5000
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -2719,17 +2732,16 @@ www-data hard nofile 65535
 
     # Undo a failed site settings rollout.
     # Why: Partial activation can route traffic to inconsistent revisions.
-    # Args: root selects the host, updated lists writes, versions identifies PHP releases, angie_change and pool_change hold transactions and activation checks reloads.
+    # Args: root selects the host, updated lists writes, versions identifies PHP releases, angie_change and pool_change hold the recorded transactions.
     # How: Restore recorded changes and refresh affected services.
     # Returns: None. Unconfirmed recovery raises.
     def _restore_settings_rollout(self, root: Path, updated: Sequence[tuple[Path, bytes | None, bytes, tuple[int, int], str]],
-                                  versions: Collection[str], angie_change: ConfigTransaction | None, pool_change: ConfigTransaction | None,
-                                  activation: Callable[[ConfigTransaction], bool] | None) -> None:
+                                  versions: Collection[str], angie_change: ConfigTransaction | None, pool_change: ConfigTransaction | None) -> None:
         from recovery import validate_angie_candidates
         live = str(root) == '/'
         if angie_change and not angie_change.rollback(
                 lambda _: not live or validate_angie_candidates(str(root / 'etc/angie'), {}, angie_change.directory).returncode == 0,
-                lambda _: not live or (activation(angie_change) if activation else self._verify_angie_service())):
+                lambda _: not live or self._verify_angie_service()):
             raise RuntimeError('Tenant Angie configuration recovery required; retain rollout artifacts')
         self._restore_tenant_cron_files(updated)
         if pool_change and not pool_change.rollback(lambda _: self._validate_settings_php(root, versions), lambda _: True):
@@ -2782,31 +2794,8 @@ www-data hard nofile 65535
         angie = str(root / 'etc/angie')
         ttl = {str(site.ttl): site.ttl_text[1] for site in settings if site.ttl_text[0] != site.ttl_text[1]}
         changes: dict[str, str | bytes] = {**ttl, **{str(path): after for path, (before, after) in vhosts.items() if before != after}}
-        includes: tuple[Path, ...] = ()
-        activation = None
-        if changes and str(root) == '/':
-            from pathlib import Path
-            import uuid
-            from tenant_config import (MARKER_FILE, active_angie_revision, read_angie_revision,
-                                       reload_angie_revision, render_angie_revision)
-            marker = Path(angie) / 'http.d' / MARKER_FILE
-            prior = read_angie_revision(root, marker)
-            if not active_angie_revision(prior):
-                raise RuntimeError('Active Angie configuration revision could not be confirmed before rollout')
-            token = uuid.uuid4().hex
-            changes[str(marker)] = render_angie_revision(token)
-            includes = (marker, *vhosts, *(site.ttl for site in settings))
-            switches_key = any(site.switches_key for site in settings)
-
-            # Verify an Angie revision change.
-            # Why: An acknowledged reload may leave old workers serving.
-            # Args: transaction supplies the activation or restoration phase.
-            # How: Check the requested revision and any required worker retirement.
-            # Returns: True if the selected revision is active.
-            def activation(transaction: ConfigTransaction) -> bool:
-                forward = transaction.record['phase'] == 'activating'
-                return reload_angie_revision(root, marker, token.encode() if forward else prior,
-                                             require_retirement=forward and switches_key)
+        includes = (*vhosts, *(site.ttl for site in settings)) if str(root) == '/' else ()
+        switches_key = any(site.switches_key for site in settings)
         updated = self._publish_tenant_cron_files(files)
         changed_sites = {entry[4] for entry in updated}
         proof = [site for site in settings if (site.switches_key or site.domain in changed_sites
@@ -2826,7 +2815,7 @@ www-data hard nofile 65535
                 if any(path.read_bytes() != before.encode() for path, (before, _) in vhosts.items()):
                     raise RuntimeError('A tenant vhost changed during rollout')
                 if not self._apply_angie_configuration(angie, changes, completed=completed,
-                                                       includes=includes, reload_check=activation):
+                                                       includes=includes, require_retirement=switches_key):
                     raise RuntimeError('Could not validate or activate tenant cache and cron configuration')
             if self._sync_control_payload() is False:
                 raise RuntimeError('Could not publish managed host cron queue')
@@ -2835,8 +2824,7 @@ www-data hard nofile 65535
                 log_rotation.publish(root, log_rules)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
                 log_rotation.report_schedule()  # type: ignore[no-untyped-call]  # Legacy log rotation API.
         except Exception:
-            self._restore_settings_rollout(root, updated, versions, completed[0] if completed else None, pool_change,
-                                           activation)
+            self._restore_settings_rollout(root, updated, versions, completed[0] if completed else None, pool_change)
             raise
 
     # Deploy the control commands.

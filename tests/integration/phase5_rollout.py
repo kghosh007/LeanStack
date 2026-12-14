@@ -13,7 +13,6 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from types import SimpleNamespace
 from unittest import mock
 
 
@@ -272,12 +271,13 @@ server {{
         ])
         prior = b'a' * 32
 
-        def apply_angie(directory, changes, *, completed, includes, reload_check):
-            transaction = SimpleNamespace(record={'phase': 'activating'})
-            self.assertFalse(reload_check(transaction))
+        def apply_angie(directory, changes, *, completed, includes, require_retirement):
+            self.assertTrue(require_retirement)
+            marker = Path(directory) / 'http.d' / tenant_config.MARKER_FILE
+            self.assertFalse(tenant_config.reload_angie_revision(Path('/'), marker, prior,
+                                                                 require_retirement=require_retirement))
             service.assert_not_called()
-            transaction.record['phase'] = 'restoring_configuration'
-            self.assertTrue(reload_check(transaction))
+            self.assertTrue(tenant_config.reload_angie_revision(Path('/'), marker, prior))
             return False
 
         with (mock.patch.object(tenant_config, 'read_angie_revision', return_value=prior),

@@ -356,7 +356,7 @@ exec /usr/bin/getent "$@"''')
         self.unchanged_other()
 
     def test_retry_after_webroot_publication_preserves_original_directory(self):
-        home = self.interrupt_home('if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]')
+        home = self.interrupt_home('CREATE_STAGE="database reservation for $DOMAIN"')
         webroot = home / 'htdocs'
         original = webroot.stat()
         # Keep the original outside the home so the check reaches the document root itself.
@@ -425,7 +425,7 @@ exec /usr/bin/cp "$@"''')
         slot, = home.parent.glob('.leanstack-create-*')
         inode = (slot / 'webroot').stat().st_ino
         self.fixture.stub('cp', 'exec /usr/bin/cp "$@"')
-        anchor = 'if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]'
+        anchor = 'CREATE_STAGE="database reservation for $DOMAIN"'
         script = self.fixture.bin / 'lsctl'
         original = script.read_text()
         self.fixture.edit('lsctl', anchor, 'kill -KILL "$BASHPID"\n        ' + anchor)
@@ -482,7 +482,7 @@ case "$sql" in
   *'SHOW GRANTS'*) if [[ -e grant ]]; then cat grant; else echo "GRANT USAGE ON *.* TO '{user}_u'@'localhost'"; fi ;;
 esac""")
         for anchor in ('CREATE_DB=1 CREATE_PENDING=', 'CREATE_DB_USER=1 CREATE_PENDING=',
-                       'CREATE_ACL=owned', 'CREATE_STAGE="WordPress installation for $DOMAIN"',
+                       'CREATE_ACL=owned', 'create_checkpoint handoff', 'CREATE_STAGE="WordPress installation for $DOMAIN"',
                        'CREATE_STAGE="PHP-FPM validation for $USER_NAME"', 'CREATE_STAGE="Angie reload for $DOMAIN"'):
             with self.subTest(anchor=anchor):
                 self.assertIn(anchor, original)
@@ -508,6 +508,8 @@ esac""")
                     self.assertIn(user.encode(), rule)
                 else:
                     self.assertEqual(self.acl.read_bytes(), rule)
+                if anchor == "create_checkpoint handoff":
+                    self.assertTrue((home / ".leanstack-create").exists())
                 if "WordPress installation" in anchor:
                     config = home / "htdocs/wp-config.php"
                     contents = config.read_bytes()
@@ -523,7 +525,7 @@ esac""")
         self.unchanged_other()
 
     def test_empty_document_root_from_older_cli_keeps_its_inode(self):
-        home = self.interrupt_home('if [[ "$CREATE_PHASE" == new ]]; then\n                if [[ -z "${LEANSTACK_ROOT:-}" ]]')
+        home = self.interrupt_home('CREATE_STAGE="database reservation for $DOMAIN"')
         slot, = home.parent.glob('.leanstack-create-*')
         # The earlier CLI published the empty, witnessed directory before acquiring core.
         (slot / 'core.sha256').unlink()

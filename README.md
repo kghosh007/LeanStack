@@ -263,6 +263,9 @@ studio:
   memory_limit: "128M"
   wp_memory_limit: "64M"
   wp_max_memory_limit: "96M"
+  cache: "on"
+  page_cache: "off"
+  object_cache: "off"
   wp_debug: false
   wp_debug_log: false
   post_install:
@@ -289,11 +292,44 @@ Omit administrator credentials to generate them, or supply a password through
 `--admin-pass-stdin`. A dedicated profile needs an explicit worker count in the
 file or the command. Dedicated placement reserves the full pool cost. Verified private shared sites draw from the host allowance described below.
 
-Use a quoted `wp_version` such as `"7.1.5"` to require a specific stable release. The default `latest` uses the local master if available or the WP-CLI download otherwise. Registration records the observed release. Use an explicit version for reproducible downloads across interruptions.
+Use a quoted `wp_version` such as `"7.1.5"` to pin a stable release. With
+`latest`, creation reserves the version of the local master when available,
+otherwise the current WordPress.org release. The CLI checks the staged
+`en_US` files against the WordPress.org checksum API before handoff. This
+requires HTTPS access even for a cached master. Keep the master pristine.
+After a mismatch or download failure, repair the source and retry by domain.
+The pending account retains its staging directory and release.
+
+New administrator logins accept up to 60 letters, digits, dots, underscores
+or hyphens. The CLI rejects `admin`, `administrator`, `root` and `wordpress`
+regardless of case. Omit `admin_user` to generate a distinct login.
+
+For private profiles, quote each cache setting. The switches are independent.
+
+- `cache` sets `WP_CACHE` and defaults to `"on"`.
+- `page_cache` controls the Angie FastCGI cache. It defaults to the value of
+  `cache`. Existing reservations keep their original Angie default.
+- `object_cache` defaults to `"auto"`, which follows the optional Redis Object
+  Cache plugin. For `"on"`, list `redis-cache` in `plugins`. Creation requires
+  activation and checks persistence between two tenant WP-CLI processes.
+  With `"off"`, the CLI skips the drop-in and checks that external caching is off.
 
 Set `wp_memory_limit` and `wp_max_memory_limit` in ascending order, up to the effective PHP `memory_limit`. The maximum defaults to the PHP limit. The normal limit defaults to the smaller of 40 MiB and the maximum. Debugging requires private logging at `/home/USER/logs/wp-debug.log`. Both settings default to false, and enabling `wp_debug` also enables logging unless a conflicting value is supplied. Error display stays off.
 
-The optional `post_install` list accepts `close_comments` for new posts and `discourage_search` for search visibility. Each action sets a fixed WordPress option as the tenant and checks the saved value. Each WP-CLI option command has a 60-second limit. Failure stops registration.
+List each `post_install` action once. Actions run as the site owner with the
+admitted WP-CLI memory limit and a 60-second limit per command. Required
+component or action failures stop registration. Check `action_receipts`
+under `creation_settings` after success.
+
+- `close_comments` and `discourage_search` set and verify fixed options for
+  new comments and search visibility. Repeating either write is safe.
+- `create_welcome_draft` must come last. It creates one unpublished page
+  titled **Welcome**. The CLI records intent before insertion. After an
+  interruption, run `sudo cpctl site:create --domain=shop.example.org`.
+  The CLI checks the original draft and records its ID without repeating
+  the insert. Missing, changed or duplicate results keep the site pending.
+  Inspect the tenant's pages and restore the expected result before retrying.
+  If no insertion occurred, the reservation needs operator reconciliation.
 
 Read the original settings with `sudo lsctl site:info DOMAIN --json` under `creation_settings`. Older registrations can lack this snapshot. After an interruption, retry by domain. The CLI keeps the reserved settings even if the profile is edited or removed. Use `--admin-pass-stdin` for private input with an agency file. For intentional local retrieval, use `sudo lsctl site:info DOMAIN --show-credentials` on a private terminal.
 

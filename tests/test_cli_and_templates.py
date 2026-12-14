@@ -18,6 +18,39 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 class TestProfilesAndTemplates(unittest.TestCase):
 
+    def test_agency_core_requires_exact_release_tree(self):
+        from pathlib import Path
+        import hashlib
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        import profiles
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".leanstack-create").touch()
+            (root / "wp-includes").mkdir()
+            version = root / "wp-includes/version.php"
+            version.write_bytes(b"stable")
+            sums = {"wp-includes/version.php": hashlib.md5(b"stable").hexdigest()}
+            profiles.verify_core(root, sums)
+            for invalid in ({}, {"wp-includes/version.php": "0" * 32}, {**sums, "missing.php": "0" * 32}):
+                with self.assertRaises(ValueError):
+                    profiles.verify_core(root, invalid)
+            (root / "extra.php").touch()
+            with self.assertRaises(ValueError):
+                profiles.verify_core(root, sums)
+            (root / "extra.php").unlink()
+            version.unlink()
+            version.symlink_to(root / ".leanstack-create")
+            with self.assertRaises(ValueError):
+                profiles.verify_core(root, sums)
+
+    def test_agency_rejects_reserved_administrators(self):
+        sys.path.insert(0, os.path.join(BASE_DIR, "core/lib"))
+        import profiles
+        for login in ("Admin", "ADMINISTRATOR", "root", "wordpress", "x" * 61):
+            with self.assertRaises(ValueError, msg=login):
+                profiles.creation_fields({"schema_version": 1, "admin_user": login}, versioned=True)
+
     def test_versioned_agency_file_is_portable_and_refuses_links(self):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:

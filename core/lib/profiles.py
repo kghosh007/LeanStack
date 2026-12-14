@@ -11,6 +11,8 @@ import sys
 import os
 import re
 import json
+import hashlib
+from urllib.request import urlopen
 from collections.abc import Callable
 from importlib import import_module
 from importlib.util import find_spec
@@ -228,6 +230,58 @@ def private_profiles(path: Path) -> Profiles:
     return portable
 
 
+RELEASE = re.compile(r"[1-9][0-9]?\.[0-9]{1,2}(?:\.[0-9]{1,3})?")
+
+
+def wordpress_metadata(endpoint: str) -> dict[str, object]:
+    """Read a bounded WordPress.org release document.
+    Why: A version declaration in a local copy cannot establish file integrity.
+    Args: endpoint is a fixed API path with an optional validated release number.
+    How: Require HTTPS and bound the response to 2 MiB with a 15 second socket timeout.
+    Returns: The decoded mapping. Network errors and unexpected responses abort provisioning.
+    """
+    with urlopen("https://api.wordpress.org/core/" + endpoint, timeout=15) as response:
+        data = response.read(2**21 + 1)
+        if not response.url.startswith("https://api.wordpress.org/") or len(data) > 2**21:
+            raise ValueError("Invalid WordPress release response")
+    document = json.loads(data)
+    if not isinstance(document, dict):
+        raise ValueError("Missing WordPress release metadata")
+    return document
+
+
+def verify_core(root: Path, checksums: object) -> None:
+    """Verify a private staged WordPress release before the tenant can write it.
+    Why: Both the local master and WP-CLI cache can contain stale or additional files.
+    Args: root is the witnessed staging directory and checksums is the official en_US file map.
+    How: Match every regular file except the staging witness using the upstream MD5 format.
+    Returns: None on an exact match. Missing, extra, linked or modified files stop publication.
+    """
+    if not isinstance(checksums, dict) or not checksums:
+        raise ValueError("WordPress release checksums unavailable")
+    remaining = dict(checksums)
+    directories = [root]
+    while directories:
+        for path in directories.pop().iterdir():
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                directories.append(path)
+                continue
+            relative = str(path.relative_to(root))
+            if relative == ".leanstack-create":
+                continue
+            if not stat.S_ISREG(mode) or relative not in remaining:
+                raise ValueError("Unexpected WordPress file")
+            with path.open("rb") as stream:
+                digest = hashlib.md5(usedforsecurity=False)
+                while chunk := stream.read(65536):
+                    digest.update(chunk)
+                if digest.hexdigest() != remaining.pop(relative):
+                    raise ValueError("WordPress core checksum mismatch")
+    if remaining:
+        raise ValueError("Incomplete WordPress release")
+
+
 def wordpress_fields(profile: dict[str, object], php_limit: str) -> list[str]:
     """Resolve the portable WordPress settings before any site allocation.
     Why: The selected PHP ceiling bounds both WordPress memory settings, including on a CLI override.
@@ -236,7 +290,7 @@ def wordpress_fields(profile: dict[str, object], php_limit: str) -> list[str]:
     Returns: Six fields for the private creation pipe. Invalid or duplicate values raise ValueError.
     """
     version = profile.get("wp_version", "latest")
-    if not isinstance(version, str) or not re.fullmatch(r"latest|[1-9][0-9]?\.[0-9]{1,2}(?:\.[0-9]{1,3})?", version):
+    if not isinstance(version, str) or (version != "latest" and not RELEASE.fullmatch(version)):
         raise ValueError("Expected a stable WordPress version or latest")
     ceiling = parse_memory_limit(php_limit, "PHP memory_limit")
     maximum = profile.get("wp_max_memory_limit", php_limit)
@@ -294,8 +348,9 @@ def creation_fields(profile: dict[str, object], *, versioned: bool, php_limit: s
         if not isinstance(profile.get("cf", False), bool) or profile.get("cache", "on") not in ("on", "off"):
             raise ValueError('Agency cf requires a boolean and cache requires "on" or "off"')
         user = profile.get("admin_user", "")
-        if user and (str(user).lower() == "admin" or not re.fullmatch(r"[a-zA-Z0-9_.-]+", str(user))):
-            raise ValueError("Agency administrator name must be valid and distinct from admin")
+        if user and (str(user).lower() in {"admin", "administrator", "wordpress", "root"}
+                     or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,60}", str(user))):
+            raise ValueError("Invalid or reserved agency administrator name")
         email = profile.get("admin_email", "")
         if email and not re.fullmatch(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", str(email)):
             raise ValueError("Invalid agency administrator email")
@@ -975,6 +1030,24 @@ def main() -> NoReturn:
     cmd = sys.argv[1]
     profiles_path = sys.argv[2]
 
+    if cmd in ("latest-core", "verify-core"):
+        try:
+            if cmd == "latest-core":
+                offers = wordpress_metadata("version-check/1.7/").get("offers")
+                if not isinstance(offers, list) or not offers or not isinstance(offers[0], dict):
+                    raise ValueError("Missing WordPress release")
+                version = offers[0].get("current")
+                if not isinstance(version, str) or not RELEASE.fullmatch(version):
+                    raise ValueError("Invalid WordPress release")
+                print(version)
+            else:
+                if len(sys.argv) != 4 or not RELEASE.fullmatch(sys.argv[3]):
+                    raise ValueError("Expected a pinned WordPress release")
+                manifest = wordpress_metadata(f"checksums/1.0/?version={sys.argv[3]}&locale=en_US")
+                verify_core(Path(profiles_path), manifest.get("checksums"))
+        except (OSError, ValueError) as error:
+            sys.exit(f"ERROR: WordPress release verification failed: {error}")
+        sys.exit(0)
     if cmd == "list":
         json_mode = len(sys.argv) > 3 and (sys.argv[3] == "1" or sys.argv[3] == "--json")
         sys.exit(list_profiles(profiles_path, json_mode))

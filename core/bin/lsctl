@@ -613,8 +613,8 @@ create_resolve_settings() {
             { echo "ERROR: Cannot resolve the local WordPress release." >&2; return 1; }
     fi
     ADMIN_USER="${CLI_ADMIN_USER:-$P_ADMIN_USER}"
-    if [[ -n "$ADMIN_USER" && ( "${ADMIN_USER,,}" == admin || ! "$ADMIN_USER" =~ ^[a-zA-Z0-9_.-]+$ ) ]]; then
-        echo "ERROR: Select a valid WordPress administrator name other than admin." >&2
+    if [[ -n "$ADMIN_USER" && ( "${ADMIN_USER,,}" =~ ^(admin|administrator|root|wordpress)$ || ! "$ADMIN_USER" =~ ^[a-zA-Z0-9_.-]{1,60}$ ) ]]; then
+        echo "ERROR: Select a valid, non-reserved WordPress administrator name." >&2
         return 1
     fi
     if [ -z "$ADMIN_USER" ]; then
@@ -653,6 +653,9 @@ create_resolve_settings() {
     [ -n "$CLI_CF" ] && IS_CF=$CLI_CF || IS_CF=$P_CF
     CACHE_ARG="$P_CACHE"
     TIMEZONE="$P_TIMEZONE"
+    if [[ "$WP_VERSION" == latest && -z "${LEANSTACK_ROOT:-}" ]]; then
+        WP_VERSION=$(leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" latest-core en_US)
+    fi
 
     if [[ -z "$ADMIN_PASS" ]]; then ADMIN_PASS=$(openssl rand -hex 12); fi
 }
@@ -857,6 +860,12 @@ create_publish_webroot() {
             local -a version_args=()
             if [[ "$WP_VERSION" != latest ]]; then version_args+=("--version=$WP_VERSION"); fi
             leanstack_maintenance_external "$PHP_BIN" "$WP_BIN" core download --path="$staged" "${version_args[@]}" --allow-root >/dev/null
+        fi
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+            CREATE_STAGE="WordPress core verification for $DOMAIN"
+            # Older reservations could still contain the floating release selector.
+            if [[ "$WP_VERSION" == latest ]]; then WP_VERSION=$(create_core_version "$staged"); fi
+            leanstack_maintenance_external python3 "${LIB_DIR}/profiles.py" verify-core "$staged" "$WP_VERSION"
         fi
         create_core_digest "$staged" > "$partial"
         mv -T -- "$partial" "$ready"

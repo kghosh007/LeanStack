@@ -1575,7 +1575,7 @@ innodb_flush_neighbors         = {flush_neighbors}
         from pathlib import Path
         deployment_helper()
         from capacity import host_profile
-        from php_extensions import ExtensionUnavailable, missing_extensions, require_extensions
+        from php_extensions import PHP_SERIES, ExtensionUnavailable, missing_extensions, php_packages, require_extensions
         root = Path(os.environ.get("LEANSTACK_ROOT") or ("/" if php_root == "/etc/php" else Path(php_root).parent))
         php = host_profile(root.resolve())[2]["php"]
         opcache_mb = php["opcache_memory_consumption"]
@@ -1599,7 +1599,7 @@ opcache.jit_max_root_traces = 5000
 opcache.jit_max_side_traces = 5000
 opcache.jit_hot_loop = 1
 """
-        for p_ver in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
+        for p_ver in PHP_SERIES:
             php_dir = os.path.join(php_root, p_ver)
             if not os.path.isdir(php_dir):
                 continue
@@ -1609,13 +1609,7 @@ opcache.jit_hot_loop = 1
                 if live and hasattr(os, "geteuid") and os.geteuid() == 0 and not self.dry_run and shutil.which("apt-get"):
                     self.record_recovery_stage(f"PHP {p_ver} module discovery")
                     if missing_extensions(p_ver):
-                        pkgs = [
-                            f"php{p_ver}-fpm", f"php{p_ver}-cli", f"php{p_ver}-common",
-                            f"php{p_ver}-mysql", f"php{p_ver}-curl", f"php{p_ver}-mbstring",
-                            f"php{p_ver}-xml", f"php{p_ver}-zip", f"php{p_ver}-redis",
-                            f"php{p_ver}-igbinary", f"php{p_ver}-apcu", f"php{p_ver}-imagick",
-                            f"php{p_ver}-gd", f"php{p_ver}-intl", f"php{p_ver}-bcmath", f"php{p_ver}-soap"
-                        ]
+                        pkgs = php_packages(p_ver)
                         env = os.environ.copy()
                         env["DEBIAN_FRONTEND"] = "noninteractive"
                         self.record_recovery_stage(f"PHP {p_ver} extensions", package_changes_started=True)
@@ -2738,15 +2732,8 @@ from           noreply@{domain}
                             pass
 
                 # 3b. Reconcile PHP-FPM Pool open_basedir & APCu Permissions
-                php_ver = s["php_version"] if "php_version" in s.keys() else "8.5"
-                pool_paths = [
-                    f"/etc/php/{php_ver}/fpm/pool.d/{user}.conf",
-                    f"/etc/php/8.5/fpm/pool.d/{user}.conf",
-                    f"/etc/php/8.4/fpm/pool.d/{user}.conf",
-                    f"/etc/php/8.3/fpm/pool.d/{user}.conf",
-                    f"/etc/php/8.2/fpm/pool.d/{user}.conf",
-                    f"/etc/php/8.1/fpm/pool.d/{user}.conf",
-                ]
+                from php_extensions import PHP_SERIES
+                pool_paths = [f"/etc/php/{v}/fpm/pool.d/{user}.conf" for v in PHP_SERIES]
                 for pp in pool_paths:
                     if os.path.isfile(pp):
                         try:
@@ -3228,7 +3215,8 @@ from           noreply@{domain}
         self.reconcile_valkey_socket()
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
             if php_reloaded_needed:
-                for v_str in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
+                from php_extensions import PHP_SERIES
+                for v_str in PHP_SERIES:
                     svc = f"php{v_str}-fpm"
                     if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
                         subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -3526,7 +3514,9 @@ from           noreply@{domain}
 
         self.reconcile_valkey_socket()
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("systemctl"):
-            for v_str in ["8.5", "8.4", "8.3", "8.2", "8.1"]:
+            deployment_helper()
+            from php_extensions import PHP_SERIES
+            for v_str in PHP_SERIES:
                 svc = f"php{v_str}-fpm"
                 if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
                     if subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
@@ -3862,9 +3852,10 @@ from           noreply@{domain}
                 if not self.configure_sury_php_repo(target_root=str(root)):
                     raise RuntimeError("PHP repository configuration failed")
                 self.run_upgrade_command("PHP apt metadata", metadata, env=env)
-                versions = [directory.name for directory in sorted((root / "etc/php").glob("*"))
-                            if directory.is_dir() and re.fullmatch(r"8\.[1-5]", directory.name)]
-                packages = ["php" + version + suffix for version in versions for suffix in ("-fpm", "-cli", "-common")]
+                deployment_helper()
+                from php_extensions import PHP_SERIES, php_packages
+                versions = [v for v in PHP_SERIES if (root / "etc/php" / v).is_dir()]
+                packages = [name for version in versions for name in php_packages(version, modules=False)]
                 if packages:
                     self.upgrade_stage = "PHP service discovery"
                     active_versions = [version for version in versions if subprocess.run(

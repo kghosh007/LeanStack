@@ -30,6 +30,7 @@ from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, for
 from installer.provision import (_run as provision_command, _write_text as publish_text, sanitized_detail as redact_detail,
                                  host_maintenance, ProvisionError)
 from installer import install_scope as scope
+from php_extensions import PHP_SERIES
 from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
                         verify_payload, preflight_cron_install)
@@ -73,7 +74,7 @@ class HostAudit(TypedDict):
 
 
 class LeanStackInstaller:
-    def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = "8.5", *,
+    def __init__(self, dry_run: bool = False, non_interactive: bool = False, php_ver: str = PHP_SERIES[0], *,
                  transactional: bool = False, retain_tuning: bool = False, database: str = "") -> None:
         """Initialize one installer session.
         Why: Phases share the selected runtime, lease and recovery receipt.
@@ -105,7 +106,7 @@ class LeanStackInstaller:
             "Web Tier": ["angie", "angie-module-brotli", "nginx", "nginx-common", "nginx-core", "nginx-full", "apache2", "apache2-bin", "apache2-data"],
             "Database Tier": ["mariadb-server", "mariadb-client", "mariadb-common", "mysql-server", "mysql-client", "mysql-common"],
             "Cache Tier": ["valkey", "valkey-server", "valkey-tools", "redis", "redis-server", "redis-tools"],
-            "PHP Runtimes": ["php-fpm", "php8.1-fpm", "php8.2-fpm", "php8.3-fpm", "php8.4-fpm", "php8.5-fpm"]
+            "PHP Runtimes": ["php-fpm", *(f"php{v}-fpm" for v in PHP_SERIES)]
         }
         all_pkgs = [p for cat in categories.values() for p in cat]
         installed_map: dict[str, list[str]] = {}
@@ -643,12 +644,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LeanStack TUI Installer")
     parser.add_argument("--dry-run", action="store_true", help="Simulate installation without modifying host system")
     parser.add_argument("--non-interactive", action="store_true", help="Run without interactive prompts")
-    parser.add_argument("--php", default="8.5", help="Default primary PHP runtime (Default: 8.5)")
+    parser.add_argument("--php", default=PHP_SERIES[0], help="Default primary PHP runtime (Default: 8.5)")
     parser.add_argument("--retain-tuning", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--database", choices=("mariadb:10.6", "mariadb:10.11"), default="")
     args = parser.parse_args(argv)
     versions = args.php.split(",")
-    if len(versions) != len(set(versions)) or any(v not in ("8.1", "8.2", "8.3", "8.4", "8.5") for v in versions):
+    if len(versions) != len(set(versions)) or any(v not in PHP_SERIES for v in versions):
         parser.error("Expected distinct PHP 8.1–8.5 series, primary first")
     if args.retain_tuning and not args.non_interactive:
         parser.error("Retained bootstrap tuning requires the resolved non-interactive settings")

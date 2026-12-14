@@ -1,16 +1,31 @@
 """Read PHP extension state without changing Debian's module enablement records."""
 
-import re
 import shutil
 import subprocess
 import sys
 
 
+PHP_SERIES = ("8.5", "8.4", "8.3", "8.2", "8.1")
+PHP_MODULES = ("mysql", "curl", "mbstring", "xml", "zip", "redis", "igbinary", "apcu",
+               "imagick", "gd", "intl", "bcmath", "soap")
 REQUIRED_EXTENSIONS = ("igbinary", "redis", "apcu")
 
 
 class ExtensionUnavailable(RuntimeError):
     """A PHP prerequisite failure safe to display during install or upgrade."""
+
+
+def php_packages(version: str, *, modules: bool = True) -> list[str]:
+    """Resolve one supported PHP series to its Ubuntu package names.
+    Why: Provisioning and extension repair need identical packages while patching targets the base runtime.
+    Args: version is a major.minor series and modules selects the additional WordPress packages.
+    How: Require a known series before expanding the ordered package suffixes.
+    Returns: Exact versioned package names. Unsupported releases raise ValueError.
+    """
+    if version not in PHP_SERIES:
+        raise ValueError("Unsupported PHP version")
+    suffixes = ("fpm", "cli", "common") + (PHP_MODULES if modules else ())
+    return [f"php{version}-{name}" for name in suffixes]
 
 
 def missing_extensions(version: str) -> list[str]:
@@ -20,7 +35,7 @@ def missing_extensions(version: str) -> list[str]:
     How: Query each SAPI's package state, then check the loaded module list from each configured binary.
     Returns: Missing SAPI/module names. A disabled or modified module or a failed probe raises before activation.
     """
-    if not re.fullmatch(r"[0-9]+\.[0-9]+", version):
+    if version not in PHP_SERIES:
         raise ValueError("Invalid PHP version")
     missing = []
     for sapi, binary in (("cli", f"php{version}"), ("fpm", f"php-fpm{version}")):

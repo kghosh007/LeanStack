@@ -2808,12 +2808,12 @@ EOF
         if [[ "$COMMAND" == site:capacity ]]; then
             (( ${#saved[@]} == 1 )) || { echo "ERROR: An existing site creation is pending. Resume it by domain." >&2; exit 1; }
         else
-            init_db
-            EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
-            [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
             if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
                 leanstack_maintenance_external python3 "${LIB_DIR}/php_extensions.py" "$PHP_VER"
             fi
+            init_db
+            EXISTS=$(db_query 'SELECT count(*) FROM sites WHERE domain=? COLLATE NOCASE;' "$DOMAIN")
+            [ "$EXISTS" -gt 0 ] && { echo "ERROR: Domain $DOMAIN is already registered."; exit 1; }
             ACCOUNT_BINDING=$(db_query 'SELECT domain,user,token FROM pending_site_accounts WHERE domain=?;' "$DOMAIN")
         fi
 

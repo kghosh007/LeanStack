@@ -87,7 +87,35 @@ class InstallerFailureTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("WARNING", output.getvalue())
 
-    def test_apt_update_and_install_fail_before_repository_changes(self):
+    def test_runtime_selection_precedes_package_mutation(self):
+        from php_extensions import PHP_SERIES, php_packages, missing_extensions
+        with mock.patch.object(provision, "_run") as run:
+            for invalid in ("8.6", "8.1/..", "8.10"):
+                with self.assertRaises(ValueError):
+                    provision.install_packages(["8.3", invalid])
+                with self.assertRaises(ValueError):
+                    missing_extensions(invalid)
+            run.assert_not_called()
+        self.assertEqual(php_packages("8.4", modules=False), ["php8.4-fpm", "php8.4-cli", "php8.4-common"])
+        for version in PHP_SERIES:
+            self.assertIn(f"php{version}-redis", php_packages(version))
+        calls = []
+        def command(argv, **kwargs):
+            calls.append(argv)
+            if "--simulate" in argv:
+                raise provision.ProvisionError("runtime package selection", "apt-get", "unavailable")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.object(provision, "_run", side_effect=command), \
+             mock.patch.object(provision.shutil, "which", return_value=None), \
+             mock.patch.object(provision, "configure_sury_php_repo", return_value=True), \
+             mock.patch.object(provision, "configure_angie_repo", return_value=True):
+            with self.assertRaisesRegex(provision.ProvisionError, "unavailable"):
+                provision.install_packages(["8.3", "8.4"])
+        self.assertIn("php8.3-fpm", calls[-1])
+        self.assertIn("php8.4-cli", calls[-1])
+        self.assertFalse(any(argv[:2] == ["apt-get", "install"] for argv in calls))
+
+    def test_package_failures_stop_at_the_requested_phase(self):
         for operation in ("update", "install"):
             calls = []
             def command(argv, **kwargs):
@@ -99,8 +127,11 @@ class InstallerFailureTests(unittest.TestCase):
                  mock.patch.object(provision, "configure_angie_repo") as angie:
                 with self.assertRaises(RuntimeError):
                     provision.install_packages(["8.3"])
-                sury.assert_not_called()
-                angie.assert_not_called()
+                if operation == "update":
+                    sury.assert_not_called()
+                    angie.assert_not_called()
+                else:
+                    self.assertIn("--simulate", calls[-2])
                 self.assertEqual(calls[-1][1], operation)
 
     def test_package_failure_preserves_configuration_and_stops_activation(self):

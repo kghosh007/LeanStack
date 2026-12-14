@@ -26,7 +26,7 @@ from deployment import ANGIE_READINESS_CONF, install_angie_snippets
 import db_policy
 from maintenance import MaintenanceLock, MaintenanceBusy
 from install_recovery import InstallReceipt, installation, unit_details as query_unit
-from php_extensions import missing_extensions, require_extensions
+from php_extensions import PHP_SERIES, missing_extensions, php_packages, require_extensions
 import valkey
 from valkey import TENANT_ACL_COMMANDS as TENANT_ACL_COMMANDS, tenant_acl_line as tenant_acl_line
 from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, update_php_capacity
@@ -71,7 +71,7 @@ def _php_versions(values: Sequence[str] | None) -> list[str]:
     How: Keep the first occurrence of each version and supply the default if empty.
     Returns: A nonempty list of PHP version strings.
     """
-    versions = values or ["8.5"]
+    versions = values or [PHP_SERIES[0]]
     cleaned = []
     for ver in versions:
         if ver not in cleaned:
@@ -959,6 +959,7 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
     How: Check administrator module settings, configure repositories and install the server before its diagnostics.
     Returns: None. A required command failure stops provisioning before later package phases.
     """
+    runtimes = {version: php_packages(version) for version in php_versions}
     # Refuse existing administrator disables or conflicts before APT touches any packages.
     if database and (shutil.which("mariadbd") or shutil.which("mysqld")):
         version = _run(["mariadbd", "--no-defaults", "--version"], phase="database selection").stdout
@@ -972,34 +973,34 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
     env["DEBIAN_FRONTEND"] = "noninteractive"
     apt = partial(_run, env=env, maintenance_lock=lock, hold_lease=True) if lock else partial(_run, env=env)
     installed = installed_packages() if lock else set()
-    dpkg_opts = ["-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
+    dpkg_opts = ["--no-remove", "-o", "Dpkg::Options::=--force-confold", "-o", "Dpkg::Options::=--force-confdef"]
     base = [
         "curl", "ca-certificates", "gnupg", "lsb-release", "sqlite3", "git", "inotify-tools", "logrotate", "acl",
         "msmtp", "msmtp-mta", "zram-tools", "cpufrequtils",
         "htop", "iotop", "iftop", "net-tools", "unattended-upgrades",
     ]
     apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="repository prerequisites")
-    ensure_packages(apt, installed, base, dpkg_opts, "package prerequisites")
     if not configure_sury_php_repo("/") or not configure_angie_repo("/"):
         raise ProvisionError("repository setup", "required repository", "Repository configuration failed")
     apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="stack package metadata")
+    need_db = not shutil.which("mariadbd") or not shutil.which("mariadb")
+    db_packages = database_packages(database) if need_db else []
+    missing = [pkg for group in runtimes.values() for pkg in group if pkg not in installed]
+    if missing or db_packages:
+        apt(["apt-get", "--simulate", "--no-remove", "install", *db_packages, *missing],
+            phase="runtime package selection")
+    ensure_packages(apt, installed, base, dpkg_opts, "package prerequisites")
     if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages")
-    if not shutil.which("mariadbd") or not shutil.which("mariadb"):
-        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, *database_packages(database)], phase="database packages")
+    if need_db:
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, *db_packages], phase="database packages")
     # Ubuntu recommends a default server even when the administrator supplies MariaDB outside dpkg.
     ensure_packages(apt, installed, ["mysqltuner"], [*dpkg_opts, "--no-install-recommends"], "database diagnostics")
     if not shutil.which("angie") or _missing_brotli_modules():
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "angie", "angie-module-brotli", "angie-module-cache-purge"],
             phase="web packages")
     for ver in php_versions:
-        pkgs = [
-            f"php{ver}-fpm", f"php{ver}-cli", f"php{ver}-common",
-            f"php{ver}-mysql", f"php{ver}-curl", f"php{ver}-mbstring",
-            f"php{ver}-xml", f"php{ver}-zip", f"php{ver}-redis",
-            f"php{ver}-igbinary", f"php{ver}-apcu", f"php{ver}-imagick",
-            f"php{ver}-gd", f"php{ver}-intl", f"php{ver}-bcmath", f"php{ver}-soap"
-        ]
+        pkgs = runtimes[ver]
         ensure_packages(apt, installed, [*pkgs, "msmtp", "msmtp-mta"], dpkg_opts, "PHP packages")
         require_extensions(ver)
     if not shutil.which("wp"):
@@ -1378,7 +1379,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     versions = _php_versions(args.php)
     for ver in versions:
-        if len(ver.split(".")) != 2 or not all(part.isdigit() for part in ver.split(".")):
+        if ver not in PHP_SERIES:
             print(f"invalid php version {ver}", file=sys.stderr)
             return 2
     try:

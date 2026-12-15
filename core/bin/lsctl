@@ -1613,7 +1613,7 @@ Commands:
   cf:sync         Synchronize Cloudflare IP ranges into Angie
   cron:run        Execute anti-thundering background cron queue
   cron:status     Display background cron timer & execution status (--json supported)
-  watcher:status  Check units, maintenance lock, tenant limits and filesystem pressure (--json supported)
+  watcher:status  Observe health, cron, backups, logs and pressure [domain] [--json]
   watcher:run     Run autonomous health recovery checks immediately
   update:auto     Trigger autonomous software & security update run
   uninstall       Preview or apply recorded installation removal
@@ -1776,10 +1776,13 @@ case "$COMMAND" in
 
     watcher:status)
         JSON_OUT=0
-        for arg in "$@"; do
-            [ "$arg" == "--json" ] && JSON_OUT=1
+        HEALTH_DOMAIN=""
+        for arg in "${@:2}"; do
+            if [[ "$arg" == --json ]]; then JSON_OUT=1
+            elif [[ "$arg" != -* && -z "$HEALTH_DOMAIN" ]]; then HEALTH_DOMAIN="$arg"
+            else echo "Usage: lsctl watcher:status [domain] [--json]" >&2; exit 2
+            fi
         done
-
         watcher_unit_state() {
             local state result=0
             state=$(LC_ALL=C systemctl is-active "$1" 2>/dev/null) || result=$?
@@ -1813,7 +1816,7 @@ case "$COMMAND" in
         done
 
         leanstack_maintenance_external python3 -I - "$JSON_OUT" "$WATCHER_TIMER" "$WATCHER_SVC" \
-            "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" "$LIB_DIR" << 'PY'
+            "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" "$LIB_DIR" "$HEALTH_DOMAIN" << 'PY'
 import datetime
 import json
 import sys
@@ -1843,7 +1846,7 @@ def print_metric(label, unit, metric):
     print(f"  {label:<26}{free}, {usage}")
 
 
-json_out, watcher_timer, watcher_service, updater_timer, updater_service, locked, root, sample, library = sys.argv[1:]
+json_out, watcher_timer, watcher_service, updater_timer, updater_service, locked, root, sample, library, domain = sys.argv[1:]
 sys.path.insert(0, library)
 try:
     from pathlib import Path
@@ -1851,6 +1854,8 @@ try:
     pressure = pressure_report(Path(root))
 except (ImportError, OSError, ValueError) as error:
     pressure = {"policy": "unavailable", "reason": str(error)}
+from health import observe
+health = observe(Path(root), domain)
 rows = sample.splitlines()
 fields = rows[1].split() if len(rows) == 2 else []
 if len(fields) != 6:
@@ -1865,6 +1870,7 @@ if json_out == "1":
         "autoupdate_timer": updater_timer,
         "autoupdate_service": updater_service,
         "maintenance_locked": locked == "true",
+        "health": health,
         "pressure": pressure,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "filesystem": {
@@ -1901,6 +1907,25 @@ else:
     for path, space in pressure.get("filesystems", {}).items():
         if not space or space["pressure"]:
             print(f"  {path}: {'pressure' if space else 'unknown'}")
+    print(f" Observed {health['observed_at']}  Database: {health['database']}  Cache: {health['cache']}")
+    print(f" Registry: {health['registry']}")
+    for name, site in health["sites"].items():
+        print(f"   {name}  HTTPS: {site['https']}  PHP: {site['php']}  {site['observed_at'] or 'unprobed'}")
+        print(f"     Last access log write: {site['access_log'] or 'unknown'}  Error: {site['error_log'] or 'unknown'}")
+    for name, unit in health["units"].items():
+        state = unit.get('ActiveState', 'unknown')
+        enabled = unit.get('UnitFileState', 'unknown')
+        last = unit.get('ExecMainExitTimestamp')
+        outcome = f"  {unit.get('Result', 'unknown')} at {last}" if last else ""
+        print(f"   {name}: {state} ({enabled}){outcome}")
+    queue, cron, backup = health["settings"], health["cron"], health["backup"]
+    print(f" Pending settings: {queue['pending'] if queue['pending'] is not None else 'unknown'}"
+          f"  Oldest age (s): {queue['oldest_age_seconds'] if queue['oldest_age_seconds'] is not None else 'unknown'}")
+    print(f" Scheduled cron: {(cron['scheduled'] or {}).get('status', 'unknown')}"
+          f"  Oldest dispatch wait (s): {cron['oldest_dispatch_wait_seconds'] if cron['oldest_dispatch_wait_seconds'] is not None else 'unknown'}")
+    print(f" Local backup verification recorded: {backup['recorded_at'] or 'unknown'}"
+          f"  Invalid manifests: {backup['invalid_manifests']}")
+    print(f" Watcher log: {health['watcher_log'] or 'unknown'}  Update log: {health['autoupdate_log'] or 'unknown'}")
     print("=" * 58)
 PY
         if [ "$JSON_OUT" -eq 1 ]; then

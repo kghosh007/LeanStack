@@ -26,7 +26,7 @@ fi
 # Ordinary executables close the lock FD; known control dispatch uses command/exec.
 # Presence/path probes use type -P so aliases never pretend a tool is installed.
 shopt -s expand_aliases
-for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof cmp; do
+for maintenance_command in timeout systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof cmp; do
     alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
 done
 unset maintenance_command
@@ -77,103 +77,65 @@ finally:
     fi
 }
 
-# 4. Angie Health & Syntax Check with Quarantine Self-Healing
-restart_angie() {
-    local reason="$1" now ignored last=0
-    local state_dir="/run/lsctl"
-    if ! read -r now ignored < /proc/uptime; then
-        log "[ERROR] Angie recovery deferred: cannot read monotonic clock; reason=$reason"
-        return 0
+# 4. Angie and shared repair policy. The caller holds the maintenance lease.
+# Reserve one recovery action per enabled unit per five minutes.
+# Args: $1 is a fixed service or timer name.
+# Stdout: diagnostics for suppressed actions.
+# Returns: zero only after recording a monotonic attempt, including failed actions.
+claim_repair() {
+    local unit="$1" state_dir="/run/lsctl" now ignored last enabled
+    local stamp="$state_dir/$unit-restart.uptime"
+    enabled=$(timeout 3 systemctl is-enabled "$unit" 2>/dev/null) || enabled=unknown
+    case "$enabled" in
+        enabled|enabled-runtime) ;;
+        *) log "[WARN] $unit recovery skipped: not confirmed enabled."; return 1 ;;
+    esac
+    if ! read -r now ignored < /proc/uptime || [[ ! "$now" =~ ^[0-9]+[.][0-9]+$ ]]; then
+        log "[ERROR] $unit recovery deferred: invalid monotonic clock."
+        return 1
     fi
     now="${now%%.*}"
-    if [[ ! "$now" =~ ^[0-9]+$ ]]; then
-        log "[ERROR] Angie recovery deferred: invalid monotonic clock; reason=$reason"
-        return 0
-    fi
-    if [ -f "$state_dir/angie-restart.uptime" ]; then
-        read -r last < "$state_dir/angie-restart.uptime" || last=0
-        if [[ ! "$last" =~ ^[0-9]+$ ]]; then last=0; fi
-        if (( now >= last && now - last < 300 )); then
-            log "[WARN] Angie restart cooldown (300s); reason=$reason"
-            return 0
+    if [[ -e "$stamp" ]]; then
+        if ! read -r last < "$stamp" || [[ ! "$last" =~ ^[0-9]{1,12}$ ]] || (( now - 10#$last < 300 )); then
+            log "[WARN] $unit restart cooldown (300s) or invalid attempt record."
+            return 1
         fi
     fi
-    # Record attempts, including failed restarts, while holding maintenance ownership.
-    if ! mkdir -p "$state_dir" || ! printf '%s\n' "$now" > "$state_dir/angie-restart.uptime"; then
-        log "[ERROR] Angie recovery deferred: cannot record cooldown; reason=$reason"
-        return 0
-    fi
-    log "[RECOVER] Restarting Angie; reason=$reason"
-    if ! systemctl restart angie; then
-        log "[ERROR] Angie restart failed; reason=$reason"
+    if [[ -L "$stamp" ]] || ! mkdir -p "$state_dir" || ! printf '%s\n' "$now" > "$stamp"; then
+        log "[ERROR] $unit recovery deferred: cannot record cooldown."
+        return 1
     fi
 }
 
+# Submit one service action and verify manager liveness.
+# Args: $1 is a service, $2 is restart or reload.
+# Stdout: recovery diagnostics without native command output.
+# Returns: zero only for an active unit after the requested action.
+repair_service() {
+    local unit="$1" action="$2"
+    claim_repair "$unit" || return 1
+    log "[RECOVER] $unit $action requested."
+    if ! timeout 15 systemctl "$action" "$unit" 2>/dev/null || ! timeout 3 systemctl is-active --quiet "$unit"; then
+        log "[ERROR] $unit $action failed or activation unconfirmed."
+        repair_failed=1
+        return 1
+    fi
+}
+
+# Check static readiness without modifying an invalid or operator-owned configuration.
+# Args: none.
+# Stdout: process and static observations only.
+# Returns: zero after observation. Failed repairs are reported by main.
 check_angie() {
     if ! type -P angie &>/dev/null; then
         return 0
     fi
-
-    # 4a. Syntax Test & Broken Virtual Host Quarantine
-    if ! angie -t 2>/dev/null; then
-        log "[WARN] Angie syntax validation failed! Investigating failure cause..."
-        local angie_err
-        angie_err=$(angie -t 2>&1 || true)
-        log "[DIAG] $angie_err"
-
-        local quarantined=0
-        mkdir -p "/etc/angie/quarantine" 2>/dev/null || true
-
-        # Extract specific broken file from error if present (e.g. "... in /path/to/file.conf:line")
-        local broken_file
-        broken_file=$(echo "$angie_err" | sed -n 's/.*in \(\/[^:]*\.conf\):[0-9]*.*/\1/p' | head -n 1 || true)
-
-        if [ -n "$broken_file" ] && [ -f "$broken_file" ]; then
-            local base_broken
-            base_broken=$(basename "$broken_file")
-            local target_quarantine="/etc/angie/quarantine/${base_broken}.quarantine.$(date +%s)"
-            log "[RECOVER] Quarantining broken configuration file: $broken_file -> $target_quarantine"
-            cp -a "$broken_file" "$target_quarantine" 2>/dev/null || true
-
-            # If inside tenant-custom, replace with harmless comment so include directive doesn't fail
-            if [[ "$broken_file" == *"/tenant-custom/"* ]]; then
-                echo "# Quarantined due to syntax error at $(date '+%Y-%m-%d %H:%M:%S')" > "$broken_file"
-                quarantined=1
-            elif [[ "$broken_file" == *"/http.d/"* ]]; then
-                rm -f "$broken_file" 2>/dev/null || true
-                quarantined=1
-            fi
-        fi
-
-        # Also inspect /etc/angie/http.d/*.conf for domain or vhost matching
-        if [ -d "/etc/angie/http.d" ]; then
-            for vhost in /etc/angie/http.d/*.conf; do
-                [ -e "$vhost" ] || continue
-                local base_vhost domain_name
-                base_vhost=$(basename "$vhost")
-                domain_name="${base_vhost%.conf}"
-
-                if echo "$angie_err" | grep -q "$base_vhost" || echo "$angie_err" | grep -q "$domain_name"; then
-                    local target_quarantine="/etc/angie/quarantine/${base_vhost}.quarantine.$(date +%s)"
-                    log "[RECOVER] Quarantining broken virtual host: $vhost -> $target_quarantine"
-                    mv "$vhost" "$target_quarantine" 2>/dev/null || true
-                    quarantined=1
-                fi
-            done
-        fi
-
-        if [ "$quarantined" -eq 1 ]; then
-            if angie -t 2>/dev/null; then
-                log "[RECOVER] Angie syntax restored to clean state after quarantining broken configuration. Reloading Angie..."
-                systemctl reload angie 2>/dev/null || restart_angie "syntax restored; reload failed"
-            else
-                log "[ERROR] Angie syntax still contains errors after quarantine pass. Manual inspection needed."
-            fi
-        fi
+    if ! timeout 5 angie -t &>/dev/null; then
+        log "[WARN] Angie validation failed. Inspect angie -t. No automatic quarantine or reload."
+        return 0
     fi
-
     # 4b. Process liveness and static readiness are separate from application health.
-    if systemctl is-active --quiet angie 2>/dev/null || pidof angie &>/dev/null; then
+    if timeout 3 systemctl is-active --quiet angie 2>/dev/null || pidof angie &>/dev/null; then
         log "[HEALTH] Angie process=active; application=unchecked (PHP/DB/tenant checks are separate)"
         if type -P curl &>/dev/null; then
             local http_code transport_status=0 body_file
@@ -192,7 +154,7 @@ check_angie() {
                 log "[WARN] Angie static readiness=degraded; transport_exit=$transport_status; http_status=$reported_code; application=unchecked"
                 # HTTP/config/body failures need diagnosis, not a restart loop.
                 if [ "$transport_status" -eq 7 ] || [ "$transport_status" -eq 28 ]; then
-                    restart_angie "static probe transport_exit=$transport_status"
+                    repair_service angie restart || :
                 fi
             fi
             rm -f "$body_file"
@@ -201,138 +163,88 @@ check_angie() {
         fi
     else
         log "[WARN] Angie process=inactive; static readiness=unchecked; application=unchecked"
-        restart_angie "process inactive"
+        repair_service angie restart || :
     fi
 }
 
-# 5. MariaDB Socket Health & Ping Probe
+# 5. MariaDB liveness. Never remove socket or PID files on a failed observation.
+# Args: none.
+# Stdout: redacted local ping and recovery outcomes.
+# Returns: zero after observation. Failed repairs are reported by main.
 check_mariadb() {
-    local socket="/run/mysqld/mysqld.sock"
-    local pid_file="/run/mysqld/mysqld.pid"
-
-    if ! type -P mariadb-admin &>/dev/null && ! type -P mysqladmin &>/dev/null; then
-        return 0
-    fi
-    if ! type -P mariadbd &>/dev/null && ! type -P mysqld &>/dev/null && [ ! -d "/etc/mysql" ]; then
-        return 0
-    fi
-
-    local ping_cmd="mariadb-admin"
-    type -P mariadb-admin &>/dev/null || ping_cmd="mysqladmin"
-
-    local ping_ok=0
-    if [ -S "$socket" ]; then
-        if leanstack_maintenance_external "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null; then
-            ping_ok=1
-        fi
-    elif leanstack_maintenance_external "$ping_cmd" ping --silent 2>/dev/null; then
-        ping_ok=1
-    fi
-
-    if [ "$ping_ok" -eq 0 ]; then
-        log "[WARN] MariaDB socket unresponsive to ping probe or socket absent."
-        if ! pidof mariadbd &>/dev/null && ! pidof mysqld &>/dev/null; then
-            log "[RECOVER] Cleaning stale MariaDB socket and PID files..."
-            rm -f "$socket" "$pid_file" 2>/dev/null || true
-        fi
-        log "[RECOVER] Restarting MariaDB service..."
-        systemctl restart mariadb 2>/dev/null || systemctl restart mysql 2>/dev/null || true
-        sleep 1
-        if leanstack_maintenance_external "$ping_cmd" ping --socket="$socket" --silent 2>/dev/null || leanstack_maintenance_external "$ping_cmd" ping --silent 2>/dev/null; then
-            log "[RECOVER] MariaDB health successfully restored."
+    local client=mariadb-admin
+    type -P mariadb-admin &>/dev/null || client=mysqladmin
+    type -P "$client" &>/dev/null || return 0
+    local ping=(timeout 3 "$client" --no-defaults --protocol=socket --socket=/run/mysqld/mysqld.sock ping --silent)
+    if ! leanstack_maintenance_external "${ping[@]}" &>/dev/null; then
+        log "[WARN] MariaDB socket ping failed."
+        repair_service mariadb restart || return 0
+        if ! leanstack_maintenance_external "${ping[@]}" &>/dev/null; then
+            log "[ERROR] MariaDB ping still failed after restart."
+            repair_failed=1
         fi
     fi
 }
 
-# 6. Valkey Socket Health & Ping Probe
+# Check only cache transport here. Authenticated PING belongs to on-demand status.
+# Args: $1 is the CLI and $2 is the local socket.
+# Stdout: none.
+# Returns: zero on PONG or an ACL challenge, nonzero on failed transport.
+cache_alive() {
+    local reply
+    reply=$(timeout 3 "$1" -s "$2" ping 2>&1) || return 1
+    [[ "$reply" == PONG || "$reply" == *NOAUTH* ]]
+}
+
+# 6. Recover one cache unit without changing credentials or socket ownership.
+# Args: none.
+# Stdout: redacted liveness and recovery outcomes.
+# Returns: zero after observation. Failed repairs are reported by main.
 check_valkey() {
-    local socket="/run/valkey/valkey.sock"
-    local pid_file="/run/valkey/valkey.pid"
-
-    if ! type -P valkey-cli &>/dev/null && ! type -P redis-cli &>/dev/null; then
-        return 0
+    local client=valkey-cli socket=/run/valkey/valkey.sock unit=valkey-server
+    type -P valkey-cli &>/dev/null || client=redis-cli
+    type -P "$client" &>/dev/null || return 0
+    if ! type -P valkey-server &>/dev/null && type -P redis-server &>/dev/null; then
+        socket=/run/redis/redis-server.sock
+        unit=redis-server
     fi
-    if ! type -P valkey-server &>/dev/null && ! type -P redis-server &>/dev/null && [ ! -d "/etc/valkey" ]; then
-        return 0
-    fi
-
-    local cli_cmd="valkey-cli"
-    type -P valkey-cli &>/dev/null || cli_cmd="redis-cli"
-
-    local ping_res=""
-    if [ -S "$socket" ]; then
-        ping_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
-    elif [ -S "/run/redis/redis-server.sock" ]; then
-        socket="/run/redis/redis-server.sock"
-        ping_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
-    fi
-
-    # Valkey responds with PONG when default user is on, or NOAUTH when default user is off (ACL-secured).
-    # Both confirm the server is running and processing commands on the socket.
-    if [ "$ping_res" != "PONG" ] && [[ ! "$ping_res" =~ NOAUTH ]]; then
-        log "[WARN] Valkey socket unreachable or ping returned: '$ping_res'."
-        if ! pidof valkey-server &>/dev/null && ! pidof redis-server &>/dev/null; then
-            log "[RECOVER] Cleaning stale Valkey socket and PID files..."
-            rm -f "$socket" "$pid_file" 2>/dev/null || true
-        fi
-        log "[RECOVER] Ensuring OS groups and restarting Valkey service..."
-        groupadd -f valkey 2>/dev/null || true
-        groupadd -f tenants 2>/dev/null || true
-        systemctl restart valkey 2>/dev/null || systemctl restart valkey-server 2>/dev/null || systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true
-        leanstack_maintenance_external /opt/leanstack/core/bin/ls-valkey-sockets 2>/dev/null || leanstack_maintenance_external /usr/local/bin/ls-valkey-sockets 2>/dev/null || true
-        sleep 1
-        local check_res
-        check_res=$(leanstack_maintenance_external "$cli_cmd" -s "$socket" ping 2>&1 || true)
-        if [ "$check_res" == "PONG" ] || [[ "$check_res" =~ NOAUTH ]]; then
-            log "[RECOVER] Valkey health successfully restored."
+    if ! cache_alive "$client" "$socket"; then
+        log "[WARN] Cache socket ping failed."
+        repair_service "$unit" restart || return 0
+        if ! cache_alive "$client" "$socket"; then
+            log "[ERROR] Cache ping still failed after restart."
+            repair_failed=1
         fi
     fi
 }
 
-# 7. Multi-Version PHP-FPM Pool Sockets Check Against sites.db
+# 7. Recover only vendor pools with a registered configuration and missing socket.
+# Args: none. DB_FILE selects the registry.
+# Stdout: bounded recovery diagnostics.
+# Returns: zero after observation. Failed repairs are reported by main.
 check_php_fpm_pools() {
-    [ ! -f "$DB_FILE" ] && return 0
-
-    local pools
-    pools=$(db_query "SELECT domain, user, php_version FROM sites;")
-    [ -z "$pools" ] && return 0
-
-    local reloaded_services=()
-
-    while IFS='|' read -r domain user php_ver; do
-        [ -z "$user" ] && continue
-        local pool_conf="/etc/php/${php_ver}/fpm/pool.d/${user}.conf"
-        [ -d "/etc/php/${php_ver}/fpm/pool.d" ] && [ ! -f "$pool_conf" ] && continue
-
-        local socket_path="/run/php/php${php_ver}-${user}.sock"
-        local svc_name="php${php_ver}-fpm"
-
-        if [ ! -S "$socket_path" ]; then
-            log "[WARN] Missing PHP socket for ${domain} (${user}): ${socket_path}"
-
-            # Ensure we only restart/reload each PHP service once per watcher run to prevent restart loops
-            local already_reloaded=0
-            if [ ${#reloaded_services[@]} -gt 0 ]; then
-                for r_svc in "${reloaded_services[@]}"; do
-                    if [ "$r_svc" == "$svc_name" ]; then
-                        already_reloaded=1
-                        break
-                    fi
-                done
-            fi
-
-            if [ "$already_reloaded" -eq 0 ]; then
-                reloaded_services+=("$svc_name")
-                if systemctl is-active --quiet "$svc_name" 2>/dev/null; then
-                    log "[RECOVER] Reloading ${svc_name} to restore pool socket..."
-                    systemctl reload "$svc_name" 2>/dev/null || systemctl restart "$svc_name" 2>/dev/null || true
-                else
-                    log "[RECOVER] ${svc_name} is inactive. Starting service..."
-                    systemctl restart "$svc_name" 2>/dev/null || true
-                fi
-            fi
+    [[ -f "$DB_FILE" ]] || return 0
+    local user version unit socket action
+    local -A attempted=()
+    while IFS='|' read -r user version; do
+        [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$version" =~ ^8[.][1-5]$ ]] || continue
+        [[ -f "/etc/php/$version/fpm/pool.d/$user.conf" ]] || continue
+        socket="/run/php/php$version-$user.sock"
+        [[ ! -S "$socket" ]] || continue
+        unit="php$version-fpm"
+        if [[ ! -v attempted[$unit] ]]; then
+            attempted[$unit]=skipped
+            action=restart
+            if timeout 3 systemctl is-active --quiet "$unit"; then action=reload; fi
+            repair_service "$unit" "$action" || continue
+            attempted[$unit]=done
         fi
-    done <<< "$pools"
+        [[ ${attempted[$unit]} == done ]] || continue
+        if [[ ! -S "$socket" ]]; then
+            log "[WARN] $unit socket missing for $user after recovery check."
+            repair_failed=1
+        fi
+    done <<< "$(db_query "SELECT user, php_version FROM sites;")"
 }
 
 # Reconcile known permission targets for registered sites under the watcher lease.
@@ -378,7 +290,7 @@ check_cron_queue() {
     local timer load state enablement
     type -P systemctl &>/dev/null || return 0
     for timer in cp-cron.timer ls-cron.timer; do
-        load=$(systemctl show --property=LoadState --value "$timer" 2>/dev/null) || :
+        load=$(timeout 3 systemctl show --property=LoadState --value "$timer" 2>/dev/null) || :
         case "$load" in
             not-found) continue ;;
             masked) return 0 ;;
@@ -386,20 +298,21 @@ check_cron_queue() {
             *) log "[WARN] Cannot observe cron timer $timer (load state: ${load:-unknown})."; return 1 ;;
         esac
         # The legacy name can be an alias. Only its owning unit may be repaired.
-        state=$(systemctl show --property=ActiveState --value "$timer" 2>/dev/null) || state=""
+        state=$(timeout 3 systemctl show --property=ActiveState --value "$timer" 2>/dev/null) || state=""
         case "$state" in
             failed) ;;
             active|inactive|activating|deactivating|reloading|maintenance|refreshing) return 0 ;;
             *) log "[WARN] Cannot observe cron timer $timer (active state: ${state:-unknown})."; return 1 ;;
         esac
-        enablement=$(systemctl is-enabled "$timer" 2>/dev/null) || :
+        enablement=$(timeout 3 systemctl is-enabled "$timer" 2>/dev/null) || :
         case "$enablement" in
             enabled|enabled-runtime) ;;
             "") log "[WARN] Cannot observe enablement for $timer."; return 1 ;;
             *) return 0 ;;
         esac
+        claim_repair "$timer" || return 1
         log "[WARN] Starting failed cron timer $timer."
-        if systemctl start "$timer" && systemctl is-active --quiet "$timer"; then
+        if timeout 15 systemctl start "$timer" && timeout 3 systemctl is-active --quiet "$timer"; then
             return 0
         fi
         log "[WARN] Cron timer $timer did not recover."
@@ -424,7 +337,7 @@ check_php_hardening_revert() {
 # Stdout: health and recovery diagnostics.
 # Returns: nonzero when a required check fails or retention needs operator review.
 main() {
-    local retention_status=0 cron_status=0 permission_status=0
+    local retention_status=0 cron_status=0 permission_status=0 repair_failed=0
     leanstack_maintenance_external python3 "$MAINTENANCE_LIB/capacity.py" pressure "${LEANSTACK_ROOT:-/}" ||
         log "[WARN] Host pressure sample unavailable. Check watcher:status."
     check_angie
@@ -438,7 +351,8 @@ main() {
     check_php_hardening_revert
     if [ "$retention_status" -ne 0 ]; then return "$retention_status"; fi
     if [ "$permission_status" -ne 0 ]; then return "$permission_status"; fi
-    return "$cron_status"
+    if [ "$cron_status" -ne 0 ]; then return "$cron_status"; fi
+    return "$repair_failed"
 }
 
 main "$@"

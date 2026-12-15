@@ -661,13 +661,14 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn('chmod 600 "$WEB_ROOT/wp-config.php"', content)
 
     def test_autonomous_health_watcher(self):
-        """Verify ls-watcher self-healing engine has flocking, probes, quarantine, and healing."""
+        """Verify ls-watcher self-healing engine has flocking, probes, and bounded recovery."""
         watcher_path = os.path.join(BASE_DIR, "core", "bin", "ls-watcher")
         self.assertTrue(os.path.exists(watcher_path) and os.access(watcher_path, os.X_OK))
         with open(watcher_path, "r") as f:
             w = f.read()
         self.assertIn("angie -t", w)
-        self.assertIn("quarantine", w)
+        self.assertIn("claim_repair", w)
+        self.assertNotIn('rm -f "$broken_file"', w)
         self.assertIn("mariadb-admin", w)
         self.assertIn("valkey-cli", w)
         self.assertIn("heal_tenant_permissions", w)

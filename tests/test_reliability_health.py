@@ -82,7 +82,7 @@ class HealthTests(unittest.TestCase):
         (self.root / "uptime").write_text("1000.00 900.00\n")
         self.stub("angie", "exit 0")
         self.stub("pidof", 'exit "${INACTIVE:-0}"')
-        self.stub("systemctl", 'echo "$*" >> "$FIXTURE/calls"; if [ "$1" = is-active ]; then exit "${INACTIVE:-0}"; fi; exit "${RESTART_EXIT:-0}"')
+        self.stub("systemctl", 'echo "$*" >> "$FIXTURE/calls"; if [ "$1" = is-enabled ]; then echo "${ENABLEMENT:-enabled}"; exit 0; fi; if [ "$1" = is-active ]; then exit "${INACTIVE:-0}"; fi; exit "${RESTART_EXIT:-0}"')
         self.stub("curl", '''printf '%s\\n' "$@" > "$FIXTURE/curl-args"
 while [ "$#" -gt 0 ]; do
     if [ "$1" = -o ]; then shift; printf '%s' "$BODY" > "$1"; fi
@@ -134,9 +134,10 @@ esac''')
                 ("not-found", "failed", "enabled-runtime", 0, 0, "start ls-cron.timer\n")):
             with self.subTest(load=load, active=active, enablement=enablement):
                 actions.write_text("")
+                (self.root / "state/cp-cron.timer-restart.uptime").unlink(missing_ok=True)
                 env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", FIXTURE=str(self.root),
                            LOAD=load, ACTIVE=active, ENABLEMENT=enablement, OBSERVED=str(observed))
-                result = subprocess.run(["bash", "-ec", "log() { :; }\n" + function + "\ncheck_cron_queue"],
+                result = subprocess.run(["bash", "-ec", self.script + "\nlog() { :; }\n" + function + "\ncheck_cron_queue"],
                                         env=env, timeout=5)
                 self.assertEqual(result.returncode, status)
                 self.assertEqual(actions.read_text(), expected)
@@ -180,6 +181,30 @@ esac''')
         (self.root / "uptime").write_text("1300.00 0.00\n")
         self.probe(INACTIVE="1")
         self.assertEqual(self.restarts(), 2)
+
+    def test_inactive_disabled_or_unknown_service_stays_stopped(self):
+        for mode in ("disabled", "masked", "static", "unavailable"):
+            self.probe(INACTIVE="1", ENABLEMENT=mode)
+            self.assertEqual(self.restarts(), 0)
+            self.assertFalse((self.root / "state").exists())
+
+    def test_invalid_syntax_preserves_configuration_and_redacts_native_errors(self):
+        self.stub("angie", "echo private-body >&2; exit 1")
+        output = self.probe()
+        self.assertIn("validation failed", output)
+        self.assertNotIn("private-body", output)
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_failed_attempt_blocks_only_its_own_unit(self):
+        output = self.probe(extra="""
+repair_service mariadb restart || :
+repair_service mariadb restart || :
+repair_service valkey-server restart || :
+""", RESTART_EXIT="1")
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("restart mariadb"), 1)
+        self.assertEqual(calls.count("restart valkey-server"), 1)
+        self.assertIn("cooldown", output)
 
     def test_probe_tempfile_is_removed(self):
         scratch = self.root / "scratch"

@@ -946,9 +946,11 @@ class TestHardwareTuning(unittest.TestCase):
         watcher_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "core", "bin", "ls-watcher"))
         with open(watcher_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn('[ "$ping_res" != "PONG" ] && [[ ! "$ping_res" =~ NOAUTH ]]', content)
-        self.assertIn("groupadd -f tenants", content)
-        self.assertIn("groupadd -f valkey", content)
+        probe = content[content.index("cache_alive()"):content.index("# 6. Recover")]
+        for reply, expected in (("PONG", 0), ("NOAUTH Authentication required.", 0), ("ERR", 1)):
+            result = subprocess.run(["bash", "-c", probe + 'timeout() { printf "%s" "$4"; }; cache_alive valkey-cli "$1"', "_", reply])
+            self.assertEqual(result.returncode, expected)
+        self.assertNotIn("groupadd -f", content)
 
     def test_installer_phase7_and_provision_php_c_extensions(self):
         """Verify phase 7 enables canonical ls-gatekeeper with force, and provision installs full PHP C extensions."""

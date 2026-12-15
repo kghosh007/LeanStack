@@ -96,7 +96,12 @@ class BridgeInventoryTests(unittest.TestCase):
                 self.assertEqual(report["schema_version"], 1)
                 return {row["site"]: row["state"] for row in report["locations"] if row["site"]}
 
+            settings = bridge.with_name("leanstack-settings.php")
+            shutil.copyfile(REPO / "core/templates/leanstack-settings.php.tpl", settings)
             self.assertEqual(inspect(0), {"alpha.test": "managed", "bravo.test": "absent"})
+            settings.write_bytes(settings.read_bytes() + b"\n// operator change")
+            self.assertEqual(inspect(1)["alpha.test"], "unresolved")
+            settings.unlink()
             bridge.write_bytes(known + b"\n// local customization")
             self.assertEqual(inspect(1)["alpha.test"], "modified")
             custom = sites[1] / "private-mu"

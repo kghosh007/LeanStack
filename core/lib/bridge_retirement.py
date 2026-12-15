@@ -28,6 +28,7 @@ TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
+    "leanstack-settings.php": "2cf66b1ce8c2605d4edfb6107c3865ea413ade54e6f54dc02e1852cfe201f813",
     "leanstack-page-cache.php": "24a1bf47f1d28db9e2ddffe7fba1eb0b49970df86bcb774a40d5fc0ce70453f0",
     "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
     "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",

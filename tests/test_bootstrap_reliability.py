@@ -79,6 +79,22 @@ class BootstrapReliabilityTests(unittest.TestCase):
         self.assertEqual(self.run_bootstrap(TEST_CHILD_EXIT='0').returncode, 0)
         self.assertIn('8.3,8.4', json.loads(child.read_text()))
 
+    def test_jammy_missing_cache_stack_stops_before_bootstrap_but_allows_recovery(self):
+        (self.root / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID=22.04\nNAME=Ubuntu\n')
+        result = self.run_bootstrap('--php=8.5', TEST_MISSING_PACKAGES='sqlite3')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Ubuntu 24.04', result.stderr)
+        self.assertFalse(self.calls())
+        self.assertFalse((self.root / 'run/ls-maintenance.lock').exists())
+        recovery = self.run_bootstrap('--recover')
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        for directory in ('var', 'var/lib', 'var/lib/cpctl'):
+            (self.root / directory).mkdir(mode=0o755, exist_ok=True)
+        existing = self.run_bootstrap('--php=8.5', TEST_CHILD_EXIT='0')
+        self.assertEqual(existing.returncode, 0, existing.stderr)
+        self.assertIn('Ubuntu 24.04', existing.stderr)
+        self.assertNotIn('Selected qualification target', existing.stdout)
+
     def test_unsupported_runtime_rejected_before_packages(self):
         for php in ('8.6', '7.4', '8.30', '8.3,', '8.3,8.3', '8.3,8.6'):
             self.assertEqual(self.run_bootstrap('--php', php).returncode, 2, php)

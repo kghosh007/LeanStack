@@ -4,7 +4,7 @@
 # Ultra-Lightweight, High-Density WordPress Control Plane
 # Host Target: https://leanstack.kuntalghosh.dev/install.sh
 # Repository:  https://github.com/kghosh007/LeanStack
-# Qualification targets: Ubuntu 22.04 and 24.04 LTS (amd64 and arm64)
+# Qualification targets: Ubuntu 24.04 LTS (amd64 and arm64)
 # ==============================================================================
 set -euo pipefail
 
@@ -270,7 +270,7 @@ echo "  ███████╗███████╗██║  ██║█�
 echo "  ╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝"
 echo -e "${NC}"
 echo -e "${GREEN}>>> LeanStack Bootstrapper v${LEANSTACK_VERSION}${NC}"
-echo -e "${CYAN}    Qualification targets: Ubuntu 22.04 and 24.04 LTS (<15MB RAM Idle Footprint)${NC}"
+echo -e "${CYAN}    Qualification targets: Ubuntu 24.04 LTS (amd64 and arm64)${NC}"
 echo "------------------------------------------------------------------------------"
 
 # 1. Root Privileges Check
@@ -292,8 +292,13 @@ if [ -f /etc/os-release ]; then
     fi
     if [ "$VERSION_ID" = "26.04" ]; then
         echo -e "${YELLOW}Ubuntu 26.04 is a candidate for separate qualification.${NC}" >&2
-    elif [ "$VERSION_ID" != "22.04" ] && [ "$VERSION_ID" != "24.04" ]; then
-        echo -e "${YELLOW}⚠️ Warning: LeanStack targets Ubuntu 22.04 and 24.04 LTS. Detected: $VERSION_ID${NC}" >&2
+    elif [ "$VERSION_ID" != "24.04" ]; then
+        echo -e "${YELLOW}⚠️ Warning: LeanStack targets Ubuntu 24.04 LTS. Detected: $VERSION_ID${NC}" >&2
+        if [[ "$VERSION_ID" == 22.04 && "$RECOVER" == 0 && "$DRY_RUN" == 0 &&
+              ! -d /var/lib/lsctl && ! -d /var/lib/cpctl && ! -e "$PENDING_SETTINGS" && ! -e "$BOOTSTRAP_STATE" ]]; then
+            echo "ERROR: New Ubuntu 22.04 installations lack the required Valkey packages. Use Ubuntu 24.04 LTS." >&2
+            exit 1
+        fi
     else
         echo -e "${GREEN}✔ Selected qualification target: Ubuntu ${VERSION_ID} LTS${NC}"
     fi

@@ -20,7 +20,7 @@ from tenant_config import GateError, _trusted
 def unit(name: str) -> dict[str, str]:
     """Observe a native unit without starting it.
     Why: A waiting timer does not establish that its last job succeeded.
-    Args: name is a fixed service or timer.
+    Args: name is a managed service or timer.
     How: Select only state and timestamp properties, hiding manager diagnostics.
     Returns: Available properties or an empty mapping if observation failed.
     """
@@ -32,8 +32,14 @@ def unit(name: str) -> dict[str, str]:
         return {}
     if result.returncode:
         return {}
-    return {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines())
-            if k in fields.split(",") and v}
+    values = {k: v for k, _, v in (line.partition("=") for line in result.stdout.splitlines())
+              if k in fields.split(",") and v}
+    # systemd defaults to success even after discarding the last invocation.
+    if name.endswith(".timer"):
+        values.pop("Result", None)
+    elif values.get("Result") == "success" and "ExecMainExitTimestamp" not in values:
+        values["Result"] = "unknown"
+    return values
 
 
 def settings(root: Path) -> dict[str, int | None]:
@@ -127,7 +133,7 @@ def probe_site(site: Site) -> dict[str, str]:
         https = "failed"
     except OSError:
         pass
-    if re.fullmatch(r"8\.[1-5]", site.php) and site.site_path == f"/home/{site.user}/htdocs":
+    if re.fullmatch(r"8\.[1-5]", site.php) and site.site_path in (f"/home/{site.user}/htdocs", f"/home/{site.user}/public_html"):
         try:
             verify_fpm_revision(Path(f"/run/php/php{site.php}-{site.user}.sock"),
                                 Path(site.site_path) / "wp-content/mu-plugins/leanstack-holepunch.php",
@@ -199,6 +205,10 @@ def observe(root: Path, domain: str) -> dict[str, object]:
                     continue
                 row = sites[site.domain] = {"https": "unknown", "php": "unknown", "observed_at": None}
                 if live and time.monotonic() < deadline:
+                    if re.fullmatch(r"8\.[1-5]", site.php) and Path(f"/etc/php/{site.php}/fpm/pool.d/{site.user}.conf").is_file():
+                        service = f"php{site.php}-fpm.service"
+                        if service not in units:
+                            units[service] = unit(service)
                     row.update(probe_site(site))
                 for name in ("access", "error", "php-slow"):
                     row[name + "_log"] = log_time(logs / "sites" / site.user / (name + ".log"))

@@ -74,6 +74,18 @@ class ObservedHealth(unittest.TestCase):
         self.assertIsNone(self.report()["settings"]["pending"])
         self.assertFalse(ledger.exists())
 
+    def test_waiting_timer_and_unobserved_service_do_not_prove_success(self):
+        import health
+        with patch("health.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "ActiveState=active\nResult=success\n")
+            self.assertNotIn("Result", health.unit("logrotate.timer"))
+            run.return_value = subprocess.CompletedProcess([], 0, "ActiveState=inactive\nResult=success\nExecMainExitTimestamp=\n")
+            self.assertEqual(health.unit("logrotate.service")["Result"], "unknown")
+            run.return_value = subprocess.CompletedProcess([], 0, "Result=success\nExecMainExitTimestamp=Tue 2026-12-15 20:27:59 UTC\n")
+            self.assertEqual(health.unit("logrotate.service")["Result"], "success")
+            run.return_value = subprocess.CompletedProcess([], 0, "ActiveState=failed\nResult=exit-code\n")
+            self.assertEqual(health.unit("logrotate.service")["Result"], "exit-code")
+
     def test_named_tls_failure_is_separate_from_php(self):
         import health
         from db import Site

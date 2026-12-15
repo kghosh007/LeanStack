@@ -918,9 +918,11 @@ seed() {
     create "$B" agency_woocommerce
     seed_site "$A" a
     install_mail_sink
-    seed_site "$B" b
+    site "$B"
     install_mail_sink
     seed_checkout
+    # Leaving WooCommerce coming-soon mode flushes this shop's object cache.
+    seed_site "$B" b
     phase=seed-checkout
     checkout
     order_snapshot "$run/orders.json"

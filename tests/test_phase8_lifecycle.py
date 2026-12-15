@@ -259,6 +259,22 @@ lsctl() {
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_seed_sets_shop_b_sentinel_after_woocommerce_flushes_its_cache(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        seed = "seed() {" + driver.split("\nseed() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        script = """
+set -eu
+A=a B=b cached=0
+lsctl() { echo '[]'; }
+create() { :; }
+site() { current=$1; }
+seed_site() { site "$1"; cached=1; }
+install_mail_sink() { :; }
+seed_checkout() { [[ "$current" == b ]]; cached=0; }
+checkout() { exit $((1-cached)); }
+"""
+        subprocess.run(["bash", "-c", script + seed + "\nseed"], check=True, timeout=5)
+
     def test_named_https_uses_the_fixture_ca_without_disabling_verification(self):
         driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
         request = "http() {" + driver.split("\nhttp() {", 1)[1].split("\n}", 1)[0] + "\n}"

@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 14 open tasks, seven lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 12 open tasks, five lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -111,7 +111,13 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · SC-03, optional CrowdSec enforcement.** Target **15/20** local CLI and **41/53** overall. Verify optional installation and WordPress log acquisition on a marked host. Confirm enforcement and expiry, operator access and preservation of existing rules. [Current evidence and gaps](docs/implementation/evidence/SC-03.md)
+**Next counted milestone · OP-01, observed tenant and host health.** Target **16/20** local CLI and **42/53** overall. Report named HTTPS, PHP, database and cache checks with observation times. Include queue age, scheduled work, backups, filesystem capacity and logs. Inject one failure at a time, verify bounded repairs and intentional disablement, and observe scheduled log rotation under traffic.
+
+**SC-03 passed on 16 December 2026.** Candidate `984324a` reached **15/20** local CLI and **41/53** overall. Alignment remains **6/7**. [Installed evidence and operating limits](docs/implementation/evidence/SC-03.md)
+
+1. Add an explicit CLI opt-in after site provisioning. Preserve historical allowlists and refuse unmanaged installations. Keep the hub and decisions local.
+2. Verify protected Angie log acquisition, synthetic WordPress detection, IPv4 and IPv6 web enforcement and timed expiry.
+3. Confirm SSH, neighboring checkout, Angie rate limits, operator rules, rotation, interrupted activation, retry and disablement across reboot.
 
 **WP-03 passed on 15 December 2026.** Candidate `2d43322` reached **14/20** local CLI and **40/53** overall. Alignment remains **6/7**. [Installed audit and recovery evidence](docs/implementation/evidence/WP-03.md)
 
@@ -157,7 +163,7 @@ The verification plan started at `4529524`.
 2. Exercise cancellation during runtime publication and tenant reconciliation through both installed commands. Verify one registration, exact ownership and grants, and uninterrupted service for the neighboring site.
 3. Recheck retirement and replay, run focused and full regression checks, then record the installed evidence before changing either count.
 
-**Work that can proceed independently.** Apply the cumulative source checks to SC-03 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. HO-02 clears the Angie prerequisite for SC-03. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
+**Work that can proceed independently.** Apply the cumulative source checks to OP-01 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. SC-03 provides a verified optional service and intentional disablement case for OP-01. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
 
 **Revisit already delivered behavior before depending on it.** AR-02/03/04 provide identity, deployment and engineering checks. Extend them at the owning boundary. FX-02 supplies required component checks for gate 6. FX-04 and PL-01 cover conservative admission and dedicated floors. Recheck them in gates 2 and 5. FX-05 supplies retention protection for gate 4. HO-05 covers one MariaDB patch. Gate 3 requalified the MariaDB 10.11 path. Keep HO-06, OP-02, WP-04/05/06 and SC-01/02 as regression evidence for both aliases, restore, cron, caches and TLS. Reopen an original outcome if a regression invalidates its recorded scope.
 
@@ -192,15 +198,15 @@ HO-01, HO-02 and HO-03 passed on Ubuntu 24.04 amd64. AR-05 completes this group 
 | WP-03 | Completed at `2d43322`. [Installed evidence](docs/implementation/evidence/WP-03.md) | Six interruptions recovered. Conflicting replays and operator edits stopped. The neighboring checkout and audit records survived reboot. |
 | WP-05 | Completed for two origins. [Candidate and verification](docs/implementation/evidence/WP-05.md) | Exercise HIT, MISS, TTL change, targeted edit/purge and fresh dynamic fragments. Check action-specific nonces, private cart and checkout, and a warm neighbor. Run on origins. Each public CDN/custom cutover retains its individual gate. |
 
-### 4. Qualify placement, isolation and edge protection · 1 remaining · target 41/53
+### 4. Qualify placement, isolation and edge protection · complete · 41/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | PL-02 | `fix(isolation): enforce the site jail on supported access paths` | Use two ordinary tenants in each offered mode. Verify private files, Unix identities, FPM sockets, per-site PHP and Angie configuration, MariaDB grants and Valkey scope across PHP-FPM, site-scoped WP-CLI and cron. Managed SFTP is deferred. |
 | PL-03 | Completed on the qualified mixed host. | [Shared admission, lifecycle and checkout](docs/implementation/evidence/PL-03.md#gate-5-acceptance) |
-| SC-03 | `feat(security): provision and verify optional CrowdSec enforcement` | Close #0199 with engine, WordPress log acquisition, detection and enforcing bouncer. Use synthetic log events and a benign test decision. Verify expiry, operator access, Angie rate limits, disablement and preservation of host rules. |
+| SC-03 | Completed at `984324a` on Ubuntu 24.04 amd64. | [Local detection, web enforcement, expiry, checkout and recovery](docs/implementation/evidence/SC-03.md) |
 
-SC-03 can proceed following HO-02 acceptance. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 passed their isolation and contention checks on Ubuntu 24.04 amd64.
+SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 passed their isolation and contention checks on Ubuntu 24.04 amd64.
 
 ### 5. Prove operations and recovery · 2 remaining · target 43/53
 

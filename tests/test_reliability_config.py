@@ -660,6 +660,28 @@ expire_hardening = visit
             gate._scan_until_done(self.root, self.angie, Path('linter'), False)
             self.assertEqual(publish.call_args.args[4], draft.read_bytes())
 
+    def test_lost_queue_cannot_reactivate_a_stale_inbox(self):
+        _, name = self.prepare_sites()
+        site = self.sites[0]
+        draft = self.root / 'home' / site.user / 'nginx' / name
+        draft.write_bytes(b'# historical draft\n')
+        request = {'version': 1, 'id': 'a' * 32, 'artifact': name, 'value': '# replacement\n'}
+        self.gate.settings_request(self.root, site.user, request)
+        path = self.root / 'var/lib/lsctl/settings/requests.db'
+        with mock.patch.object(config, '_apply_angie') as apply:
+            self.gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            self.assertEqual(apply.call_args.args[4], b'# replacement\n')
+            for damage in ('empty', 'missing'):
+                if damage == 'empty':
+                    path.write_bytes(b'')
+                else:
+                    path.unlink()
+                with self.assertRaisesRegex(config.GateError, 'status_unavailable'):
+                    self.gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+                with self.assertRaisesRegex(config.GateError, 'status_unavailable'):
+                    self.gate.settings_request(self.root, site.user, request)
+                self.assertEqual(apply.call_count, 1)
+
     def test_authenticated_settings_socket_and_legacy_conflict(self):
         _, name = self.prepare_sites()
         gate = self.gate

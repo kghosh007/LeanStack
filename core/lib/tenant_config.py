@@ -1360,15 +1360,20 @@ def settings_queue(root: Path, lock: MaintenanceLock, *, create: bool = False) -
     lock.require_held()
     directory = root / "var/lib/lsctl/settings"
     path = directory / "requests.db"
-    if not create and not os.path.lexists(path):
+    initialize = not os.path.lexists(directory)
+    if initialize and not create:
         yield None
         return
     _trusted(root, path, missing=True)
-    if create:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if directory.stat().st_mode & 0o077 or (path.exists() and path.stat().st_nlink != 1):
+    if initialize:
+        directory.mkdir(mode=0o700, parents=True)
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    elif not path.is_file() or path.stat().st_size == 0:
+        # Losing the ledger cannot authorize replay of pre-submission drafts.
         raise GateError("status_unavailable")
-    initialize = not path.exists() or path.stat().st_size == 0
+    info = path.stat()
+    if directory.stat().st_mode & 0o077 or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise GateError("status_unavailable")
     with closing(sqlite3.connect(path, timeout=0)) as db, db:
         db.row_factory = sqlite3.Row
         if initialize:

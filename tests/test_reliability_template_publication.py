@@ -90,6 +90,30 @@ class TemplatePublicationTests(unittest.TestCase):
         self.assertEqual((self.target / 'a.tpl').stat().st_mode, old_mode)
         self.assertEqual((self.target / 'operator.tpl').read_text(), 'preserve operator extension')
 
+    def test_pre_rotation_pool_requires_exact_unreceipted_bytes(self):
+        name = 'pool.conf.tpl'
+        current = (ROOT / 'core/templates' / name).read_bytes()
+        old = (current.replace(b'{{FPM_LOG_DIR}}', b'/home/{{USER_NAME}}/logs')
+               .replace(b'{{FPM_LOG_ENV}}\n', b'').replace(b'{{FPM_LOG_ACCESS}}', b''))
+        self.assertNotIn(hashlib.sha256(old).hexdigest(), deployment.prior_template_digests('vhost.conf.tpl'))
+        (self.templates / name).write_bytes(current)
+        self.target.mkdir(parents=True)
+        live = self.target / name
+        live.write_bytes(old + b' ')
+        with self.assertRaisesRegex(RuntimeError, 'provenance'):
+            self.apply()
+        self.assertEqual(live.read_bytes(), old + b' ')
+        self.assertFalse(self.state.exists())
+        live.write_bytes(old)
+        self.assertTrue(self.apply())
+        self.assertEqual(live.read_bytes(), current)
+        receipt = self.state.read_bytes()
+        live.write_bytes(old)
+        with self.assertRaisesRegex(RuntimeError, 'provenance'):
+            self.apply()
+        self.assertEqual(live.read_bytes(), old)
+        self.assertEqual(self.state.read_bytes(), receipt)
+
     def test_stock_page_cache_without_receipt_upgrades_and_preserves_edits(self):
         name = 'leanstack-page-cache.php.tpl'
         old = b'<?php // synthetic shipped cache module'

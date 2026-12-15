@@ -86,6 +86,9 @@ def prior_template_digests(name: str) -> set[str]:
     digests = {generation[name] for generation in (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES) if name in generation}
     if name == 'leanstack-page-cache.php.tpl':
         digests.add(PRIVATE_ORDER_CACHE_TEMPLATE)
+    if name == 'pool.conf.tpl':
+        # bb4e9b4 shipped this pool before the log directory placeholders.
+        digests.add('ab1d5d21c45b0357bce491f1d7210e2a7e6b68e83dbd6f7dc53f1ba07c44f522')
     return digests
 
 

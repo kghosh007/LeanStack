@@ -6,9 +6,11 @@
 
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 16 December 2026.** 41 of 53 tasks are complete within their recorded scope. Of the remaining 12 tasks, three are partial, two are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
+**Progress on 16 December 2026.** 42 of 53 tasks are complete within their recorded scope. Of the remaining 11 tasks, two are partial, two are planned, and seven belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **15/20** with 5 remaining. Alignment is **6/7** with gates 1 through 6 complete. Gate 7 covers integrated qualification. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **16/20** with 4 remaining. Alignment is **6/7** with gates 1 through 6 complete. Gate 7 covers integrated qualification. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+
+**OP-01 passed on Ubuntu 24.04 amd64.** At `1c32a8e`, independent tenant and host probes identified isolated faults. The scheduled watcher preserved disabled services. A timer-driven rotation accounted for all 64 numbered requests on two shops. [Installed evidence and limits](evidence/OP-01.md)
 
 **SC-03 passed on Ubuntu 24.04 amd64.** At `984324a`, the installed CLI enabled local WordPress detection and web-only blocking. Both address families passed expiry, SSH remained reachable, and a neighboring store persisted its order. Disablement survived reboot. [Installed evidence and scope](evidence/SC-03.md)
 
@@ -204,7 +206,7 @@ Two final mixed runs completed 766 direct origin requests, with four shared work
 
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
-| OP-01 | Partial | Health and operations | FX-07, HO-06, WP-03, WP-04 | Report named HTTPS, PHP, DB/cache, queue age, scheduled work, backups, disk/inodes and logs with timestamps. Inject one failed layer at a time. Verify bounded repairs, intentional disablement and real scheduled rotation under traffic. |
+| OP-01 | Done for the installed local CLI | Health and operations | FX-07, HO-06, WP-03, WP-04 | Both CLI names reported timestamped HTTPS, PHP, database, cache, settings, cron, backup, disk, inode and log observations. Four isolated repairs, failed-attempt cooldown, intentional disablement and scheduled rotation under traffic passed. [Evidence and limits](evidence/OP-01.md) |
 | OP-02 | Done for the local origin restore | Recovery | FX-05, HO-04, HO-05, WP-04 | Installed preview, scoped write pause, interrupted import, checkpoint recovery and explicit rewind passed on Ubuntu 24.04 amd64. A neighboring shop committed an order during interruption. Both shops retained the expected orders after recovery and payment review. [Restore qualification](evidence/OP-02.md) |
 | OP-03 | Planned | Host recovery | OP-02 | Rebuild a compatible host from independently retrievable artifacts and documented prerequisites. Check files/uploads, grants, secrets under authorized access, configuration and orders. Measure actual site and host recovery times against configured objectives. |
 | QA-01 | Done for the Ubuntu 24.04 amd64 pilot | Release qualification | AR-05, FX-04, HO-04 | Fresh installation and the configured pre-rotation host passed with PHP 8.5. Both shops served trusted HTTPS. Full order inventories, reboot, four callbacks and 20 log markers per path passed. [Both journeys and historical prerequisites](evidence/P8.1.md#qa-01-pilot-on-15-december-2026) |

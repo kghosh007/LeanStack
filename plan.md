@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 12 open tasks, five lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 11 open tasks, four lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -111,7 +111,15 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · OP-01, observed tenant and host health.** Target **16/20** local CLI and **42/53** overall. Report named HTTPS, PHP, database and cache checks with observation times. Include queue age, scheduled work, backups, filesystem capacity and logs. Inject one failure at a time, verify bounded repairs and intentional disablement, and observe scheduled log rotation under traffic.
+**Next counted milestone · OP-03, independent host recovery.** Target **17/20** local CLI and **43/53** overall. Start with a clean compatible host and independently retrieved artifacts. Verify site files and uploads, grants, authorized secrets, configuration and durable orders. Measure site and host recovery against the configured objectives.
+
+**OP-01 passed on 16 December 2026.** Installed candidate `1c32a8e` reached **16/20** local CLI and **42/53** overall. Alignment remains **6/7**. [Installed observations and recovery limits](docs/implementation/evidence/OP-01.md)
+
+The verification plan covered three checks.
+
+1. Extend the existing on-demand status command. Verify named TLS and PHP independently, authenticated services, pending settings, cron, local backup metadata, log activity and storage. Preserve the legacy JSON fields.
+2. Bound recovery under the maintenance lease. Test failed and repeated attempts, disabled services and paused timers. Do not infer a repair from a tenant request failure.
+3. Install the candidate on a guarded historical overlay. Isolate each fault, reconcile numbered traffic across scheduled rotation, and record cumulative checks before counting OP-01.
 
 **SC-03 passed on 16 December 2026.** Candidate `984324a` reached **15/20** local CLI and **41/53** overall. Alignment remains **6/7**. [Installed evidence and operating limits](docs/implementation/evidence/SC-03.md)
 
@@ -163,7 +171,7 @@ The verification plan started at `4529524`.
 2. Exercise cancellation during runtime publication and tenant reconciliation through both installed commands. Verify one registration, exact ownership and grants, and uninterrupted service for the neighboring site.
 3. Recheck retirement and replay, run focused and full regression checks, then record the installed evidence before changing either count.
 
-**Work that can proceed independently.** Apply the cumulative source checks to OP-01 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. SC-03 provides a verified optional service and intentional disablement case for OP-01. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
+**Work that can proceed independently.** Apply the cumulative source checks to OP-03 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. Use OP-01 observations to verify recovered services and operator pauses. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
 
 **Revisit already delivered behavior before depending on it.** AR-02/03/04 provide identity, deployment and engineering checks. Extend them at the owning boundary. FX-02 supplies required component checks for gate 6. FX-04 and PL-01 cover conservative admission and dedicated floors. Recheck them in gates 2 and 5. FX-05 supplies retention protection for gate 4. HO-05 covers one MariaDB patch. Gate 3 requalified the MariaDB 10.11 path. Keep HO-06, OP-02, WP-04/05/06 and SC-01/02 as regression evidence for both aliases, restore, cron, caches and TLS. Reopen an original outcome if a regression invalidates its recorded scope.
 
@@ -208,11 +216,11 @@ HO-01, HO-02 and HO-03 passed on Ubuntu 24.04 amd64. AR-05 completes this group 
 
 SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-02 is complete for the chosen vendor-package policy. PL-02 and PL-03 passed their isolation and contention checks on Ubuntu 24.04 amd64.
 
-### 5. Prove operations and recovery · 2 remaining · target 43/53
+### 5. Prove operations and recovery · 1 remaining · target 43/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| OP-01 | `feat(health): report observed tenant and host health` | Report named HTTPS, PHP, DB/cache, oldest queued work, scheduler, backups, disk/inodes and logs with observation times. Fail one layer at a time. Check repair bounds, operator-disabled state and scheduled rotation under traffic. |
+| OP-01 | Completed `1c32a8e` on Ubuntu 24.04 amd64. | [Independent probes, bounded service repairs and scheduled rotation](docs/implementation/evidence/OP-01.md) |
 | OP-03 | `test(recovery): rebuild a compatible host from independent artifacts` | On a separate clean host, retrieve the backup without depending on the failed host. Restore files, uploads, grants, secrets and configuration. Verify orders and time both tenant and full-host recovery against the configured objectives. [Recovery policy](docs/implementation/CONFIGURABLE_BACKUP_POLICY.md) |
 
 ### 6. Qualify and publish the local CLI release · 3 remaining · target 46/53

@@ -281,7 +281,7 @@ class TestHardwareTuning(unittest.TestCase):
             "innodb_flush_log_at_trx_commit = 1",
         ):
             self.assertIn(needle, blob)
-        self.assertIn("whitelists.yaml", names)
+        self.assertNotIn("etc/crowdsec/", names)
         self.assertIn("etc/mysql/mariadb.conf.d/99-leanstack-highqps.cnf", names)
         self.assertIn("etc/mysql/conf.d/99-leanstack-highqps.cnf", names)
         self.assertIn(str(doc["angie"]["worker_connections"]), files["etc/angie/angie.conf"])

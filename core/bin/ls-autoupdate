@@ -177,9 +177,12 @@ update_system_packages() {
     fi
 }
 
-# 6. CrowdSec Hub & Bouncer Updates
+# Refresh an independently managed online hub. The local hub updates with APT.
+# Args: none.
+# Stdout: maintenance log messages.
+# Returns: zero for a skipped or completed optional update.
 update_crowdsec() {
-    if type -P cscli &>/dev/null; then
+    if [[ ! -e /etc/crowdsec/leanstack-managed ]] && type -P cscli &>/dev/null; then
         local failed=0
         log "[CROWDSEC] Updating CrowdSec hub and parsers/scenarios..."
         cscli hub update 2>/dev/null || failed=1

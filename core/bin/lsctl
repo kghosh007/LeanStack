@@ -1609,6 +1609,7 @@ Commands:
   sys:tune        Re-probe hardware and apply dynamic tuning profiles across all layers
   db:tune         Autonomous MariaDB/MySQL performance tuner & optimizer (--apply, --json)
   db:optimize     Optimize tenant tables & autonomously apply optimal MariaDB tuning (--apply)
+  crowdsec        Manage optional WordPress web protection (status|enable|disable)
   cf:sync         Synchronize Cloudflare IP ranges into Angie
   cron:run        Execute anti-thundering background cron queue
   cron:status     Display background cron timer & execution status (--json supported)
@@ -1673,6 +1674,8 @@ MAINTENANCE_REQUIRED=0
 case "$COMMAND" in
     angie:recover|wp:create|site:create|site:delete|site:php|site:pool|site:placement|profile:create|profile:delete|profile:rm|cf:sync|watcher:run|update:auto|bridge:backup|bridge:retire)
         MAINTENANCE_REQUIRED=1 ;;
+    crowdsec)
+        if [[ "${2:-status}" == enable || "${2:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
     db:restore|db-restore)
@@ -1714,6 +1717,10 @@ fi
 resolve_db_file
 
 case "$COMMAND" in
+    crowdsec)
+        shift
+        exec python3 -I "${LIB_DIR}/crowdsec.py" "$@"
+        ;;
     bridge:inventory|bridge:backup|bridge:retire)
         shift
         LEANSTACK_DB="$DB_FILE" exec python3 -B "${LIB_DIR}/bridge_retirement.py" "${COMMAND#bridge:}" "$@"

@@ -419,28 +419,6 @@ session.cookie_samesite = Lax
 """
 
 
-def _whitelists() -> str:
-    """Render the local CrowdSec exceptions.
-    Why: The installer ships a default set of trusted addresses.
-    Args: None.
-    How: Return the bundled local and infrastructure rules.
-    Returns: YAML text.
-    """
-    return """name: leanstack/whitelists
-description: "LeanStack Trusted Whitelist (SSH Session, Local Subnets, Cloudflare)"
-filter: "evt.Meta.service == 'sshd' || evt.Meta.service == 'http'"
-whitelist:
-  reason: "LeanStack Administrator and Infrastructure Protection"
-  ip:
-    - "127.0.0.1"
-    - "::1"
-  cidr:
-    - "10.0.0.0/8"
-    - "172.16.0.0/12"
-    - "192.168.0.0/16"
-"""
-
-
 def render_files(profile: TuningDocument, php_versions: Sequence[str], *,
                  policy: db_policy.DatabasePolicy | None = None) -> dict[str, str]:
     """Render the managed files.
@@ -514,7 +492,6 @@ def render_files(profile: TuningDocument, php_versions: Sequence[str], *,
             "application/xml image/svg+xml application/wasm;\n"
         ),
         "etc/angie/modules.d/cache-purge.conf": "load_module modules/ngx_http_cache_purge_module.so;\n",
-        "etc/crowdsec/parsers/s02-enrich/whitelists.yaml": _whitelists(),
     }
     if policy is None:
         policy = db_policy.resolve_policy()  # type: ignore[no-untyped-call]

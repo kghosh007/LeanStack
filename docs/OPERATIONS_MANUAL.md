@@ -621,6 +621,45 @@ sudo -u <user> wp db export /home/<user>/backup.sql
 tar -czf /var/backups/site_backup.tar.gz -C /home/<user> htdocs backup.sql
 ```
 
+### 8.3 Recover a compatible host from an independent cold copy
+
+This procedure restores all tenants, databases and grants to one point in time. It requires a planned outage for capture and an authorized operator. Use the [selected-site restore](implementation/evidence/OP-02.md) for a single database on a surviving host. Never unpack a whole-host copy over a serving host.
+
+**Prepare before host loss**
+
+1. Select the maximum data age and the site and host recovery deadlines. Inventory mounts, identities, package builds, installed code, access policies, TLS names, routes and enabled or paused services. Retain trusted installation media, matching packages, recovery credentials and independent administrator access outside the host. Keep the decryption key and trusted receipt separate from the archive.
+2. Verify the last usable backup. Reserve space for transfer, unpacking, the database, staging and rollback. Fence traffic and outside writers. Take the [maintenance lease](implementation/MAINTENANCE_LOCK.md) before changing managed state. Stop timers, drain scheduled jobs, Gatekeeper and application workers, and confirm that no writers remain. The lease alone cannot stop tenant jobs or cron.
+3. Record the UTC cutoff. With MariaDB running, create a new private backup and verify every artifact. Check coverage against the registered sites and expected control files. Keep the lease through cold capture.
+
+```bash
+# Begin in a private root shell after fencing the host.
+set -euo pipefail
+umask 077
+source /etc/lsctl/lib/maintenance.sh
+leanstack_maintenance_acquire 10
+# Drain the site's writers and schedules here before taking the checkpoint.
+point=/var/backups/lsctl/host-$(date -u +%Y%m%dT%H%M%SZ)
+python3 /etc/lsctl/lib/backup.py "$point" --source /opt/leanstack --consistency global-lock
+PYTHONPATH=/etc/lsctl/lib python3 -c '
+import sys
+from backup import verify_backup
+m = verify_backup(sys.argv[1])
+print(len(m["tenants"]), len(m["artifacts"]))' "$point"
+```
+
+4. Stop MariaDB and Valkey cleanly and check their exit results. Archive the stopped database directory including system tables and grants, tenant homes and uploads, the registry with any journals, cron and recovery records, the verified backup, code, configuration, credentials and service definitions. Include every required external volume and key store. Preserve links, sparse files, owners, modes, ACLs and extended attributes. Recreate disposable caches empty. Exclude runtime sockets, the maintenance lock, machine identity and SSH host keys.
+5. Compare the archive with the frozen files. Release the lease after local capture. Encrypt and transfer to independent storage. Verify a complete decryption and digest match before marking the copy usable. Keep the previous verified copy. Retain private comparison records for tenant identities, uploads, scheduled work and acknowledged orders. Keep credentials, SQL and raw order data out of logs.
+
+**Rebuild and verify**
+
+1. Start the clock at host loss. Fence the old host against returning to service. Boot an isolated, clean host with a new identity. Check OS, CPU, capacity, storage layout and access. Select a complete copy and measure its age at loss. Retrieve into private staging. Authenticate against the independent receipt before extracting anything. Quarantine failed transfers and retrieve again.
+2. Install matching trusted packages with automatic starts suppressed. Check versions, package audit and inactive services. A cold MariaDB directory requires compatible binaries, data format, settings and keys. Stop on mismatch. Acquire the maintenance lease from the reviewed release before publishing state. Preserve empty vendor directories for rollback.
+3. Recreate reviewed tenant accounts with the same UID, GID, groups, home and login restrictions. Refuse collisions. Map system accounts by name and check ACL identities separately. Review paths and link targets. Restore into empty destinations. Preserve the new machine's network and administrator settings. Compare files and ACLs before activation. Verify SQLite integrity, registrations, the backup manifest, deployed hashes, `angie -t` and the selected PHP-FPM configuration.
+4. Restore the package start policy, reload systemd and start the intended services. Verify tables, grants, Valkey ACLs, PHP sockets and [tenant health](#diagnose-a-tenant-or-host). Confirm tenant logins and denial of neighboring database access. Compare uploads, scheduled events and orders with independent records. Reconcile payments, uncertain callbacks and writes after the cutoff before reopening commerce. Leave uncertain actions paused.
+5. Verify the priority site through its intended route and record elapsed time. Restore approved schedules and repeat for every origin. Include provisioning, transfer, review, checks and routing in the host time. Verify new writes and operator pauses after reboot. On an incomplete rebuild, preserve evidence and retry on a blank destination. Once new writes are admitted, reconcile them before any further rewind.
+
+The [guarded rebuild](implementation/evidence/OP-03.md) records the tested paths, commands and limits. Public DNS, gateway settlement, scheduled off-site delivery and continuous log replay need separate qualification.
+
 ---
 
 ## 9. Troubleshooting & Emergency Reference

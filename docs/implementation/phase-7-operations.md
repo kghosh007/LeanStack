@@ -1,6 +1,8 @@
 # Phase 7 — Host operations
 
-**OP-01 on 16 December 2026.** The installed CLI now reports independent tenant and host checks, cron dispatch age, pending settings, local backup metadata and managed log times. A scheduled logrotate service run reconciled 64 numbered requests across two sites. The earlier planning and fixture results below remain historical. The wider release matrix and independent host rebuild remain open. [Installed evidence](evidence/OP-01.md) · [Operator procedure](../OPERATIONS_MANUAL.md#diagnose-a-tenant-or-host)
+**OP-03 on 16 December 2026.** A clean Ubuntu 24.04 amd64 guest recovered three origins using a verified, independently held cold copy. The priority shop passed within 240 seconds and the host within 263 seconds. The source was offline throughout the rebuild. [Evidence and limits](evidence/OP-03.md) · [Recovery procedure](../OPERATIONS_MANUAL.md#83-recover-a-compatible-host-from-an-independent-cold-copy)
+
+**OP-01 on 16 December 2026.** The installed CLI now reports independent tenant and host checks, cron dispatch age, pending settings, local backup metadata and managed log times. A scheduled logrotate service run reconciled 64 numbered requests across two sites. The earlier planning and fixture results below remain historical. The wider release matrix remains open. [Installed evidence](evidence/OP-01.md) · [Operator procedure](../OPERATIONS_MANUAL.md#diagnose-a-tenant-or-host)
 
 ## P7.3 — On-demand host status
 
@@ -66,7 +68,7 @@ The following items are deferred. The existing Phase 3 local single-site restore
 
 - **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. The specifications below apply when this work resumes.
 - **P7.2 backup retention** covers scheduled copies, upgrade and deletion dumps, incomplete runs and binlogs. Preview pruning by owner and time window. Protect the last verified point, active restores and required binlog chains. Leave legacy unlabelled artifacts for operator review. When work resumes, test incomplete provider listings, corrupt manifests, low space, UTC boundaries and cadence changes against the retention policy.
-- **P7.3 recovery operations** covers verified local and off-host backup age, drill age and operator procedures for failed upgrades, selected restore and clean-host recovery. Associated Phase 8 restore and provider drills are also deferred.
+- **P7.3 recovery operations** still needs verified remote backup age, drill age and provider exercises. [OP-02](evidence/OP-02.md) covers the selected database restore and [OP-03](evidence/OP-03.md) covers the compatible cold rebuild. Other Phase 8 interruption and platform exercises remain separate.
 
 ### P7.1a — Core backup policy, capture and schedule
 

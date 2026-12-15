@@ -11,7 +11,7 @@ Read [the confirmed configurable backup policy](CONFIGURABLE_BACKUP_POLICY.md) f
 
 | ID | Fact and limitation | Source | Follow-up |
 |---|---|---|---|
-| F01 | README/bootstrap include Ubuntu 22.04/24.04/26.04. Manual includes only 22.04/24.04. README/manual name x86_64/aarch64; bootstrap header names x86_64 only. No release matrix is runtime-verified. | [README](../../README.md:4), [bootstrap](../../install.sh:6), [manual](../OPERATIONS_MANUAL.md:4) | Resolved 4 December 2026. Qualify 22.04 and 24.04 on amd64 and arm64. Track 26.04 separately. [Matrix](phase-8-validation.md) |
+| F01 | On 16 December 2026 the owner limited the release to Ubuntu 24.04 LTS on amd64 and arm64. Ubuntu 22.04 lacks the required Valkey packages in its standard repositories. | [README](../../README.md), [bootstrap](../../install.sh), [manual](../OPERATIONS_MANUAL.md) | Verify fresh and populated upgrades on both CPUs. Track Ubuntu 26.04 separately. [Matrix](phase-8-validation.md) |
 | F02 | Installer/profile default PHP is 8.5. Lifecycle/help and several upgrade loops enumerate 8.1–8.5. Interactive choices additionally include experimental 8.6. | [profiles](../../core/config/profiles.yaml:9), [TUI](../../installer/tui.py:233), [upgrade](../../core/bin/ls-upgrade:3234) | Issue #0031; P2.2/P8.1 must resolve inclusion/exclusion |
 | F03 | Exact installed package versions are not pinned by these install commands. MariaDB stack upgrade defaults its requested string to 12.3.3 but configures the 12.3 series and installs unversioned packages. | [installer](../../installer/provision.py:640), [upgrade](../../core/bin/ls-upgrade:2992) | P0.3/P8.1 record actual versions and package candidates; do not claim an exact 12.3.3 pin |
 | F04 | Shipped profiles use PHP 8.5, ondemand pools and memory limits 256M/512M/384M/256M. These presets do not establish safe host capacity. | [profiles](../../core/config/profiles.yaml) | P4.1/P4.2 weighted admission and P8.3 measurement |
@@ -33,7 +33,7 @@ The project owner confirmed the following on 15 November 2026. Defaults are conf
 
 | ID | Input | Current disposition | Dependent gate |
 |---|---|---|---|
-| U01 | Release OS/architecture/PHP combinations and DB transitions | Release selection and runtime evidence pending; prepare candidate fixtures now. | P8.1 support claims |
+| U01 | Release OS/architecture/PHP combinations and DB transitions | Ubuntu 24.04 LTS on amd64 and arm64. Verify PHP 8.1–8.5 and same-series MariaDB 10.11 patches. | P8.1 support claims |
 | U02 | Host/site count, hardware and workload | Intentionally variable for this open-source product. No fixed project-wide count is required. Use configurable limits, measured host admission and representative fixture workloads. | P4/P8.3 measured capacity claims, not source development |
 | U03 | RPO | Default normal DB/files target 1h; optional commerce DB target 5–15min; control/config capture around changes plus daily. Daily mode reports its larger backup-based loss window. Operators can configure targets; no zero-loss promise. | P7.1 policy validation; P8.2 actual recovery evidence |
 | U04 | RTO | Recommended one-site 1h and full-host 4h accepted as configurable goals. Installation-specific scope, recovery owner and measured duration remain required. | P8.2 evidence; activation owner via U10 |

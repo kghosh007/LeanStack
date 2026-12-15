@@ -1,7 +1,7 @@
 {
   "name": "leanstack",
   "version": "1.0.0",
-  "description": "> **Ultra-Lightweight \u2022 High-Density \u2022 Autonomous WordPress Control Plane**   > *Engineered for Ubuntu 22.04 LTS & 24.04 LTS (x86_64 & aarch64)*",
+  "description": "> **Ultra-Lightweight \u2022 High-Density \u2022 Autonomous WordPress Control Plane**   > *Engineered for Ubuntu 24.04 LTS (x86_64 & aarch64)*",
   "main": "index.js",
   "directories": {
     "doc": "docs",

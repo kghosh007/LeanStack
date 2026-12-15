@@ -1,10 +1,10 @@
 # LeanStack
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
-> *Qualification targets: Ubuntu 22.04 LTS and 24.04 LTS (x86_64 & aarch64)*
+> *Qualification targets: Ubuntu 24.04 LTS (x86_64 & aarch64)*
 
 [![Readiness Score](https://img.shields.io/badge/Readiness%20Score-100%25-brightgreen.svg)](#verification--testing-suite)
-[![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2022.04%20%7C%2024.04%20LTS-orange.svg)](#overview)
+[![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2024.04%20LTS-orange.svg)](#overview)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Live Site](https://img.shields.io/badge/Website-leanstack.kuntalghosh.dev-success.svg)](https://leanstack.kuntalghosh.dev)
 [![Docs](https://img.shields.io/badge/Docs-Operations%20Manual-blue.svg)](docs/OPERATIONS_MANUAL.md)
@@ -78,7 +78,7 @@ LeanStack delivers:
 
 ## 1-Command Installation
 
-Use a fresh **Ubuntu 22.04 LTS** or **Ubuntu 24.04 LTS** server. Ubuntu 26.04 is a candidate for separate qualification.
+Use a fresh **Ubuntu 24.04 LTS** server on amd64 or arm64. Ubuntu 26.04 is a candidate for separate qualification.
 
 ```bash
 curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash
@@ -121,7 +121,7 @@ Use one PHP series or a comma-separated list without spaces or duplicates. The i
 
 Explicit flags override file values on a new installation. Version 1 also accepts an optional `exact-checkpoint` identifier for a verified host checkpoint. Use `--print-config` to review the resolved input and `--dry-run` to preview provisioning.
 
-To pin the MariaDB series, add `database=mariadb:10.11` on Ubuntu 24.04 or `database=mariadb:10.6` on Ubuntu 22.04. The equivalent flag is `--database=mariadb:10.11`. The installer checks an existing server before deployment, pins both package candidates when installing and verifies the live SQL version. The pending file retains the selection and rejects conflicting retries. Omit the field to keep the original package selection behavior.
+To pin the MariaDB series, add `database=mariadb:10.11` on Ubuntu 24.04. The equivalent flag is `--database=mariadb:10.11`. The installer checks an existing server before deployment, pins both package candidates when installing and verifies the live SQL version. The pending file retains the selection and rejects conflicting retries. Omit the field to keep the original package selection behavior.
 
 Use `sudo lsctl stack-upgrade mariadb` to patch the running series. Add the series as a guard, for example `sudo lsctl stack-upgrade mariadb 10.11`. The command takes a verified backup, uses matching client and server candidates from configured APT sources, and checks the live patch, buffer size and durability setting. It refuses engine changes, series changes and downgrades. A patch can restart the database. Gate 3 covers Ubuntu 24.04 amd64 with MariaDB 10.11 and PHP 8.3 and 8.4.
 

@@ -21,9 +21,9 @@ two disposable-host identity variables. The trial uses private cgroups and
 sockets inside that unit. It checks whole-budget transfers, a parked master
 reload, distinct PHP versions and UIDs, and a dedicated neighbor.
 
-Ubuntu 22.04 and 24.04 on amd64 and arm64 are the release targets. Each OS and architecture requires a fresh installation and a populated upgrade, for eight required paths. Ubuntu 26.04 has four additional candidate paths. The installed lifecycle evidence records each result, its revision and the test environment. The marked VPS currently covers Ubuntu 24.04 amd64. The other three target platforms await runners. [Platform results](../../docs/implementation/evidence/P8.1.md#platform-results)
+Ubuntu 24.04 on amd64 and arm64 is the release target. Each OS and architecture requires a fresh installation and a populated upgrade, for four required paths. Ubuntu 26.04 has four additional candidate paths. The installed lifecycle evidence records each result, its revision and the test environment. [Platform results](../../docs/implementation/evidence/P8.1.md#platform-results)
 
-Default PHP test candidate is 8.5. Add selected 8.1–8.4 lifecycle rows only when packages and the intended support scope are confirmed. PHP 8.6 is experimental and excluded from release support until issue #0031 is resolved. Record actual DB source/target versions; the upgrader's 12.3.3 request is not an exact package pin.
+Default PHP test candidate is 8.5. Add selected 8.1–8.4 lifecycle rows only when packages and the intended support scope are confirmed. PHP 8.6 is experimental and excluded from release support until issue #0031 is resolved. Record the actual source and target versions for each same-series MariaDB patch.
 
 Each selected row needs real PHP CLI and FPM, Angie with the required modules, MariaDB server/client/dump tools and Valkey. Disposable Redis in unit tests is not a substitute for deployed Valkey verification. Record WordPress/WP-CLI/plugin/theme versions too. Missing packages, architectures or accounts are pending/unsupported cases, never passes.
 

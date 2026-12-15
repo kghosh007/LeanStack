@@ -4,7 +4,7 @@ Date: 15 November 2026. Source: `1de65e5`. P0.2 is documentation-only. Source cl
 
 ## Candidate platforms and runtime selectors
 
-The owner selected Ubuntu 22.04 and 24.04 on amd64 and arm64 for release qualification. Each pair needs a clean install and a populated upgrade. Ubuntu 26.04 is a separate candidate. [Platform matrix](phase-8-validation.md)
+On 16 December 2026 the owner selected Ubuntu 24.04 on amd64 and arm64 for release qualification. Each pair needs a clean install and a populated upgrade. Ubuntu 26.04 is a separate candidate. [Platform matrix](phase-8-validation.md)
 
 Do not generate every PHP/database cross-product automatically. Select needed combinations and actual upgrade transitions from deployed inventory.
 

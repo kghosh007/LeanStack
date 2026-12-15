@@ -1,7 +1,7 @@
 # LeanStack Production Operations & Administration Manual
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
-> *Target Environments: Ubuntu 22.04 LTS & 24.04 LTS (x86_64 & aarch64)*  
+> *Target environments are Ubuntu 24.04 LTS on x86_64 and aarch64.*
 > *Documentation Version: 1.1.0*
 
 ---
@@ -72,7 +72,7 @@ LeanStack replaces bloated hosting panels with a decoupled, event-driven, minima
 
 ### 2.1 Server Prerequisites
 Ensure your fresh target server meets these minimum requirements:
-* **Operating System:** Clean Ubuntu 22.04 LTS or 24.04 LTS (Server Minimal or Standard).
+* **Operating System:** Clean Ubuntu 24.04 LTS (Server Minimal or Standard).
 * **CPU:** 1 vCPU minimum (2+ vCPUs recommended).
 * **RAM:** 1 GB minimum (2+ GB recommended).
 * **Network / Firewall:** Ports `22` (SSH), `80` (HTTP), and `443` (HTTPS TCP & UDP for HTTP/3 QUIC) open in cloud security groups (AWS, Hetzner, DigitalOcean, Linode, GCP, Vultr).

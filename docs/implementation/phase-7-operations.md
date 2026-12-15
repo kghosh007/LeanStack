@@ -1,5 +1,7 @@
 # Phase 7 — Host operations
 
+**OP-01 on 16 December 2026.** The installed CLI now reports independent tenant and host checks, cron dispatch age, pending settings, local backup metadata and managed log times. A scheduled logrotate service run reconciled 64 numbered requests across two sites. The earlier planning and fixture results below remain historical. The wider release matrix and independent host rebuild remain open. [Installed evidence](evidence/OP-01.md) · [Operator procedure](../OPERATIONS_MANUAL.md#diagnose-a-tenant-or-host)
+
 ## P7.3 — On-demand host status
 
 When a shop stops accepting writes, `lsctl watcher:status` now reports disk bytes and inodes available on the root filesystem. It flags each resource at 90% usage, matching the existing watcher. It samples only when asked. The text view reports unreadable measurements as unknown. The `--json` view adds a `filesystem` object and uses `null` for unavailable measurements. Unavailable systemd unit readings appear as `unknown` in both views.

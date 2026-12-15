@@ -421,6 +421,20 @@ Keep the provenance file and selected templates in verified private configuratio
 
 File publication verifies byte integrity and selected-file recovery. It does not certify unrendered templates or strict YAML/profile semantics. Offline roots publish selected files and skip remaining host reconciliation; dry-run changes nothing. Other global host effects and full rendered/runtime recovery remain separate release gates.
 
+### Diagnose a tenant or host
+
+Run `sudo lsctl watcher:status` for the host and its registered sites. Use `sudo cpctl watcher:status shop.example.com --json` for one registered domain and the same host observations. Both names support both formats. An exit code of zero means the report was produced. Check the observations inside it.
+
+- Read `health.sites` for per-site times, HTTPS, PHP and the last writes to managed daemon logs. The TLS client sends the registered name to loopback, checks host trust and expects the managed denial of public `/wp-cron.php` (403). A self-signed fallback normally fails. PHP must return the expected managed revision on the site's FastCGI socket. Check the certificate, route, pool and plugin separately. These probes do not place an order or test public DNS.
+- The operator query starts site probes for up to ten seconds. A probe already running can finish afterwards. Request one domain if its observation is missing. Unprivileged or offline status leaves live probes unknown. `not_registered` means the requested domain has no registration.
+- `health.database` runs a local SQL read. `health.cache` requires an authenticated management PING. A running server alone does not prove either check. Confirm tenant grants and application credentials separately if the store still fails.
+- Compare timer activity and enablement under `health.units` with the paired service's exit time and result. An inactive one-shot service can have succeeded. Review `health.cron.scheduled` and `oldest_dispatch_wait_seconds` for the last batch and the longest wait since dispatch. Inspect a callback marked `review_required` before any retry. For unapplied changes inspect `health.settings.pending` and `oldest_age_seconds`. Missing dates and unreadable ledgers produce unknown age.
+- `health.backup` reports the latest recorded local verification time and age from published manifests. Check the invalid count too. Verify all artifacts separately before restore. Log times reflect filesystem writes, including buffering. Compare the last logrotate job with new writes and available bytes and inodes on the relevant mount.
+
+Use `sudo lsctl watcher:run` for a maintenance pass. The same checks run on the watcher timer. Busy returns 75. The watcher only attempts service recovery for enabled units. A failed attempt also consumes that unit's five-minute cooldown. To intentionally keep a service down, disable and stop it. A stopped but enabled service can be restarted. A paused cron timer stays paused, including when enabled. Only a failed enabled cron timer is eligible for repair.
+
+An invalid Angie configuration stays in place for review. Inspect `sudo angie -t`, correct the identified configuration through its owner and validate again before reloading. Check `sudo journalctl -u ls-watcher.service` and repeat the status query after any repair. The watcher does not replay uncertain callbacks, enable disabled services, recreate cache groups or delete database sockets.
+
 ### Ordinary log rotation
 
 LeanStack uses the host's `logrotate.timer`. Each managed file rotates weekly or at the next scheduler check after it grows beyond 16 MiB. Four archives are retained. The newest archive is uncompressed, and older archives are compressed. The threshold is checked on the host's schedule. Measure peak growth between checks when reserving disk space.

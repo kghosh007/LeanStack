@@ -8,7 +8,7 @@ Phase 8 is mandatory for release readiness. These steps commit reproducible inte
 
 For the named HTTPS pilot, install a lab certificate with both fixture SANs and export `P8_CA_CERT` with the absolute path to the trusted issuer for every storefront case. Check that the wrong name and an unknown issuer both fail. On each path run `inspect` before reboot. Set `P8_BEFORE_REBOOT` to that private result directory only for the new `inspect` after reboot. The comparison requires a different boot and matches both tenants and the full order inventory. It permits a new write to the empty, volatile object cache. Follow with `qualified-checkout`, `cron`, `rotate-fast` and a final inventory comparison.
 
-**Qualification scope, 4 December 2026.** Ubuntu 22.04 and 24.04 on amd64 and arm64 have eight required paths. Each pair needs a clean installation and an independently populated upgrade. Ubuntu 26.04 has four candidate paths outside the release gate.
+**Qualification scope, 16 December 2026.** The owner selected Ubuntu 24.04 LTS on amd64 and arm64. The four required paths are tracked in the [QA-02 matrix](evidence/P8.1.md#platform-results). Each pair needs a clean installation and an independently populated upgrade. Ubuntu 26.04 has four candidate paths outside the release gate.
 
 **Status, 19 November 2026.** Planned. All twelve install and upgrade results are open. P8.1 covers R02, R04, R09–R12, R15 and R17. Backup and restore extensions and drills are **Coming soon**. Load, capacity and soak measurements belong to P8.3.
 
@@ -16,7 +16,7 @@ For the named HTTPS pilot, install a lab certificate with both fixture SANs and 
 
 **Starting evidence.** Commit `26a37af` passed 844 Python tests and ten shell checks. Native Angie, PHP-FPM and logrotate preserved 128 numbered requests from two accounts. That lab supplied its own service manager and invoked rotation directly. The next evidence must come from the shipped entry points, a real Ubuntu guest with systemd as PID 1, and a scheduler invocation. [P7.2 results](phase-7-operations.md#verification-results)
 
-### Platform and revision selection
+### Historical platform and revision selection
 
 Start with Ubuntu 24.04 amd64 and PHP 8.5. It is common to both support documents and exercises the default runtime. Run both positive paths there before duplicating the experiment across images. Then run the same checks on the other selected rows. Record a separate result for each installed or migrated PHP version and each selected DB transition. [Runtime decisions F01–F03 and U01](DECISIONS.md)
 

@@ -487,12 +487,19 @@ class GatekeeperTests(unittest.TestCase):
         with mock.patch.object(recovery, 'replace_file', interrupt), self.assertRaises(SystemExit):
             self.scan_cache()
         self.assertNotEqual(before, flags.read_bytes())
+        first, = self.operations.iterdir()
         with mock.patch.object(config, '_old_angie_workers', return_value=((), set())):
             result = self.scan_cache()
         self.assertEqual(result['applied_revision'], digest(flags.read_bytes()))
         self.assertEqual(self.reloads[0], None)
         self.assertEqual(len(self.reloads), 2)
         self.assertFalse(list(self.operations.iterdir()))
+        with closing(sqlite3.connect(self.root / 'var/lib/lsctl/settings/requests.db')) as db:
+            self.assertEqual(db.execute('SELECT id,recovery,phase FROM interruptions_v1').fetchall(),
+                             [(self.edit['id'], first.name, 'publishing')])
+            starts, final = db.execute('SELECT starts,recovery FROM audit_v1').fetchone()
+            self.assertEqual(starts, 2)
+            self.assertNotEqual(first.name, final)
 
     def test_receipt_already_durable_before_queue_commit(self):
         flags = self.queue_cache()
@@ -846,6 +853,7 @@ echo $url;
         ask(id='a'*32, artifact='custom-rules.conf', value='# keep\n')
         with closing(sqlite3.connect(self.root / 'var/lib/lsctl/settings/requests.db')) as db, db:
             db.execute('DROP TABLE audit_v1')
+            db.execute('DROP TABLE interruptions_v1')
             db.execute('PRAGMA user_version=0')
             for column in ('expected', 'live'):
                 db.execute('ALTER TABLE requests DROP COLUMN ' + column)

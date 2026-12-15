@@ -1432,9 +1432,16 @@ def settings_queue(root: Path, lock: MaintenanceLock, *, create: bool = False) -
                           status,reason,attempts,validation,activation,created_at,updated_at)
                           SELECT owner,id,artifact,revision,expected,live,applied_revision,status,reason,attempts,
                           'legacy','legacy',NULL,NULL FROM requests""")
-            db.execute("PRAGMA user_version=1")
+        if version in (0, 1):
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            db.execute("""CREATE TABLE interruptions_v1 (
+                owner TEXT NOT NULL, id TEXT NOT NULL, recovery TEXT NOT NULL, phase TEXT NOT NULL,
+                observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(owner,id,recovery,phase)) WITHOUT ROWID""")
+            db.execute("PRAGMA user_version=2")
             db.commit()
-        elif version != 1:
+        elif version != 2:
             raise GateError("status_unavailable")
         yield db
 
@@ -1669,6 +1676,10 @@ def _recover_setting(root: Path, angie: Path, site: Site, lock: MaintenanceLock,
     transaction = ConfigTransaction.load(directory, lock)
     record = transaction.record
     phase = record["phase"]
+    # A partial rollback may start another journal for this same request.
+    db.execute("INSERT OR IGNORE INTO interruptions_v1(owner,id,recovery,phase) VALUES(?,?,?,?)",
+               (row["owner"], row["id"], directory.name, phase))
+    db.commit()
     if phase in {"staging", "validated", "validation_failed"} and not transaction.publication_attempted():
         return None
     artifact, revision = row["artifact"], row["revision"]
@@ -1842,6 +1853,10 @@ def reconcile_setting(db: sqlite3.Connection | None, root: Path, angie: Path, si
     status, reason = record["status"], record["reason"]
     validation = "passed" if status == "applied" else "rejected" if reason in STOP_REASONS else "unconfirmed"
     activation = "verified" if status == "applied" else "skipped" if reason in STOP_REASONS else "unconfirmed"
+    if audit["activation"] == "started" and status == "failed" and reason not in STOP_REASONS:
+        transaction = ConfigTransaction.load(_setting_workspace(root, site, audit), lock)
+        if transaction.record["phase"] == "configuration_restored":
+            validation, activation = "passed", "restored"
     if status in {"failed", "unconfirmed"} and reason not in STOP_REASONS and max(
             record.get("attempts", 0), audit["starts"]) < MAX_APPLY_ATTEMPTS:
         status = "pending"

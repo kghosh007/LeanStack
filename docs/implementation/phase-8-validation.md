@@ -4,6 +4,10 @@ Phase 8 is mandatory for release readiness. These steps commit reproducible inte
 
 ## P8.1 — Verify the supported installation and lifecycle matrix
 
+**QA-01, 15 December 2026.** See the [installed pilot](evidence/P8.1.md#qa-01-pilot-on-15-december-2026) for the pinned revisions, host prerequisites, timed results and remaining limits. The earlier attempts and matrix plan below remain historical context.
+
+For the named HTTPS pilot, install a lab certificate with both fixture SANs and export `P8_CA_CERT` with the absolute path to the trusted issuer for every storefront case. Check that the wrong name and an unknown issuer both fail. On each path run `inspect` before reboot. Set `P8_BEFORE_REBOOT` to that private result directory only for the new `inspect` after reboot. The comparison requires a different boot and matches both tenants and the full order inventory. It permits a new write to the empty, volatile object cache. Follow with `qualified-checkout`, `cron`, `rotate-fast` and a final inventory comparison.
+
 **Qualification scope, 4 December 2026.** Ubuntu 22.04 and 24.04 on amd64 and arm64 have eight required paths. Each pair needs a clean installation and an independently populated upgrade. Ubuntu 26.04 has four candidate paths outside the release gate.
 
 **Status, 19 November 2026.** Planned. All twelve install and upgrade results are open. P8.1 covers R02, R04, R09–R12, R15 and R17. Backup and restore extensions and drills are **Coming soon**. Load, capacity and soak measurements belong to P8.3.

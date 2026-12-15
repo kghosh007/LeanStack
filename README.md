@@ -483,6 +483,8 @@ proxy rules. Review the differences before restoring a managed policy.
 
 ## Fleet Upgrade & Automated Migration Subsystem
 
+**Upgrading a historical installation.** If `/var/log/cpctl` is a real directory, back up both it and `/var/log/lsctl` and verify the copies. Use the reviewed target release's `update.sh`. The old wrapper at `bb4e9b4` can delete legacy logs whose names already exist in the new directory. Check [the verified upgrade procedure](docs/implementation/evidence/P8.1.md#historical-updater-and-log-collisions) before running a retained copy.
+
 LeanStack includes an autonomous upgrade engine (`lsctl update` / `update.sh`) engineered for painless multi-server fleet management:
 
 * **Pre-Flight Integrity Checks:** Validates Angie configuration syntax (`angie -t`) before modifying any state.

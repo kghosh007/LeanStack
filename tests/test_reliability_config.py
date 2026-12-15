@@ -428,6 +428,103 @@ class GatekeeperTests(unittest.TestCase):
             self.apply()
         self.assertEqual(len(self.reloads), 2)
 
+    def queue_cache(self):
+        flags = self.live / 'cache-config.conf'
+        ttl = self.live / config.CACHE_TTL_FILE
+        flags.write_text(CacheContractTests.cache('480s'))
+        ttl.write_text('fastcgi_cache_valid 200 480s;\n')
+        self.root_vhost.write_text(f'''server {{
+    include {flags};
+    location ~ \\.php$ {{
+        fastcgi_pass unix:/run/php/php8.5-sample.sock;
+        fastcgi_cache CACHE_shop_example;
+        fastcgi_cache_key "ls-v2:$scheme$request_method$host$request_uri";
+        include {ttl};
+    }}
+}}
+''')
+        mock.patch.object(config, 'read_registry', return_value=[self.site]).start()
+        self.ask = lambda **data: config.settings_request(self.root, self.site.user, dict(version=1, **data))
+        self.edit = dict(id='b'*32, expected=self.ask(view=flags.name)['expected'], artifact=flags.name,
+                         value=dict(enabled=True, seconds=620), actor=42)
+        self.assertEqual(self.ask(**self.edit)['status'], 'pending')
+        return flags
+
+    def scan_cache(self):
+        with MaintenanceLock(test_root=self.root) as lock, config.settings_queue(self.root, lock) as db:
+            return config.reconcile_setting(db, self.root, self.angie, self.site, 'cache-config.conf', lock, Path('lint'))
+
+    def test_recover_published_settings_and_reject_operator_drift(self):
+        flags = self.queue_cache()
+        with mock.patch.object(config, 'reload_angie_revision', side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.scan_cache()
+        self.assertEqual(self.ask(**dict(self.edit, id='c'*32, expected=self.ask(view=flags.name)['expected']))['status'], 'busy')
+        self.assertEqual(self.scan_cache()['status'], 'applied')
+        self.assertEqual(len(self.reloads), 1)
+        self.assertFalse(list(self.operations.iterdir()))
+        next_edit = dict(self.edit, id='c'*32, value=dict(enabled=False, seconds=550),
+                         expected=self.ask(view=flags.name)['expected'])
+        self.assertEqual(self.ask(**next_edit)['status'], 'pending')
+        with mock.patch.object(config, '_write_receipt', side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.scan_cache()
+        flags.write_bytes(b'# operator\n')
+        with self.assertRaisesRegex(config.GateError, 'recovery_required'):
+            self.scan_cache()
+        self.assertEqual(self.ask(id=next_edit['id'])['status'], 'recovery_required')
+        self.assertEqual(flags.read_bytes(), b'# operator\n')
+        self.assertEqual(len(self.reloads), 2)
+
+    def test_partial_publication_restores_then_retries(self):
+        import recovery
+        flags = self.queue_cache()
+        before = flags.read_bytes()
+        replace = recovery.replace_file
+
+        def interrupt(source, target, owner):
+            replace(source, target, owner)
+            raise SystemExit
+
+        with mock.patch.object(recovery, 'replace_file', interrupt), self.assertRaises(SystemExit):
+            self.scan_cache()
+        self.assertNotEqual(before, flags.read_bytes())
+        with mock.patch.object(config, '_old_angie_workers', return_value=((), set())):
+            result = self.scan_cache()
+        self.assertEqual(result['applied_revision'], digest(flags.read_bytes()))
+        self.assertEqual(self.reloads[0], None)
+        self.assertEqual(len(self.reloads), 2)
+        self.assertFalse(list(self.operations.iterdir()))
+
+    def test_receipt_already_durable_before_queue_commit(self):
+        flags = self.queue_cache()
+        with mock.patch.object(config, '_settle_setting', side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.scan_cache()
+        with mock.patch.object(config, '_write_receipt', side_effect=AssertionError):
+            self.assertEqual(self.scan_cache()['status'], 'applied')
+        self.assertEqual(self.ask(view=flags.name)['result']['applied_revision'], digest(flags.read_bytes()))
+        self.assertEqual(len(self.reloads), 1)
+
+    def test_recover_receipt_and_audit_after_queue_eviction(self):
+        flags = self.queue_cache()
+        before = digest(flags.read_bytes())
+        for bad in (False, -1, 0, 2**63, '42', None):
+            self.assertRaises(ValueError, self.ask, **dict(self.edit, actor=bad))
+        with mock.patch.object(config, '_write_receipt', side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.scan_cache()
+        self.assertEqual(self.scan_cache()['status'], 'applied')
+        self.assertEqual(len(self.reloads), 1)
+        for i in range(35):
+            self.ask(**dict(self.edit, id=f'{i:032x}', expected=self.ask(view=flags.name)['expected']))
+        self.assertEqual(self.ask(**self.edit)['status'], 'applied')
+        self.assertEqual(self.ask(**dict(self.edit, actor=43))['status'], 'conflict')
+        self.assertEqual(self.ask(**dict(self.edit, value=dict(enabled=True, seconds=621)))['status'], 'conflict')
+        self.assertNotIn('actor', self.ask(id=self.edit['id']))
+        with closing(sqlite3.connect(self.root / 'var/lib/lsctl/settings/requests.db')) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM requests').fetchone()[0], 32)
+            self.assertEqual(db.execute('SELECT count(*) FROM audit_v1').fetchone()[0], 36)
+            self.assertEqual(db.execute('SELECT owner,actor,prior_revision,validation,activation,applied_revision '
+                                        'FROM audit_v1 WHERE id=?', (self.edit['id'],)).fetchone(),
+                             (config._owner(self.site), 42, before, 'passed', 'verified', digest(flags.read_bytes())))
+
     def test_cache_flags_and_literal_ttl_activate_in_one_operation(self):
         flags = self.live / 'cache-config.conf'
         ttl = self.live / 'cache-ttl.conf'
@@ -456,6 +553,38 @@ class GatekeeperTests(unittest.TestCase):
         self.assertEqual(snapshots[0][ttl.name], b'fastcgi_cache_valid 200 480s;\n')
         self.assertEqual(ttl.read_bytes(), snapshots[0][ttl.name])
         self.assertEqual(len(self.reloads), 1)
+
+    def test_queued_php_receipt_failure_keeps_original_deadline(self):
+        pool = self.root / 'etc/php/8.5/fpm/pool.d/sample.conf'
+        address = self.root / 'run/php/php8.5-sample.sock'
+        pool.parent.mkdir(parents=True)
+        address.parent.mkdir(parents=True)
+        pool.write_text(f'[sample]\nuser=sample\nlisten={address}\nphp_admin_value[disable_functions] = {config.DISABLED_STRICT}\n')
+        artifact = 'php-hardening.json'
+        ask = lambda **fields: config.settings_request(self.root, self.site.user, dict(version=1, **fields))
+
+        def scan():
+            with MaintenanceLock(test_root=self.root) as lock, config.settings_queue(self.root, lock) as db:
+                return config.reconcile_setting(db, self.root, self.angie, self.site, artifact, lock, Path('lint'))
+
+        with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as worker,
+              mock.patch.object(config, 'read_registry', return_value=[self.site]),
+              mock.patch.object(config, '_fpm_revision', return_value=True),
+              mock.patch.object(config, 'validate_fpm_candidates', return_value=True),
+              mock.patch.object(config.time, 'time', return_value=1000) as now):
+            worker.bind(str(address))
+            edit = dict(id='d'*32, actor=37, artifact=artifact, expected=ask(view=artifact)['expected'],
+                        value=dict(mode='benchmark', revert_at=1200))
+            self.assertEqual(ask(**edit)['status'], 'pending')
+            with mock.patch.object(config, '_write_receipt', side_effect=OSError), self.assertRaises(OSError):
+                scan()
+            self.assertEqual(scan()['revert_at'], 1200)
+            self.assertEqual(self.manager.call_count, 2)
+            now.return_value = 1201
+            self.assertEqual(scan()['effective_mode'], 'strict')
+            self.assertEqual(ask(**edit)['status'], 'applied')
+            self.assertEqual(ask(view=artifact)['result']['status'], 'expired')
+            self.assertRaises(ValueError, ask, **dict(edit, id='e'*32))
 
     def test_expired_hardening_failure_leaves_strict_candidate_and_other_receipt(self):
         pool = self.root / 'etc/php/8.5/fpm/pool.d/sample.conf'
@@ -608,6 +737,7 @@ function is_admin() { return true; }
 function is_multisite() { return false; }
 function add_action($hook, $callback) { $GLOBALS['hooks'][$hook] = $callback; }
 function current_user_can($permission) { return $permission === 'manage_options' && $GLOBALS['allowed']; }
+function get_current_user_id() { return 42; }
 function home_url() { return 'https://site.test'; }
 function wp_parse_url($url, $part) { return parse_url($url, $part); }
 function wp_unslash($value) { return $value; }
@@ -644,9 +774,10 @@ submit(['_wpnonce'=>'bad'], 403);
 submit(['expected'=>str_repeat('1',64)], 403);
 submit(['tab'=>'php'], 403);
 submit(['user'=>'another'], 400);
+submit(['actor'=>'another'], 400);
 foreach (['0','604801','1.0','1e3',[],true] as $invalid) submit(['seconds'=>$invalid], 400);
 $url = submit([], 303);
-if ($sent !== ['version'=>1, 'id'=>$id, 'artifact'=>'cache-config.conf', 'expected'=>$expected,
+if ($sent !== ['version'=>1, 'id'=>$id, 'artifact'=>'cache-config.conf', 'expected'=>$expected, 'actor'=>42,
                'value'=>['enabled'=>true, 'seconds'=>3600]]) throw new \Exception('wrong body');
 echo $url;
 """
@@ -714,6 +845,8 @@ echo $url;
         pool = b'php_admin_value[disable_functions] = ' + config.DISABLED_STRICT.encode() + b'\n'
         ask(id='a'*32, artifact='custom-rules.conf', value='# keep\n')
         with closing(sqlite3.connect(self.root / 'var/lib/lsctl/settings/requests.db')) as db, db:
+            db.execute('DROP TABLE audit_v1')
+            db.execute('PRAGMA user_version=0')
             for column in ('expected', 'live'):
                 db.execute('ALTER TABLE requests DROP COLUMN ' + column)
         with mock.patch.object(config, '_pool_identity', return_value=(None, None, pool, None)):
@@ -764,7 +897,7 @@ echo $url;
         self.assertEqual(status(a, 5)['status'], 'unknown')
 
         seen = []
-        def publish(root, angie, site, artifact, body, lock, linter):
+        def publish(root, angie, site, artifact, body, lock, linter, pending=None):
             lock.require_held()
             seen.append((site.user, artifact, body))
             if site == a and artifact == name:
@@ -872,7 +1005,7 @@ echo $url;
         injected = f'''import tenant_config
 os.umask(0o022)
 SCAN_LIMIT = 1
-def publish(root, angie, site, artifact, body, lock, linter):
+def publish(root, angie, site, artifact, body, lock, linter, pending=None):
     lock.require_held()
     (angie / 'tenant-custom' / site.domain / artifact).write_bytes(body)
     with Path({str(self.report)!r}).open('a') as events:

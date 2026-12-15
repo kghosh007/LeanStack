@@ -28,13 +28,14 @@ if __name__ == "__main__":
 from backup import sync_directory
 from db import Site as Site, _valid_domain as _valid_domain, read_registry as read_registry, registry_path as registry_path
 from maintenance import MaintenanceLock
-from recovery import ConfigTransaction, RecoveryRequired, content_metadata, signature, validate_angie_candidates, validate_native_candidates
+from recovery import ConfigTransaction, RecoveryRequired, content_metadata, signature, validate_angie_candidates, validate_native_candidates, write_operation
 
 ARTIFACTS = {"custom-early.conf": "rules", "custom-rules.conf": "rules", "security-headers.conf": "headers",
              "cache-config.conf": "cache", "php-hardening.json": "php"}
 RECEIPT_DIR = ".leanstack-status"
 FPM_BINDINGS = ("effective_mode", "revert_at", "pool_revision", "php_version", "expired_revision")
 WorkerInventory = tuple[tuple[int, ...], set[str]]
+PendingSetting = tuple[sqlite3.Connection, sqlite3.Row]
 CACHE_NAMESPACE = "ls-v2:"
 CACHE_TTL_FILE = "cache-ttl.conf"
 MAX_BYTES = 128 * 1024
@@ -778,10 +779,10 @@ def publish_cloudflare_ranges(root: Path, body: bytes, lock: MaintenanceLock, pr
 
 
 @contextmanager
-def _operation(root: Path, lock: MaintenanceLock, service: str) -> Iterator[ConfigTransaction]:
+def _operation(root: Path, lock: MaintenanceLock, service: str, pending: PendingSetting | None = None) -> Iterator[ConfigTransaction]:
     """Open a configuration transaction under the maintenance lease.
     Why: Failed publication must retain its files for recovery.
-    Args: root selects the host, lock is held and service identifies the affected runtime.
+    Args: root selects the host, lock is held, service identifies the runtime and pending links a queued save.
     How: Create a private workspace, bind the validation scope and retire only known completed or unattempted phases.
     Returns: Yields the transaction. Uncertain operations retain their workspace.
     """
@@ -792,15 +793,35 @@ def _operation(root: Path, lock: MaintenanceLock, service: str) -> Iterator[Conf
     transaction = ConfigTransaction(directory / (service + "-" + uuid.uuid4().hex), lock)
     transaction.record.update({'role': 'tenant-config', 'runtime_scope': 'live',
                                'validation_scope': 'native-php-fpm' if service.startswith('php-') else 'native-angie'})
+    # Retain queued journals through receipt publication and the final SQLite commit.
+    if pending:
+        db, row = pending
+        transaction.record['source_hashes'] = {row["id"]: row["revision"]}
+        changed = db.execute("UPDATE audit_v1 SET recovery=?,activation='started',starts=starts+1,"
+                             "updated_at=CURRENT_TIMESTAMP WHERE owner=? AND id=? AND status='pending' AND starts<?",
+                             (transaction.directory.name, row["owner"], row["id"], MAX_APPLY_ATTEMPTS))
+        if changed.rowcount != 1:
+            raise RecoveryRequired("Unconfirmed setting attempt")
+        db.commit()
     try:
         yield transaction
     finally:
-        if transaction.record['phase'] in {'active', 'configuration_restored', 'validation_failed', 'staging'}:
-            try:
-                shutil.rmtree(transaction.directory)
-                sync_directory(directory)
-            except OSError:
-                print('Gatekeeper could not retire a completed configuration workspace', file=sys.stderr)
+        if not pending and transaction.record['phase'] in {'active', 'configuration_restored', 'validation_failed', 'staging'}:
+            _retire_operation(transaction.directory)
+
+
+def _retire_operation(directory: Path) -> None:
+    """Remove a settled transaction.
+    Why: Only unconfirmed publication needs private before images.
+    Args: directory is the owned workspace after durable settlement.
+    How: Delete its contents and sync the parent, reporting a cleanup failure without replay.
+    Returns: None.
+    """
+    try:
+        shutil.rmtree(directory)
+        sync_directory(directory.parent)
+    except OSError:
+        print('Gatekeeper could not retire completed configuration workspace', file=sys.stderr)
 
 
 def _check_outstanding(root: Path, service: str) -> None:
@@ -893,10 +914,11 @@ def _angie_targets(root: Path, angie: Path, site: Site, artifact: str, body: byt
     return expected
 
 
-def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes, lock: MaintenanceLock, linter: Path) -> None:
+def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes, lock: MaintenanceLock, linter: Path,
+                 pending: PendingSetting | None = None) -> None:
     """Publish an allowlisted tenant Angie revision.
     Why: An accepted draft requires native validation and a verified reload.
-    Args: root and angie select the host configuration, site and artifact identify the setting, body holds its bytes, lock is held and linter selects the validator.
+    Args: root and angie select the host, site and artifact identify the setting, body holds its bytes, lock is held, linter checks policy and pending binds the queue.
     How: Stage tenant files and a generation marker, validate the staged view and confirm activation or rollback.
     Returns: None when the revision serves traffic. Validation and recovery errors propagate.
     """
@@ -909,7 +931,7 @@ def _apply_angie(root: Path, angie: Path, site: Site, artifact: str, body: bytes
         raise GateError("include_unconfirmed") from error
     marker = _trusted(root, angie / "http.d" / MARKER_FILE, missing=True)
     expected = _angie_targets(root, angie, site, artifact, body, live_path, virtual_host)
-    with _operation(root, lock, "angie") as transaction:
+    with _operation(root, lock, "angie", pending) as transaction:
         transaction.record['unchanged_files'] = {str(virtual_host): signature(virtual_host)}
         for target, content in expected.items():
             transaction.stage(target, content)
@@ -1162,10 +1184,11 @@ def _fpm_revision(socket_path: Path, probe: Path, nonce: bytes, disabled: set[st
     return {value.strip() for value in values.split(",") if value.strip()} == disabled
 
 
-def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: MaintenanceLock, *, expiring: bool = False) -> str:
+def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: MaintenanceLock, *, expiring: bool = False,
+               pending: PendingSetting | None = None, verify_only: bool = False) -> str:
     """Apply the selected site's hardening mode and observe it through FPM.
     Why: A relaxed or strict policy change needs both pool ownership and runtime proof.
-    Args: root and angie select the host, site identifies the pool, mode selects the policy, lock is held and expiring requests strict expiry handling.
+    Args: root and angie select the host, site identifies the pool, mode selects policy, lock is held, expiring forces strict handling, pending binds the queue and verify_only forbids edits during recovery.
     How: Probe the original, stage and validate a targeted change, then reload and confirm the selected worker.
     Returns: Digest of the effective pool bytes. Unconfirmed activation raises an error.
     """
@@ -1177,7 +1200,11 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: Maintenance
         raise GateError("managed_shared_php_update_unavailable")
     service = f"php{site.php}-fpm"
     operation_service = f'php-{site.id}'
-    _check_outstanding(root, operation_service)
+    if verify_only:
+        if before != expected:
+            raise RecoveryRequired("Pool does not match the interrupted setting")
+    else:
+        _check_outstanding(root, operation_service)
     directory = _trusted(root, _artifact_receipt(angie, site, "php-hardening.json").parent, missing=True)
     directory.mkdir(mode=0o755, exist_ok=True)
     nonce = uuid.uuid4().hex.encode()
@@ -1186,13 +1213,14 @@ def _apply_fpm(root: Path, angie: Path, site: Site, mode: str, lock: Maintenance
         stream.flush()
         os.fchmod(stream.fileno(), 0o644)
         probe = Path(stream.name)
-        if not _fpm_revision(socket_path, probe, nonce, before):
+        if not _fpm_revision(socket_path, probe, nonce, before) and not (
+                verify_only and _await_probe(lambda: _fpm_revision(socket_path, probe, nonce, before))):
             raise GateError("php_activation_unconfirmed")
         if before == expected:
             return _digest(body)
         desired = ",".join(sorted(expected)).encode()
         candidate = body[:directive.start(1)] + desired + body[directive.end(1):]
-        with _operation(root, lock, operation_service) as transaction:
+        with _operation(root, lock, operation_service, pending) as transaction:
             def reload() -> bool:
                 """Confirm the pool configuration following activation or rollback.
                 Why: The desired function set depends on the publication phase.
@@ -1384,10 +1412,30 @@ def settings_queue(root: Path, lock: MaintenanceLock, *, create: bool = False) -
                 reason TEXT, attempts INTEGER DEFAULT 0, applied_revision TEXT, expected TEXT, live TEXT, UNIQUE(owner,id))""")
             db.execute("CREATE INDEX slots ON requests(owner,artifact,seq)")
             db.execute("CREATE INDEX pending ON requests(status) WHERE status='pending'")
-        elif create and "expected" not in {row[1] for row in db.execute("PRAGMA table_info(requests)")}:
+        elif "expected" not in {row[1] for row in db.execute("PRAGMA table_info(requests)")}:
             db.execute("BEGIN")
             db.execute("ALTER TABLE requests ADD COLUMN expected TEXT")
             db.execute("ALTER TABLE requests ADD COLUMN live TEXT")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            if not db.in_transaction:
+                db.execute("BEGIN")
+            db.execute("""CREATE TABLE audit_v1 (
+                owner TEXT NOT NULL, id TEXT NOT NULL, actor INTEGER, artifact TEXT NOT NULL,
+                revision TEXT NOT NULL, expected TEXT, prior_revision TEXT, applied_revision TEXT,
+                status TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                validation TEXT NOT NULL DEFAULT 'pending', activation TEXT NOT NULL DEFAULT 'pending',
+                recovery TEXT, starts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(owner,id)) WITHOUT ROWID""")
+            db.execute("""INSERT INTO audit_v1(owner,id,artifact,revision,expected,prior_revision,applied_revision,
+                          status,reason,attempts,validation,activation,created_at,updated_at)
+                          SELECT owner,id,artifact,revision,expected,live,applied_revision,status,reason,attempts,
+                          'legacy','legacy',NULL,NULL FROM requests""")
+            db.execute("PRAGMA user_version=1")
+            db.commit()
+        elif version != 1:
+            raise GateError("status_unavailable")
         yield db
 
 
@@ -1426,9 +1474,8 @@ def _admin_body(artifact: str, value: object) -> bytes:
         if value == {"mode": "strict"}:
             return b'{"mode":"strict"}'
         expiry = value.get("revert_at")
-        now = int(time.time())
         if (set(value) == {"mode", "revert_at"} and value["mode"] == "benchmark"
-                and type(expiry) is int and now < expiry <= now + 86400):
+                and type(expiry) is int and 0 < expiry < 2**63):
             return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     raise ValueError("Invalid settings")
 
@@ -1473,7 +1520,8 @@ def _admin_view(db: sqlite3.Connection | None, root: Path, site: Site, artifact:
     expected = _digest(json.dumps(generation).encode())
     selected = latest
     if key and db is not None:
-        selected = db.execute(query + " AND id=?", (owner, artifact, key)).fetchone()
+        selected = db.execute(f"SELECT {RESULT_FIELDS} FROM audit_v1 WHERE owner=? AND artifact=? AND id=?",
+                              (owner, artifact, key)).fetchone()
     result = dict(selected) if selected else {"status": "unknown" if key else "none"}
     if result["status"] == "applied":
         receipt = _read_receipt(root, _artifact_receipt(angie, site, artifact), site, artifact)
@@ -1507,8 +1555,12 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
         if view not in ADMIN_SETTINGS or set(request) not in ({"version", "view"}, {"version", "view", "id"}):
             raise ValueError("Invalid settings view")
     elif set(request) not in ({"version", "id"}, {"version", "id", "artifact", "value"},
-                              {"version", "id", "artifact", "value", "expected"}):
+                              {"version", "id", "artifact", "value", "expected"},
+                              {"version", "id", "artifact", "value", "expected", "actor"}):
         raise ValueError("Invalid settings request")
+    actor = request.get("actor")
+    if "actor" in request and (type(actor) is not int or not 0 < actor < 2**63):
+        raise ValueError("Invalid WordPress user ID")
     if "id" in request and (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)):
         raise ValueError("Invalid request ID")
     artifact = request.get("artifact")
@@ -1539,14 +1591,19 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
             unknown: dict[str, object] = {"id": key, "status": "unknown"}
             if db is None:
                 return unknown
-            prior = db.execute("SELECT * FROM requests WHERE owner=? AND id=?", (owner, key)).fetchone()
+            prior = db.execute("SELECT * FROM audit_v1 WHERE owner=? AND id=?", (owner, key)).fetchone()
             if prior is not None:
                 if body is not None and (prior["revision"] != _digest(body) or prior["artifact"] != artifact
-                                         or prior["expected"] != expected):
+                                         or prior["expected"] != expected or prior["actor"] != actor):
                     return {"id": key, "status": "conflict"}
                 return {field: prior[field] for field in RESULT_FIELDS.split(",")}
             if body is None or not isinstance(artifact, str):
                 return unknown
+            # Replays of an expired benchmark return its existing result without renewing the deadline.
+            if expected is not None and artifact == "php-hardening.json" and "revert_at" in request["value"]:
+                now = int(time.time())
+                if not now < request["value"]["revert_at"] <= now + 86400:
+                    raise ValueError("Invalid benchmark expiry")
             baseline = _inbox_revision(root, site, artifact)
             live = None
             if expected is not None:
@@ -1559,6 +1616,8 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
             registered = {_owner(item) for item in sites}
             for row in pending:
                 if row["owner"] not in registered:
+                    db.execute("UPDATE audit_v1 SET status='conflict',reason='registration_changed',"
+                               "updated_at=CURRENT_TIMESTAMP WHERE owner=? AND id=?", (row["owner"], row["id"]))
                     db.execute("DELETE FROM requests WHERE owner=?", (row["owner"],))
             pending = [row for row in pending if row["owner"] in registered]
             own = [row for row in pending if row["owner"] == owner]
@@ -1567,13 +1626,157 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
                 reason = "site_limit" if len(own) >= SITE_LIMIT else "host_limit"
                 return {"id": key, "status": "busy", "reason": reason}
             if old:
+                audit = db.execute("SELECT activation FROM audit_v1 WHERE owner=? AND id=?", (owner, old)).fetchone()
+                if not audit or audit["activation"] in ("started", "recovering"):
+                    return {"id": key, "status": "busy", "reason": "activation_pending"}
+                db.execute("UPDATE audit_v1 SET status='superseded',reason='newer_request',updated_at=CURRENT_TIMESTAMP,"
+                           "validation=CASE validation WHEN 'pending' THEN 'skipped' ELSE validation END,"
+                           "activation=CASE activation WHEN 'pending' THEN 'skipped' ELSE activation END WHERE owner=? AND id=?", (owner, old))
                 db.execute("UPDATE requests SET status='superseded',body=NULL WHERE owner=? AND id=?", (owner, old))
+            db.execute("INSERT INTO audit_v1(owner,id,actor,artifact,revision,expected,prior_revision,status) "
+                       "VALUES(?,?,?,?,?,?,?,'pending')", (owner, key, actor, artifact, _digest(body), expected, live))
             db.execute("INSERT INTO requests(owner,id,artifact,revision,body,baseline,expected,live,status) "
                        "VALUES(?,?,?,?,?,?,?,?,'pending')",
                        (owner, key, artifact, _digest(body), body, baseline, expected, live))
             db.execute("DELETE FROM requests WHERE seq IN (SELECT seq FROM requests WHERE owner=? AND artifact=? "
                        "ORDER BY seq DESC LIMIT -1 OFFSET ?)", (owner, artifact, HISTORY_LIMIT))
             return {"id": key, "status": "pending", "revision": _digest(body), "supersedes": old}
+
+
+def _setting_workspace(root: Path, site: Site, audit: sqlite3.Row) -> Path:
+    """Resolve one private transaction from the leased audit row.
+    Why: A saved reference cannot grant authority over another service or a parent directory.
+    Args: root selects the host, site is registered and audit supplies the artifact and journal basename.
+    How: Check the exact service prefix, random suffix and operator ownership.
+    Returns: The confined path. Missing or malformed evidence stops recovery.
+    """
+    service = f"php-{site.id}" if audit["artifact"] == "php-hardening.json" else "angie"
+    name = audit["recovery"]
+    if not isinstance(name, str) or not re.fullmatch(service + "-[0-9a-f]{32}", name):
+        raise GateError("status_unavailable")
+    return _trusted(root, root / "var/backups/lsctl/operations/tenant-config" / name)
+
+
+def _recover_setting(root: Path, angie: Path, site: Site, lock: MaintenanceLock,
+                     db: sqlite3.Connection, row: sqlite3.Row, audit: sqlite3.Row) -> TenantReceipt | None:
+    """Resume the exact publication interrupted before queue settlement.
+    Why: The installed digest can legitimately differ from the form baseline after a rename.
+    Args: root and angie select the host, site is registered, lock is held, db owns row and audit binds its attempt.
+    How: Check journal scope, restore partial writes or prove a complete generation on disk and in service.
+    Returns: A verified receipt or None for a safe new attempt. Ambiguity preserves the journal for review.
+    """
+    directory = _setting_workspace(root, site, audit)
+    transaction = ConfigTransaction.load(directory, lock)
+    record = transaction.record
+    phase = record["phase"]
+    if phase in {"staging", "validated", "validation_failed"} and not transaction.publication_attempted():
+        return None
+    artifact, revision = row["artifact"], row["revision"]
+    php = artifact == "php-hardening.json"
+    if (record.get("role") != "tenant-config" or record.get("runtime_scope") != "live"
+            or record.get("validation_scope") != ("native-php-fpm" if php else "native-angie")
+            or record.get("source_hashes") != {row["id"]: revision} or record["links"] or record["new_directories"]):
+        raise RecoveryRequired("Unexpected settings journal")
+    if phase == "configuration_restored":
+        return None
+    files = {Path(item["path"]): item for item in record["files"]}
+    marker = angie / "http.d" / MARKER_FILE
+    if php:
+        fpm, pool, _, _ = _pool_identity(root, site)
+        if set(files) != {pool}:
+            raise RecoveryRequired("Unexpected pool")
+        if phase == "publishing" and signature(pool) == files[pool]["before"]:
+            return None
+    else:
+        from deployment import resolve_managed_vhost
+        vhost = _trusted(root, resolve_managed_vhost(angie, site.domain))
+        target = angie / "tenant-custom" / site.domain / artifact
+        wanted = _angie_targets(root, angie, site, artifact, row["body"], target, vhost)
+        if (set(files) != {*wanted, marker} or record.get("unchanged_files") != {str(vhost): signature(vhost)}
+                or any(files[path]["candidate"]["sha256"] != _digest(data) for path, data in wanted.items())):
+            raise RecoveryRequired("Unexpected configuration")
+        if phase in {"publishing", "publication_failed", "restoring_configuration"}:
+            recover_angie(root, directory.name, lock)
+            return None
+    if phase not in {"published", "activating", "active", "publishing"} or len(files) != len(record["files"]):
+        raise RecoveryRequired("Unexpected publication phase")
+
+    def verify_files() -> None:
+        """Confirm every target before and after the service probe.
+        Why: An operator can change a file during a reload.
+        Args: None.
+        How: Compare the content and metadata of all published files and unchanged dependencies.
+        Returns: None on a complete match. Drift stops recovery.
+        """
+        for path, item in files.items():
+            expected = item["candidate"].copy()
+            expected["uid"], expected["gid"] = item["owner"]
+            if not item["publish_attempted"] or content_metadata(signature(path)) != content_metadata(expected):
+                raise RecoveryRequired("Published file changed")
+        if any(signature(path) != before for path, before in record.get("unchanged_files", {}).items()):
+            raise RecoveryRequired("Publication input changed")
+
+    verify_files()
+    receipt = _artifact_receipt(angie, site, artifact)
+    previous = _read_receipt(root, receipt, site, artifact)
+    if previous.get("status") == "recovery_required":
+        raise RecoveryRequired("Unsettled receipt")
+    # One recovery reload at most. A second interruption permits observation only.
+    reload_needed = phase != "active" and audit["activation"] != "recovering"
+    if reload_needed:
+        db.execute("UPDATE audit_v1 SET activation='recovering',updated_at=CURRENT_TIMESTAMP WHERE owner=? AND id=?",
+                   (row["owner"], row["id"]))
+        db.commit()
+    extra: dict[str, str | int | None] = {}
+    reason = "applied"
+    if php:
+        mode, expiry, reason = _parse_hardening(row["body"], int(time.time()))
+        if reason == "benchmark_expired" and _admin_policy(root, angie, site, artifact)[0]["mode"] == "benchmark":
+            if not transaction.rollback(
+                    lambda _: validate_fpm_candidates(root, fpm, site.php, {}, directory),
+                    lambda _: _service_call("reload", f"php{site.php}-fpm") and bool(
+                        _apply_fpm(root, angie, site, "strict", lock, verify_only=True))):
+                raise RecoveryRequired("Expired pool recovery unconfirmed")
+            return None
+        if reload_needed and not (validate_fpm_candidates(root, fpm, site.php, {}, directory)
+                                  and _service_call("reload", f"php{site.php}-fpm")):
+            raise RecoveryRequired("Pool reload unconfirmed")
+        pool_revision = _apply_fpm(root, angie, site, mode, lock, verify_only=True)
+        extra.update(effective_mode=mode, revert_at=expiry, php_version=site.php, pool_revision=pool_revision,
+                     expired_revision=revision if reason == "benchmark_expired" else previous.get("expired_revision"))
+    else:
+        token = read_angie_revision(root, marker)
+        if not token or (reload_needed and (validate_angie_candidates(
+                angie, {}, directory, includes=(vhost, *files)).returncode or not reload_angie_revision(root, marker, token))):
+            raise RecoveryRequired("Reload unconfirmed")
+        if not active_angie_revision(token):
+            raise RecoveryRequired("Generation unconfirmed")
+    verify_files()
+    if phase != "active":
+        record["phase"] = "active"
+        write_operation(directory, "operation.json", record, lock)
+    if previous.get("revision") == revision and previous.get("status") == "applied" and all(
+            previous.get(key) == value for key, value in extra.items()):
+        return previous
+    return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", reason, retain_applied=False, **extra)
+
+
+def _settle_setting(db: sqlite3.Connection, row: sqlite3.Row, status: str, reason: str,
+                    validation: str, activation: str, receipt: TenantReceipt | None = None) -> None:
+    """Settle queue capacity and public and private results in a single commit.
+    Why: Evicting a queue row must never permit conflicting reuse of its ID.
+    Args: db owns row, status and reason are public codes, validation and activation are host outcomes and receipt supplies observed evidence.
+    How: Retain a body only for pending work and update the corresponding durable record.
+    Returns: None after commit. Storage failures propagate.
+    """
+    attempts = receipt.get("attempts", 0) if receipt else row["attempts"]
+    applied = receipt.get("applied_revision") if receipt else row["applied_revision"]
+    db.execute("UPDATE requests SET status=?,reason=?,attempts=?,applied_revision=?,body=? WHERE seq=?",
+               (status, reason, attempts, applied, row["body"] if status == "pending" else None, row["seq"]))
+    db.execute("UPDATE audit_v1 SET status=?,reason=?,attempts=?,applied_revision=?,validation=?,activation=?,"
+               "updated_at=CURRENT_TIMESTAMP WHERE owner=? AND id=?",
+               (status, reason, attempts, applied, validation, activation, row["owner"], row["id"]))
+    db.commit()
 
 
 def reconcile_setting(db: sqlite3.Connection | None, root: Path, angie: Path, site: Site, artifact: str,
@@ -1593,50 +1796,76 @@ def reconcile_setting(db: sqlite3.Connection | None, root: Path, angie: Path, si
         unchanged = _inbox_revision(root, site, artifact) == row["baseline"]
     except (GateError, OSError):
         unchanged = False
-    if not unchanged:
-        if row["status"] == "pending":
-            db.execute("UPDATE requests SET status='conflict',reason='inbox_changed',body=NULL WHERE seq=?", (row["seq"],))
-            db.commit()
-        return reconcile_artifact(root, angie, site, artifact, lock, linter)
     if row["status"] != "pending":
+        if not unchanged and row["status"] != "recovery_required":
+            return reconcile_artifact(root, angie, site, artifact, lock, linter)
         if artifact == "php-hardening.json":
             return expire_hardening(root, angie, site, lock) or None
         return None
     body = row["body"]
-    if not isinstance(body, bytes) or len(body) > MAX_BYTES or _digest(body) != row["revision"]:
+    audit = db.execute("SELECT * FROM audit_v1 WHERE owner=? AND id=?", (row["owner"], row["id"])).fetchone()
+    if (not isinstance(body, bytes) or len(body) > MAX_BYTES or _digest(body) != row["revision"]
+            or not audit or audit["status"] != "pending" or audit["artifact"] != artifact
+            or audit["revision"] != row["revision"] or audit["expected"] != row["expected"]):
         raise GateError("status_unavailable")
-    if "expected" in row.keys() and row["expected"] is not None:
+    record = None
+    if audit["activation"] in ("started", "recovering"):
         try:
-            matches = row["live"] == _admin_policy(root, angie, site, artifact)[1]
-        except (GateError, OSError, ValueError):
-            matches = False
-        if not matches:
-            db.execute("UPDATE requests SET status='conflict',reason='policy_changed',body=NULL WHERE seq=?", (row["seq"],))
+            record = _recover_setting(root, angie, site, lock, db, row, audit)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            _settle_setting(db, row, "recovery_required", "recovery_required", "unconfirmed", "unconfirmed")
+            raise GateError("recovery_required") from None
+        if not record:
+            db.execute("UPDATE audit_v1 SET activation='restored',updated_at=CURRENT_TIMESTAMP WHERE owner=? AND id=?",
+                       (row["owner"], row["id"]))
             db.commit()
+            _retire_operation(_setting_workspace(root, site, audit))
+    if not record:
+        if not unchanged:
+            _settle_setting(db, row, "conflict", "inbox_changed", "skipped", "skipped")
+            return reconcile_artifact(root, angie, site, artifact, lock, linter)
+        if row["expected"] is not None:
+            try:
+                matches = row["live"] == _admin_policy(root, angie, site, artifact)[1]
+            except (GateError, OSError, ValueError):
+                matches = False
+            if not matches:
+                _settle_setting(db, row, "conflict", "policy_changed", "skipped", "skipped")
+                return None
+        if audit["starts"] >= MAX_APPLY_ATTEMPTS:
+            _settle_setting(db, row, "failed", "attempt_limit", "unconfirmed", "restored")
             return None
-    record = reconcile_artifact(root, angie, site, artifact, lock, linter, submitted=body)
+        record = reconcile_artifact(root, angie, site, artifact, lock, linter, submitted=body, pending=(db, row))
     if not record:
         raise GateError("status_unavailable")
-    attempts = record.get("attempts", 0)
-    status = record["status"]
-    if status in {"failed", "unconfirmed"} and attempts < MAX_APPLY_ATTEMPTS and record["reason"] not in STOP_REASONS:
+    audit = db.execute("SELECT * FROM audit_v1 WHERE owner=? AND id=?", (row["owner"], row["id"])).fetchone()
+    status, reason = record["status"], record["reason"]
+    validation = "passed" if status == "applied" else "rejected" if reason in STOP_REASONS else "unconfirmed"
+    activation = "verified" if status == "applied" else "skipped" if reason in STOP_REASONS else "unconfirmed"
+    if status in {"failed", "unconfirmed"} and reason not in STOP_REASONS and max(
+            record.get("attempts", 0), audit["starts"]) < MAX_APPLY_ATTEMPTS:
         status = "pending"
-    db.execute("UPDATE requests SET status=?,reason=?,attempts=?,applied_revision=?,body=? WHERE seq=?",
-               (status, record["reason"], attempts, record["applied_revision"], body if status == "pending" else None, row["seq"]))
-    db.commit()
+    _settle_setting(db, row, status, reason, validation, activation, record)
+    if audit["activation"] in ("started", "recovering") and status != "recovery_required":
+        _retire_operation(_setting_workspace(root, site, audit))
     return record
 
 
-def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock: MaintenanceLock, linter: Path, *, retry: bool = False, submitted: bytes | None = None) -> TenantReceipt | None:
+def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock: MaintenanceLock, linter: Path, *, retry: bool = False, submitted: bytes | None = None,
+                       pending: PendingSetting | None = None) -> TenantReceipt | None:
     """Apply one allowlisted revision, independent of other submissions and notices.
     Why: Each setting needs an independently verifiable acceptance or rejection.
-    Args: root and angie select the host, site and artifact identify the setting, lock is held, linter selects the policy checker, retry permits replay and submitted supplies an admitted snapshot.
+    Args: root and angie select the host, site and artifact identify the setting, lock is held, linter checks policy, retry permits replay, submitted supplies admitted bytes and pending binds the audit.
     How: Read the current receipt and draft, reuse proven state or stage and verify the requested change.
     Returns: The resulting receipt or None for an absent draft. Invalid prior evidence stops publication.
     """
     is_php = artifact == "php-hardening.json"
     receipt = _artifact_receipt(angie, site, artifact)
     previous = expire_hardening(root, angie, site, lock) if is_php else _read_receipt(root, receipt, site, artifact)
+    if pending and previous.get("applied_revision"):
+        db, row = pending
+        db.execute("UPDATE audit_v1 SET prior_revision=? WHERE owner=? AND id=? AND prior_revision IS NULL",
+                   (previous["applied_revision"], row["owner"], row["id"]))
     if previous.get("status") == "recovery_required":
         return previous
     body = submitted if submitted is not None else read_candidate(root, selected_inbox(root, site) / artifact)
@@ -1661,15 +1890,17 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
             mode, expiry, reason = _parse_hardening(body, int(time.time()))
             if previous.get('expired_revision') == revision:
                 mode, expiry, reason = 'strict', 0, 'benchmark_expired'
-            pool_revision = _apply_fpm(root, angie, site, mode, lock, expiring=reason == "benchmark_expired")
-            return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", reason,
-                                  effective_mode=mode, revert_at=expiry, php_version=site.php, pool_revision=pool_revision,
-                                  expired_revision=revision if reason == 'benchmark_expired' else previous.get('expired_revision'))
-        _apply_angie(root, angie, site, artifact, body, lock, linter)
+            pool_revision = _apply_fpm(root, angie, site, mode, lock, expiring=reason == "benchmark_expired", pending=pending)
+        else:
+            _apply_angie(root, angie, site, artifact, body, lock, linter, pending)
     except (GateError, RecoveryRequired, OSError, RuntimeError, ValueError) as error:
         status, reason = _failure(error, artifact)
         return _write_receipt(root, receipt, site, artifact, revision, previous, status, reason,
                               attempts=min(attempts + 1, MAX_APPLY_ATTEMPTS))
+    if is_php:
+        return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", reason,
+                              effective_mode=mode, revert_at=expiry, php_version=site.php, pool_revision=pool_revision,
+                              expired_revision=revision if reason == 'benchmark_expired' else previous.get('expired_revision'))
     return _write_receipt(root, receipt, site, artifact, revision, previous, "applied", "applied")
 
 

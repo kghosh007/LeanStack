@@ -28,7 +28,7 @@ TEMPLATE = BRIDGE + ".tpl"
 LIMIT = 1024 * 1024
 # Only reviewed entry points can establish a loader-free static inventory.
 SIBLINGS = {
-    "leanstack-settings.php": "2cf66b1ce8c2605d4edfb6107c3865ea413ade54e6f54dc02e1852cfe201f813",
+    "leanstack-settings.php": "61e522be983fdb4b84d637453e627452b3265568eddf3397f6e85e5fb2e9fb81",
     "leanstack-page-cache.php": "24a1bf47f1d28db9e2ddffe7fba1eb0b49970df86bcb774a40d5fc0ce70453f0",
     "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
     "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",
@@ -224,8 +224,8 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
                         raise ValueError("additional MU loader needs review")
                     sibling = read_candidate(root, path, limit=LIMIT)
                     accepted = {SIBLINGS[entry.name]}
-                    if entry.name == "leanstack-page-cache.php":
-                        accepted.update(prior_template_digests("leanstack-page-cache.php.tpl"))
+                    if entry.name in {"leanstack-page-cache.php", "leanstack-settings.php"}:
+                        accepted.update(prior_template_digests(entry.name + ".tpl"))
                     if sibling is None or hashlib.sha256(sibling).hexdigest() not in accepted:
                         raise ValueError("unreviewed MU entry point")
         finally:

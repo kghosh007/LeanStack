@@ -104,7 +104,7 @@ function save(): void {
 	if ( ! $value ) {
 		wp_die( 'Settings rejected. Check the fields and allowed values.', '', array( 'response' => 400, 'back_link' => true ) );
 	}
-	$reply = exchange( array( 'id' => $id, 'artifact' => POLICIES[ $tab ], 'expected' => $expected, 'value' => $value ) );
+	$reply = exchange( array( 'id' => $id, 'artifact' => POLICIES[ $tab ], 'expected' => $expected, 'actor' => get_current_user_id(), 'value' => $value ) );
 	$status = $reply['status'];
 	if ( in_array( $status, array( 'busy', 'rejected', 'conflict' ), true ) ) {
 		$codes = array( 'busy' => 503, 'rejected' => 400, 'conflict' => 409 );

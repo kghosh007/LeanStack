@@ -72,6 +72,15 @@ class SystemdFileTests(unittest.TestCase):
         self.assertIn(b'Type=exec\n', candidate)
         self.assertIn(b'RuntimeMaxSec=1800\n', candidate)
         old = candidate.replace(b'Type=exec', b'Type=oneshot').replace(b'RuntimeMaxSec=1800\n', b'')
+        self.check_shipped_unit(name, candidate, old)
+
+    def test_cf_sync_migrates_only_the_shipped_one_minute_timeout_without_receipt(self):
+        name = 'cp-cf-sync.service'
+        candidate = (self.source.parent / name).read_bytes()
+        old = candidate.split(b'# Allow the candidate', 1)[0] + b'TimeoutSec=60\n'
+        self.check_shipped_unit(name, candidate, old)
+
+    def check_shipped_unit(self, name, candidate, old):
         self.target.mkdir(parents=True)
         live = self.target / name
         live.write_bytes(old + b'# operator\n')

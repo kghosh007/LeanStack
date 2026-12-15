@@ -27,8 +27,11 @@ BACKGROUND_UNITS = ("cp-cron.timer", "cp-cf-sync.timer", "ls-gatekeeper.service"
 REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
                   "ls-watcher.service", "ls-autoupdate.service")
 SHARED_MASTER_UNIT = "ls-shared-fpm@.service"
-# The efca226 installer shipped this oneshot before recording unit provenance.
-LEGACY_UNIT_DIGESTS = {"ls-autoupdate.service": "e8f858a33c1bd898129398d36a04562b236f53ca8baf3e30d5a8cc1730901302"}
+# Shipped units on hosts without a provenance receipt (efca226 and bb4e9b4).
+LEGACY_UNIT_DIGESTS = {
+    "ls-autoupdate.service": "e8f858a33c1bd898129398d36a04562b236f53ca8baf3e30d5a8cc1730901302",
+    "cp-cf-sync.service": "554eb8022161fdffbed367d74166b027c3b87122d7d367537ec7259146214d95",
+}
 UNIT_ALIASES = {"cp-gatekeeper.service": "ls-gatekeeper.service",
                 "ls-cron.service": "cp-cron.service", "ls-cron.timer": "cp-cron.timer"}
 

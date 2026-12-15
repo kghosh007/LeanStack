@@ -129,7 +129,7 @@ server {{
                 with cron.host_lock(self.root):
                     pass
             self.assertEqual(calls, ['leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php',
-                                     'wp-config.php'])
+                                     'leanstack-settings.php', 'wp-config.php'])
             self.assertFalse((self.plugins / deployment.LEGACY_BRIDGE).exists())
             return True
 
@@ -168,6 +168,14 @@ server {{
             self.upgrader.sync_binaries()
         self.assert_unpublished()
         self.assertTrue(cron_file.is_file())
+
+    def test_settings_rollout_refuses_operator_changes(self):
+        custom = self.plugins / 'leanstack-settings.php'
+        custom.write_bytes(b'<?php // operator plugin')
+        with self.assertRaisesRegex(RuntimeError, 'Unknown customized MU-plugin'):
+            self.upgrader.sync_binaries()
+        self.assertEqual(custom.read_bytes(), b'<?php // operator plugin')
+        self.assert_unpublished()
 
     def test_missing_helper_leaves_caller_unchanged(self) -> None:
         """Reject an incomplete independent MU payload before changing the site's cron configuration."""

@@ -2661,7 +2661,7 @@ www-data hard nofile 65535
         deployment_helper()
         import deployment
         order = {'leanstack-cron.php': 0, 'leanstack-holepunch.php': 1, 'leanstack-page-cache.php': 2,
-                 'wp-config.php': 3}
+                 'leanstack-settings.php': 3, 'wp-config.php': 4}
         updated = []
         for path, (before, after, owner, domain) in sorted(files.items(), key=lambda entry: order[entry[0].name]):
             if before == after:

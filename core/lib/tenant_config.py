@@ -1381,9 +1381,13 @@ def settings_queue(root: Path, lock: MaintenanceLock, *, create: bool = False) -
             db.execute("""CREATE TABLE requests (
                 seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, id TEXT NOT NULL, artifact TEXT NOT NULL,
                 revision TEXT NOT NULL, body BLOB, baseline TEXT, status TEXT NOT NULL,
-                reason TEXT, attempts INTEGER DEFAULT 0, applied_revision TEXT, UNIQUE(owner,id))""")
+                reason TEXT, attempts INTEGER DEFAULT 0, applied_revision TEXT, expected TEXT, live TEXT, UNIQUE(owner,id))""")
             db.execute("CREATE INDEX slots ON requests(owner,artifact,seq)")
             db.execute("CREATE INDEX pending ON requests(status) WHERE status='pending'")
+        elif create and "expected" not in {row[1] for row in db.execute("PRAGMA table_info(requests)")}:
+            db.execute("BEGIN")
+            db.execute("ALTER TABLE requests ADD COLUMN expected TEXT")
+            db.execute("ALTER TABLE requests ADD COLUMN live TEXT")
         yield db
 
 
@@ -1401,6 +1405,93 @@ def _inbox_revision(root: Path, site: Site, artifact: str) -> str | None:
     return _digest(f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:".encode() + body)
 
 
+ADMIN_SETTINGS = ("cache-config.conf", "php-hardening.json")
+RESULT_FIELDS = "id,artifact,revision,status,reason,attempts,applied_revision"
+
+
+def _admin_body(artifact: str, value: object) -> bytes:
+    """Render an allowlisted form submission.
+    Why: A settings form cannot submit service directives or select a file.
+    Args: artifact names a managed policy and value is untrusted JSON.
+    How: Check exact keys and scalar types before generating the existing native candidate.
+    Returns: Canonical candidate bytes or ValueError for an unsupported change.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("Invalid settings")
+    if artifact == "cache-config.conf" and set(value) == {"enabled", "seconds"}:
+        enabled, seconds = value["enabled"], value["seconds"]
+        if type(enabled) is bool and type(seconds) is int and MIN_TTL <= seconds <= MAX_TTL:
+            return f"set $site_cache_enabled {int(enabled)};\nset $site_cache_ttl {seconds}s;\n".encode()
+    if artifact == "php-hardening.json":
+        if value == {"mode": "strict"}:
+            return b'{"mode":"strict"}'
+        expiry = value.get("revert_at")
+        now = int(time.time())
+        if (set(value) == {"mode", "revert_at"} and value["mode"] == "benchmark"
+                and type(expiry) is int and now < expiry <= now + 86400):
+            return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    raise ValueError("Invalid settings")
+
+
+def _admin_policy(root: Path, angie: Path, site: Site, artifact: str) -> tuple[dict[str, object], str]:
+    """Read only the editable policy and fingerprint its installed files.
+    Why: An administrator must see an operator's intervening change before replacing it.
+    Args: root and angie select the host, site is registered and artifact identifies one admin tab.
+    How: Check the managed include pair or the registered FPM pool and extract bounded controls.
+    Returns: Public values and a digest of the installed bytes. Ambiguous files stop the edit.
+    """
+    if artifact == "cache-config.conf":
+        directory = angie / "tenant-custom" / site.domain
+        body = read_candidate(root, _trusted(root, directory / artifact))
+        ttl = read_candidate(root, _trusted(root, directory / CACHE_TTL_FILE))
+        if body is None:
+            raise GateError("status_unavailable")
+        policy = parse_cache_config(body)
+        if ttl != render_cache_ttl(policy).encode():
+            raise GateError("status_unavailable")
+        return {"enabled": policy.enabled, "seconds": policy.seconds}, _digest(body)
+    pool = _pool_identity(root, site)[2]
+    disabled, _ = _disabled_functions(pool)
+    strict = {"curl_multi_exec", "parse_ini_file"} <= disabled
+    return {"mode": "strict" if strict else "benchmark"}, _digest(pool)
+
+
+def _admin_view(db: sqlite3.Connection | None, root: Path, site: Site, artifact: str,
+                baseline: str | None, key: str | None) -> tuple[dict[str, object], str]:
+    """Bind a settings form to this registration, current files and newest request.
+    Why: Concurrent forms must not silently supersede another administrator's edit.
+    Args: db is the leased queue, root selects the host, site and artifact identify the slot, baseline fingerprints the inbox and key selects an optional result.
+    How: Hash the current generation and read only public result columns for this slot.
+    Returns: Tenant view and private live digest for the final compare before publication.
+    """
+    angie = Path(os.environ.get("LEANSTACK_ANGIE_DIR") or root / "etc/angie")
+    current, live = _admin_policy(root, angie, site, artifact)
+    owner = _owner(site)
+    query = f"SELECT {RESULT_FIELDS} FROM requests WHERE owner=? AND artifact=?"
+    latest = None if db is None else db.execute(query + " ORDER BY seq DESC LIMIT 1", (owner, artifact)).fetchone()
+    generation = (owner, artifact, baseline, live, tuple(latest) if latest else None)
+    expected = _digest(json.dumps(generation).encode())
+    selected = latest
+    if key and db is not None:
+        selected = db.execute(query + " AND id=?", (owner, artifact, key)).fetchone()
+    result = dict(selected) if selected else {"status": "unknown" if key else "none"}
+    if result["status"] == "applied":
+        receipt = _read_receipt(root, _artifact_receipt(angie, site, artifact), site, artifact)
+        revision = result["revision"]
+        if (receipt.get("status") != "applied" or receipt.get("applied_revision") != revision
+                or result["applied_revision"] != revision):
+            result["status"] = "unconfirmed"
+        elif artifact == "php-hardening.json":
+            if receipt.get("pool_revision") != live or receipt.get("php_version") != site.php:
+                result["status"] = "unconfirmed"
+            elif receipt.get("expired_revision") == revision:
+                result["status"] = "expired"
+        elif live != revision:
+            result["status"] = "unconfirmed"
+    return {"status": "ready", "domain": site.domain, "current": current, "expected": expected,
+            "result": result}, live
+
+
 def settings_request(root: Path, user: str, request: object) -> dict[str, object]:
     """Admit or inspect one versioned request from the authenticated Unix peer.
     Why: Pending revisions share finite host capacity and the caller needs a stable result after replacement.
@@ -1408,17 +1499,32 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
     How: Check the envelope, resolve the peer under maintenance, replay by ID and atomically replace one slot.
     Returns: A bounded public result. Invalid requests raise ValueError and lease contention propagates.
     """
-    if (not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1
-            or not isinstance(request.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", request["id"])
-            or set(request) not in ({"version", "id"}, {"version", "id", "artifact", "value"})):
+    if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1:
         raise ValueError("Invalid settings request")
-    key = request["id"]
+    key = request.get("id")
+    view = request.get("view")
+    if "view" in request:
+        if view not in ADMIN_SETTINGS or set(request) not in ({"version", "view"}, {"version", "view", "id"}):
+            raise ValueError("Invalid settings view")
+    elif set(request) not in ({"version", "id"}, {"version", "id", "artifact", "value"},
+                              {"version", "id", "artifact", "value", "expected"}):
+        raise ValueError("Invalid settings request")
+    if "id" in request and (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)):
+        raise ValueError("Invalid request ID")
     artifact = request.get("artifact")
+    expected = request.get("expected")
     body = None
     if "value" in request:
-        if not isinstance(artifact, str) or artifact not in ARTIFACTS or not isinstance(request["value"], str):
+        if not isinstance(artifact, str) or artifact not in ARTIFACTS:
             raise ValueError("Invalid setting")
-        body = request["value"].encode()
+        if "expected" in request:
+            if not _revision(expected):
+                raise ValueError("Invalid expected revision")
+            body = _admin_body(artifact, request["value"])
+        elif isinstance(request["value"], str):
+            body = request["value"].encode()
+        else:
+            raise ValueError("Invalid setting")
         if len(body) > MAX_BYTES or b"\0" in body:
             raise ValueError("Invalid setting size or encoding")
     with MaintenanceLock(test_root=None if root == Path("/") else root) as lock:
@@ -1428,17 +1534,25 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
             raise ValueError("Unregistered peer")
         owner = _owner(site)
         with settings_queue(root, lock, create=body is not None) as db:
+            if isinstance(view, str):
+                return _admin_view(db, root, site, view, _inbox_revision(root, site, view), key)[0]
             unknown: dict[str, object] = {"id": key, "status": "unknown"}
             if db is None:
                 return unknown
-            prior = db.execute("SELECT id,artifact,revision,status,reason,attempts,applied_revision FROM requests "
-                               "WHERE owner=? AND id=?", (owner, key)).fetchone()
+            prior = db.execute("SELECT * FROM requests WHERE owner=? AND id=?", (owner, key)).fetchone()
             if prior is not None:
-                if body is not None and (prior["revision"] != _digest(body) or prior["artifact"] != artifact):
+                if body is not None and (prior["revision"] != _digest(body) or prior["artifact"] != artifact
+                                         or prior["expected"] != expected):
                     return {"id": key, "status": "conflict"}
-                return dict(prior)
+                return {field: prior[field] for field in RESULT_FIELDS.split(",")}
             if body is None or not isinstance(artifact, str):
                 return unknown
+            baseline = _inbox_revision(root, site, artifact)
+            live = None
+            if expected is not None:
+                snapshot, live = _admin_view(db, root, site, artifact, baseline, None)
+                if snapshot["expected"] != expected:
+                    return {"id": key, "status": "conflict"}
             pending = db.execute("SELECT owner,artifact,id FROM requests WHERE status='pending' LIMIT ?", (HOST_LIMIT + 1,)).fetchall()
             if len(pending) > HOST_LIMIT:
                 raise GateError("status_unavailable")
@@ -1452,11 +1566,11 @@ def settings_request(root: Path, user: str, request: object) -> dict[str, object
             if not old and (len(own) >= SITE_LIMIT or len(pending) >= HOST_LIMIT):
                 reason = "site_limit" if len(own) >= SITE_LIMIT else "host_limit"
                 return {"id": key, "status": "busy", "reason": reason}
-            baseline = _inbox_revision(root, site, artifact)
             if old:
                 db.execute("UPDATE requests SET status='superseded',body=NULL WHERE owner=? AND id=?", (owner, old))
-            db.execute("INSERT INTO requests(owner,id,artifact,revision,body,baseline,status) VALUES(?,?,?,?,?,?,'pending')",
-                       (owner, key, artifact, _digest(body), body, baseline))
+            db.execute("INSERT INTO requests(owner,id,artifact,revision,body,baseline,expected,live,status) "
+                       "VALUES(?,?,?,?,?,?,?,?,'pending')",
+                       (owner, key, artifact, _digest(body), body, baseline, expected, live))
             db.execute("DELETE FROM requests WHERE seq IN (SELECT seq FROM requests WHERE owner=? AND artifact=? "
                        "ORDER BY seq DESC LIMIT -1 OFFSET ?)", (owner, artifact, HISTORY_LIMIT))
             return {"id": key, "status": "pending", "revision": _digest(body), "supersedes": old}
@@ -1491,6 +1605,15 @@ def reconcile_setting(db: sqlite3.Connection | None, root: Path, angie: Path, si
     body = row["body"]
     if not isinstance(body, bytes) or len(body) > MAX_BYTES or _digest(body) != row["revision"]:
         raise GateError("status_unavailable")
+    if "expected" in row.keys() and row["expected"] is not None:
+        try:
+            matches = row["live"] == _admin_policy(root, angie, site, artifact)[1]
+        except (GateError, OSError, ValueError):
+            matches = False
+        if not matches:
+            db.execute("UPDATE requests SET status='conflict',reason='policy_changed',body=NULL WHERE seq=?", (row["seq"],))
+            db.commit()
+            return None
     record = reconcile_artifact(root, angie, site, artifact, lock, linter, submitted=body)
     if not record:
         raise GateError("status_unavailable")

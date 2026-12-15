@@ -5,6 +5,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import struct
@@ -596,6 +597,140 @@ expire_hardening = visit
         self.gate = module_from_spec(spec_from_loader(loader.name, loader))
         loader.exec_module(self.gate)
         return tenants, name
+
+    @unittest.skipUnless(shutil.which('php'), 'PHP CLI unavailable')
+    def test_admin_form_authorizes_only_typed_site_settings(self):
+        script = r"""
+namespace LeanStack\Settings;
+define('ABSPATH', '/');
+putenv('LEANSTACK_PRIMARY_DOMAIN=site.test');
+function is_admin() { return true; }
+function is_multisite() { return false; }
+function add_action($hook, $callback) { $GLOBALS['hooks'][$hook] = $callback; }
+function current_user_can($permission) { return $permission === 'manage_options' && $GLOBALS['allowed']; }
+function home_url() { return 'https://site.test'; }
+function wp_parse_url($url, $part) { return parse_url($url, $part); }
+function wp_unslash($value) { return $value; }
+function wp_verify_nonce($nonce, $action) { return $nonce === $action; }
+function wp_die($message, $title, $args) { throw new \RuntimeException($message, $args['response']); }
+function wp_json_encode($value) { $GLOBALS['sent'] = $value; return json_encode($value); }
+function stream_socket_client($address, &$code, &$error, $timeout) {
+    if ($address !== 'unix:///run/leanstack-settings.sock') throw new \Exception('wrong socket');
+    return false;
+}
+function admin_url($path) { return $path; }
+function wp_safe_redirect($url, $status) { throw new \RuntimeException($url, $status); }
+require $argv[1];
+$id = str_repeat('b', 32);
+$expected = str_repeat('a', 64);
+$form = ['action'=>'leanstack_settings', 'id'=>$id, 'tab'=>'cache', 'expected'=>$expected,
+         '_wpnonce'=>"leanstack:site.test:cache:$id:$expected", 'seconds'=>'3600', 'enabled'=>'1'];
+function submit($fields, $status, $allowed=true, $method='POST') {
+    global $form, $hooks;
+    $GLOBALS['allowed'] = $allowed;
+    unset($GLOBALS['sent']);
+    $_POST = $fields + $form;
+    $_SERVER['REQUEST_METHOD'] = $method;
+    try { $hooks['admin_post_leanstack_settings'](); }
+    catch (\RuntimeException $e) {
+        if ($e->getCode() !== $status || ($status !== 303 && isset($GLOBALS['sent']))) throw $e;
+        return $e->getMessage();
+    }
+    throw new \Exception('Missing redirect or error');
+}
+submit([], 403, false);
+submit([], 403, true, 'GET');
+submit(['_wpnonce'=>'bad'], 403);
+submit(['expected'=>str_repeat('1',64)], 403);
+submit(['tab'=>'php'], 403);
+submit(['user'=>'another'], 400);
+foreach (['0','604801','1.0','1e3',[],true] as $invalid) submit(['seconds'=>$invalid], 400);
+$url = submit([], 303);
+if ($sent !== ['version'=>1, 'id'=>$id, 'artifact'=>'cache-config.conf', 'expected'=>$expected,
+               'value'=>['enabled'=>true, 'seconds'=>3600]]) throw new \Exception('wrong body');
+echo $url;
+"""
+        url = subprocess.check_output(['php', '-r', script, ROOT / 'core/templates/leanstack-settings.php.tpl'], text=True)
+        self.assertEqual(url, 'options-general.php?page=leanstack&tab=cache&ls_id=' + 'b' * 32)
+        # The shipped Angie firewall rejects REQUEST as a query parameter.
+        self.assertNotRegex(url, r'(?i)request\b')
+
+    def test_admin_view_binds_site_queue_and_live_files(self):
+        self.prepare_sites()
+        a, b = self.sites
+        name = 'cache-config.conf'
+        view = {'version': 1, 'view': name}
+        old = b'set $site_cache_enabled 1;\nset $site_cache_ttl 1h;\n'
+        for site in (a, b):
+            path = self.angie / 'tenant-custom' / site.domain
+            (path / name).write_bytes(old)
+            (path / config.CACHE_TTL_FILE).write_text('fastcgi_cache_valid 200 3600s;\n')
+
+        def ask(request, site=a):
+            return config.settings_request(self.root, site.user, request)
+
+        initial = ask(view)
+        self.assertEqual(initial['domain'], a.domain)
+        self.assertEqual(initial['current'], {'enabled': True, 'seconds': 3600})
+        self.assertFalse((self.root / 'var/lib/lsctl/settings').exists())
+        value = {'enabled': False, 'seconds': 604800}
+        first = dict(version=1, id='1'*32, artifact=name, value=value, expected=initial['expected'])
+        for bad in (dict(value, seconds=True), dict(value, seconds=0), dict(value, seconds=604801),
+                    dict(value, enabled=1), dict(value, path='/'), 'not a policy'):
+            with self.assertRaises(ValueError):
+                ask(dict(first, value=bad))
+        for bad in (dict(first, expected=''), dict(first, domain=b.domain), dict(view, view='custom-rules.conf')):
+            with self.assertRaises(ValueError):
+                ask(bad)
+        self.assertEqual(ask(first, b)['status'], 'conflict')
+        self.assertEqual(ask(first)['status'], 'pending')
+        self.assertEqual(ask(first)['status'], 'pending')
+        other = dict(first, id='2'*32)
+        self.assertEqual(ask(other)['status'], 'conflict')
+        second = dict(other, expected=ask(view)['expected'])
+        self.assertEqual(ask(second)['supersedes'], first['id'])
+        self.assertEqual(ask(dict(first, expected=second['expected']))['status'], 'conflict')
+        self.assertEqual(ask(dict(view, id=first['id']))['result']['status'], 'superseded')
+        self.assertEqual(ask(dict(view, id=first['id']), b)['result']['status'], 'unknown')
+        live = self.angie / 'tenant-custom' / a.domain / name
+        live.write_bytes(old + b'# operator\n')
+        with mock.patch.object(config, '_apply_angie') as publish:
+            self.gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            publish.assert_not_called()
+        self.assertEqual(ask(view)['result']['status'], 'conflict')
+        self.assertEqual(live.read_bytes(), old + b'# operator\n')
+        stale = dict(first, id='3'*32, expected=ask(view)['expected'])
+        (self.root / 'home' / a.user / 'nginx' / name).write_bytes(old)
+        self.assertEqual(ask(stale)['status'], 'conflict')
+
+    def test_admin_php_protection_and_legacy_queue(self):
+        self.prepare_sites()
+        a = self.sites[0]
+
+        def ask(**fields):
+            return config.settings_request(self.root, a.user, dict(version=1, **fields))
+
+        name = 'php-hardening.json'
+        pool = b'php_admin_value[disable_functions] = ' + config.DISABLED_STRICT.encode() + b'\n'
+        ask(id='a'*32, artifact='custom-rules.conf', value='# keep\n')
+        with closing(sqlite3.connect(self.root / 'var/lib/lsctl/settings/requests.db')) as db, db:
+            for column in ('expected', 'live'):
+                db.execute('ALTER TABLE requests DROP COLUMN ' + column)
+        with mock.patch.object(config, '_pool_identity', return_value=(None, None, pool, None)):
+            view = ask(view=name)
+            self.assertEqual(view['current']['mode'], 'strict')
+            request = dict(id='b'*32, artifact=name, expected=view['expected'])
+            for value in ({'mode': 'strict', 'extra': 1}, {'mode': 'custom'}, {'mode': 'benchmark'},
+                          {'mode': 'benchmark', 'revert_at': True}, {'mode': 'benchmark', 'revert_at': 2**40}):
+                self.assertRaises(ValueError, ask, value=value, **request)
+            self.assertEqual(ask(value={'mode': 'strict'}, **request)['status'], 'pending')
+            self.assertEqual(ask(id='a'*32)['status'], 'pending')
+            with mock.patch.object(config, '_apply_fpm', return_value=digest(pool)):
+                with config.MaintenanceLock(test_root=self.root) as lock, config.settings_queue(self.root, lock) as queue:
+                    config.reconcile_setting(queue, self.root, self.angie, a, name, lock, Path('linter'))
+            result = ask(view=name)['result']
+            self.assertEqual(result['status'], 'applied')
+            self.assertEqual(result['revision'], result['applied_revision'])
 
     def test_admission_coalesces_before_limits_and_replays_results(self):
         self.prepare_sites()

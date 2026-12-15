@@ -54,7 +54,7 @@ _CRON_BLOCK = '    location = /wp-cron.php { return 403; }\n'
 _CRON_ROUTE = re.compile(r'wp(?:-|\\-|\[-\])cron\b', re.I)
 _CRON_TRIGGER = re.compile(r'\bwp-cron\.php\b|\bwp\b[^\n;|]*\bcron\s+event\s+run\b', re.I)
 LEGACY_BRIDGE = 'leanstack-bridge.php'
-MANAGED_SITE_PLUGINS = ('leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php')
+MANAGED_SITE_PLUGINS = ('leanstack-cron.php', 'leanstack-holepunch.php', 'leanstack-page-cache.php', 'leanstack-settings.php')
 # Reviewed host templates accepted by the cron and site-settings rollout.
 CRON_LEGACY_TEMPLATES = {
     'leanstack-page-cache.php.tpl': '135b89d6cc62acf7d9dfd4536e0858b53dc59e04e2cc1dde46ebd97ff4105dfc',
@@ -223,6 +223,8 @@ def cron_sources(templates: Path, root: Path | None = None
         raise ValueError('Shared cron helper is incomplete')
     if b'LEANSTACK_FPM_REVISION_PROBE' not in content['leanstack-holepunch.php']:
         raise ValueError('Managed SSI revision helper is incomplete')
+    if b'admin_post_leanstack_settings' not in content['leanstack-settings.php']:
+        raise ValueError('Managed settings handler is incomplete')
     accepted = {name: {hashlib.sha256(data).hexdigest()} for name, data in content.items()}
     for name in content:
         accepted[name].update(prior_template_digests(name + '.tpl'))

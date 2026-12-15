@@ -286,7 +286,7 @@ def _request() -> int:
     print(json.dumps(result))
     if result['status'] == 'busy':
         return BUSY_EXIT
-    return 0 if result['status'] in ('applied', 'pending') else 1
+    return 0 if result['status'] in ('applied', 'pending', 'ready') else 1
 
 
 class Listener:

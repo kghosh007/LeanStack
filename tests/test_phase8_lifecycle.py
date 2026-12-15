@@ -256,6 +256,22 @@ lsctl() {
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_named_https_uses_the_fixture_ca_without_disabling_verification(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        request = "http() {" + driver.split("\nhttp() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        script = """
+set -eu
+curl() { printf '%s\\n' "$@"; }
+openssl() { echo fixture; }
+P8_CA_CERT=/root/fixture.crt
+""" + request + "\nhttp fixture-b.example.test /p8-checkout/"
+        args = subprocess.check_output(["bash", "-c", script], text=True, timeout=5).splitlines()
+        self.assertNotIn("--insecure", args)
+        self.assertIn("--cacert", args)
+        self.assertEqual(args[args.index("--cacert") + 1], "/root/fixture.crt")
+        self.assertIn("fixture-b.example.test:443:127.0.0.1", args)
+        self.assertEqual(args[-1], "https://fixture-b.example.test/p8-checkout/")
+
     def test_checkout_requires_real_nonce_and_persistent_distinct_orders(self):
         nonce = '<input value="3a4b5c6d7e" name="woocommerce-process-checkout-nonce">'
         self.assertEqual(phase8.checkout_nonce(nonce), "3a4b5c6d7e")

@@ -524,13 +524,18 @@ PY
 http() {
     local domain=$1 uri=$2
     shift 2
-    # The bundled fallback certificate has no fixture DNS SAN. Pin its public key
-    # and route directly to the private listener, with proxies and redirects disabled.
-    local pin
-    pin=$(openssl x509 -in /etc/angie/ssl/default.crt -pubkey -noout |
-        openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
-    [[ -n "$pin" ]]
-    curl --noproxy '*' --resolve "$domain:443:127.0.0.1" --insecure --pinnedpubkey "sha256//$pin" \
+    local -a tls
+    if [[ -v P8_CA_CERT ]]; then
+        tls=(--cacert "${P8_CA_CERT:?expected the fixture CA certificate}")
+    else
+        # Component fixtures without DNS SANs only test the bundled fallback key.
+        local pin
+        pin=$(openssl x509 -in /etc/angie/ssl/default.crt -pubkey -noout |
+            openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+        [[ -n "$pin" ]]
+        tls=(--insecure --pinnedpubkey "sha256//$pin")
+    fi
+    curl --disable --noproxy '*' --resolve "$domain:443:127.0.0.1" "${tls[@]}" \
         --silent --show-error --fail --max-time 20 "$@" "https://$domain$uri"
 }
 
@@ -538,7 +543,7 @@ order_snapshot() {
     site "$B"
     site_wp > "$1" <<'PHP'
 $orders = wc_get_orders([
-    'billing_email' => 'checkout@fixture-b.example.test', 'limit' => -1, 'orderby' => 'ID', 'order' => 'ASC',
+    'limit' => -1, 'orderby' => 'ID', 'order' => 'ASC',
 ]);
 echo wp_json_encode(array_map(static function ($order) {
     return [
@@ -1113,7 +1118,12 @@ case "$action" in
     legacy-upgrade) upgrade "$baseline" ;;
     legacy-prep) prepare_legacy_logs ;;
     lifecycle) lifecycle ;;
-    inspect) native_checks; snapshot "$run/installed.json" ;;
+    inspect)
+        native_checks
+        snapshot "$run/installed.json"
+        phase=inspect-orders
+        order_snapshot "$run/orders.json"
+        if [[ -v P8_EXPECT_ORDERS ]]; then cmp "$P8_EXPECT_ORDERS" "$run/orders.json"; fi ;;
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
     mixed-cache) mixed_cache_case ;;

@@ -936,7 +936,7 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
     """Install host services and the extensions needed by each selected PHP series.
     Why: A diagnostic package must never select the host's database server through APT recommendations.
     Args: php_versions lists requested PHP series, database optionally pins MariaDB and lock covers package operations.
-    How: Check administrator module settings, configure repositories and install the server before its diagnostics.
+    How: Simulate the required database, cache and PHP packages before installing prerequisites or diagnostics.
     Returns: None. A required command failure stops provisioning before later package phases.
     """
     runtimes = {version: php_packages(version) for version in php_versions}
@@ -965,13 +965,16 @@ def install_packages(php_versions: Sequence[str], *, lock: MaintenanceLock | Non
     apt(["apt-get", "update", "-qq", "-o", "APT::Update::Error-Mode=any"], phase="stack package metadata")
     need_db = not shutil.which("mariadbd") or not shutil.which("mariadb")
     db_packages = database_packages(database) if need_db else []
+    cache_packages = []
+    if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
+        cache_packages = ["valkey-server", "valkey-tools"]
     missing = [pkg for group in runtimes.values() for pkg in group if pkg not in installed]
-    if missing or db_packages:
-        apt(["apt-get", "--simulate", "--no-remove", "install", *db_packages, *missing],
+    if missing or db_packages or cache_packages:
+        apt(["apt-get", "--simulate", "--no-remove", "install", *db_packages, *cache_packages, *missing],
             phase="runtime package selection")
     ensure_packages(apt, installed, base, dpkg_opts, "package prerequisites")
-    if not shutil.which("valkey-server") or not shutil.which("valkey-cli"):
-        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, "valkey-server", "valkey-tools"], phase="cache packages")
+    if cache_packages:
+        apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, *cache_packages], phase="cache packages")
     if need_db:
         apt(["apt-get", "install", "-y", "-qq", *dpkg_opts, *db_packages], phase="database packages")
     # Ubuntu recommends a default server even when the administrator supplies MariaDB outside dpkg.

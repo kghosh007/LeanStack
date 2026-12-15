@@ -113,6 +113,8 @@ class InstallerFailureTests(unittest.TestCase):
                 provision.install_packages(["8.3", "8.4"])
         self.assertIn("php8.3-fpm", calls[-1])
         self.assertIn("php8.4-cli", calls[-1])
+        self.assertIn("valkey-server", calls[-1])
+        self.assertIn("valkey-tools", calls[-1])
         self.assertFalse(any(argv[:2] == ["apt-get", "install"] for argv in calls))
 
     def test_package_failures_stop_at_the_requested_phase(self):
@@ -282,7 +284,8 @@ class InstallerFailureTests(unittest.TestCase):
                  mock.patch.object(provision, "configure_angie_repo", return_value=True), \
                  mock.patch.object(provision.subprocess, "run", side_effect=command):
                 provision.install_packages(["8.3"])
-            self.assertTrue(any(package in argv and "install" in argv for argv in calls))
+                self.assertTrue(any(package in argv and "--simulate" in argv for argv in calls))
+                self.assertTrue(any(package in argv and argv[:2] == ["apt-get", "install"] for argv in calls))
 
     def test_web_packages_cover_partial_angie_install(self):
         for missing in (None, "angie", "filter", "static"):

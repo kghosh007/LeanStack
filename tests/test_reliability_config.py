@@ -567,9 +567,13 @@ expire_hardening = visit
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.report.read_text().splitlines(), [str(idx) for idx in range(1, 28)])
 
-    def test_two_tenant_burst_coalesces_under_the_host_lease(self):
+    def prepare_sites(self):
         database = self.root / 'var/lib/lsctl/sites.db'
         database.parent.mkdir(parents=True)
+        for directory in database.parents:
+            if directory == self.root:
+                break
+            directory.chmod(0o700)
         tenants = ('first', 'second')
         name = 'custom-rules.conf'
         for user in tenants:
@@ -585,6 +589,119 @@ expire_hardening = visit
             db.executemany('INSERT INTO sites VALUES(?, ?, ?, ?, ?)',
                            [(i, user + '.example', user, '/home/' + user + '/htdocs', '8.5')
                             for i, user in enumerate(tenants, start=1)])
+
+        self.angie = self.root / 'etc/angie'
+        self.sites = config.read_registry(self.root)
+        loader = SourceFileLoader('gatekeeper', str(ROOT / 'core/bin/ls-gatekeeper'))
+        self.gate = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(self.gate)
+        return tenants, name
+
+    def test_admission_coalesces_before_limits_and_replays_results(self):
+        self.prepare_sites()
+        gate = self.gate
+        a, b = self.sites
+        name = 'custom-rules.conf'
+
+        def send(site, number, artifact=name, value=''):
+            return gate.settings_request(self.root, site.user, {
+                'version': 1, 'id': f'{number:032x}', 'artifact': artifact, 'value': value or f'# {number}\n'})
+
+        def status(site, number):
+            return gate.settings_request(self.root, site.user, {'version': 1, 'id': f'{number:032x}'})
+
+        self.assertEqual(send(a, 1)['status'], 'pending')
+        self.assertEqual(send(a, 2, 'custom-early.conf')['status'], 'pending')
+        self.assertEqual(send(a, 3, 'security-headers.conf')['reason'], 'site_limit')
+        self.assertEqual(send(b, 1)['status'], 'pending')
+        self.assertEqual(send(b, 2, 'custom-early.conf')['reason'], 'host_limit')
+        self.assertEqual(send(a, 4)['supersedes'], f'{1:032x}')
+        self.assertEqual(send(a, 1)['status'], 'superseded')
+        self.assertEqual(send(a, 4, value='# conflict')['status'], 'conflict')
+        self.assertEqual(status(b, 4)['status'], 'unknown')
+        self.assertEqual(status(a, 4)['status'], 'pending')
+        with MaintenanceLock(test_root=self.root):
+            self.assertRaises(gate.MaintenanceBusy, send, a, 5)
+        for invalid in ('../bad', 'unknown'):
+            self.assertRaises(ValueError, send, a, 5, invalid)
+        self.assertRaises(ValueError, send, a, 5, value='a' * (config.MAX_BYTES + 1))
+        self.assertRaises(ValueError, gate.settings_request, self.root, 'unregistered', {'version': 1, 'id': 'a' * 32})
+        self.assertEqual(status(a, 5)['status'], 'unknown')
+
+        seen = []
+        def publish(root, angie, site, artifact, body, lock, linter):
+            lock.require_held()
+            seen.append((site.user, artifact, body))
+            if site == a and artifact == name:
+                raise config.GateError('activation_failed')
+            (angie / 'tenant-custom' / site.domain / artifact).write_bytes(body)
+
+        with mock.patch.object(config, '_apply_angie', publish), mock.patch.object(gate, 'SCAN_LIMIT', 1):
+            for _ in range(6):
+                gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            self.assertEqual(seen.count((a.user, name, b'# 4\n')), 3)
+            self.assertEqual(len(seen), 5)
+            self.assertLess(seen.index((b.user, name, b'# 1\n')), 3)
+            self.assertEqual(status(a, 4)['status'], 'failed')
+            self.assertEqual(status(a, 4)['attempts'], 3)
+            self.assertEqual(status(b, 1)['status'], 'applied')
+            self.assertEqual(status(b, 1)['applied_revision'], digest(b'# 1\n'))
+            self.assertEqual(send(b, 2, 'custom-early.conf')['status'], 'pending')
+            self.assertEqual(send(a, 6)['status'], 'pending')
+        with mock.patch.object(config, '_apply_angie') as publish:
+            gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            self.assertEqual(publish.call_count, 2)
+            self.assertEqual(status(a, 6)['applied_revision'], digest(b'# 6\n'))
+            self.assertEqual(status(a, 1)['status'], 'superseded')
+            gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            self.assertEqual(publish.call_count, 2)
+            draft = self.root / 'home' / a.user / 'nginx' / name
+            draft.write_bytes(b'# direct edit\n')
+            gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+            self.assertEqual(publish.call_args.args[4], draft.read_bytes())
+
+    def test_authenticated_settings_socket_and_legacy_conflict(self):
+        _, name = self.prepare_sites()
+        gate = self.gate
+        site = self.sites[0]
+        request = {'version': 1, 'id': 'a' * 32, 'artifact': name, 'value': '# admitted\n'}
+        path = str(self.root / gate.SOCKET_NAME)
+        with gate._listen(self.root) as listener, mock.patch.object(gate.pwd, 'getpwuid') as identify:
+            identify.return_value.pw_name = site.user
+
+            def exchange(raw):
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(2)
+                    peer.connect(path)
+                    peer.sendall(raw + b'\n')
+                    gate._answer(listener, self.root)
+                    return json.loads(peer.recv(2048))
+
+            raw = json.dumps(request).encode()
+            for invalid in (b'null', b'{', b'{"version":2,' + raw[1:],
+                            json.dumps({**request, 'domain': self.sites[1].domain}).encode(),
+                            json.dumps({**request, 'version': True}).encode()):
+                self.assertEqual(exchange(invalid)['status'], 'rejected')
+            with MaintenanceLock(test_root=self.root):
+                self.assertEqual(exchange(raw)['status'], 'busy')
+            self.assertEqual(exchange(raw)['status'], 'pending')
+            identify.assert_called_with(os.geteuid())
+            identify.return_value.pw_name = self.sites[1].user
+            lookup = json.dumps({'version': 1, 'id': request['id']}).encode()
+            self.assertEqual(exchange(lookup)['status'], 'unknown')
+        # Simulate a restart with a stale socket and a newer direct inbox edit.
+        draft = self.root / 'home' / site.user / 'nginx' / name
+        draft.write_bytes(b'# direct edit\n')
+        with gate._listen(self.root) as listener, mock.patch.object(gate.pwd, 'getpwuid') as identify:
+            identify.return_value.pw_name = site.user
+            self.assertEqual(exchange(raw)['status'], 'pending')
+            with mock.patch.object(config, '_apply_angie') as publish:
+                gate._scan_until_done(self.root, self.angie, Path('linter'), False)
+                self.assertEqual(publish.call_args.args[4], draft.read_bytes())
+            self.assertEqual(exchange(lookup)['status'], 'conflict')
+
+    def test_two_tenant_burst_coalesces_under_the_host_lease(self):
+        tenants, name = self.prepare_sites()
 
         def submit(user):
             draft = self.root / 'home' / user / 'nginx' / name

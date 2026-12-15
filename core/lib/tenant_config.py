@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -15,7 +16,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1330,10 +1331,178 @@ def _expire_legacy_hardening(root: Path, angie: Path, site: Site, lock: Maintena
                           expired_revision=revision)
 
 
-def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock: MaintenanceLock, linter: Path, *, retry: bool = False) -> TenantReceipt | None:
+# Gatekeeper serializes admission and publication with the same maintenance lease.
+# Keep the latest outcome even when a tenant submits identical bytes again.
+SITE_LIMIT = 2
+HOST_LIMIT = 3
+HISTORY_LIMIT = 32
+STOP_REASONS = {"candidate_invalid", "lint_rejected", "native_validation_failed"}
+
+
+def _owner(site: Site) -> str:
+    """Bind a queue slot to a registration.
+    Why: Reusing a domain or Unix account must not transfer pending work.
+    Args: site is a validated registry row.
+    How: Combine the immutable row ID with its domain and Unix identity.
+    Returns: The scoped database key.
+    """
+    return f"{site.id}:{site.domain}:{site.user}"
+
+
+@contextmanager
+def settings_queue(root: Path, lock: MaintenanceLock, *, create: bool = False) -> Iterator[sqlite3.Connection | None]:
+    """Open the private settings queue for one admission or scan slice.
+    Why: Multiple callers must share durable capacity and never publish from a tenant-owned database.
+    Args: root selects the host, lock owns maintenance and create allows first submission to initialize storage.
+    How: Verify ownership, use a private directory and commit only completed transactions.
+    Returns: Yield a closing connection or None on hosts without submissions. Database errors propagate.
+    """
+    lock.require_held()
+    directory = root / "var/lib/lsctl/settings"
+    path = directory / "requests.db"
+    if not create and not os.path.lexists(path):
+        yield None
+        return
+    _trusted(root, path, missing=True)
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.stat().st_mode & 0o077 or (path.exists() and path.stat().st_nlink != 1):
+        raise GateError("status_unavailable")
+    initialize = not path.exists() or path.stat().st_size == 0
+    with closing(sqlite3.connect(path, timeout=0)) as db, db:
+        db.row_factory = sqlite3.Row
+        if initialize:
+            db.execute("BEGIN")
+            db.execute("""CREATE TABLE requests (
+                seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, id TEXT NOT NULL, artifact TEXT NOT NULL,
+                revision TEXT NOT NULL, body BLOB, baseline TEXT, status TEXT NOT NULL,
+                reason TEXT, attempts INTEGER DEFAULT 0, applied_revision TEXT, UNIQUE(owner,id))""")
+            db.execute("CREATE INDEX slots ON requests(owner,artifact,seq)")
+            db.execute("CREATE INDEX pending ON requests(status) WHERE status='pending'")
+        yield db
+
+
+def _inbox_revision(root: Path, site: Site, artifact: str) -> str | None:
+    """Fingerprint the independent legacy input.
+    Why: An unchanged pre-submission draft must not undo a confirmed setting on the next scan.
+    Args: root selects the host, site identifies the tenant and artifact is allowlisted.
+    How: Hash bounded bytes with the observed file identity and change time to recognize explicit rewrites.
+    Returns: A fingerprint or None for absence. Unsafe inputs stop admission.
+    """
+    snapshot = read_candidate_snapshot(root, selected_inbox(root, site) / artifact, limit=MAX_BYTES)
+    if snapshot is None:
+        return None
+    body, info = snapshot
+    return _digest(f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:".encode() + body)
+
+
+def settings_request(root: Path, user: str, request: object) -> dict[str, object]:
+    """Admit or inspect one versioned request from the authenticated Unix peer.
+    Why: Pending revisions share finite host capacity and the caller needs a stable result after replacement.
+    Args: root is the host root, user is the peer account and request is untrusted decoded JSON.
+    How: Check the envelope, resolve the peer under maintenance, replay by ID and atomically replace one slot.
+    Returns: A bounded public result. Invalid requests raise ValueError and lease contention propagates.
+    """
+    if (not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != 1
+            or not isinstance(request.get("id"), str) or not re.fullmatch("[0-9a-f]{32}", request["id"])
+            or set(request) not in ({"version", "id"}, {"version", "id", "artifact", "value"})):
+        raise ValueError("Invalid settings request")
+    key = request["id"]
+    artifact = request.get("artifact")
+    body = None
+    if "value" in request:
+        if not isinstance(artifact, str) or artifact not in ARTIFACTS or not isinstance(request["value"], str):
+            raise ValueError("Invalid setting")
+        body = request["value"].encode()
+        if len(body) > MAX_BYTES or b"\0" in body:
+            raise ValueError("Invalid setting size or encoding")
+    with MaintenanceLock(test_root=None if root == Path("/") else root) as lock:
+        sites = read_registry(root)
+        site = next((item for item in sites if item.user == user), None)
+        if site is None:
+            raise ValueError("Unregistered peer")
+        owner = _owner(site)
+        with settings_queue(root, lock, create=body is not None) as db:
+            unknown: dict[str, object] = {"id": key, "status": "unknown"}
+            if db is None:
+                return unknown
+            prior = db.execute("SELECT id,artifact,revision,status,reason,attempts,applied_revision FROM requests "
+                               "WHERE owner=? AND id=?", (owner, key)).fetchone()
+            if prior is not None:
+                if body is not None and (prior["revision"] != _digest(body) or prior["artifact"] != artifact):
+                    return {"id": key, "status": "conflict"}
+                return dict(prior)
+            if body is None or not isinstance(artifact, str):
+                return unknown
+            pending = db.execute("SELECT owner,artifact,id FROM requests WHERE status='pending' LIMIT ?", (HOST_LIMIT + 1,)).fetchall()
+            if len(pending) > HOST_LIMIT:
+                raise GateError("status_unavailable")
+            registered = {_owner(item) for item in sites}
+            for row in pending:
+                if row["owner"] not in registered:
+                    db.execute("DELETE FROM requests WHERE owner=?", (row["owner"],))
+            pending = [row for row in pending if row["owner"] in registered]
+            own = [row for row in pending if row["owner"] == owner]
+            old = next((row["id"] for row in own if row["artifact"] == artifact), None)
+            if not old and (len(own) >= SITE_LIMIT or len(pending) >= HOST_LIMIT):
+                reason = "site_limit" if len(own) >= SITE_LIMIT else "host_limit"
+                return {"id": key, "status": "busy", "reason": reason}
+            baseline = _inbox_revision(root, site, artifact)
+            if old:
+                db.execute("UPDATE requests SET status='superseded',body=NULL WHERE owner=? AND id=?", (owner, old))
+            db.execute("INSERT INTO requests(owner,id,artifact,revision,body,baseline,status) VALUES(?,?,?,?,?,?,'pending')",
+                       (owner, key, artifact, _digest(body), body, baseline))
+            db.execute("DELETE FROM requests WHERE seq IN (SELECT seq FROM requests WHERE owner=? AND artifact=? "
+                       "ORDER BY seq DESC LIMIT -1 OFFSET ?)", (owner, artifact, HISTORY_LIMIT))
+            return {"id": key, "status": "pending", "revision": _digest(body), "supersedes": old}
+
+
+def reconcile_setting(db: sqlite3.Connection | None, root: Path, angie: Path, site: Site, artifact: str,
+                      lock: MaintenanceLock, linter: Path) -> TenantReceipt | None:
+    """Reconcile a queued revision or a directly edited legacy inbox file.
+    Why: Only a verified service receipt can complete a request and release its capacity.
+    Args: db is the optional queue, root and angie select the host, site and artifact identify the slot, lock owns maintenance and linter checks policy.
+    How: Detect intervening inbox edits, apply the immutable snapshot through the existing owner and persist its result.
+    Returns: The observed receipt or None for idle work. A failed queue commit leaves the receipt available for replay.
+    """
+    row = None if db is None else db.execute(
+        "SELECT * FROM requests WHERE owner=? AND artifact=? ORDER BY seq DESC LIMIT 1",
+        (_owner(site), artifact)).fetchone()
+    if db is None or row is None:
+        return reconcile_artifact(root, angie, site, artifact, lock, linter)
+    try:
+        unchanged = _inbox_revision(root, site, artifact) == row["baseline"]
+    except (GateError, OSError):
+        unchanged = False
+    if not unchanged:
+        if row["status"] == "pending":
+            db.execute("UPDATE requests SET status='conflict',reason='inbox_changed',body=NULL WHERE seq=?", (row["seq"],))
+            db.commit()
+        return reconcile_artifact(root, angie, site, artifact, lock, linter)
+    if row["status"] != "pending":
+        if artifact == "php-hardening.json":
+            return expire_hardening(root, angie, site, lock) or None
+        return None
+    body = row["body"]
+    if not isinstance(body, bytes) or len(body) > MAX_BYTES or _digest(body) != row["revision"]:
+        raise GateError("status_unavailable")
+    record = reconcile_artifact(root, angie, site, artifact, lock, linter, submitted=body)
+    if not record:
+        raise GateError("status_unavailable")
+    attempts = record.get("attempts", 0)
+    status = record["status"]
+    if status in {"failed", "unconfirmed"} and attempts < MAX_APPLY_ATTEMPTS and record["reason"] not in STOP_REASONS:
+        status = "pending"
+    db.execute("UPDATE requests SET status=?,reason=?,attempts=?,applied_revision=?,body=? WHERE seq=?",
+               (status, record["reason"], attempts, record["applied_revision"], body if status == "pending" else None, row["seq"]))
+    db.commit()
+    return record
+
+
+def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock: MaintenanceLock, linter: Path, *, retry: bool = False, submitted: bytes | None = None) -> TenantReceipt | None:
     """Apply one allowlisted revision, independent of other submissions and notices.
     Why: Each setting needs an independently verifiable acceptance or rejection.
-    Args: root and angie select the host, site and artifact identify the setting, lock is held, linter selects the policy checker and retry permits replay of a rejected candidate.
+    Args: root and angie select the host, site and artifact identify the setting, lock is held, linter selects the policy checker, retry permits replay and submitted supplies an admitted snapshot.
     How: Read the current receipt and draft, reuse proven state or stage and verify the requested change.
     Returns: The resulting receipt or None for an absent draft. Invalid prior evidence stops publication.
     """
@@ -1342,7 +1511,7 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
     previous = expire_hardening(root, angie, site, lock) if is_php else _read_receipt(root, receipt, site, artifact)
     if previous.get("status") == "recovery_required":
         return previous
-    body = read_candidate(root, selected_inbox(root, site) / artifact)
+    body = submitted if submitted is not None else read_candidate(root, selected_inbox(root, site) / artifact)
     if body is None:
         return None
     revision = _digest(body)
@@ -1355,7 +1524,7 @@ def reconcile_artifact(root: Path, angie: Path, site: Site, artifact: str, lock:
         # A legacy failure receipt records one observed attempt.
         attempts = previous.get("attempts", 1)
         if not retry and (attempts >= MAX_APPLY_ATTEMPTS or
-                          previous.get("reason") in {"candidate_invalid", "lint_rejected", "native_validation_failed"}):
+                          previous.get("reason") in STOP_REASONS):
             return previous
     try:
         if b"\0" in body:

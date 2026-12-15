@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+import json
 import os
+import pwd
 import selectors
 import shutil
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,14 +25,15 @@ from typing import IO
 
 HERE = Path(__file__).resolve().parent
 for directory in (HERE.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
-    if (directory / 'tenant_config.py').is_file():
+    if os.access(directory, os.X_OK) and (directory / 'tenant_config.py').is_file():
         sys.path.insert(0, str(directory))
         break
 
 # Installed and checkout entry points select the verified payload directory before importing its helpers.
 from maintenance import BUSY_EXIT, FD_ENV, MaintenanceBusy, MaintenanceLock  # noqa: E402
-from tenant_config import (ARTIFACTS, MARKER_FILE, GateError, Site, TenantReceipt, expire_hardening, read_registry,  # noqa: E402
-                           reconcile_artifact, reload_system_vhosts, selected_inbox, site_inboxes, vhost_fingerprint)
+from tenant_config import (ARTIFACTS, MARKER_FILE, MAX_BYTES, GateError, Site, TenantReceipt, expire_hardening, read_registry,  # noqa: E402
+                           reconcile_artifact, reconcile_setting, reload_system_vhosts, selected_inbox, settings_queue,
+                           settings_request, site_inboxes, vhost_fingerprint)
 
 SCAN_SECONDS = 2
 SCAN_LIMIT = 24
@@ -125,7 +130,8 @@ def process_candidate(root: Path, angie: Path, path: Path, linter: Path) -> int:
 # Returns: The last visited cursor, outstanding slot count and failed observations. Lease contention propagates.
 def _scan(root: Path, angie: Path, linter: Path, cursor: Cursor = None, remaining: int | None = None,
           *, expiry_only: bool = False) -> tuple[Cursor, int, int]:
-    with MaintenanceLock(test_root=None if root == Path('/') else root) as lock:
+    with (MaintenanceLock(test_root=None if root == Path('/') else root) as lock,
+          (nullcontext(None) if expiry_only else settings_queue(root, lock)) as db):
         sites = read_registry(root)
         artifacts = ('php-hardening.json',) if expiry_only else tuple(ARTIFACTS)
         width = len(artifacts)
@@ -145,7 +151,7 @@ def _scan(root: Path, angie: Path, linter: Path, cursor: Cursor = None, remainin
             site, artifact = sites[position], artifacts[index]
             try:
                 record = (expire_hardening(root, angie, site, lock) if expiry_only
-                          else reconcile_artifact(root, angie, site, artifact, lock, linter))
+                          else reconcile_setting(db, root, angie, site, artifact, lock, linter))
                 _emit_result(site, artifact, record)
                 errors += bool(record and record['status'] != 'applied')
             except (GateError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -166,6 +172,121 @@ def _watches(root: Path, angie: Path) -> tuple[str, ...]:
         with suppress(GateError, OSError, ValueError):
             watches.append(selected_inbox(root, site))
     return tuple(str(path) for path in watches if path.is_dir() and not path.is_symlink())
+
+
+# One JSON line, including enough space for escaped control characters.
+REQUEST_LIMIT = MAX_BYTES * 6 + 256
+SOCKET_NAME = 'run/leanstack-settings.sock'
+
+
+def _listen(root: Path) -> socket.socket:
+    """Expose the existing worker to local tenant accounts.
+    Why: PHP cannot run host commands or be trusted to name a site.
+    Args: root selects the live or fixture runtime directory.
+    How: Bind under the protected runtime directory, replacing only a refused, owned socket.
+    Returns: A listening socket owned by the caller. An active listener or unexpected file stops startup.
+    """
+    path = root / SOCKET_NAME
+    if root != Path('/'):
+        if not path.parent.resolve().is_relative_to(root) or path.parent.is_symlink():
+            raise ValueError('Unsafe runtime directory')
+        path.parent.mkdir(exist_ok=True)
+    if path.is_socket() and not path.is_symlink() and path.stat().st_uid == os.geteuid():
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.1)
+            try:
+                probe.connect(str(path))
+            except ConnectionRefusedError:
+                path.unlink()
+            else:
+                raise RuntimeError('Gatekeeper is already listening')
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(str(path))
+        listener.listen(8)
+        listener.setblocking(False)
+        path.chmod(0o666)  # The kernel authenticates each peer before registry lookup.
+        return listener
+    except BaseException:
+        listener.close()
+        raise
+
+
+def _unique_fields(fields: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous request fields.
+    Why: Conflicting identifiers or payloads cannot share a reliable acknowledgement.
+    Args: fields contains the ordered JSON object pairs.
+    How: Compare the number of distinct names with the input length.
+    Returns: The decoded mapping or ValueError for duplicates.
+    """
+    result = dict(fields)
+    if len(fields) != len(result):
+        raise ValueError('Duplicate field')
+    return result
+
+
+def _answer(listener: socket.socket, root: Path) -> bool:
+    """Handle one bounded peer request between scan slices.
+    Why: A stalled client must not prevent expiry or other sites from making progress.
+    Args: listener is the ready local socket and root selects the registry.
+    How: Authenticate with SO_PEERCRED, bound the complete line by bytes and time and send a sanitized result.
+    Returns: True for pending work, including when the peer closed before acknowledgement.
+    """
+    try:
+        peer, _ = listener.accept()
+    except BlockingIOError:
+        return False
+    with peer:
+        result: dict[str, object]
+        try:
+            _, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+            user = pwd.getpwuid(uid).pw_name
+            deadline = time.monotonic() + 0.1
+            data = bytearray()
+            while not data.endswith(b'\n'):
+                peer.settimeout(max(0.0, deadline - time.monotonic()))
+                chunk = peer.recv(min(16384, REQUEST_LIMIT + 1 - len(data)))
+                if not chunk or len(data) + len(chunk) > REQUEST_LIMIT or time.monotonic() >= deadline:
+                    raise ValueError('Incomplete request')
+                data.extend(chunk)
+            result = settings_request(root, user, json.loads(data.decode(), object_pairs_hook=_unique_fields))
+        except MaintenanceBusy:
+            result = {'status': 'busy', 'reason': 'maintenance'}
+        except (KeyError, ValueError, RecursionError):
+            result = {'status': 'rejected', 'reason': 'invalid_request'}
+        except (OSError, RuntimeError, sqlite3.Error):
+            result = {'status': 'unconfirmed', 'reason': 'status_unavailable'}
+        with suppress(OSError):
+            peer.settimeout(0.1)
+            peer.sendall(json.dumps(result).encode() + b'\n')
+        return result['status'] == 'pending'
+
+
+def _request() -> int:
+    """Relay a settings request as the invoking tenant.
+    Why: Installed CLI clients need the same scoped result as PHP without root privileges.
+    Args: None. Standard input contains one versioned JSON line.
+    How: Bound input, contact the fixed local socket and print one response without echoing input.
+    Returns: Zero for applied or pending, 75 for contention and one for rejection or uncertain delivery.
+    """
+    raw = sys.stdin.buffer.readline(REQUEST_LIMIT + 1)
+    if len(raw) > REQUEST_LIMIT or not raw:
+        print('{"status":"rejected","reason":"invalid_request"}')
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(2)
+            peer.connect('/' + SOCKET_NAME)
+            peer.sendall(raw.rstrip(b'\n') + b'\n')
+            with peer.makefile('rb') as stream:
+                result = json.loads(stream.readline(2048))
+    except (OSError, ValueError):
+        print('{"status":"unconfirmed","reason":"status_unavailable"}')
+        return 1
+    print(json.dumps(result))
+    if result['status'] == 'busy':
+        return BUSY_EXIT
+    return 0 if result['status'] in ('applied', 'pending') else 1
 
 
 class Listener:
@@ -256,7 +377,7 @@ class Listener:
             return ()
         if self.child.poll() is not None or self.child.stdout is None:
             raise OSError('inotifywait exited')
-        if not self.selector.select(delay):
+        if not any(key.fileobj is self.child.stdout for key, _ in self.selector.select(delay)):
             return ()
         data = os.read(self.child.stdout.fileno(), 32768)
         if not data:
@@ -280,7 +401,9 @@ def run_listener(root: Path, angie: Path, linter: Path) -> int:
     remaining: int | None = None
     scan_at, watch_at, attempted = 0.0, 0.0, 0
     system = vhost_fingerprint(root, angie)
+    listener = _listen(root)
     try:
+        watcher.selector.register(listener, selectors.EVENT_READ)
         while True:
             try:
                 now = time.monotonic()
@@ -299,6 +422,8 @@ def run_listener(root: Path, angie: Path, linter: Path) -> int:
                         scan_at = time.monotonic() + 0.5
                 delay = max(0.05, min(1, min(scan_at, watch_at) - time.monotonic()))
                 scan_at, watch_at = _handle_hints(watcher, watcher.wait(delay), angie, scan_at, watch_at)
+                if any(key.fileobj is listener for key, _ in watcher.selector.select(0)) and _answer(listener, root):
+                    scan_at = min(scan_at, time.monotonic() + 1)
                 if watcher.child is not None and now - watcher.started > 5:
                     attempted = 0
             except (OSError, sqlite3.Error, ValueError) as error:  # noqa: PERF203 -- recover each failed watcher without abandoning the cursor.
@@ -311,6 +436,8 @@ def run_listener(root: Path, angie: Path, linter: Path) -> int:
     finally:
         watcher.stop()
         watcher.selector.close()
+        listener.close()
+        (root / SOCKET_NAME).unlink(missing_ok=True)
 
 
 # Adjust discovery deadlines after a watch event.
@@ -387,10 +514,13 @@ def _scan_until_done(root: Path, angie: Path, linter: Path, expiry_only: bool) -
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--request', action='store_true', help='submit or inspect one settings request as the site account via JSON on stdin')
     actions.add_argument('--process', type=Path)
     actions.add_argument('--scan-once', action='store_true')
     actions.add_argument('--expire-hardening', action='store_true')
     args = parser.parse_args(argv)
+    if args.request:
+        return _request()
     try:
         root = _root_path()
         angie = Path(os.environ.get('LEANSTACK_ANGIE_DIR') or root / 'etc/angie')

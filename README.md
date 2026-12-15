@@ -446,10 +446,27 @@ share the maintenance lock. Exit 75 means another operation owns it.
 | Security Layer | Implementation Detail |
 | :--- | :--- |
 | **Web Application Firewall** | Jeff Starr's 8G WAF natively parsed in Angie's C-engine (queries, URIs, agents, methods). |
-| **CrowdSec IPS & Bouncer** | Provisioning writes a loopback and private IPv4 allowlist. Nightly maintenance updates an existing CrowdSec installation. Engine installation, WordPress log acquisition and firewall enforcement are pending. [Qualification](docs/implementation/evidence/SC-03.md) |
+| **CrowdSec IPS & Bouncer** | Optional local WordPress detection and web-only nftables enforcement on Ubuntu 24.04. [Installed evidence and limits](docs/implementation/evidence/SC-03.md) |
 | **Uploads Execution Lockout** | Hard regex block returning `403 Forbidden` for any `.php`, `.phtml`, or `.phar` file requested inside `/wp-content/uploads/`, `/wp-content/cache/`, or `/wp-includes/`. |
 | **TLS & Cryptography** | Hybrid `X25519MLKEM768` on compatible runtimes, conventional X25519 and AEAD ciphers, shared multi-worker session ticket keys, and modular HSTS headers. |
 | **Tenant Sandboxing** | Dedicated Linux user per domain, locked permissions (`wp-config.php` mode 600), `open_basedir` jailed to tenant root, and strict `disable_functions`. |
+
+### Optional CrowdSec protection
+
+After provisioning a direct-origin WordPress site, run `sudo lsctl crowdsec status`.
+On Ubuntu 24.04 with nftables and current Ubuntu Universe package lists, opt in with
+`sudo lsctl crowdsec enable`. The command requires managed Angie site logs.
+It refuses existing operator installations. Both CLI names support the same actions.
+
+Check `sudo lsctl crowdsec status` after changes to sites or firewall rules.
+Look for `observing` and `enforcing` in addition to `installed` and `active`.
+The local engine uses Ubuntu's bundled hub without Central API enrollment.
+Web decisions apply across sites on this origin. The firewall cannot match an original
+client address hidden behind a reverse proxy. SSH stays outside the managed rules.
+
+Run `sudo lsctl crowdsec disable` to withdraw both web tables and stop both services.
+Packages, local decisions and private configuration remain available for reactivation.
+[Operating procedure, recovery and tested scope](docs/implementation/evidence/SC-03.md)
 
 ---
 

@@ -180,6 +180,31 @@ lsctl() {
         with self.assertRaisesRegex(ValueError, "missing required"):
             phase8.compare(before, after, [shop_b])
 
+    def test_rotation_allows_only_the_angie_writer_on_the_new_log(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        body = driver.split("\nrotation_evidence() {", 1)[1].split("\n}", 1)[0]
+        script = """
+set -eu
+stat() {
+    case "$2:$3" in
+        %i:*/access.log.1) echo 10 ;;
+        %i:*/access.log) echo 20 ;;
+        %g:logs) echo 1002 ;;
+        *:*/access.log.1) echo "$prior" ;;
+        *:*/access.log) echo "$live" ;;
+        *) exit 1 ;;
+    esac
+}
+check() { :; }
+prior=$1 live=$2
+rotation_evidence() {""" + body + "\n}\nrotation_evidence logs 10 manifest"
+        for old, new, ok in (("root", "www-data 1002 640", True), ("www-data", "www-data 1002 640", True),
+                             ("tenant", "www-data 1002 640", False), ("root", "root 1002 640", False),
+                             ("root", "www-data 1001 640", False), ("root", "www-data 1002 644", False)):
+            result = subprocess.run(["bash", "-c", script, "test", old + " 1002 640", new],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+
     def test_marker_reconciliation_rejects_lost_duplicate_and_foreign_requests(self):
         def logged(token):
             return f'127.0.0.1 - - [today] "GET /?phase8_marker={token} HTTP/1.1" 200 10\n'

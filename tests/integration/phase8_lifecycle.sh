@@ -1032,12 +1032,14 @@ oversize_log() {
 }
 
 rotation_evidence() {
-    local directory=$1 old_inode=$2 manifest=$3 original_permissions
+    local directory=$1 old_inode=$2 manifest=$3 archive group
     [[ $(stat -c %i "$directory/access.log.1") == "$old_inode" &&
        $(stat -c %i "$directory/access.log") != "$old_inode" ]]
-    original_permissions=$(stat -c '%u %g %a' "$directory/access.log.1")
-    [[ $(stat -c '%u %g %a' "$directory/access.log") == "$original_permissions" ]]
-    [[ $(stat -c %a "$directory/access.log") == 640 ]]
+    # The installer creates the first log as root. Angie assigns reopened logs to its worker.
+    group=$(stat -c %g "$directory")
+    archive=$(stat -c '%U %g %a' "$directory/access.log.1")
+    [[ "$archive" == "root $group 640" || "$archive" == "www-data $group 640" ]]
+    [[ $(stat -c '%U %g %a' "$directory/access.log") == "www-data $group 640" ]]
     check markers "$directory" "$manifest"
 }
 

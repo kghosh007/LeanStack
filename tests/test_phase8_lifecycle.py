@@ -219,7 +219,7 @@ lsctl() {
                     return "fixture-sentinel";
                 }
             };
-            $args = ["a"];
+            $args = ["a", $argv[3]];
             define("WP_REDIS_USERNAME", "fixture");
             define("WP_REDIS_PASSWORD", "fixture");
             define("WP_REDIS_PREFIX", "fixture:");
@@ -228,17 +228,20 @@ lsctl() {
             class Redis {
                 function connect($address) {}
                 function auth($credentials) {}
-                function get($key) { return "fixture-cache"; }
+                public $value = false;
+                function setnx($key, $value) { $this->value = $value; }
+                function get($key) { return $this->value; }
             }
         """
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "leanstack-fixture-a.txt").write_text("fixture-upload")
-            for prefix in ("wp_", "shop_b_"):
+            for prefix, mode in (("wp_", "read"), ("shop_b_", "reboot")):
                 with self.subTest(prefix=prefix):
-                    result = subprocess.run(["php", "-n", "-r", php + body, prefix, directory],
+                    result = subprocess.run(["php", "-n", "-r", php + body, prefix, directory, mode],
                                             text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["database"], "fixture-sentinel")
+                    self.assertEqual(json.loads(result.stdout)["cache"], "fixture-a-v1" if mode == "reboot" else False)
 
     def test_fixture_php_runner_preserves_arguments_and_source(self):
         driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()

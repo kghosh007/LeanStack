@@ -17,6 +17,7 @@ root=/opt/leanstack
 action=${1:-}
 run=${2:-}
 phase=preflight
+cache_probe=read
 site_password="P8.1-fixture-'é-password"
 
 fail() {
@@ -481,7 +482,7 @@ snapshot_site() {
     http "$domain" '/?phase8_probe=1' | python3 -c 'import json,sys
 assert json.load(sys.stdin) == {"php": sys.argv[1], "sql": 1}, "unexpected live PHP/SQL response"
 ' "$site_php"
-    site_wp "$label" <<'PHP'
+    site_wp "$label" "$cache_probe" <<'PHP'
 global $wpdb;
 $label = $args[0];
 $table = $wpdb->prefix . 'leanstack_phase8';
@@ -489,6 +490,10 @@ $file = wp_get_upload_dir()['basedir'] . "/leanstack-fixture-$label.txt";
 $cache = new Redis();
 $cache->connect('/run/valkey/valkey.sock');
 $cache->auth([WP_REDIS_USERNAME, WP_REDIS_PASSWORD]);
+// Valkey is volatile. After a proved reboot, test a cold write without overwriting an unexpected value.
+if ($args[1] === 'reboot') {
+    $cache->setnx(WP_REDIS_PREFIX . 'phase8-sentinel', "fixture-$label-v1");
+}
 echo wp_json_encode([
     'upload' => hash_file('sha256', $file),
     'database' => $wpdb->get_var("SELECT value FROM $table WHERE id=1"),
@@ -1120,10 +1125,19 @@ case "$action" in
     lifecycle) lifecycle ;;
     inspect)
         native_checks
+        phase=inspect-boot
+        if [[ -v P8_BEFORE_REBOOT ]]; then
+            [[ -s "$P8_BEFORE_REBOOT/boot-id" && "$(< "$P8_BEFORE_REBOOT/boot-id")" != "$(< /proc/sys/kernel/random/boot_id)" ]]
+            cache_probe=reboot
+        fi
         snapshot "$run/installed.json"
         phase=inspect-orders
         order_snapshot "$run/orders.json"
-        if [[ -v P8_EXPECT_ORDERS ]]; then cmp "$P8_EXPECT_ORDERS" "$run/orders.json"; fi ;;
+        if [[ -v P8_BEFORE_REBOOT ]]; then
+            check compare "$P8_BEFORE_REBOOT/installed.json" "$run/installed.json" both
+            cmp "$P8_BEFORE_REBOOT/orders.json" "$run/orders.json"
+        fi
+        cat /proc/sys/kernel/random/boot_id > "$run/boot-id" ;;
     cron) cron_case ;;
     bridge-cache) bridge_cache_case ;;
     mixed-cache) mixed_cache_case ;;

@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 15 open tasks, eight lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the 14 open tasks, seven lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -111,7 +111,13 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Next counted milestone · WP-01, approved settings in WordPress.** Target **13/20** local CLI and **39/53** overall. Check capability, action nonce, site binding, typed limits and expected revision. Submit through Gatekeeper. Show busy, superseded, rejected and applied results. Verify an invalid save preserves the working policy.
+**Next counted milestone · WP-03, host audit and activation recovery.** Target **14/20** local CLI and **40/53** overall. Correlate the WordPress actor with the authenticated site, operation ID, requested revision and observed result. Interrupt publication, reload and receipt writing separately. Verify recovery, conflicting replay refusal and checkout on a neighboring site.
+
+**WP-01 passed on 15 December 2026.** Candidate `d77b6ab` reached **13/20** local CLI and **39/53** overall. Alignment remains **6/7**. [Installed WordPress evidence](docs/implementation/evidence/WP-01.md#installed-checks-on-15-december-2026)
+
+1. Bind each form to the administrator, registered site, setting and revision. Reject stale saves and intervening edits.
+2. Reuse the existing Gatekeeper queue for page cache and PHP protection. Verify pending, superseded, busy, expired and applied results.
+3. Check two live sites, an unaffected neighbor, existing installations and fresh creation. Confirm invalid submissions leave the current policy intact.
 
 **WP-02 passed on 15 December 2026.** Candidate `05f0fe4` reached **12/20** local CLI and **38/53** overall. Alignment remains **6/7**. [Installed queue evidence](docs/implementation/evidence/WP-02.md#installed-admission-on-15-december-2026)
 
@@ -145,7 +151,7 @@ The verification plan started at `4529524`.
 2. Exercise cancellation during runtime publication and tenant reconciliation through both installed commands. Verify one registration, exact ownership and grants, and uninterrupted service for the neighboring site.
 3. Recheck retirement and replay, run focused and full regression checks, then record the installed evidence before changing either count.
 
-**Work that can proceed independently.** Apply the cumulative source checks to WP-01 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. HO-02 clears the Angie prerequisite for SC-03. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
+**Work that can proceed independently.** Apply the cumulative source checks to WP-03 while preserving the verified lifecycle and publication behavior. PL-02 isolation evidence remains useful for all placements. HO-02 clears the Angie prerequisite for SC-03. Defer density claims, the full QA-03 workload and publication until the candidate implements the selected resource model. Defer UI and fleet development. The first client that ships must use the protected local operation and report an unreachable host explicitly.
 
 **Revisit already delivered behavior before depending on it.** AR-02/03/04 provide identity, deployment and engineering checks. Extend them at the owning boundary. FX-02 supplies required component checks for gate 6. FX-04 and PL-01 cover conservative admission and dedicated floors. Recheck them in gates 2 and 5. FX-05 supplies retention protection for gate 4. HO-05 covers one MariaDB patch. Gate 3 requalified the MariaDB 10.11 path. Keep HO-06, OP-02, WP-04/05/06 and SC-01/02 as regression evidence for both aliases, restore, cron, caches and TLS. Reopen an original outcome if a regression invalidates its recorded scope.
 
@@ -171,12 +177,12 @@ HO-01, HO-02 and HO-03 passed on Ubuntu 24.04 amd64. AR-05 completes this group 
 | HO-04 | Completed at `a5122a4` on Ubuntu 24.04 amd64. [Installed evidence](docs/implementation/evidence/HO-04.md#installed-qualification-on-15-december-2026) | Exact historical templates, operator edits, package failure and retry, artifact identity, repeat installation, upgrade, rollback and tenant-preserving uninstall passed. Older managed PHP installations need the documented bootstrap. |
 | QA-01 | Completed both pilot journeys at `9290dfc`. [Evidence](docs/implementation/evidence/P8.1.md#qa-01-pilot-on-15-december-2026) | Verified the fresh host and the configured `bb4e9b4` upgrade, named TLS checkout, durable orders, reboot and both installed timers. The legacy updater has separate limits. |
 
-### 3. Deliver site-scoped WordPress changes and caching · 2 remaining · target 40/53
+### 3. Deliver site-scoped WordPress changes and caching · 1 remaining · target 40/53
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | WP-02 | Completed on two sites. [Installed queue evidence](docs/implementation/evidence/WP-02.md#installed-admission-on-15-december-2026) | Both limits, 64 concurrent edits, restart, bounded retries and the two final revisions passed. The original cron scheduler remained active. |
-| WP-01 | `feat(wordpress): expose approved site settings through the MU plugin` | Verify capability, action nonce, site identity, allowed fields, typed bounds and expected revision. Show accepted, rejected and applied outcomes. The active configuration survives an invalid save. |
+| WP-01 | Completed at `d77b6ab` on two WordPress sites. [Installed evidence](docs/implementation/evidence/WP-01.md) | Authorized saves, revision conflicts, invalid input, visible outcomes and verified PHP and Angie settings passed. |
 | WP-03 | `feat(audit): record and reconcile site configuration changes` | Correlate actor, site, operation, requested and observed revisions. Interrupt publication, reload and receipt writing separately. Reject conflicting replay and confirm a neighbor can complete checkout during activation. |
 | WP-05 | Completed for two origins. [Candidate and verification](docs/implementation/evidence/WP-05.md) | Exercise HIT, MISS, TTL change, targeted edit/purge and fresh dynamic fragments. Check action-specific nonces, private cart and checkout, and a warm neighbor. Run on origins. Each public CDN/custom cutover retains its individual gate. |
 

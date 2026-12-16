@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the nine open tasks, two lead to the local CLI release and seven belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the eight open tasks, two lead to the local CLI release and six belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -10,7 +10,7 @@ Local worker reservations, named staging certificate issuance and origin TLS rep
 
 Keep one lifecycle operation in charge of sequencing and one resource owner in charge of each publication. Reuse the maintenance lease, registry, existing journals, native validators and legacy readers. Switch one caller at a time. Keep each site's Unix identity, jail, pool, socket and Angie configuration in every placement mode. The selected SQL engine is host-wide with per-site grants. Production evidence currently covers MariaDB. [Module owners and compatibility contracts](docs/implementation/MODULE-CONTRACTS.md)
 
-**Local CLI release scope.** The original release batch contains 20 rows in phases 1 through 6 below. WP-05 has passed on the origin, HO-06 has passed on the installed offline CLI, and HO-05 has passed for the qualified MariaDB patch. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 46/53. Phase 7 is outside this implementation. The release target is Ubuntu 24.04 LTS on amd64. The owner deferred arm64 pending a suitable test host.
+**Local CLI release scope.** The original release batch contains 20 rows in phases 1 through 6 below. WP-05 has passed on the origin, HO-06 has passed on the installed offline CLI, and HO-05 has passed for the qualified MariaDB patch. Give each outcome a dedicated commit and record its revision, command, failure case and acceptance evidence in the delivery tracker. A partial implementation can have intermediate commits without increasing the completed count. The local CLI milestone ends at 20/20. Phase 7 contributes only to the overall total. The release target is Ubuntu 24.04 LTS on amd64. The owner deferred arm64 pending a suitable test host.
 
 ### Completed local CLI outcome PL-02
 
@@ -111,7 +111,9 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**Selected extension · EX-01, verified off-host backup transport.** Target **45/53** overall. Local CLI stays **18/20** and alignment stays **6/7**. OP-02 supplies the capture reader and restore command. This extension does not start timers, change capture scope or enable binary logs.
+**EX-01 passed on 16 December 2026 for self-hosted Garage S3.** [Installed transfer and recovery at `a02642b`](docs/implementation/evidence/EX-01.md#installed-qualification-at-a02642b) bring delivery to **45/53** overall. Local CLI stays **18/20** and alignment stays **6/7**. A read-only replacement key retrieved the verified capture with the source guest offline. Cloud accounts remain unqualified. EX-02 is the next independent recovery option while QA-03 waits for an approved window.
+
+The verified EX-01 plan reused OP-02 and left capture schedules and binary logging unchanged.
 
 1. Add an opt-in installed `lsctl backup:remote` command. Require an operator-owned policy and private rclone configuration outside the backup. Bind each set to its owner, account, backend, destination and capture scope. Reject unsafe inputs before transfer. Keep OAuth refresh and transport retries bounded. Never print credentials or raw provider errors.
 2. Under the maintenance lease, verify a published v1 capture and stage only its inventory. Release the lease before network I/O. Serialize jobs for one profile. Encrypt the transfer with rclone crypt. Download and compare byte hashes before publishing the completion record. Interrupt publication, retry the same capture and prove there is only one complete set.
@@ -245,7 +247,7 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | OP-01 | Completed `1c32a8e` on Ubuntu 24.04 amd64. | [Independent probes, bounded service repairs and scheduled rotation](docs/implementation/evidence/OP-01.md) |
 | OP-03 | Completed at `9d4a5be` on Ubuntu 24.04 amd64. | [Clean host rebuild, verified tenant state and orders, and measured recovery times](docs/implementation/evidence/OP-03.md) |
 
-### 6. Qualify and publish the local CLI release · 2 remaining · target 46/53
+### 6. Qualify and publish the local CLI release · 2 remaining · target 20/20 local CLI
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
@@ -253,13 +255,13 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | QA-03 | `test(perf): measure two-shop and density workloads` | Run the approved matched 24-hour windows. Require zero HTTP 5xx responses and OOM kills, exactly-once persistence of every acknowledged order and candidate checkout p95 at most 1.10 times baseline. [Harness and evidence](docs/implementation/evidence/QA-03.md) Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
 | QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
 
-### 7. Deliver later extensions · 7 remaining · target 53/53
+### 7. Deliver later extensions · 6 remaining · target 53/53
 
 The two recovery options can proceed independently once selected and OP-02 passes. The management clients follow the qualified local CLI. Each row below has its own release scope.
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
-| EX-01 | `feat(backup): transfer and retrieve verified backups off host` | For each selected provider, retrieve on another host, verify, restore, rotate credentials and check retention. |
+| EX-01 | Completed `a02642b` for self-hosted Garage 2.6.0 | [Encrypted transfer, interrupted publication, retention, credential rotation and independent shop recovery](docs/implementation/evidence/EX-01.md#installed-qualification-at-a02642b) |
 | EX-02 | `feat(recovery): restore MariaDB to a selected transaction` | Restore a base and continuous log chain. Verify orders on both sides of the cutoff and measure recovery time. A broken chain must be reported before declaring success. |
 | UI-01 | `feat(tui): drive local management through CLI operations` | Compare CLI/TUI read, change, busy and recovery outcomes. Preserve the installer TUI. |
 | FL-01 | `feat(fleet): enroll hosts and authorize scoped operations` | Verify versioned host/site/action permissions, enrollment, revocation, capabilities, redacted status, stale hosts and offline local CLI. |

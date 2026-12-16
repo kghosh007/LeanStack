@@ -662,6 +662,15 @@ print(len(m["tenants"]), len(m["artifacts"]))' "$point"
 
 The [guarded rebuild](implementation/evidence/OP-03.md) records the tested paths, commands and limits. Public DNS, gateway settlement, scheduled off-site delivery and continuous log replay need separate qualification.
 
+### 8.4 Recover one MariaDB database through an exact transaction
+
+Use the [EX-02 procedure and limits](implementation/evidence/EX-02.md#operator-procedure) for an explicitly configured MariaDB 10.11 single writer. Check `sudo lsctl db:pitr status` first. Disabled logging leaves backup-only recovery. No installer or provider selection enables this option.
+
+1. Use `db:pitr base` to capture a registered InnoDB shop. Use `db:pitr seal` after subsequent commits. Protect the sealed host set as carefully as the registry. Its logs can contain other sites' data.
+2. Use `db:pitr inspect` to check every segment. Identify the exact committed tenant GTID from trusted records. The selected transaction is included. A timestamp or an order ID is insufficient.
+3. Run `db:pitr prepare` into a new directory. The private replay server exits after exporting the recovered schema. Preview that directory with `db:restore` and confirm the site and inclusive GTID.
+4. Before an explicit apply, fence outside writers and reconcile subsequent orders, payments and files. Preserve the pre-restore backup. Verify both the restored and neighboring sites. Create a fresh base after changing the schema.
+
 ---
 
 ## 9. Troubleshooting & Emergency Reference

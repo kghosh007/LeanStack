@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the eight open tasks, two lead to the local CLI release and six belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Of the seven open tasks, two lead to the local CLI release and five belong to later milestones. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -111,7 +111,16 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
-**EX-01 passed on 16 December 2026 for self-hosted Garage S3.** [Installed transfer and recovery at `a02642b`](docs/implementation/evidence/EX-01.md#installed-qualification-at-a02642b) bring delivery to **45/53** overall. Local CLI stays **18/20** and alignment stays **6/7**. A read-only replacement key retrieved the verified capture with the source guest offline. Cloud accounts remain unqualified. EX-02 is the next independent recovery option while QA-03 waits for an approved window.
+**EX-02 passed on 16 December 2026.** [Installed MariaDB replay at `9bfceb3`](docs/implementation/evidence/EX-02.md) brings delivery to **46/53** overall. The selected shop recovered in 15.218 seconds. Two commits in the same second produced different verified order inventories. Local CLI stays **18/20** and alignment stays **6/7**. The next release work is QA-03. Both 24-hour windows remain deferred.
+
+The verified EX-02 plan covered four steps.
+
+1. Reproduce missing recovery commands through both CLI names. Require a durable MariaDB 10.11 single writer with unfiltered ROW logs. Capture a registered InnoDB shop and the exact binary log position from the same consistent dump. Keep existing installations unchanged.
+2. Bind the source, base and log prefix. Seal all required rotations through one observed endpoint in a self-contained host-private set. Check checksums, positions, rotation names, GTID sequence and complete commits. Reject unsupported statements, mixed schemas, gaps and clock errors. Preserve the base and logs on failure. Use EX-01 for optional encrypted transfer of the whole set.
+3. Resolve an inclusive tenant GTID to its commit boundary. Validate the entire set before starting isolated replay. Export the recovered schema into a new verified OP-02 input. Leave live replacement, checkpoint, pause, cache checks and interruption recovery to explicit `db:restore`.
+4. Test missing, changed and incomplete segments and invalid cutoffs. In a guarded Ubuntu 24.04 amd64 overlay, check orders before and after the chosen commit, rotation, the unaffected shop and elapsed time through application readback. Compare checkpoint age with five minutes and site recovery with one hour. Record scope and cumulative checks before advancing delivery.
+
+**EX-01 passed on 16 December 2026 for self-hosted Garage S3.** [Installed transfer and recovery at `a02642b`](docs/implementation/evidence/EX-01.md#installed-qualification-at-a02642b) bring delivery to **45/53** overall. Local CLI stays **18/20** and alignment stays **6/7**. A read-only replacement key retrieved the verified capture with the source guest offline. Cloud accounts remain unqualified.
 
 The verified EX-01 plan reused OP-02 and left capture schedules and binary logging unchanged.
 
@@ -255,14 +264,14 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | QA-03 | `test(perf): measure two-shop and density workloads` | Run the approved matched 24-hour windows. Require zero HTTP 5xx responses and OOM kills, exactly-once persistence of every acknowledged order and candidate checkout p95 at most 1.10 times baseline. [Harness and evidence](docs/implementation/evidence/QA-03.md) Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
 | QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
 
-### 7. Deliver later extensions · 6 remaining · target 53/53
+### 7. Deliver later extensions · 5 remaining · target 53/53
 
-The two recovery options can proceed independently once selected and OP-02 passes. The management clients follow the qualified local CLI. Each row below has its own release scope.
+Both optional recovery outcomes passed within their documented scope. The management clients follow the qualified local CLI. Each row below has its own release scope.
 
 | Task | Proposed commit | Evidence to close |
 | --- | --- | --- |
 | EX-01 | Completed `a02642b` for self-hosted Garage 2.6.0 | [Encrypted transfer, interrupted publication, retention, credential rotation and independent shop recovery](docs/implementation/evidence/EX-01.md#installed-qualification-at-a02642b) |
-| EX-02 | `feat(recovery): restore MariaDB to a selected transaction` | Restore a base and continuous log chain. Verify orders on both sides of the cutoff and measure recovery time. A broken chain must be reported before declaring success. |
+| EX-02 | Completed at `9bfceb3` on Ubuntu 24.04 amd64 | [Exact GTID replay, chain refusal, shop orders and measured recovery time](docs/implementation/evidence/EX-02.md) |
 | UI-01 | `feat(tui): drive local management through CLI operations` | Compare CLI/TUI read, change, busy and recovery outcomes. Preserve the installer TUI. |
 | FL-01 | `feat(fleet): enroll hosts and authorize scoped operations` | Verify versioned host/site/action permissions, enrollment, revocation, capabilities, redacted status, stale hosts and offline local CLI. |
 | FL-02 | `feat(fleet): carry typed operations over SSH and agent transports` | Check host identity, mixed versions and lost acknowledgements. A retry by operation ID must apply the change exactly once. |

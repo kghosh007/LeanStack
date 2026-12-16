@@ -66,7 +66,7 @@ With the Angie signal withheld, logrotate reported a reopen failure and kept the
 
 The [EX-01 operator procedure](evidence/EX-01.md) covers on-demand encrypted transfer of existing v1 captures, independent retrieval and scoped retention. The [Phase 3 plan](phase-3-recovery.md) covers local single-site restore and scoped update recovery. The [backup policy](CONFIGURABLE_BACKUP_POLICY.md) defines the broader requirements.
 
-- **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. Automatic capture, cloud account qualification and point-in-time recovery remain separate from the on-demand transport.
+- **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. [EX-02](evidence/EX-02.md) qualifies on-demand MariaDB replay through one committed tenant GTID. Automatic capture, scheduled shipping and cloud account qualification remain open.
 - **P7.2 backup retention** covers scheduled copies, upgrade and deletion dumps, incomplete runs and binlogs. Preview pruning by owner and time window. Protect the last verified point, active restores and required binlog chains. Leave legacy unlabelled artifacts for operator review. When work resumes, test incomplete provider listings, corrupt manifests, low space, UTC boundaries and cadence changes against the retention policy.
 - **P7.3 recovery operations** still needs verified remote backup age, drill age and provider exercises. [OP-02](evidence/OP-02.md) covers the selected database restore and [OP-03](evidence/OP-03.md) covers the compatible cold rebuild. Other Phase 8 interruption and platform exercises remain separate.
 
@@ -197,6 +197,8 @@ The [EX-01 operator procedure](evidence/EX-01.md) covers on-demand encrypted tra
 **Finish:** evidence then C: `feat: add OneDrive backup destination`.
 
 ### P7.1g — Optional PITR chain and end-to-end backup status
+
+**Installed EX-02 scope.** At `9bfceb3`, a consistent database dump and three binary logs recovered the selected shop through either of two commits in the same second. The operator can inspect local age and continuity, archive each complete set through the EX-01 host interface and apply a prepared point through OP-02. [Procedure, installed evidence and measured limits](evidence/EX-02.md). Scheduled shipping, automatic local retention, verified remote checkpoint and drill age, and live provider coverage remain separate work.
 
 **Effort:** High. **Depends on:** P7.1f, P4.4.
 

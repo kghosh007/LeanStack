@@ -214,7 +214,23 @@ def sample_resources(pool_a, pool_b, proc=Path("/proc"), paths=("/", "/home", "/
     return {"pools": pools, "available_kib": int(available[1]), "free_bytes_inodes": volumes}
 
 
-def resource_totals(directory, count):
+def cron_delays(directory, first, count):
+    """Reconcile scheduled due times with actual starts and return worst lateness in seconds."""
+    require(type(first) is int and first > 0, "invalid cron start")
+    expected = range(first, first + count * 60, 900)
+    worst = {}
+    for label in "ab":
+        rows = load(Path(directory) / f"cron-{label}.json")
+        require(isinstance(rows, list) and len(rows) == len(expected), "missing or extra cron starts")
+        for due, row in zip(expected, rows, strict=True):
+            require(isinstance(row, list) and len(row) == 2 and row[0] == due
+                    and type(row[1]) in (int, float) and due <= row[1] < first + count * 60,
+                    "invalid cron observation")
+        worst[label] = max(start - due for due, start in rows)
+    return worst
+
+
+def resource_totals(directory, count, first_due=None):
     """Summarize one preflight and one post-checkout sample per slot, retaining signed filesystem growth."""
     first = last = None
     peak_pss = dict.fromkeys("ab", 0)
@@ -226,18 +242,31 @@ def resource_totals(directory, count):
             observations += 1
             require(observations <= count + 1, "extra resource sample")
             sample = json.loads(line)
+            if first_due is not None:
+                for name in ("angie", "php8.3-fpm", "mariadb", "valkey-server"):
+                    service = sample["services"][name]
+                    require(all(type(service[key]) is int and service[key] >= 0
+                                for key in ("pss_kib", "private_kib", "processes", "fds", "cpu_us"))
+                            and service["processes"] > 0, "invalid service resource sample")
+            memory = sample["available_kib"]
+            last = sample["free_bytes_inodes"]
+            require(type(memory) is int and memory >= 0 and isinstance(last, dict) and last
+                    and all(isinstance(pair, list) and len(pair) == 2
+                            and all(type(n) is int and n >= 0 for n in pair) for pair in last.values()),
+                    "invalid host resource sample")
             for label in "ab":
                 pool = sample["pools"][label]
+                require(all(type(pool[key]) is int and pool[key] >= 0 for key in ("pss_kib", "workers")),
+                        "invalid pool resource sample")
                 peak_pss[label] = max(peak_pss[label], pool["pss_kib"])
                 peak_workers[label] = max(peak_workers[label], pool["workers"])
-            memory = sample["available_kib"]
             minimum = memory if minimum is None else min(minimum, memory)
-            last = sample["free_bytes_inodes"]
             if first is None:
                 first = last
             require(first.keys() == last.keys(), "filesystem observations changed")
     require(first and observations == count + 1, "missing resource samples")
-    return {"peak_pool_pss_kib": peak_pss, "peak_pool_workers": peak_workers, "minimum_available_kib": minimum,
+    cron = {"max_cron_delay_seconds": cron_delays(directory, first_due, count)} if first_due is not None else {}
+    return {**cron, "peak_pool_pss_kib": peak_pss, "peak_pool_workers": peak_workers, "minimum_available_kib": minimum,
             "filesystem_growth_bytes_inodes": {path: [a-b for a, b in zip(before, last[path], strict=True)]
                                                for path, before in first.items()}}
 
@@ -250,6 +279,8 @@ def soak_window(directory, count):
             and isinstance(manifest.get("revision"), str) and re.fullmatch("[0-9a-f]{40}", manifest["revision"])
             and isinstance(manifest.get("workload"), str) and re.fullmatch("[0-9a-f]{64}", manifest["workload"]),
             "invalid workload manifest")
+    if "cron_start" in manifest:
+        require(type(manifest["cron_start"]) is int and manifest["cron_start"] > 0, "invalid cron start")
     end = load(root / "soak-end.json")
     require(isinstance(end, dict) and type(end.get("elapsed")) is int and end["elapsed"] >= count * 60
             and end.get("boot") == manifest.get("boot") and isinstance(end.get("boot"), str)
@@ -288,7 +319,8 @@ def compare_soaks(baseline_dir, candidate_dir):
     """Apply the approved relative release gate only to two complete, matched 24-hour windows."""
     baseline, before = soak_window(baseline_dir, 1440)
     candidate, after = soak_window(candidate_dir, 1440)
-    require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"],
+    require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"]
+            and ("cron_start" in baseline) == ("cron_start" in candidate),
             "expected the same workload on distinct builds")
     for shop in "ab":
         snapshot = f"orders-{shop}.before"
@@ -296,8 +328,8 @@ def compare_soaks(baseline_dir, candidate_dir):
                 "starting orders differ between builds")
     print(json.dumps({"baseline": baseline["revision"], "candidate": candidate["revision"],
                       "baseline_p95_us": before, "candidate_p95_us": after, "checkouts_per_build": 1440,
-                      "baseline_resources": resource_totals(baseline_dir, 1440),
-                      "candidate_resources": resource_totals(candidate_dir, 1440)}))
+                      "baseline_resources": resource_totals(baseline_dir, 1440, baseline.get("cron_start")),
+                      "candidate_resources": resource_totals(candidate_dir, 1440, candidate.get("cron_start"))}))
     require(after * 10 <= before * 11, "candidate checkout p95 exceeded the 10% regression limit")
 
 
@@ -406,12 +438,15 @@ def dispatch(args):
     elif args.case == "ack":
         print(acknowledged_order(load(args.path), args.domain))
     elif args.case == "soak-resources":
-        print(json.dumps(sample_resources(args.pool_a, args.pool_b)))
-    elif args.case == "soak-smoke":
-        soak_window(args.directory, 2)
-        print(json.dumps(resource_totals(args.directory, 2)))
-    elif args.case == "soak-window":
-        soak_window(args.directory, 1440)
+        sample = sample_resources(args.pool_a, args.pool_b)
+        if os.environ.get("P8_SOAK_HEALTH") == "1":
+            from shop_density import services
+            sample["services"] = services()
+        print(json.dumps(sample))
+    elif args.case in ("soak-smoke", "soak-window"):
+        count = 2 if args.case == "soak-smoke" else 1440
+        manifest, _ = soak_window(args.directory, count)
+        print(json.dumps(resource_totals(args.directory, count, manifest.get("cron_start"))))
     elif args.case == "soak-compare":
         compare_soaks(args.before, args.after)
     elif args.case == "markers":

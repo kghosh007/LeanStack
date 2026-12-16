@@ -661,6 +661,41 @@ checkout() {
     rm -- "$cookies"
 }
 
+# Schedule independent clock probes on the disposable PHP 8.3 shops.
+# Args: first due time in Unix seconds, number of minutes, two validated shop domains.
+# Stdout: none.
+# Returns: nonzero on a missing timer, existing probe or unsuccessful registration.
+soak_clocks() (
+    local first=$1 minutes=$2 domain
+    source "$root/core/lib/maintenance.sh"
+    leanstack_maintenance_acquire 30
+    trap leanstack_maintenance_release EXIT
+    systemctl is-active --quiet cp-cron.timer
+    for domain in "$3" "$4"; do
+        site "$domain"
+        [[ "$site_php" == 8.3 ]]
+        host_command runuser -u "$account" -- bash -c 'set -C; cat > "$1"' \
+            clock "$webroot/wp-content/mu-plugins/qa03-clock.php" <<'PHP'
+<?php
+add_action('qa03_fixture_clock', static function ($due) {
+    $start = microtime(true);
+    $runs = get_option('qa03_fixture_times', []);
+    $runs[] = [$due, $start];
+    update_option('qa03_fixture_times', $runs, false);
+});
+PHP
+        site_wp "$first" "$minutes" <<'PHP'
+if (!has_action('qa03_fixture_clock') || !defined('DISABLE_WP_CRON') || !DISABLE_WP_CRON ||
+    get_option('qa03_fixture_times', []) !== [] || is_multisite()) exit(1);
+for ($minute = 0; $minute < (int) $args[1]; $minute += 15) {
+    $due = (int) $args[0] + $minute * 60;
+    if (wp_schedule_single_event($due, 'qa03_fixture_clock', [$due], true) !== true) exit(1);
+}
+PHP
+    done
+    (( $(date +%s) < first ))
+)
+
 # Exercise one pinned checkout each minute, alternating the two synthetic shops.
 # Args: none. The action selects two samples for smoke or 1,440 for release qualification.
 # Stdout: private observations in the guarded guest run directory. Only the comparison emits release metrics.
@@ -669,6 +704,7 @@ soak_checkout() {
     local shops=("${P8_CACHE_SHOP_A:-$A}" "${P8_CACHE_SHOP_B:-$B}") labels=(a b)
     local samples=1440 boot oom started deadline now elapsed i index label domain id status seconds workload
     local -a pools=()
+    local clock_field=
     [[ "$action" != soak-smoke ]] || samples=2
     [[ "${shops[0]}" != "${shops[1]}" && "${shops[0]}" == *.test && "${shops[1]}" == *.test ]] ||
         fail 'select two different synthetic .test shops'
@@ -706,9 +742,15 @@ soak_checkout() {
             http "$domain" / -o /dev/null
         done
     } > "$run/workload"
+    if [[ ${P8_SOAK_HEALTH:-0} == 1 ]]; then
+        sha256sum "$driver"/{shop_density,cache_density,tenant_isolation}.py | cut -d' ' -f1 >> "$run/workload"
+        local first_due=$(( $(date +%s) + 30 ))
+        soak_clocks "$first_due" "$samples" "${shops[@]}"
+        clock_field=',"cron_start":'"$first_due"
+    fi
     workload=$(sha256sum "$run/workload" | cut -d' ' -f1)
-    printf '{"revision":"%s","boot":"%s","oom_kill":%s,"workload":"%s","samples":%s}\n' \
-        "$candidate" "$boot" "$oom" "$workload" "$samples" > "$run/soak.json"
+    printf '{"revision":"%s","boot":"%s","oom_kill":%s,"workload":"%s","samples":%s%s}\n' \
+        "$candidate" "$boot" "$oom" "$workload" "$samples" "$clock_field" > "$run/soak.json"
     check soak-resources "${pools[@]}" > "$run/resources.jsonl"
     read -r started _ < /proc/uptime
     started=${started%.*}
@@ -735,6 +777,9 @@ soak_checkout() {
     for index in 0 1; do
         site "${shops[index]}"
         snapshot_ids > "$run/orders-${labels[index]}.after"
+        if [[ -n "$clock_field" ]]; then
+            wp option get qa03_fixture_times --format=json > "$run/cron-${labels[index]}.json"
+        fi
     done
     check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
     printf '{"boot":"%s","oom_kill":%s,"elapsed":%s}\n' "$(< /proc/sys/kernel/random/boot_id)" "$oom" \

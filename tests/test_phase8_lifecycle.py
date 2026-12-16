@@ -384,16 +384,56 @@ function wc_get_orders($args) {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(map(int, result.stdout.splitlines())), list(range(1, 102)))
 
+    def test_soak_cron_requires_every_scheduled_start_once_per_shop(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            starts = [[1000 + i*900, 1001.5 + i*900] for i in range(96)]
+            for shop in 'ab':
+                (root / f'cron-{shop}.json').write_text(json.dumps(starts))
+            self.assertEqual(phase8.cron_delays(root, 1000, 1440), {'a': 1.5, 'b': 1.5})
+            for bad in (starts[:-1], starts + starts[-1:], starts[1:] + starts[-1:],
+                        [[1000, 999]] + starts[1:], [[1000, float('nan')]] + starts[1:]):
+                (root / 'cron-b.json').write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, 'cron'):
+                    phase8.cron_delays(root, 1000, 1440)
+
+    @unittest.skipUnless(shutil.which("php"), "PHP CLI required for the clock fixture")
+    def test_soak_clock_registers_quarter_hour_events_and_records_their_due_times(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        clock = driver.split('soak_clocks() (', 1)[1].split('\n)', 1)[0]
+        hook, schedule = [part.split('\nPHP\n', 1)[0] for part in clock.split("<<'PHP'\n")[1:]]
+        fixture = """
+define('DISABLE_WP_CRON', true);
+function is_multisite() { return false; }
+function add_action($name, $cb) { $GLOBALS['hooks'][$name] = $cb; }
+function has_action($name) { return isset($GLOBALS['hooks'][$name]); }
+function get_option($key, $default) { return $GLOBALS[$key] ?? $default; }
+function update_option($key, $value) { $GLOBALS[$key] = $value; }
+function wp_schedule_single_event($due, $name, $params) {
+    if ($due !== $params[0]) return false;
+    $GLOBALS['hooks'][$name](...$params);
+    return true;
+}
+"""
+        for minutes in (2, 1440):
+            code = fixture + hook.removeprefix('<?php') + f'\n$args = [1000, {minutes}];\n' + schedule
+            code += '\necho json_encode(array_column(get_option("qa03_fixture_times", []), 0));'
+            output = subprocess.check_output(['php', '-n', '-r', code], timeout=5)
+            self.assertEqual(json.loads(output), list(range(1000, 1000 + 60 * minutes, 900)))
+
     def test_matched_soaks_require_complete_windows_durable_orders_and_relative_p95(self):
         boot = '12345678-1234-1234-1234-123456789abc'
         with tempfile.TemporaryDirectory() as work:
             base, candidate = (Path(work) / name for name in ('base', 'candidate'))
             for directory, revision, micros in ((base, '1', 100000), (candidate, '2', 110000)):
                 directory.mkdir()
-                manifest = dict(samples=1440, boot=boot, oom_kill=2, workload='a'*64, revision=revision*40)
+                manifest = dict(samples=1440, boot=boot, oom_kill=2, workload='a'*64, revision=revision*40,
+                                cron_start=1000)
                 (directory / 'soak.json').write_text(json.dumps(manifest))
                 (directory / 'soak-end.json').write_text(json.dumps(dict(boot=boot, elapsed=86400, oom_kill=2)))
-                observation = dict(pools={s: dict(workers=1, pss_kib=3072) for s in "ab"},
+                service = dict(pss_kib=1000, private_kib=500, processes=1, fds=2, cpu_us=3000)
+                observation = dict(services=dict.fromkeys(('angie', 'mariadb', 'php8.3-fpm', 'valkey-server'), service),
+                                   pools={s: dict(workers=1, pss_kib=3072) for s in "ab"},
                                    available_kib=4096, free_bytes_inodes={"/": [8192, 123]})
                 (directory / 'resources.jsonl').write_text((json.dumps(observation)+'\n')*1441)
                 rows = {'a': [], 'b': []}
@@ -403,9 +443,25 @@ function wc_get_orders($args) {
                         rows[shop].append(str(n+10))
                         samples.write(f'{shop}\t{60*n}\t200\t0.{micros:06d}\t{n+10}\n')
                 for shop, ids in rows.items():
+                    starts = [[due, due + 0.25] for due in range(1000, 87400, 900)]
+                    (directory / f'cron-{shop}.json').write_text(json.dumps(starts))
                     (directory / f'orders-{shop}.before').write_text('1\n')
                     (directory / f'orders-{shop}.after').write_text('\n'.join(['1', *ids])+'\n')
             phase8.compare_soaks(base, candidate)
+            resources = candidate / 'resources.jsonl'
+            complete = resources.read_text()
+            command = ['python3', str(INTEGRATION / 'phase8_lifecycle.py'), 'soak-window', str(candidate)]
+            result = json.loads(subprocess.check_output(command))
+            self.assertEqual(result['max_cron_delay_seconds'], {'a': 0.25, 'b': 0.25})
+            for invalid in (complete.split('\n', 1)[1], complete.replace('"workers": 1', '"workers": -1', 1),
+                            complete.replace('"fds": 2', '"fds": false', 1)):
+                resources.write_text(invalid)
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('resource', result.stderr)
+                with self.assertRaisesRegex(ValueError, 'resource'):
+                    phase8.compare_soaks(base, candidate)
+            resources.write_text(complete)
             # Both inventories reconcile locally, but one belongs to a different starting shop.
             for suffix in ("before", "after"):
                 snapshot = candidate / f'orders-a.{suffix}'

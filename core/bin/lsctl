@@ -395,7 +395,7 @@ finish_shared_activation() {
 }
 
 # Validate the admitted PHP configuration and activate it gracefully under the host lease.
-# Args: $1 is the admitted PHP major.minor version. Optional $2 selects the journaled shared-master resize.
+# Args: $1 is the admitted PHP major.minor version. Optional $2 selects the journaled resize by pool type.
 # Stdout: native diagnostics. FPM_RELOAD_UNIT identifies the service that may have received a signal.
 # Returns: zero after accepted reload, otherwise the failed validation or service status.
 activate_fpm_pool() {
@@ -421,6 +421,10 @@ activate_fpm_pool() {
     fi
     leanstack_maintenance_external "$binary" -t || return $?
     FPM_RELOAD_UNIT="php${version}-fpm"
+    if (( $# == 2 )); then
+        command python3 "${LIB_DIR}/php_pool.py" activate-package "$POOL_FILE" "$DB_FILE" "$SITE_ID" "$DOMAIN" "$OLD_MODE"
+        return $?
+    fi
     systemctl reload "$FPM_RELOAD_UNIT"
 }
 

@@ -3,10 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 from cache_density import require_guest, sample
-from tenant_isolation import command, paths, wp
+from tenant_isolation import command, paths, tenant, wp
 
 
 def services():
@@ -18,6 +19,18 @@ def services():
     return result
 
 
+def request(domain, path):
+    body, receipt = command("curl", "--disable", "--noproxy", "*", "--max-time", "15", "-fsS",
+                            "--cacert", os.environ["P8_CA_CERT"], "--resolve", f"{domain}:443:127.0.0.1",
+                            "-w", "\n%{http_code} %{time_total} %{ssl_verify_result}",
+                            f"https://{domain}{path}").rsplit("\n", 1)
+    code, latency, tls = receipt.split()
+    assert body and code == "200" and tls == "0"
+    if "rest_route" in path:
+        assert "totals" in json.loads(body)
+    return body, latency
+
+
 def visit(domain):
     timings = []
     for i in range(17):
@@ -27,16 +40,47 @@ def visit(domain):
         path = "/wp-login.php" if not i else "/"
         if i and i % 2 == 0:
             path = f"/?qa03_live={i}" if domain == "fixture-c.example.test" else "/?rest_route=/wc/store/v1/cart"
-        body, receipt = command("curl", "--disable", "--noproxy", "*", "--max-time", "15", "-fsS",
-                                "--cacert", os.environ["P8_CA_CERT"], "--resolve", f"{domain}:443:127.0.0.1",
-                                "-w", "\n%{http_code} %{time_total} %{ssl_verify_result}",
-                                f"https://{domain}{path}").rsplit("\n", 1)
-        code, latency, tls = receipt.split()
-        assert body and code == "200" and tls == "0"
-        if "rest_route" in path:
-            assert "totals" in json.loads(body)
+        _, latency = request(domain, path)
         timings.append(round(float(latency) * 1e6))
     return timings
+
+
+def resize(sites):
+    target, neighbor, _ = sites
+    pools = [Path("/etc/php/8.3/fpm/pool.d") / (site["user"] + ".conf") for site in sites]
+    original = [pool.read_bytes() for pool in pools]
+    journal = pools[0].with_suffix(".conf.bak")
+    assert b"pm.max_children = 1\n" in original[0] and not os.path.lexists(journal)
+    limit = Path("/sys/fs/cgroup/system.slice/php8.3-fpm.service/pids.max")
+    ceiling = limit.read_bytes()
+    web = neighbor["site_path"]
+    script = tenant(neighbor, "mktemp", web + "/qa03-XXXXXXXX.php")
+    try:
+        tenant(neighbor, "tee", script, input="""<?php
+touch(__FILE__.'.active');
+$end = hrtime(true) + 4000000000;
+while (hrtime(true) < $end) { usleep(50000); }
+echo 'completed';
+""")
+        with ThreadPoolExecutor(1) as client:
+            for _ in range(3):
+                held = client.submit(request, neighbor["domain"], "/" + Path(script).name)
+                deadline = time.monotonic() + 10
+                while not Path(script + ".active").exists():
+                    assert time.monotonic() < deadline and not held.done()
+                    time.sleep(0.05)
+                assert not held.done()
+                command("cpctl", "site:pool", target["domain"], "--max-children=2")
+                assert held.result()[0] == "completed"
+                assert b"pm.max_children = 2\n" in pools[0].read_bytes()
+                tenant(neighbor, "unlink", script + ".active")
+                command("lsctl", "site:pool", target["domain"], "--max-children=1")
+                request(neighbor["domain"], "/?rest_route=/wc/store/v1/cart")
+                assert [pool.read_bytes() for pool in pools] == original
+                assert not os.path.lexists(journal) and limit.read_bytes() == ceiling
+                print("Accepted request, grow, shrink, cart and pool readback passed", flush=True)
+    finally:
+        tenant(neighbor, "rm", "-f", "--", script, script + ".active")
 
 
 def exercise(sites):
@@ -78,5 +122,9 @@ if __name__ == "__main__":
     for domain, row in zip(names, rows):
         assert domain == row["domain"] and row["php_version"] == "8.3"
         paths(row)
-    for count in (1, 2, 3):
-        exercise(rows[:count])
+    if sys.argv[1:] == ["--resize"]:
+        resize(rows)
+    else:
+        assert not sys.argv[1:]
+        for count in (1, 2, 3):
+            exercise(rows[:count])

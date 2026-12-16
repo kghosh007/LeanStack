@@ -16,6 +16,7 @@ from backup import sync_directory
 from capacity import angie_statements, read_configured_pool, shared_runtime_active, shared_worker_limit
 from deployment import verify_fpm_revision
 from maintenance import MaintenanceLock
+from package_drain import reload_package
 from recovery import ConfigTransaction, content_metadata, signature, write_operation
 from shared_php import SharedPoolBusy, park_master, prepare
 from tenant_config import validate_fpm_candidates
@@ -278,7 +279,7 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
            lock: MaintenanceLock) -> None:
     """Publish, reconcile or retire one registration-bound resize journal.
     Why: A killed CLI can leave a new pool on disk while the registry still reports the previous mode.
-    Args: action selects publish, activate-shared, recover, rollback or finish-new, pool is the admitted path, registry identifies the SQLite database, site_id and domain bind the registration, mode is its observed mode, settings holds the proposed changes for publish or the reload flag for recovery, and lock is the host lease.
+    Args: action selects publish, activate-package, activate-shared, recover, rollback or finish-new, pool is the admitted path, registry identifies the SQLite database, site_id and domain bind the registration, mode is its observed mode, settings holds the proposed changes for publish or the reload flag for recovery, and lock is the host lease.
     How: Expose a complete checked transaction before changing the pool. Restore only known generations and keep evidence until the caller confirms activation and registration.
     Returns: None. Unknown files, conflicting state and incomplete restoration raise an error.
     """
@@ -333,6 +334,11 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
     entry = files[0]
     candidate = dict(entry["candidate"], uid=entry["owner"][0], gid=entry["owner"][1])
     live = content_metadata(signature(pool))
+    if action == "activate-package":
+        if not native or managed or tx.record["phase"] != "published" or live != content_metadata(candidate):
+            raise ValueError(f"Cannot activate an unverified package pool. Review {backup}.")
+        reload_package(pool.parent.parent.parent.name, lock)
+        return
     if action == "activate-shared":
         if not managed or tx.record["phase"] != "validated" or live != content_metadata(entry["before"]):
             raise ValueError(f"Cannot activate an unverified shared pool. Review {backup}.")
@@ -349,9 +355,9 @@ def resize(action: str, pool: Path, registry: Path, site_id: str, domain: str, m
             return True
         if managed:
             reload_shared_pool(pool, domain)
-            return True
-        service = f"php{pool.parent.parent.parent.name}-fpm"
-        return subprocess.run(["systemctl", "reload", service], timeout=60).returncode == 0
+        else:
+            reload_package(pool.parent.parent.parent.name, lock)
+        return True
 
     restore = action == "rollback" or (action == "recover" and mode == binding["old"])
     if (action == "recover" and binding["old"] == binding["new"] and tx.record["phase"] == "published"

@@ -80,6 +80,19 @@ class SystemdFileTests(unittest.TestCase):
         old = candidate.split(b'# Allow the candidate', 1)[0] + b'TimeoutSec=60\n'
         self.check_shipped_unit(name, candidate, old)
 
+    def test_shipped_cron_timer_without_receipt(self):
+        candidate = (self.source.parent / 'cp-cron.timer').read_bytes()
+        self.check_shipped_unit('cp-cron.timer', candidate, candidate.replace(b'OnActiveSec=', b'OnBootSec='))
+
+    def test_shipped_watcher_timer_without_receipt(self):
+        candidate = (self.source.parent / 'ls-watcher.timer').read_bytes()
+        self.check_shipped_unit('ls-watcher.timer', candidate, candidate.replace(b'OnActiveSec=', b'OnBootSec='))
+
+    def test_shipped_watcher_service_without_receipt(self):
+        candidate = (self.source.parent / 'ls-watcher.service').read_bytes()
+        old = candidate.replace(b' angie.service mariadb.service valkey-server.service', b'')
+        self.check_shipped_unit('ls-watcher.service', candidate, old)
+
     def check_shipped_unit(self, name, candidate, old):
         self.target.mkdir(parents=True)
         live = self.target / name

@@ -29,6 +29,9 @@ REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
 SHARED_MASTER_UNIT = "ls-shared-fpm@.service"
 # Shipped units on hosts without a provenance receipt (efca226 and bb4e9b4).
 LEGACY_UNIT_DIGESTS = {
+    "cp-cron.timer": "a2e271725eed489e56a92b712de3b3222117db870afd6387949f5eadf8c163bb",
+    "ls-watcher.timer": "92d93884f23a282a9a465e1978043386b4d0cbfd651b5d14604593532772882d",
+    "ls-watcher.service": "ac9c54839070b171d651aa9c26dc6c5bc7566bd7cea22226211e37701fb043c2",
     "ls-autoupdate.service": "e8f858a33c1bd898129398d36a04562b236f53ca8baf3e30d5a8cc1730901302",
     "cp-cf-sync.service": "554eb8022161fdffbed367d74166b027c3b87122d7d367537ec7259146214d95",
 }

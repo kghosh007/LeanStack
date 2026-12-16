@@ -1,6 +1,6 @@
 [Unit]
 Description=LeanStack Autonomous Ultra-Lightweight Watcher & Health Recovery
-After=network.target
+After=network.target angie.service mariadb.service valkey-server.service
 
 [Service]
 Type=oneshot

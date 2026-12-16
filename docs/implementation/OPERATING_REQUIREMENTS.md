@@ -52,9 +52,9 @@ For an existing over-budget host:
 
 | Source unit | Current configuration |
 |---|---|
-| cp-cron.timer and ls-cron.timer | Both target cp-cron.service; OnBootSec=1min, OnUnitActiveSec=1min, persistent. TUI enables cp-cron.timer. These are activation-relative timings, not proof of fixed wall-clock execution every minute. |
+| cp-cron.timer and ls-cron.timer | Both target cp-cron.service. The TUI enables cp-cron.timer. The first run is due one minute after timer activation, including late starts. Subsequent runs use OnUnitActiveSec=1min. Verify service dispatch separately. |
 | cp-cron.service and ls-cron.service | Both execute /usr/local/bin/ls-cron-queue; oneshot, 180-second timeout. |
-| ls-watcher.timer/service | Boot delay 30s, activation interval 60s, accuracy 1s, persistent; watcher MemoryMax=64M. |
+| ls-watcher.timer/service | The first run is due 30 seconds after timer activation. The service activation interval is 60 seconds with 1 second accuracy. The watcher has MemoryMax=64M. |
 | ls-autoupdate.timer/service | Calendar 03:30 with randomized delay 1800s, persistent; service timeout 1800s. No timezone override is declared. |
 | cp-cf-sync.timer | OnCalendar=weekly, persistent. Manual says daily 03:00; issue #0032. |
 | ls-gatekeeper.service | Continuous simple service, Restart=always, RestartSec=10, alias cp-gatekeeper.service. Both source unit files exist. |

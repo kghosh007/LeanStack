@@ -688,6 +688,13 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertIn("cli update", u)
         self.assertIn("reload angie", u)
 
+    def test_periodic_timers_schedule_first_run_after_late_activation(self):
+        for name, delay in (("cp-cron", "1min"), ("ls-watcher", "30s")):
+            with self.subTest(timer=name), open(os.path.join(BASE_DIR, "systemd", name + ".timer")) as stream:
+                lines = stream.read().splitlines()
+                self.assertIn("OnActiveSec=" + delay, lines)
+                self.assertFalse(any(line.startswith("OnBootSec=") for line in lines))
+
     def test_systemd_watcher_and_updater_units(self):
         """Verify systemd service units, timers, and drop-in overrides."""
         ws_path = os.path.join(BASE_DIR, "systemd", "ls-watcher.service")
@@ -699,6 +706,10 @@ class TestProfilesAndTemplates(unittest.TestCase):
         self.assertTrue(os.path.exists(wt_path))
         self.assertTrue(os.path.exists(us_path))
         self.assertTrue(os.path.exists(ut_path))
+
+        with open(ws_path, "r") as f:
+            after = next(line for line in f if line.startswith("After="))
+            self.assertTrue({"angie.service", "mariadb.service", "valkey-server.service"} <= set(after[6:].split()))
 
         with open(wt_path, "r") as f:
             self.assertIn("OnUnitActiveSec=60s", f.read())

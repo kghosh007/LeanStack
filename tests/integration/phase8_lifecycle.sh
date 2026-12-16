@@ -1013,7 +1013,7 @@ restore_timer() {
 
 accelerate_timer() {
     local directory=/run/systemd/system/logrotate.timer.d
-    [[ "$action" == rotate-fast ]] || return 0
+    [[ "$action" == rotate-fast || "$action" == rotate-density ]] || return 0
     mkdir -p "$directory"
     (set -o noclobber; printf '[Timer]\nOnCalendar=\nOnActiveSec=30s\nRandomizedDelaySec=0\nAccuracySec=1s\n' > "$directory/90-leanstack-phase8.conf")
     dropin="$directory/90-leanstack-phase8.conf"
@@ -1046,12 +1046,36 @@ rotation_access() {
     if runuser -u "$account" -- test -r "$other/access.log"; then fail 'tenant can read the other shop logs'; fi
 }
 
+# The density image has two WooCommerce stores and a third registered origin.
+rotation_snapshot() {
+    local target=$1 domain
+    if [[ "$action" != rotate-density ]]; then
+        snapshot "$target"
+        return
+    fi
+    lsctl site:list --json > "$run/sites.json"
+    python3 -c 'import json,sys
+if sorted(row["domain"] for row in json.load(open(sys.argv[1]))) != [
+        f"fixture-{s}.example.test" for s in "abc"]:
+    sys.exit("expected the three density fixtures")' "$run/sites.json"
+    sha256sum "$run/sites.json" > "$target.sha256"
+    for domain in "$A" "$B" fixture-c.example.test; do
+        site "$domain"
+        sha256sum "$run/site.json" >> "$target.sha256"
+        [[ $(http "$domain" / -o /dev/null -w '%{http_code}') == 200 ]]
+        if [[ "$domain" != fixture-c.example.test ]]; then
+            B=$domain order_snapshot "$run/order.json"
+            sha256sum "$run/order.json" >> "$target.sha256"
+        fi
+    done
+}
+
 rotation() {
     local log_a log_b initial old_a old_b angie_pid fpm_pid i wait=${P8_ROTATE_WAIT:-180}
     local token="p81-$(date +%s)-$BASHPID"
     phase=rotation-setup
     [[ "$wait" =~ ^[1-9][0-9]{0,4}$ ]]
-    snapshot "$run/before.json"
+    rotation_snapshot "$run/before.json"
     site "$A"; log_a="/var/log/lsctl/sites/$account"
     site "$B"; log_b="/var/log/lsctl/sites/$account"
     systemctl is-active logrotate.timer
@@ -1091,15 +1115,19 @@ rotation() {
     site "$B"; rotation_access "$log_b" "$log_a"
     [[ $(manager angie.service MainPID) == "$angie_pid" &&
        $(manager "php$site_php-fpm.service" MainPID) == "$fpm_pid" ]]
-    snapshot "$run/after.json"
-    check compare "$run/before.json" "$run/after.json" both
+    rotation_snapshot "$run/after.json"
+    if [[ "$action" == rotate-density ]]; then
+        cmp "$run/before.json.sha256" "$run/after.json.sha256"
+    else
+        check compare "$run/before.json" "$run/after.json" both
+    fi
     restore_timer
     trap - EXIT
 }
 
 case "$action" in
-    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|dedicated-checkout|qualified-checkout|shared-checkout|soak-checkout|soak-smoke) ;;
-    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|bridge-cache|mixed-cache|dedicated-checkout|qualified-checkout|shared-checkout|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
+    fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|rotate-density|bridge-cache|mixed-cache|dedicated-checkout|qualified-checkout|shared-checkout|soak-checkout|soak-smoke) ;;
+    *) printf 'Usage: %s {fresh|baseline|resume-install|seed|repeat-install|upgrade|legacy-upgrade|legacy-prep|lifecycle|inspect|cron|health|rotate|rotate-fast|rotate-density|bridge-cache|mixed-cache|dedicated-checkout|qualified-checkout|shared-checkout|soak-checkout|soak-smoke} /absolute/new-evidence-directory\n' "$0" >&2; exit 2 ;;
 esac
 leanstack_require_disposable_host "${LEANSTACK_EXPECTED_MACHINE_ID:-}" "${LEANSTACK_ORIGIN_MACHINE_ID:-}" || exit 1
 exec 3>&2
@@ -1183,6 +1211,6 @@ PYCODE
         check seed-order "$run/after.json" "$(< "$run/checkout-id")" ;;
     soak-checkout|soak-smoke) soak_checkout ;;
     health) health_case ;;
-    rotate|rotate-fast) rotation ;;
+    rotate|rotate-fast|rotate-density) rotation ;;
 esac
 printf 'P8.1 %s: case completed. Full platform acceptance requires all applicable cases.\n' "$action" >&3

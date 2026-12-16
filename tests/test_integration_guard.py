@@ -100,6 +100,15 @@ class TestIntegrationGuard(unittest.TestCase):
     def test_rejects_development_host_identity(self):
         self.assert_rejected(self.run_guard(origin=VM_ID))
 
+    def test_density_drivers_reject_the_development_host(self):
+        evidence = Path(self.work) / "pressure"
+        env = dict(os.environ, LEANSTACK_EXPECTED_MACHINE_ID=VM_ID, LEANSTACK_ORIGIN_MACHINE_ID=VM_ID)
+        for command in ([sys.executable, GUARD.with_name("cache_density.py")],
+                        [sys.executable, GUARD.with_name("shop_density.py")],
+                        ["bash", GUARD.with_name("host_pressure.sh"), evidence]):
+            self.assert_rejected(subprocess.run(command, env=env, capture_output=True, text=True, timeout=5))
+            self.assertFalse(evidence.exists())
+
     def test_mariadb_patch_refuses_before_allocating_evidence(self):
         evidence = Path(self.work) / "evidence"
         result = subprocess.run(

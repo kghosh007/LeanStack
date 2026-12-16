@@ -118,7 +118,7 @@ lsctl() {
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "run"
             for action in ("fresh", "baseline", "resume-install", "seed", "repeat-install", "upgrade", "legacy-upgrade",
-                           "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast",
+                           "legacy-prep", "lifecycle", "inspect", "cron", "health", "rotate", "rotate-fast", "rotate-density",
                            "bridge-cache", "mixed-cache", "soak-smoke", "soak-checkout"):
                 with self.subTest(action=action):
                     result = subprocess.run(["bash", str(INTEGRATION / "phase8_lifecycle.sh"), action, str(evidence)],

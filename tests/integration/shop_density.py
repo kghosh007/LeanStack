@@ -57,14 +57,15 @@ def resize(sites):
     script = tenant(neighbor, "mktemp", web + "/qa03-XXXXXXXX.php")
     try:
         tenant(neighbor, "tee", script, input="""<?php
+header('Cache-Control: private, no-store');
 touch(__FILE__.'.active');
 $end = hrtime(true) + 4000000000;
 while (hrtime(true) < $end) { usleep(50000); }
 echo 'completed';
 """)
         with ThreadPoolExecutor(1) as client:
-            for _ in range(3):
-                held = client.submit(request, neighbor["domain"], "/" + Path(script).name)
+            for cycle in range(3):
+                held = client.submit(request, neighbor["domain"], f"/{Path(script).name}?cycle={cycle}")
                 deadline = time.monotonic() + 10
                 while not Path(script + ".active").exists():
                     assert time.monotonic() < deadline and not held.done()

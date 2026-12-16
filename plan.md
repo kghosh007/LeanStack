@@ -113,7 +113,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Next counted milestone · QA-03, capacity and performance.** Target **19/20** local CLI and **45/53** overall. [Workload and existing measurements](docs/implementation/evidence/QA-03.md)
 
-1. Pin a clean baseline and candidate on Ubuntu 24.04 amd64. Restore the same two-shop fixture for each build and check the driver, installed payload, starting orders and workload fingerprint with short runs.
+1. **Short checks passed on 16 December 2026.** [Two guarded runs](docs/implementation/evidence/QA-03.md#matched-short-runs-on-16-december-2026) at `9290dfc` and `9990e91` matched workloads and preserved all orders. The starting VM is saved and powered off. The owner deferred the two full windows.
 2. Run both 24-hour checkout windows on the same hardware. Require 1,440 acknowledgments per build, exact order inventories, no HTTP failures or OOM kills and candidate checkout p95 at most 110% of baseline.
 3. Measure cold and warm traffic, tenant density, real WordPress event lateness, resource growth and recovery under pressure. Record limits and compare the [full acceptance criteria](docs/implementation/phase-8-validation.md#p83--measure-capacity-growth-and-rollout-readiness) before counting QA-03.
 

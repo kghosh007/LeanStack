@@ -355,6 +355,20 @@ P8_CA_CERT=/root/fixture.crt
             with self.assertRaises(ValueError):
                 phase8.acknowledged_order({'result': 'success', 'redirect': redirect}, domain)
 
+    def test_soak_smoke_rejects_a_stale_payload_before_visiting_either_shop(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        soak = "soak_checkout() {" + driver.split("\nsoak_checkout() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        script = """
+set -eu
+action=soak-smoke A=a.test B=b.test root=/fixture candidate=revision driver=$2
+check() { [[ "$1" == payload ]] && exit 23; }
+site() { exit 24; }
+"""
+        with tempfile.TemporaryDirectory() as run:
+            result = subprocess.run(["bash", "-c", script + soak + '\nrun=$1; soak_checkout', 'fixture', run, INTEGRATION],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 23, result.stderr)
+
     @unittest.skipUnless(shutil.which("php"), "PHP CLI is required for the order snapshot query")
     def test_soak_order_snapshot_includes_other_buyers_and_pages_the_whole_shop(self):
         driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
@@ -392,6 +406,14 @@ function wc_get_orders($args) {
                     (directory / f'orders-{shop}.before').write_text('1\n')
                     (directory / f'orders-{shop}.after').write_text('\n'.join(['1', *ids])+'\n')
             phase8.compare_soaks(base, candidate)
+            # Both inventories reconcile locally, but one belongs to a different starting shop.
+            for suffix in ("before", "after"):
+                snapshot = candidate / f'orders-a.{suffix}'
+                snapshot.write_text('2' + snapshot.read_text()[1:])
+            with self.assertRaisesRegex(ValueError, 'starting orders'):
+                phase8.compare_soaks(base, candidate)
+            for suffix in ("before", "after"):
+                shutil.copyfile(base / f'orders-a.{suffix}', candidate / f'orders-a.{suffix}')
             changed = candidate / 'samples.tsv'
             original = changed.read_text()
             changed.write_text(original.replace('0.110000', '0.110001'))

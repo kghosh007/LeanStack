@@ -290,6 +290,10 @@ def compare_soaks(baseline_dir, candidate_dir):
     candidate, after = soak_window(candidate_dir, 1440)
     require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"],
             "expected the same workload on distinct builds")
+    for shop in "ab":
+        snapshot = f"orders-{shop}.before"
+        require((Path(baseline_dir) / snapshot).read_bytes() == (Path(candidate_dir) / snapshot).read_bytes(),
+                "starting orders differ between builds")
     print(json.dumps({"baseline": baseline["revision"], "candidate": candidate["revision"],
                       "baseline_p95_us": before, "candidate_p95_us": after, "checkouts_per_build": 1440,
                       "baseline_resources": resource_totals(baseline_dir, 1440),

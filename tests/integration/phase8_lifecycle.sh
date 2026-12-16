@@ -672,9 +672,7 @@ soak_checkout() {
     [[ "$action" != soak-smoke ]] || samples=2
     [[ "${shops[0]}" != "${shops[1]}" && "${shops[0]}" == *.test && "${shops[1]}" == *.test ]] ||
         fail 'select two different synthetic .test shops'
-    if (( samples == 1440 )); then
-        check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
-    fi
+    check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
     boot=$(< /proc/sys/kernel/random/boot_id)
     oom=$(awk '$1=="oom_kill" {print $2}' /proc/vmstat)
     [[ "$oom" =~ ^[0-9]+$ ]]
@@ -738,9 +736,7 @@ soak_checkout() {
         site "${shops[index]}"
         snapshot_ids > "$run/orders-${labels[index]}.after"
     done
-    if (( samples == 1440 )); then
-        check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
-    fi
+    check payload "$root" "$candidate" "$root/install.sh" "$candidate:install.sh" >/dev/null
     printf '{"boot":"%s","oom_kill":%s,"elapsed":%s}\n' "$(< /proc/sys/kernel/random/boot_id)" "$oom" \
         "$((${now%.*}-started))" > "$run/soak-end.json"
     if (( samples == 2 )); then check soak-smoke "$run"; else check soak-window "$run"; fi

@@ -113,7 +113,9 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 
 **Next counted milestone · QA-02, supported platform qualification.** Target **18/20** local CLI and **44/53** overall. Qualify both Ubuntu 24.04 paths on each CPU and verify the declared runtime transitions. Report Ubuntu 26.04 candidate paths separately. [Platform matrix](docs/implementation/evidence/P8.1.md#platform-results)
 
-**QA-02 execution plan, 16 December 2026.** The owner selected Ubuntu 24.04 on amd64 and arm64. Keep its four required paths separate from the four Ubuntu 26.04 candidates. Reuse the QA-01 procedure. Changes to provisioning, deployment, tenant settings and health since `9290dfc` require new evidence for both Ubuntu 24.04 amd64 paths.
+**QA-02 progress, 16 December 2026.** Both Ubuntu 24.04 amd64 journeys passed at `36c3c54`. Both emulated arm64 journeys needed operator intervention. The [matrix and remaining checks](docs/implementation/evidence/QA-02.md#remaining-qualification) keep QA-02 at **2/4 paths**. Delivery remains **17/20** local CLI and **43/53** overall.
+
+**Execution plan.** Keep the four Ubuntu 24.04 paths separate from the four Ubuntu 26.04 candidates. Reuse the QA-01 procedure.
 
 1. Pin one candidate and verify each signed cloud image, guest identity, architecture and package source. Run the public installer on clean disks. Reproduce any missing package in APT simulation before installing stack prerequisites.
 2. Prepare independent populated `bb4e9b4` hosts where the baseline packages exist. Verify deployed bytes, both tenants, trusted HTTPS checkout and persisted orders across repeat installation or upgrade, reboot, scheduled cron and rotation.

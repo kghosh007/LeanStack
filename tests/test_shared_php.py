@@ -1,4 +1,5 @@
 """Worker lending and registration recovery at the kernel and SQLite boundaries."""
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -184,7 +185,7 @@ class SharedPhpTests(unittest.TestCase):
             for path in paths:
                 path.write_text(path.name)
                 path.chmod(0o644)
-            with sqlite3.connect(registry) as conn:
+            with closing(sqlite3.connect(registry)) as conn, conn:
                 conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation)")
                 conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL)")
             args = ("site.test", "tenant", "token", paths)
@@ -216,7 +217,7 @@ class SharedPhpTests(unittest.TestCase):
             paths[0].rename(ready)
             columns = ("domain,user,php_version,pool_type,pool_mode,memory_limit,table_prefix,is_cf,profile_used,"
                        "site_path,db_name,db_user,db_pass,admin_user,admin_pass,admin_email,wp_version,cache_prefix")
-            with sqlite3.connect(registry) as conn:
+            with closing(sqlite3.connect(registry)) as conn, conn:
                 conn.execute(f"CREATE TABLE sites (id INTEGER PRIMARY KEY,{columns})")
                 conn.execute("CREATE TABLE pending_site_accounts(domain,user,token,activation,site_id)")
                 conn.execute("INSERT INTO pending_site_accounts VALUES('site.test','tenant','token',NULL,NULL)")
@@ -241,5 +242,5 @@ class SharedPhpTests(unittest.TestCase):
             shared_activation(registry, "finish", *args, [])
             with self.assertRaisesRegex(ValueError, "no matching"):
                 shared_activation(registry, "finish", *args, [])
-            with sqlite3.connect(registry) as conn:
+            with closing(sqlite3.connect(registry)) as conn:
                 self.assertEqual(list(conn.execute("SELECT domain, admin_pass FROM sites")), [("site.test", "retained")])

@@ -62,11 +62,11 @@ With the Angie signal withheld, logrotate reported a reopen failure and kept the
 | `tests/test_reliability_log_rotation.py`, `tests/integration/phase7_log_rotation.py` (new), relevant cases in `tests/test_cli_and_templates.py` and `tests/test_upgrade_and_migration.py` | Exercise policy, packaging, compatibility and lifecycle through normal entry points. Run the native two-shop case on a disposable host using private logrotate state. |
 | `docs/OPERATIONS_MANUAL.md`, this phase plan and `plan.md` | Document effective cadence, archive locations, operator overrides, failed-reopen diagnosis and measured results. |
 
-## Coming soon — Backup and restore
+## Backup and restore
 
-The following items are deferred. The existing Phase 3 local single-site restore and scoped update recovery are documented in the [Phase 3 plan](phase-3-recovery.md). The [backup policy](CONFIGURABLE_BACKUP_POLICY.md) records the design for future work.
+The [EX-01 operator procedure](evidence/EX-01.md) covers on-demand encrypted transfer of existing v1 captures, independent retrieval and scoped retention. The [Phase 3 plan](phase-3-recovery.md) covers local single-site restore and scoped update recovery. The [backup policy](CONFIGURABLE_BACKUP_POLICY.md) defines the broader requirements.
 
-- **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. The specifications below apply when this work resumes.
+- **P7.1a–g** covers scheduled capture, provider transfer and optional point-in-time recovery. Automatic capture, cloud account qualification and point-in-time recovery remain separate from the on-demand transport.
 - **P7.2 backup retention** covers scheduled copies, upgrade and deletion dumps, incomplete runs and binlogs. Preview pruning by owner and time window. Protect the last verified point, active restores and required binlog chains. Leave legacy unlabelled artifacts for operator review. When work resumes, test incomplete provider listings, corrupt manifests, low space, UTC boundaries and cadence changes against the retention policy.
 - **P7.3 recovery operations** still needs verified remote backup age, drill age and provider exercises. [OP-02](evidence/OP-02.md) covers the selected database restore and [OP-03](evidence/OP-03.md) covers the compatible cold rebuild. Other Phase 8 interruption and platform exercises remain separate.
 

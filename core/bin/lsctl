@@ -1628,6 +1628,7 @@ Commands:
   stack-upgrade   Patch a stack component (mariadb|php|angie|valkey|all) [installed MariaDB series]
   site:capacity   Preview a new site's RAM and cache filesystem costs using create options. Add --json for bytes and inodes.
   db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
+  backup:remote   Transfer, list, fetch or prune encrypted captures. See backup:remote --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
 Options for profile:create:
@@ -2032,6 +2033,12 @@ PY
             command bash "${SCRIPT_DIR}/cp-upgrade" --stack-upgrade "$@"
         fi
         exit 0
+        ;;
+
+    backup:remote)
+        shift
+        if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then require_root; fi
+        exec python3 "$LIB_DIR/storage.py" "$@"
         ;;
 
     db:restore|db-restore)

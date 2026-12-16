@@ -621,6 +621,8 @@ sudo -u <user> wp db export /home/<user>/backup.sql
 tar -czf /var/backups/site_backup.tar.gz -C /home/<user> htdocs backup.sql
 ```
 
+For an existing v1 capture, use [encrypted off-host transfer and independent retrieval](implementation/evidence/EX-01.md#operator-procedure). The remote command accepts a verified manifest directory. Raw SQL, standalone SQLite snapshots and site tarballs need their own recovery procedures.
+
 ### 8.3 Recover a compatible host from an independent cold copy
 
 This procedure restores all tenants, databases and grants to one point in time. It requires a planned outage for capture and an authorized operator. Use the [selected-site restore](implementation/evidence/OP-02.md) for a single database on a surviving host. Never unpack a whole-host copy over a serving host.

@@ -8,7 +8,7 @@ Phase 8 is mandatory for release readiness. These steps commit reproducible inte
 
 For the named HTTPS pilot, install a lab certificate with both fixture SANs and export `P8_CA_CERT` with the absolute path to the trusted issuer for every storefront case. Check that the wrong name and an unknown issuer both fail. On each path run `inspect` before reboot. Set `P8_BEFORE_REBOOT` to that private result directory only for the new `inspect` after reboot. The comparison requires a different boot and matches both tenants and the full order inventory. It permits a new write to the empty, volatile object cache. Follow with `qualified-checkout`, `cron`, `rotate-fast` and a final inventory comparison.
 
-**Qualification scope, 16 December 2026.** The owner selected Ubuntu 24.04 LTS on amd64 and arm64. The four required paths are tracked in the [QA-02 matrix](evidence/P8.1.md#platform-results). Each pair needs a clean installation and an independently populated upgrade. Ubuntu 26.04 has four candidate paths outside the release gate.
+**Qualification scope, 16 December 2026.** Both Ubuntu 24.04 LTS amd64 paths passed at `36c3c54`. The [QA-02 matrix](evidence/QA-02.md) records the fresh installation, independent populated upgrade and runtime transitions. The owner deferred arm64. Ubuntu 26.04 remains a separate candidate.
 
 **Status, 19 November 2026.** Planned. All twelve install and upgrade results are open. P8.1 covers R02, R04, R09–R12, R15 and R17. Backup and restore extensions and drills are **Coming soon**. Load, capacity and soak measurements belong to P8.3.
 

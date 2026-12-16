@@ -1,7 +1,7 @@
 # LeanStack
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
-> *Qualification targets: Ubuntu 24.04 LTS (x86_64 & aarch64)*
+> *Qualified platform: Ubuntu 24.04 LTS on amd64 (x86_64)*
 
 [![Readiness Score](https://img.shields.io/badge/Readiness%20Score-100%25-brightgreen.svg)](#verification--testing-suite)
 [![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2024.04%20LTS-orange.svg)](#overview)
@@ -78,7 +78,7 @@ LeanStack delivers:
 
 ## 1-Command Installation
 
-Use a fresh **Ubuntu 24.04 LTS** server on amd64 or arm64. Ubuntu 26.04 is a candidate for separate qualification.
+Use a fresh **Ubuntu 24.04 LTS** server on amd64 (x86_64). [Fresh installation and populated upgrade](docs/implementation/evidence/QA-02.md) passed. ARM64 qualification is deferred. Ubuntu 26.04 remains a separate candidate.
 
 ```bash
 curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash

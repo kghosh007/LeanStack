@@ -4,7 +4,7 @@
 # Ultra-Lightweight, High-Density WordPress Control Plane
 # Host Target: https://leanstack.kuntalghosh.dev/install.sh
 # Repository:  https://github.com/kghosh007/LeanStack
-# Qualification targets: Ubuntu 24.04 LTS (amd64 and arm64)
+# Qualified platform: Ubuntu 24.04 LTS (amd64)
 # ==============================================================================
 set -euo pipefail
 
@@ -270,7 +270,7 @@ echo "  ███████╗███████╗██║  ██║█�
 echo "  ╚══════╝╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝   ╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝"
 echo -e "${NC}"
 echo -e "${GREEN}>>> LeanStack Bootstrapper v${LEANSTACK_VERSION}${NC}"
-echo -e "${CYAN}    Qualification targets: Ubuntu 24.04 LTS (amd64 and arm64)${NC}"
+echo -e "${CYAN}    Qualified platform: Ubuntu 24.04 LTS (amd64)${NC}"
 echo "------------------------------------------------------------------------------"
 
 # 1. Root Privileges Check

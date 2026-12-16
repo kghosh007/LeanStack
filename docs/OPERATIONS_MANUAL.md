@@ -1,7 +1,7 @@
 # LeanStack Production Operations & Administration Manual
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
-> *Target environments are Ubuntu 24.04 LTS on x86_64 and aarch64.*
+> *The qualified platform is Ubuntu 24.04 LTS on amd64 (x86_64). ARM64 qualification is deferred. See the [tested versions and limits](implementation/evidence/QA-02.md).*
 > *Documentation Version: 1.1.0*
 
 ---

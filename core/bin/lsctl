@@ -1628,6 +1628,7 @@ Commands:
   stack-upgrade   Patch a stack component (mariadb|php|angie|valkey|all) [installed MariaDB series]
   site:capacity   Preview a new site's RAM and cache filesystem costs using create options. Add --json for bytes and inodes.
   db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
+  db:pitr         Prepare a site at a committed MariaDB GTID. See db:pitr --help.
   backup:remote   Transfer, list, fetch or prune encrypted captures. See backup:remote --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
@@ -2041,11 +2042,13 @@ PY
         exec python3 "$LIB_DIR/storage.py" "$@"
         ;;
 
-    db:restore|db-restore)
-        require_root
+    db:restore|db-restore|db:pitr)
+        restore_name=restore_tenant_dbs.py
+        if [[ "$COMMAND" == db:pitr ]]; then restore_name=pitr.py; fi
+        if [[ "$COMMAND" != db:pitr || ( "${2:-}" != --help && "${2:-}" != -h ) ]]; then require_root; fi
         shift || true
-        for restore_script in "/opt/leanstack/scripts/restore_tenant_dbs.py" \
-                "${SCRIPT_DIR}/../../scripts/restore_tenant_dbs.py" "${SCRIPT_DIR}/../scripts/restore_tenant_dbs.py"; do
+        for restore_script in "/opt/leanstack/scripts/$restore_name" \
+            "${SCRIPT_DIR}/../../scripts/$restore_name" "${SCRIPT_DIR}/../scripts/$restore_name"; do
             if [[ -f "$restore_script" ]]; then
                 export LEANSTACK_DB="$DB_FILE"
                 exec python3 "$restore_script" "$@"

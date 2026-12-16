@@ -711,6 +711,11 @@ def command(args: RestoreArguments, lock: MaintenanceLock | None) -> None:
     if not isinstance(started, str) or not started or not isinstance(finished, str) or not finished:
         raise ValueError("The backup lacks a capture window")
     print(f"Backup: {path} | Capture window: {started} to {finished}")
+    if "pitr_inclusive" in manifest:
+        cutoff = manifest.get("pitr_inclusive")
+        if not isinstance(cutoff, str) or not re.fullmatch(r"0-[1-9][0-9]{0,9}-[1-9][0-9]{0,19}", cutoff):
+            raise ValueError("Invalid PITR transaction")
+        print(f"Base capture replayed through MariaDB GTID {cutoff} inclusive.")
     print("Restoring this database rewinds its newer orders and site changes. Files and captured payments are separate.")
     if not args.apply:
         print("Preview only. Pause other writers for this database before using --apply.")

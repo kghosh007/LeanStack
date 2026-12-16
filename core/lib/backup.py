@@ -322,10 +322,11 @@ def run_query(client: str, sql: str, *, local: bool = False) -> str:
     return result.stdout.strip()
 
 
-def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: bool = False, *, local: bool = False) -> None:
+def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: bool = False, *,
+             local: bool = False, coordinates: bool = False) -> None:
     """Write and verify a compressed logical database artifact.
     Why: Recovery needs a complete dump before a backup can be published.
-    Args: dump_tool is the executable, path is the gzip target, databases selects schemas, global_lock selects consistency and local requires socket transport.
+    Args: dump_tool is the executable, path is the gzip target, databases selects schemas, global_lock selects consistency, local requires socket transport and coordinates records the binlog position as a comment.
     How: Dump to private scratch, stream gzip compression and verify the framing before returning.
     Returns: None after verification. A timeout, dump error or failed verification aborts the backup.
     """
@@ -334,6 +335,8 @@ def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: 
     options += ['--databases', *databases] if databases else ['--all-databases']
     if local:
         options.insert(0, '--protocol=socket')
+    if coordinates:
+        options[:0] = ['--no-defaults', '--master-data=2']
     # Keep the dump on the volume checked for capacity. The kernel owns scratch cleanup.
     with tempfile.TemporaryFile(dir=path.parent) as raw, tempfile.TemporaryFile(dir=path.parent) as errors:
         result = subprocess.run([dump_tool, *options], stdout=raw, stderr=errors, timeout=600)
@@ -348,13 +351,16 @@ def dump_sql(dump_tool: str, path: Path, databases: Sequence[str], global_lock: 
 
 def create_backup(destination: Path | str, control_databases: Mapping[str, Path | str],
                   config_roots: Mapping[str, Path | str], source_dir: Path | str, require_mariadb: bool = False,
-                  full_server: bool = False, consistency: str = 'transactional', *, selected_tenant: str | None = None) -> str:
+                  full_server: bool = False, consistency: str = 'transactional', *, selected_tenant: str | None = None,
+                  coordinates: bool = False) -> str:
     """Publish a private backup directory under the caller's maintenance lease.
     Why: Upgrade and restore operations must retain the state required for rollback.
-    Args: destination is new, control_databases and config_roots map artifact names to sources, source_dir identifies the checkout, require_mariadb and full_server select SQL coverage, consistency selects locking and selected_tenant restricts a local tenant dump.
+    Args: destination is new, control_databases and config_roots map artifact names to sources, source_dir identifies the checkout, require_mariadb and full_server select SQL coverage, consistency selects locking, selected_tenant restricts a local tenant dump and coordinates requests its binlog position.
     How: Check space before control snapshots and SQL staging, capture data, verify the manifest and sync the rename.
     Returns: The published directory path. Failures retain diagnostic input and withhold the completion marker.
     """
+    if coordinates and (not selected_tenant or consistency != 'transactional'):
+        raise ValueError('Coordinates require a transactional selected-site dump')
     if consistency not in ('transactional', 'global-lock'):
         raise ValueError('Unknown backup consistency mode')
     if selected_tenant is not None and (not selected_tenant or not require_mariadb or full_server):
@@ -509,6 +515,8 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
             configuration.append(item)
         for tenant in tenants:
             options = {'local': True} if selected_tenant is not None else {}
+            if coordinates:
+                options['coordinates'] = True
             dump_sql(dump_tool, folder / tenant['artifact'], [tenant['database']], consistency == 'global-lock', **options)
             artifacts.append(artifact_record(folder, folder / tenant['artifact'], 'tenant_sql'))
         if require_mariadb and full_server:

@@ -132,6 +132,14 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 
 **Current milestone · QA-03, capacity and performance.** [Workload and existing measurements](docs/implementation/evidence/QA-03.md)
 
+**Parallel preparation · QA-04, release documentation and website.** [Four local checks passed](docs/implementation/evidence/QA-04.md) at `bd3e771` on 17 December. Final release evidence depends on QA-03. Keep its two builds, workload and private receipts unchanged.
+
+1. Match the README, operations manual, `lsctl help` and public pages to the tested platform, runtime choices and recovery procedures. Distinguish short measurements and simulations from sustained checkout results.
+2. Exercise help and examples, rebuild the shipped CSS from the lockfile, check keyboard and mobile navigation and test both telemetry stores with synthetic requests in temporary directories.
+3. After QA-03 passes, reconcile the measured and release revisions. Publish the reviewed comparison, limits and regressions in the release material. Repeat the checks on that candidate before counting QA-04. Gate 7 still requires integrated qualification.
+
+**QA-03 execution and acceptance.** The [remote run](docs/implementation/evidence/QA-03.md#remote-qualification-on-17-december-2026) supersedes the earlier deferral. Keep the two full windows independent of the documentation work.
+
 1. **Short checks passed on 16 December 2026.** [Two guarded runs](docs/implementation/evidence/QA-03.md#matched-short-runs-on-16-december-2026) at `9290dfc` and `9990e91` matched workloads and preserved all orders. The starting VM is saved and powered off. The owner deferred the two full windows.
 2. **Density and pressure checks completed on 16 December 2026.** [Installed measurements and resize recovery](docs/implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) cover three live origins, 100 synthetic cache zones, 25 slow cron registrations, six capacity refusals, log rotation and backup retention. A neighboring cart failed during package PHP resize at `9990e91`. The fix passed at `e256d88`. QA-03 remains partial.
 3. **Qualify a separate host.** Keep the development laptop free. Select one remote host for both runs. Check isolation, hardware acceleration, storage, RAM, clock and scheduled work. Verify the disposable guest identity, disk and driver hashes, and trusted HTTPS for both shops through both windows. Use a separate overlay for rehearsal.

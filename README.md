@@ -3,29 +3,31 @@
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
 > *Qualified platform: Ubuntu 24.04 LTS on amd64 (x86_64)*
 
-[![Readiness Score](https://img.shields.io/badge/Readiness%20Score-100%25-brightgreen.svg)](#verification--testing-suite)
+[Release checks and limitations](#verification--testing-suite)
 [![Target OS](https://img.shields.io/badge/Target%20OS-Ubuntu%2024.04%20LTS-orange.svg)](#overview)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Live Site](https://img.shields.io/badge/Website-leanstack.kuntalghosh.dev-success.svg)](https://leanstack.kuntalghosh.dev)
 [![Docs](https://img.shields.io/badge/Docs-Operations%20Manual-blue.svg)](docs/OPERATIONS_MANUAL.md)
 [![Web Server](https://img.shields.io/badge/Web%20Server-Angie%20(HTTP%2F3%20QUIC)-blue.svg)](#architecture-blueprint)
 [![Cache](https://img.shields.io/badge/In--Memory%20Cache-Valkey%20(Unix%20Socket)-red.svg)](#hardware-aware-auto-tuning-engine)
-[![Database](https://img.shields.io/badge/Database-MariaDB%20High--QPS-purple.svg)](#hardware-aware-auto-tuning-engine)
+[![Database](https://img.shields.io/badge/Database-MariaDB%2010.11-purple.svg)](#hardware-aware-auto-tuning-engine)
 
 ---
 
 ## Overview
 
-Unlike legacy web hosting control panels (cPanel, Plesk, CyberPanel) that consume **1.5 GB – 3 GB of RAM** running heavy background daemons, **LeanStack** operates with a **near-zero idle memory footprint (< 15 MB)**.
+LeanStack manages WordPress sites on one host through `lsctl`. Each site has its own Linux account, PHP pool and database. Operators can preview capacity, inspect scheduled jobs and recover a site from a verified backup.
+
+**Release scope.** [Fresh installation and populated upgrade](docs/implementation/evidence/QA-02.md) passed on Ubuntu 24.04 LTS on amd64. The platform checks covered PHP 8.1–8.5 and a MariaDB 10.11 patch upgrade. These checks establish compatibility. Check upstream security support before selecting a runtime. Ubuntu 22.04 is outside the release scope. ARM64 qualification is deferred. Sustained checkout performance and integrated release qualification remain open.
 
 LeanStack delivers:
-* **Single-Command Interactive TUI Installation:** Bootstraps from `curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash` into an interactive Terminal User Interface (TUI) styled like modern CLI engines, featuring real-time hardware probing, animated telemetry, and custom profile selection.
-* **Hardware-Aware Auto-Tuning Engine:** Automatically inspects CPU architecture, microarchitectural flags (`aes`, `avx2`, `avx512`), core count, RAM capacity, and disk storage class (NVMe vs SATA SSD). Dynamically derives optimal configuration parameters for MariaDB, Valkey, PHP-FPM, Angie, and the Linux kernel.
-* **Perfectionist High-QPS Database Architecture:** Resolves the critical MariaDB bottleneck identified in real-world benchmarks (where simple queries stalled at 237 QPS due to oversized per-query buffers overflowing CPU L2 cache, gap lock serialization, and table cache mutex contention).
-* **Perfectionist Web & Transport Tier:** Angie (Nginx mainline fork) with native HTTP/3 (QUIC), TLS 1.3 with hybrid `X25519MLKEM768` when the Angie runtime and client support it, AEAD ciphers, shared multi-worker TLS session ticket caching, native C-based ACME Let's Encrypt issuance, SIMD Brotli compression, and 8G WAF. Optional CrowdSec setup is described below.
+* **Installation.** Use the scripted options below to select PHP runtimes and pin a MariaDB series. Choose the site profile when creating the site.
+* **Capacity.** Inspect memory, worker slots and storage with `lsctl site:capacity`. The host checks the budget again when provisioning.
+* **Database recovery.** Preview a site database with `lsctl db:restore`. For an explicitly configured MariaDB writer, `lsctl db:pitr` prepares a separate copy through an inclusive transaction ID.
+* **Web and transport.** Angie (Nginx mainline fork) with native HTTP/3 (QUIC), TLS 1.3 with hybrid `X25519MLKEM768` when the Angie runtime and client support it, AEAD ciphers, shared multi-worker TLS session ticket caching, native C-based ACME Let's Encrypt issuance, SIMD Brotli compression, and 8G WAF. Optional CrowdSec setup is described below.
 * **Per-site access controls.** Each site has a separate Linux user and PHP-FPM pool. PHP restricts file access with `open_basedir`, and Angie blocks PHP execution in uploads. Managed SFTP is deferred beyond the local CLI release.
 * **Centralized Anti-Thundering Scheduled Task Queue:** Replaces standard WordPress HTTP-based `wp-cron.php` with a centralized SQLite-backed systemd timer queue running via WP-CLI with strict concurrency bounds.
-* **Future-Proof Decoupled Architecture:** CLI-first (`lsctl` / `cpctl`), designed with structured JSON output, a SQLite database using DELETE journaling by default, and Unix domain socket RPC pathways ready for lightweight administration. Consistent snapshot backups also support databases already configured for WAL.
+* **Registry and backups.** SQLite uses DELETE journaling by default. Verified snapshots also support existing WAL databases. The optional `lsctl backup:remote` command transfers encrypted captures to independent storage.
 
 ---
 
@@ -50,7 +52,7 @@ LeanStack delivers:
  │       PHP-FPM MULTI-TIER      │        │       OPTIONAL CROWDSEC       │
  │  • PHP 8.1, 8.2, 8.3, 8.4, 8.5│        │  • Local network allowlist    │
  │  • Isolated Linux Users       │        │  • Operator-installed engine  │
- │  • open_basedir & Jail tmp    │        │  • Bouncer setup pending      │
+ │  • open_basedir & Jail tmp    │        │  • Opt-in web filtering       │
  │  • OPcache + JIT Buffer       │        └───────────────────────────────┘
  └──────┬─────────────────┬──────┘
         │                 │
@@ -69,8 +71,8 @@ LeanStack delivers:
  │                      lsctl DECOUPLED CONTROL PLANE                     │
  │  • SQLite DB (DELETE default)       • Anti-Thundering Systemd Cron Q   │
  │  • Agency Profiles Engine           • Automated Syntax Gatekeeper      │
- │  • Zero-Orphan Deep Teardown        • Cloudflare IP Synchronizer       │
- │  • Dynamic Hardware Auto-Tuner      • REST / Unix Socket RPC Bridge    │
+ │  • Reviewed site retirement         • Cloudflare IP Synchronizer       │
+ │  • Dynamic Hardware Auto-Tuner      • Backup and recovery commands     │
  └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -78,7 +80,7 @@ LeanStack delivers:
 
 ## 1-Command Installation
 
-Use a fresh **Ubuntu 24.04 LTS** server on amd64 (x86_64). [Fresh installation and populated upgrade](docs/implementation/evidence/QA-02.md) passed. ARM64 qualification is deferred. Ubuntu 26.04 remains a separate candidate.
+Start with a clean Ubuntu 24.04 LTS server on amd64 (x86_64). Review the installer source and release revision before running it as root.
 
 ```bash
 curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash
@@ -162,14 +164,14 @@ The tuning engine (`installer/probe.py` and `lsctl sys:tune`) probes host hardwa
 
 | Component | Mathematical Formula / Configuration Rule | Purpose |
 | :--- | :--- | :--- |
-| **MariaDB Buffer Pool** | $\le 2\text{GB}: 512\text{M} \quad 4\text{GB}: 35\% \quad 6\text{GB}: 2800\text{M} \quad >8\text{GB}: 55\%$ | Keeps hot database pages 100% in physical RAM |
-| **MariaDB Buffers** | `sort_buffer = 256K`, `join_buffer = 256K`, `read_buffer = 128K` | **Fits within CPU L2 cache** (Eliminates OS malloc churn) |
-| **MariaDB Isolation** | `transaction_isolation = READ-COMMITTED` | **Eliminates next-key gap locks** on concurrent updates |
-| **Valkey Memory** | $\max(128\text{M}, \text{RAM} \times 0.10)$, policy: `allkeys-lru` | Zero TCP latency; volatile LRU object caching via Unix socket |
-| **PHP Workers** | `pm.max_children` calculated from available PHP RAM ($\sim 45\text{MB}$/worker) | Prevents memory thrashing / OOM crashes under load |
+| **MariaDB Buffer Pool** | $\le 2\text{GB}: 512\text{M} \quad 4\text{GB}: 35\% \quad 6\text{GB}: 2800\text{M} \quad >8\text{GB}: 55\%$ | Sets a starting budget for cached database pages |
+| **MariaDB Buffers** | `sort_buffer = 256K`, `join_buffer = 256K`, `read_buffer = 128K` | Limits per-operation buffer allocation |
+| **MariaDB Isolation** | `transaction_isolation = READ-COMMITTED` | Reduces some gap locking during concurrent updates |
+| **Valkey Memory** | $\max(128\text{M}, \text{RAM} \times 0.10)$, policy: `allkeys-lru` | Evicts least recently used keys when the configured memory limit is reached |
+| **PHP Workers** | Preview the selected pool and PHP memory limit with `site:capacity` | Includes native memory and other reservations in the budget |
 | **OPcache & JIT** | 5% of RAM (128M - 512M); `opcache.jit = tracing` if AVX2/SSE4 | Native machine code compilation for hot PHP loops |
 | **Angie Web Server** | Worker affinity, AEAD ciphers and configurable key exchange | LeanStack uses vendor-maintained Angie and OpenSSL packages. Stock Ubuntu 24.04 negotiated X25519. An isolated OpenSSL 3.5.5 fixture negotiated hybrid X25519MLKEM768. Run `lsctl site:tls <registered-domain>` to inspect your named origin. [TLS qualification](docs/implementation/evidence/SC-02.md) |
-| **Kernel Sysctl** | BBR congestion control, TCP Fast Open = 3, ZRAM zstd swap | High-throughput networking & OOM panic prevention |
+| **Kernel settings** | BBR, TCP Fast Open and zram depend on kernel support | Check actual swap with `swapon --show` before sizing the host |
 
 ---
 
@@ -190,7 +192,9 @@ During creation, systemd runs tenant WP-CLI commands with a cgroup v2 RAM ceilin
 
 Cron and provisioning also honor a registration-specific systemd slice at `/etc/systemd/system/lstenant-<site-id>.slice`. With the private PHP runtime enabled, LeanStack creates this root-owned slice and places the site's FPM service beneath it. Cron and provisioning verify their loaded limits and kernel cgroup before running PHP. Legacy sites without a parent slice retain their individual job limits. [Runtime qualification](docs/implementation/evidence/PL-03.md#registration-owned-tenant-memory)
 
-### 2. Atomic Zero-Downtime PHP Version Switching
+### 2. Switch to an installed PHP version
+
+Allow memory for both pools during the switch. Check the site and its neighbors after the change.
 ```bash
 sudo lsctl site:php shop.example.com 8.3
 ```
@@ -502,19 +506,19 @@ proxy rules. Review the differences before restoring a managed policy.
 
 **Upgrading a historical installation.** If `/var/log/cpctl` is a real directory, back up both it and `/var/log/lsctl` and verify the copies. Use the reviewed target release's `update.sh`. The old wrapper at `bb4e9b4` can delete legacy logs whose names already exist in the new directory. Check [the verified upgrade procedure](docs/implementation/evidence/P8.1.md#historical-updater-and-log-collisions) before running a retained copy.
 
-LeanStack includes an autonomous upgrade engine (`lsctl update` / `update.sh`) engineered for painless multi-server fleet management:
+Use `lsctl update` on each host. Preview the change and verify a recovery point before scheduling maintenance.
 
 * **Pre-Flight Integrity Checks:** Validates Angie configuration syntax (`angie -t`) before modifying any state.
 * **Non-Destructive Schema Migrations:** Numbered forward migrations (`core/migrations/`) executed inside SQLite transactions, maintaining `schema_migrations` tracking.
-* **Zero-Downtime Tenant Reconciliation:** Automatically updates Must-Use plugins (`leanstack-page-cache`, `leanstack-holepunch`, `leanstack-apcu`, `leanstack-shield`) across all active tenant sites.
-* **Rollback & Dry-Run Guarantees:** Supports `sudo lsctl update --dry-run` and automatically backs up `/var/lib/cpctl/sites.db` before applying changes.
+* **Tenant reconciliation.** The updater synchronizes managed WordPress plugins across sites.
+* **Recovery.** The updater snapshots the registry before migrations. That snapshot excludes WordPress files and tenant databases. Inspect the recovery result after a failure before retrying.
 
 ```bash
-# Check and apply fleet upgrades
-sudo lsctl update
-
-# Simulate upgrade without altering host state
+# Preview the change on this host
 sudo lsctl update --dry-run
+
+# Apply during the maintenance window
+sudo lsctl update
 ```
 
 Or execute via the single-command updater:
@@ -534,7 +538,16 @@ Run the master 10-pillar automated verification suite at any time:
 ./tests/run_tests.sh
 ```
 
-A score of 100/100 means all ten configured checks passed. They exercise repository fixtures and inspect shipped configuration. The release matrix records clean installation and populated upgrade results for each target platform. The checkout qualification records order persistence, HTTP failures, OOM kills and latency on the measured host. [Platform results](docs/implementation/evidence/P8.1.md#platform-results) · [Checkout qualification](docs/implementation/evidence/QA-03.md)
+A score of 100/100 covers the ten repository checks. [Platform qualification](docs/implementation/evidence/QA-02.md) and [checkout qualification](docs/implementation/evidence/QA-03.md) use installed systems.
+
+| Drill | Observed result | Boundary |
+| --- | --- | --- |
+| [Short capacity trial](docs/implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) | Three sites admitted on 3 vCPUs and 8 GiB. A fourth was refused. | Two test stores and one WordPress site with one worker each. The two 24-hour checkout windows still need final review. |
+| [Cold host rebuild](docs/implementation/evidence/OP-03.md) | Priority shop verified within 240 seconds. All three origins and schedules verified within 263 seconds. | From simulated host loss with a 73-second-old recovery point and compatible packages. |
+| [Encrypted retrieval](docs/implementation/evidence/EX-01.md) | The recovery host fetched and verified a capture from self-hosted Garage S3. | Other cloud accounts remain unqualified. |
+| [Point-in-time recovery](docs/implementation/evidence/EX-02.md) | 15.218 seconds from local preparation through order and HTTPS cart checks on both shops. | One small MariaDB 10.11 database. Excludes provisioning, transfer, operator review, DNS and payment settlement. |
+
+Use the [operations manual](docs/OPERATIONS_MANUAL.md#8-backups-disaster-recovery--restores) to plan and time your own recovery drills.
 
 ---
 

@@ -122,7 +122,7 @@ code, pre, .font-mono {
 
 /* Signature Buttons */
 .btn-vermilion, .btn-vermillion {
-  background-color: var(--wp-accent);
+  background-color: var(--wp-accent-dark);
   color: #FFFFFF;
   font-weight: 600;
   padding: 0.65rem 1.45rem;
@@ -259,7 +259,7 @@ code, pre, .font-mono {
 }
 
 .benchmark-fill-other {
-  background: #332F2C;
+  background: var(--wp-contrast-3);
   height: 100%;
   border-radius: 5px;
   transition: width 0.8s cubic-bezier(0.16, 1, 0.3, 1);
@@ -293,7 +293,24 @@ code, pre, .font-mono {
   pointer-events: auto;
 }
 
+main[id] {
+  scroll-margin-top: 6rem;
+}
+
 /* Documentation Content Formatting */
+.doc-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.doc-content pre {
+  overflow-x: auto;
+}
+
+.doc-content code {
+  white-space: pre-wrap;
+}
+
 .doc-content h2 {
   color: var(--wp-contrast);
   font-size: 1.75rem;
@@ -370,7 +387,17 @@ input[type=range].custom-slider {
   background: #282422;
   height: 6px;
   border-radius: 9999px;
-  outline: none;
+}
+
+:is(a, button, input):focus-visible {
+  outline: 2px solid var(--wp-contrast);
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.scroll-smooth {
+    scroll-behavior: auto;
+  }
 }
 
 input[type=range].custom-slider::-webkit-slider-thumb {

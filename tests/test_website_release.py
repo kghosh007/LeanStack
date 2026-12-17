@@ -1,0 +1,56 @@
+"""Check the local release pages and their operator instructions without deploying a host."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import unittest
+from urllib.parse import urlsplit
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / "site"
+
+
+class ReleasePages(unittest.TestCase):
+    def test_local_destinations(self):
+        pages = {page.name: page.read_text() for page in SITE.glob("*.html")}
+        ids = {name: re.findall(r'\sid="([^"]+)"', html) for name, html in pages.items()}
+        for name, html in pages.items():
+            self.assertEqual(len(ids[name]), len(set(ids[name])), name)
+            for data in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html, re.S):
+                json.loads(data)
+            for link in re.findall(r'\s(?:href|src)="([^"]+)"', html):
+                target = urlsplit(link)
+                if target.scheme or target.netloc:
+                    continue
+                path = target.path.lstrip("/") or name
+                with self.subTest(page=name, link=link):
+                    self.assertTrue((SITE / path).is_file())
+                    if target.fragment:
+                        self.assertIn(target.fragment, ids[path])
+
+    def test_operator_guidance(self):
+        env = dict(os.environ, _LEANSTACK_LSCTL_DELEGATED="1")
+        help_text = [
+            subprocess.check_output([ROOT / "core/bin" / command, "--help"], text=True, env=env)
+            for command in ("lsctl", "cpctl")
+        ]
+        self.assertEqual(help_text[0], help_text[1])
+        for guide in (ROOT / "README.md", ROOT / "docs/OPERATIONS_MANUAL.md", SITE / "docs.html"):
+            with self.subTest(guide=guide.name):
+                text = guide.read_text()
+                for term in ("Ubuntu 24.04 LTS", "amd64", "site:capacity", "backup:remote", "db:pitr", "db:restore"):
+                    self.assertIn(term, help_text[0])
+                    self.assertIn(term, text, f"Missing {term} in {guide.name}")
+                self.assertNotRegex(text, r'install\.sh [^\n]*--profile=')
+
+    def test_copy_examples(self):
+        docs = (SITE / "docs.html").read_text()
+        examples = re.findall(r'<code>([^<]+)</code>\s*<button [^>]*data-copy="([^"]+)"', docs)
+        self.assertTrue(examples)
+        self.assertEqual(len(examples), docs.count("data-copy="))
+        for shown, copied in examples:
+            self.assertEqual(shown, copied)
+        for page in ("index.html", "assets/js/main.js"):
+            self.assertNotIn("--ssl=letsencrypt", (SITE / page).read_text())

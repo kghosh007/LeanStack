@@ -57,7 +57,7 @@ document.addEventListener('DOMContentLoaded', () => {
  */
 function initAmbientOrbitalLattice() {
   const canvas = document.getElementById('hero-canvas');
-  if (!(canvas instanceof HTMLCanvasElement)) return;
+  if (!(canvas instanceof HTMLCanvasElement) || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -264,7 +264,7 @@ function initAmbientOrbitalLattice() {
  */
 function initClipboard() {
   const copyButtons = document.querySelectorAll('[data-copy]');
-  const toast = document.getElementById('copy-toast');
+  const toast = document.getElementById('toast-notification');
   const toastMsg = document.getElementById('toast-message');
 
   /**
@@ -275,13 +275,8 @@ function initClipboard() {
   function showToast(text) {
     if (!toast) return;
     if (toastMsg) toastMsg.textContent = text || 'Copied to clipboard!';
-    toast.classList.remove('opacity-0', 'pointer-events-none', '-translate-y-2');
-    toast.classList.add('opacity-100', 'translate-y-0');
-
-    setTimeout(() => {
-      toast.classList.remove('opacity-100', 'translate-y-0');
-      toast.classList.add('opacity-0', 'pointer-events-none', '-translate-y-2');
-    }, 2200);
+    toast.classList.add('active');
+    setTimeout(() => toast.classList.remove('active'), 2200);
   }
 
   copyButtons.forEach(btn => {
@@ -318,15 +313,15 @@ function initCommandTabs() {
   const tabCommands = {
     install: {
       cmd: 'curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash',
-      hint: '✨ Interactive Antigravity TUI probes CPU, L2 cache & derives optimal configuration.'
+      hint: 'Review the installer and target revision before running as root.'
     },
     update: {
-      cmd: 'curl -fsSL https://leanstack.kuntalghosh.dev/update.sh | sudo bash',
-      hint: '⚡ Automated pre-flight snapshot, zero-downtime schema migration & tenant reconciliation.'
+      cmd: 'sudo lsctl update --dry-run',
+      hint: 'Review the preview and verify backups before applying an upgrade.'
     },
     selfhost: {
       cmd: 'sudo lsctl wp:create --domain=example.com --profile=agency_woocommerce',
-      hint: '🚀 Provision high-density WordPress site with wire-speed Angie microcaching in 3 seconds.'
+      hint: 'Replace the domain and check the profile with lsctl site:capacity before creating a site.'
     }
   };
 
@@ -340,6 +335,7 @@ function initCommandTabs() {
       if (!data) return;
 
       tabButtons.forEach(b => {
+        b.setAttribute('aria-pressed', String(b === btn));
         b.classList.remove('bg-[#F72B00]', 'text-[#F7F3F2]', 'font-semibold');
         b.classList.add('text-[#A9A6A5]');
       });
@@ -362,44 +358,10 @@ function initTerminalTabs() {
   const termCode = document.getElementById('terminal-snippet-code');
 
   const snippets = {
-    install: `# Automated Silicon-Aware Bootstrapper
-curl -fsSL https://leanstack.kuntalghosh.dev/install.sh | sudo bash
-
-# Output:
-[1/7] Host Probing: 8 vCPUs (x86_64), 16GB RAM, NVMe SSD
-[2/7] MariaDB Tuning: 8,192M Buffer Pool, 256KB sort/join buffers (L2 Cache Fitted)
-[3/7] Angie Engine: Native HTTP/3 QUIC, 8G WAF & TLS group selection
-✔ LeanStack Engine deployed in 48s. Active idle RAM: 14.8 MB.`,
-
-    profile: `# Create high-performance agency profile
-sudo lsctl profile:create --name=woocommerce_extreme \\
-  --php=8.5 \\
-  --workers=64 \\
-  --fastcgi-cache=true \\
-  --ssi=true \\
-  --apcu=true
-
-# Deploy tenant site using custom profile
-sudo lsctl wp:create --domain=shop.example.com --profile=woocommerce_extreme`,
-
-    doctor: `# Diagnostic Health & Memory Verification
-sudo lsctl doctor
-
-[CHECK] Linux Kernel: 6.8.0-45-generic (BBR Active, THP Disabled)
-[CHECK] MariaDB QPS: 4,812 QPS (L2 Miss Rate: 0.04%, Locks: 0.18ms)
-[CHECK] In-Memory Valkey: Socket /run/valkey/valkey.sock (<3µs latency)
-[CHECK] Web Tier: Angie 1.7.0 (HTTP/3 QUIC 0-RTT Active)
-[CHECK] Background Cron: ls-cron-queue timer healthy (0 lock collisions)
-✔ System 100% operational. Zero degradation detected.`,
-
-    update: `# Fleet-Wide Autonomous Zero-Downtime Upgrade
-sudo lsctl update
-
->>> Step 1: Pre-flight Angie & PHP syntax integrity test... [PASS]
->>> Step 2: Atomic database snapshot capture... [PASS]
->>> Step 3: Git fast-forward & incremental schema migrations... [PASS]
->>> Step 4: Reconcile tenant MU-plugins & reload Angie gracefully... [PASS]
-✔ Upgraded successfully with ZERO downtime.`
+    install: 'sudo ./install.sh --non-interactive --php=8.5,8.3 --database=mariadb:10.11',
+    profile: 'sudo lsctl profile:show agency_woocommerce --json',
+    doctor: 'sudo lsctl doctor',
+    update: 'sudo lsctl update --dry-run'
   };
 
   if (!termButtons.length || !termCode) return;
@@ -424,7 +386,7 @@ sudo lsctl update
 }
 
 /**
- * 5. Interactive Benchmark Matrix Switcher
+ * Compare the short read trials for each site count in the QA-03 receipt.
  * @returns {void} Initializes controls when their elements are present.
  */
 function initBenchmarkToggle() {
@@ -433,39 +395,9 @@ function initBenchmarkToggle() {
   if (!buttons.length || !container) return;
 
   const benchmarkData = {
-    memory: {
-      title: 'Control Plane Idle Memory Footprint (Lower is Better)',
-      subtitle: 'Physical RAM consumed when idle before running any customer sites.',
-      items: [
-        { name: 'LeanStack Control Plane', value: '14.8 MB', percent: 2, isLean: true, note: 'Decoupled event-driven CLI. Zero resident background bloat.' },
-        { name: 'RunCloud Agent', value: '380 MB', percent: 21, isLean: false, note: 'Persistent Go/Python background telemetry agents.' },
-        { name: 'CyberPanel (LiteSpeed Open)', value: '890 MB', percent: 48, isLean: false, note: 'Python Django daemon + background gunicorn processes.' },
-        { name: 'CloudPanel v2', value: '1,420 MB', percent: 76, isLean: false, note: 'Persistent Node.js & Java memory stack.' },
-        { name: 'Standard cPanel / WHM', value: '1,850 MB', percent: 100, isLean: false, note: 'Heavy multi-tier background services and legacy daemons.' }
-      ]
-    },
-    qps: {
-      title: 'Concurrent Database Query Throughput (Higher is Better)',
-      subtitle: 'Sysbench MariaDB OLTP read/write benchmark under 256 parallel worker threads.',
-      items: [
-        { name: 'LeanStack (Silicon-Aligned MariaDB)', value: '4,812 QPS', percent: 100, isLean: true, note: '256KB CPU L2 cache fitted buffers + READ-COMMITTED isolation.' },
-        { name: 'CloudPanel v2', value: '1,420 QPS', percent: 30, isLean: false, note: 'REPEATABLE-READ default causes next-key lock serialization.' },
-        { name: 'RunCloud', value: '610 QPS', percent: 13, isLean: false, note: 'Stock MariaDB config without hardware cache alignment.' },
-        { name: 'CyberPanel', value: '480 QPS', percent: 10, isLean: false, note: 'Lock wait contention under multi-user concurrency.' },
-        { name: 'Standard cPanel', value: '237 QPS', percent: 5, isLean: false, note: '16MB sort buffers trash CPU L2 cache into slow RAM malloc churn.' }
-      ]
-    },
-    ttfb: {
-      title: 'Time to First Byte with Dynamic Cart (Lower is Better)',
-      subtitle: 'Response latency for personalized page requests with live WooCommerce items in cart.',
-      items: [
-        { name: 'LeanStack (Universal SSI Hole-Punch)', value: '12 ms', percent: 8, isLean: true, note: '98% cached shell from RAM + 1.4ms micro-PHP cart hole-punch.' },
-        { name: 'CyberPanel (LSCache ESI)', value: '85 ms', percent: 52, isLean: false, note: 'LiteSpeed ESI subrequest with partial PHP stack reload.' },
-        { name: 'CloudPanel (Bypass Cache for Cart)', value: '145 ms', percent: 90, isLean: false, note: 'Bypasses page cache completely. Full WordPress theme/plugin boot.' },
-        { name: 'RunCloud (Uncached Storefront)', value: '160 ms', percent: 96, isLean: false, note: 'Full PHP-FPM execution with 120+ WooCommerce DB queries.' },
-        { name: 'Standard cPanel (No Microcache)', value: '190 ms', percent: 100, isLean: false, note: 'Apache prefork worker execution under concurrency.' }
-      ]
-    }
+    one: { reads: 34, baseline: [40, 1918, 2008], candidate: [44, 1033, 1097] },
+    two: { reads: 68, baseline: [45, 312, 2330], candidate: [43, 182, 1733] },
+    three: { reads: 102, baseline: [58, 345, 727], candidate: [54, 310, 1157] }
   };
 
   /**
@@ -477,35 +409,25 @@ function initBenchmarkToggle() {
     const data = selectedOption(benchmarkData, metricKey);
     if (!data) return;
 
-    let html = `
-      <div class="mb-6">
-        <h3 class="text-xl font-serif text-[#F7F3F2]">${data.title}</h3>
-        <p class="text-xs text-[#A9A6A5] mt-1">${data.subtitle}</p>
-      </div>
-      <div class="space-y-4">
-    `;
-
-    data.items.forEach(item => {
-      const fillClass = item.isLean ? 'benchmark-fill-lean' : 'benchmark-fill-other';
-      const labelColor = item.isLean ? 'text-[#F7F3F2] font-semibold' : 'text-[#A9A6A5]';
-      const valColor = item.isLean ? 'text-[#F72B00] font-bold font-mono' : 'text-[#A9A6A5] font-mono';
-      const badge = item.isLean ? '<span class="badge-pill badge-vermilion ml-2 py-0.5 px-2">Fastest</span>' : '';
-
+    const scale = Math.max(data.baseline[1], data.candidate[1]);
+    let html = `<h3 class="text-xl text-[#F7F3F2]">Read latency at p95 · ${data.reads} reads per build</h3>
+      <p class="text-sm text-[#A9A6A5] mb-6">95% of requests finished within the time shown. Shorter bars are faster.</p>`;
+    for (const { name, values, fill } of [
+      { name: 'Baseline 9290dfc', values: data.baseline, fill: 'benchmark-fill-other' },
+      { name: 'Candidate 9990e91', values: data.candidate, fill: 'benchmark-fill-leanstack' }
+    ]) {
+      const [p50, p95, p99] = values;
       html += `
-        <div class="p-3.5 rounded-lg bg-[#1E1B19]/80 border border-[#332F2C] hover:border-[#4D4744] transition">
-          <div class="flex flex-wrap items-center justify-between text-sm mb-1.5 gap-2">
-            <span class="${labelColor} flex items-center">${item.name} ${badge}</span>
-            <span class="${valColor} text-base">${item.value}</span>
+        <div class="mt-4">
+          <div class="flex flex-wrap justify-between font-mono text-sm mb-2 gap-2">
+            <span>${name}</span><strong>${p95} ms</strong>
           </div>
-          <div class="benchmark-track mb-1.5">
-            <div class="${fillClass}" style="width: ${item.percent}%"></div>
+          <div class="benchmark-track mb-2" aria-hidden="true">
+            <div class="${fill}" style="width: ${p95 / scale * 100}%"></div>
           </div>
-          <p class="text-xs text-[#7A7674]">${item.note}</p>
-        </div>
-      `;
-    });
-
-    html += `</div>`;
+          <p class="text-sm text-[#A9A6A5]">Median ${p50} ms · p99 ${p99} ms</p>
+        </div>`;
+    }
     container.innerHTML = html;
   };
 
@@ -514,6 +436,7 @@ function initBenchmarkToggle() {
       e.preventDefault();
       const metric = btn.getAttribute('data-bench-metric');
       buttons.forEach(b => {
+        b.setAttribute('aria-pressed', String(b === btn));
         b.classList.remove('bg-[#F72B00]/15', 'text-[#F7F3F2]', 'border-[#F72B00]');
         b.classList.add('text-[#A9A6A5]', 'border-[#332F2C]');
       });
@@ -524,7 +447,7 @@ function initBenchmarkToggle() {
     });
   });
 
-  renderBenchmark('memory');
+  renderBenchmark('one');
 }
 
 /**
@@ -561,15 +484,17 @@ function initDocSearch() {
     });
 
     sidebarLinks.forEach(link => {
-      const text = link.textContent.toLowerCase();
-      const match = text.includes(query);
+      const id = link.getAttribute('href')?.slice(1);
+      const section = id && document.getElementById(id)?.closest('.doc-section');
+      const match = section instanceof HTMLElement && section.style.display !== 'none';
       link.style.display = match ? 'flex' : 'none';
     });
   });
 }
 
 /**
- * 7. Mobile Navigation Drawer
+ * Keep mobile navigation visibility and keyboard focus in sync.
+ * @returns {void} Attaches handlers on pages with a menu.
  */
 function initMobileNav() {
   const menuToggle = document.getElementById('mobile-menu-toggle');
@@ -577,7 +502,17 @@ function initMobileNav() {
   if (!menuToggle || !mobileMenu) return;
 
   menuToggle.addEventListener('click', () => {
-    mobileMenu.classList.toggle('hidden');
+    const hidden = mobileMenu.classList.toggle('hidden');
+    menuToggle.setAttribute('aria-expanded', String(!hidden));
+  });
+  mobileMenu.addEventListener('click', event => {
+    if (event.target instanceof Element && event.target.closest('a')) menuToggle.click();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menuToggle.getAttribute('aria-expanded') === 'true') {
+      menuToggle.click();
+      menuToggle.focus();
+    }
   });
 }
 
@@ -611,8 +546,8 @@ const pipelineData = {
     title: 'Layer 1: Cloudflare Edge Mesh & Real-IP Sync',
     badge: '0-RTT Transport',
     latency: '0.8 ms',
-    desc: 'Automated daily synchronization of Cloudflare IPv4 & IPv6 CIDRs via ls-cf-sync.timer. Angie transparently restores real visitor IPs for rate limiting and audit logging.',
-    code: `# Daily CIDR sync via /etc/systemd/system/ls-cf-sync.timer
+    desc: 'Automated daily synchronization of Cloudflare IPv4 & IPv6 CIDRs via cp-cf-sync.timer. Angie transparently restores real visitor IPs for rate limiting and audit logging.',
+    code: `# Daily CIDR sync via /etc/systemd/system/cp-cf-sync.timer
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
 real_ip_header CF-Connecting-IP;`
@@ -634,7 +569,7 @@ brotli on; brotli_comp_level 5;`
     latency: '3.5 ms',
     desc: 'Each domain is provisioned with an isolated cache zone (CACHE_domain). Invalidation computes the exact MD5 levels=1:2 path for surgical unlinking on post updates without touching other pages.',
     code: `fastcgi_cache_path /var/cache/angie/sites/example.com levels=1:2 
-  keys_zone=CACHE_examplecom:20m inactive=7d max_size=512m;
+  keys_zone=CACHE_examplecom:1m inactive=7d max_size=64m;
 fastcgi_cache_background_update on;
 fastcgi_cache_use_stale error timeout updating;`
   },
@@ -668,10 +603,10 @@ maxmemory-policy volatile-lru
 # APCu Tenant Prefix: ls_<md5(AUTH_SALT.DB_NAME)>:`
   },
   mariadb: {
-    title: 'Layer 7: Silicon-Aligned MariaDB High-QPS Engine',
-    badge: '4,812 QPS Benchmark',
+    title: 'Layer 7: MariaDB',
+    badge: 'MariaDB 10.11',
     latency: '0.21 ms query',
-    desc: 'Thread buffers sized to 256KB to fit 100% inside CPU L2 cache lines, stopping malloc churn. Transaction isolation set to READ-COMMITTED, permanently killing InnoDB next-key gap locks.',
+    desc: 'Budget per-connection buffers alongside the shared InnoDB buffer pool. Measure memory and lock waits at peak concurrency.',
     code: `sort_buffer_size = 256K
 join_buffer_size = 256K
 transaction_isolation = READ-COMMITTED
@@ -680,14 +615,11 @@ table_definition_cache = 4096`
   },
   cron: {
     title: 'Layer 8: In-House Anti-Thundering Cron Queue (ls-cron-queue)',
-    badge: 'Zero-Visitor Latency',
-    latency: 'Serialized 60s Timer',
-    desc: 'Visitor-triggered wp-cron.php is permanently killed. Centralized systemd timer dispatches serialized WP-CLI jobs with execution timeouts and lock acquisition, eliminating race-condition lock storms.',
-    code: `# /etc/systemd/system/ls-cron.timer
-[Timer]
-OnCalendar=*:*:00
-AccuracySec=1s
-# ExecStart=/usr/local/bin/ls-cron-queue --all`
+    badge: 'Scheduled WordPress jobs',
+    latency: 'One-minute timer',
+    desc: 'A rotating batch runs under the registered site identities. Check actual dispatch times and review failed hooks before repeating them.',
+    code: `systemctl cat cp-cron.timer cp-cron.service
+sudo lsctl cron:status --json`
   }
 };
 
@@ -712,8 +644,10 @@ function initPipelineInspector() {
       const data = selectedOption(pipelineData, stageKey);
       if (!data) return;
 
-      nodes.forEach(n => n.classList.remove('active'));
-      node.classList.add('active');
+      nodes.forEach(n => {
+        n.classList.toggle('active', n === node);
+        n.setAttribute('aria-pressed', String(n === node));
+      });
 
       titleEl.textContent = data.title;
       if (badgeEl) badgeEl.textContent = data.badge;
@@ -741,14 +675,14 @@ function initConcurrencySimulator() {
   const tradQueueCount = document.getElementById('trad-queue-count');
   const tradLatency = document.getElementById('trad-latency-val');
   const tradStatusBadge = document.getElementById('trad-status-badge');
-  const tradQps = document.getElementById('trad-qps-val');
+  const tradUncached = document.getElementById('trad-uncached-val');
 
   // LeanStack Lane Elements
   const leanWorkersContainer = document.getElementById('lean-workers-grid');
   const leanWorkerLabel = document.getElementById('lean-worker-status-label');
   const leanCacheSplit = document.getElementById('lean-cache-split-val');
   const leanLatency = document.getElementById('lean-latency-val');
-  const leanQps = document.getElementById('lean-qps-val');
+  const leanUncached = document.getElementById('lean-uncached-val');
 
   if (!(slider instanceof HTMLInputElement)) return;
 
@@ -812,10 +746,7 @@ function initConcurrencySimulator() {
       }
     }
 
-    if (tradQps) {
-      const qps = threads > 32 ? Math.max(160, Math.round(330 - (threads - 32) * 1.4)) : Math.round(237 + threads * 3);
-      tradQps.textContent = `${qps.toLocaleString()} QPS`;
-    }
+    if (tradUncached) tradUncached.textContent = String(threads);
 
     // --- LeanStack Engine Calculations ---
     const cachedRequests = Math.round(threads * 0.95);
@@ -841,7 +772,7 @@ function initConcurrencySimulator() {
     }
 
     if (leanLatency) leanLatency.textContent = '12 ms TTFB';
-    if (leanQps) leanQps.textContent = '4,812 QPS';
+    if (leanUncached) leanUncached.textContent = String(dynamicHits);
   }
 
   let sliderTrackTimer = 0;
@@ -1186,6 +1117,7 @@ function initRoiCalculator() {
       if (!data) return;
 
       ramButtons.forEach(b => {
+        b.setAttribute('aria-pressed', String(b === btn));
         b.classList.remove('bg-[#F72B00]', 'text-[#F7F3F2]', 'font-semibold');
         b.classList.add('bg-[#282422]', 'text-[#A9A6A5]');
       });
@@ -1217,51 +1149,13 @@ function initCliWorkflowTabs() {
   const terminalText = document.getElementById('workflow-terminal-text');
 
   const workflows = {
-    create: `# Provision isolated agency site in 3 seconds
-sudo lsctl wp:create \\
-  --domain=shop.example.com \\
-  --profile=agency_woocommerce \\
-  --php=8.5 \\
-  --ssl=letsencrypt
-
-[INFO] Creating POSIX user wp_shop (UID 1042)...
-[INFO] Sizing FastCGI cache zone: CACHE_shop (512MB RAM cap)...
-[INFO] Generating Let's Encrypt certificate with automated ACME renewal...
-[INFO] Deploying LeanStack Performance MU-plugins (page-cache, holepunch, apcu)...
-✔ Site deployed in 2.8s: https://shop.example.com`,
-
-    nginx: `# Per-tenant custom rules with ZERO sudo privileges
-# Tenant user: wp_shop
-echo "client_max_body_size 64M;" > /home/wp_shop/nginx/custom-early.conf
-
-# Inotify Gatekeeper Output (/var/log/lsctl/gatekeeper.log):
-[INOTIFY] Detected modification on /home/wp_shop/nginx/custom-early.conf
-[LINTER] Validating syntax via ls-nginx-linter...
-[OK] angie syntax is valid. Executing zero-downtime graceful reload.
-✔ Rule applied in 12ms. Zero manual service restart required.`,
-
-    doctor: `# Comprehensive hardware telemetry & silicon audit
-sudo lsctl doctor
-
-Hardware Architecture:
-  CPU: 8 vCPUs (x86_64) | L2 Cache: 512KB | L3 Cache: 16MB
-  Storage: NVMe Block Device (O_DIRECT Active, double-buffering bypassed)
-  Kernel: BBR Active, TCP Fast Open: 3, Transparent Huge Pages: DISABLED
-
-Operational Tiers:
-  MariaDB: 4,812 QPS (L2 Miss Rate: 0.04%, InnoDB Lock Wait: 0.18ms)
-  Valkey: Socket connected at /run/valkey/valkey.sock (<3µs latency)
-  Angie: HTTP/3 QUIC 0-RTT Active (PQC ML-KEM TLS Handshake enabled)
-✔ System status: 100% HEALTHY. Zero bottleneck detected.`,
-
-    upgrade: `# Fleet-wide autonomous zero-downtime upgrade
-sudo lsctl update
-
->>> Step 1/4: Pre-flight Angie and PHP syntax check... [PASS]
->>> Step 2/4: Atomic snapshot capture -> /var/backups/lsctl/sites_pre_upgrade.db [PASS]
->>> Step 3/4: Git fast-forward & incremental schema migrations... [PASS]
->>> Step 4/4: Reconcile tenant MU-plugins & reload Angie gracefully... [PASS]
-✔ Upgraded successfully with ZERO downtime.`
+    create: terminalText?.textContent,
+    capacity: 'sudo lsctl site:capacity --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --json',
+    doctor: `sudo lsctl doctor
+sudo lsctl watcher:status --json
+sudo lsctl cron:status --json`,
+    upgrade: `# Review the preview and verify backups before applying changes
+sudo lsctl update --dry-run`
   };
 
   if (!tabs.length || !terminalText) return;
@@ -1274,6 +1168,7 @@ sudo lsctl update
       if (!text) return;
 
       tabs.forEach(b => {
+        b.setAttribute('aria-pressed', String(b === btn));
         b.classList.remove('bg-[#F72B00]', 'text-[#F7F3F2]', 'font-semibold');
         b.classList.add('bg-[#1E1B19]', 'text-[#A9A6A5]');
       });

@@ -2,7 +2,7 @@
 
 > **Ultra-Lightweight • High-Density • Autonomous WordPress Control Plane**  
 > *The qualified platform is Ubuntu 24.04 LTS on amd64 (x86_64). ARM64 qualification is deferred. See the [tested versions and limits](implementation/evidence/QA-02.md).*
-> *Documentation Version: 1.1.0*
+> *Fresh installation and populated upgrade passed. PHP 8.1–8.5 and MariaDB 10.11 were exercised. Ubuntu 22.04 is outside release scope.*
 
 ---
 
@@ -21,7 +21,7 @@
 
 ## 1. Architecture Overview
 
-LeanStack replaces bloated hosting panels with a decoupled, event-driven, minimal-overhead control plane. It operates with a **near-zero idle memory footprint (< 15 MB RAM)** while hosting dozens of isolated WordPress sites per server.
+Use `lsctl` to manage sites on one host. The registry, scheduled services, web workers, database and caches all need memory and storage. Check the workload before choosing a host.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -32,17 +32,17 @@ LeanStack replaces bloated hosting panels with a decoupled, event-driven, minima
 ┌────────────────────────────────────────────────────────────────────────┐
 │                        ANGIE WEB SERVER ENGINE                         │
 │  • HTTP/3 (QUIC 0-RTT)             • Pure 256-Bit AEAD Ciphers (A+)    │
-│  • Post-Quantum Crypto (ML-KEM)    • Native ACME Let's Encrypt Client  │
+│  • Hybrid TLS where supported      • Native ACME Let's Encrypt Client  │
 │  • Server-Side Includes (SSI Engine)• Per-Tenant FastCGI Microcache    │
-│  • 8G WAF & CrowdSec IPS Bouncer   • Cloudflare Real-IP Auto-Restore   │
+│  • 8G WAF & optional CrowdSec      • Cloudflare Real-IP Auto-Restore   │
 └──────────────┬──────────────────────────────────────────┬──────────────┘
                │ Unix Domain Sockets                      │ Blocks / Alerts
                ▼                                          ▼
 ┌───────────────────────────────┐        ┌───────────────────────────────┐
-│       PHP-FPM MULTI-TIER      │        │      CROWDSEC IPS ENGINE      │
+│       PHP-FPM MULTI-TIER      │        │      OPTIONAL CROWDSEC        │
 │  • PHP 8.1, 8.2, 8.3, 8.4, 8.5│        │  • Log Stream Scanners        │
 │  • Isolated Linux Users       │        │  • Firewall Bouncer (nftables)│
-│  • Sandboxed open_basedir     │        │  • Auto SSH & CF Whitelists   │
+│  • Sandboxed open_basedir     │        │  • Web-only enforcement       │
 │  • OPcache (Per-Tenant Purge) │        └───────────────────────────────┘
 │  • APCu Tenant Microcache     │
 └──────┬─────────────────┬──────┘
@@ -58,11 +58,11 @@ LeanStack replaces bloated hosting panels with a decoupled, event-driven, minima
        └────────┬────────┘
                 │
 ┌────────────────────────────────────────────────────────────────────────┐
-│                      cpctl DECOUPLED CONTROL PLANE                     │
+│                      lsctl DECOUPLED CONTROL PLANE                     │
 │  • SQLite DB (DELETE default)       • Anti-Thundering Systemd Cron Q   │
 │  • Agency Profiles Engine           • Automated Syntax Gatekeeper      │
-│  • Zero-Orphan Deep Teardown        • Autonomous cp-upgrade Engine     │
-│  • Hardware-Aware Auto-Tuner        • REST / Unix Socket RPC Bridge    │
+│  • Reviewed site retirement         • Autonomous cp-upgrade Engine     │
+│  • Hardware-Aware Auto-Tuner        • Backup and recovery commands     │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -71,10 +71,10 @@ LeanStack replaces bloated hosting panels with a decoupled, event-driven, minima
 ## 2. Multi-Server Deployment from Private GitHub Repo
 
 ### 2.1 Server Prerequisites
-Ensure your fresh target server meets these minimum requirements:
-* **Operating System:** Clean Ubuntu 24.04 LTS (Server Minimal or Standard).
-* **CPU:** 1 vCPU minimum (2+ vCPUs recommended).
-* **RAM:** 1 GB minimum (2+ GB recommended).
+Review the host before installation.
+* **Operating system.** Start with Ubuntu 24.04 LTS on amd64.
+* **Capacity.** The [short trial](implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) used three vCPUs and 8 GiB for two test stores and one WordPress site. A fourth site failed admission. The 100 cache zones and 25 scheduled registrations were separate synthetic tests. Sustained checkout qualification remains open.
+* **Preflight.** After installation, run `sudo lsctl site:capacity --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --json` with your intended site options. Check memory, worker slots, disk space and inodes. A preview reserves nothing. Confirm kernel swap availability with `swapon --show`.
 * **Network / Firewall:** Ports `22` (SSH), `80` (HTTP), and `443` (HTTPS TCP & UDP for HTTP/3 QUIC) open in cloud security groups (AWS, Hetzner, DigitalOcean, Linode, GCP, Vultr).
 
 ### 2.2 GitHub Authentication Setup on Target VPS
@@ -113,9 +113,9 @@ To deploy from your private GitHub repository on production VPS instances withou
 
 #### Method B: HTTPS with Fine-Grained Personal Access Token (PAT)
 1. Create a fine-grained GitHub PAT with `Contents: Read-only` on the repository.
-2. Clone the repository:
+2. Replace the organization and repository in the URL. Enter the token at Git's password prompt or use an approved credential helper. Keep credentials out of the URL, history and logs.
    ```bash
-   git clone https://x-access-token:<YOUR_GITHUB_TOKEN>@github.com/<your-org-or-user>/<your-repo-name>.git /opt/leanstack
+   git clone https://github.com/your-org/your-repo.git /opt/leanstack
    ```
 
 ---
@@ -154,14 +154,14 @@ Dry-run needs an existing local payload and Python, with no package installation
 
 ## 3. Master Control Plane (`cpctl`) Operational Guide
 
-The `cpctl` command-line utility controls all operational tasks. It is installed at `/usr/local/bin/cpctl`.
+Use `lsctl` for new scripts. The compatibility wrapper `cpctl` accepts the same commands. Run `lsctl --help` for the command list.
 
 ### 3.1 Agency Operational Profiles
 
 Each profile lists its plugins and selects one active theme. Add plugin slugs to `required_plugins` to require activation before registration. Set `require_theme: true` to require the selected theme. Unmarked components are optional. The stock shop requires WooCommerce. A failed required activation triggers site-create rollback. Correct the reported cause and repeat the same creation command.
 
 For example, `lsctl profile:create studio --non-interactive --require-plugin=woocommerce --theme=storefront --require-theme` requires both WooCommerce and Storefront. Repeat `--require-plugin` for additional plugins. A stock upgrade recognizes the exact former profile file. An operator-edited profile file keeps its bytes and its existing optional behavior until its author sets the requirements.
-LeanStack includes hardware-fitted profiles defined in `/etc/cpctl/profiles.yaml`:
+The CLI reads `/etc/lsctl/profiles.yaml` with a legacy fallback at `/etc/cpctl/profiles.yaml`. Inspect the installed profiles before using the stock values below.
 
 ```bash
 # List all available operational profiles
@@ -174,12 +174,12 @@ sudo cpctl profile:list --json
 sudo cpctl profile:show agency_woocommerce
 ```
 
-| Profile Name | Target Workload | PHP | Memory Limit | Pool Mode | Redis/Valkey | Cloudflare Ready |
+| Profile Name | Target Workload | PHP | Memory Limit | Pool Mode | Redis/Valkey | Cloudflare default |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `default` | General agency sites and blogs | 8.5 | 256M | ondemand | Yes | Optional |
+| `default` | General agency sites and blogs | 8.5 | 256M | ondemand | Yes | No |
 | `agency_woocommerce` | WooCommerce | 8.5 | 512M | ondemand | Yes | Yes |
 | `high_traffic` | Media and publishing | 8.5 | 384M | ondemand | Yes | Yes |
-| `headless_wp` | WPGraphQL and REST API | 8.5 | 256M | ondemand | Yes | Yes |
+| `headless_wp` | WPGraphQL and REST API | 8.5 | 256M | ondemand | Yes | No |
 
 ---
 
@@ -563,7 +563,7 @@ journalctl -u cp-gatekeeper -f
 
 ## 7. Fleet Upgrade & Migration Subsystem
 
-The autonomous upgrade engine (`cp-upgrade`) ensures all future updates can be pulled from your private GitHub repository and applied across servers with zero downtime and automatic schema migration.
+Upgrade one host at a time. Before touching a historical installation, check for [legacy log collisions](implementation/evidence/P8.1.md#historical-updater-and-log-collisions) and use the reviewed target wrapper. Check current backups, select a maintenance window and record the recovery owner.
 
 ### 7.1 Running an Upgrade
 ```bash
@@ -587,12 +587,22 @@ sudo cpctl update --force
 7. **Tenant Reconciliation (`sync-tenants`):**
    - Copies latest Must-Use plugins to all registered sites in `sites.db`.
    - Scaffolds any newly introduced configuration files (`cache-config.conf`, cache directories).
-8. **Syntax Verification & Reload:** Runs `angie -t`. On success, reloads Angie and restarts Gatekeeper. On failure, triggers automatic rollback.
+8. **Verification.** Check the reload result and `sudo lsctl watcher:status`. Verify tenant access and orders. On failure, preserve the operation details, inspect the recovery result and resolve any required review before retrying.
 9. **Version Record:** Updates `/etc/leanstack/version.json`.
 
 ---
 
 ## 8. Backups, Disaster Recovery & Restores
+
+Choose the recovery scope before restoring anything. A registry snapshot alone cannot rebuild tenant databases or uploads. Keep an independent verified copy and test the restore before relying on it.
+
+| Scope | Drill result | Limits |
+| --- | --- | --- |
+| [Host loss](implementation/evidence/OP-03.md) | Recovery point age 73 seconds. Priority store verified within 240 seconds and all three origins with schedules within 263 seconds of host loss. | Planned cold capture and a compatible replacement host. Public DNS and settlement excluded. |
+| [Encrypted transfer](implementation/evidence/EX-01.md) | `lsctl backup:remote` fetched a verified capture on an independent recovery host. | Operator initiated. Only self-hosted Garage S3 was tested with a live account. |
+| [One database](implementation/evidence/EX-02.md) | 15.218 seconds from local preparation through order reads and trusted HTTPS cart checks for two shops. | Small MariaDB 10.11 fixture. Excludes human review, transfer, provisioning, DNS and settlement. |
+
+Time a drill on your own data. Set recovery deadlines and acceptable data loss before scheduling the capture.
 
 ### 8.1 SQLite Control Plane Database
 The SQLite database stores all registered sites and credentials. New connections use DELETE journaling by default; an existing database may retain an operator-selected WAL mode. Snapshot creation supports both modes without changing the source journal policy.

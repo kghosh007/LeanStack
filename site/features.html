@@ -12,8 +12,8 @@
 <link href="assets/img/favicon-16x16.png" rel="alternate icon" sizes="16x16" type="image/png"/>
 <link href="assets/img/favicon.ico" rel="shortcut icon"/>
 <link href="assets/img/apple-touch-icon.png" rel="apple-touch-icon" sizes="180x180"/>
-<meta content="Detailed architectural blueprint of LeanStack: hardware-aligned CPU L2 caching, Angie HTTP/3 QUIC, MariaDB 4,812 QPS, in-house anti-thundering cron queues, per-tenant FastCGI microcaching, and universal SSI hole-punching." name="description"/>
-<meta content="WordPress architecture, Angie web server, MariaDB CPU L2 cache tuning, 4812 QPS WordPress, FastCGI microcache, Server-Side Includes, SSI hole-punching, Valkey socket, high density hosting, cPanel alternative, CloudPanel alternative, anti-thundering wp-cron queue, multi-tenant opcache, Linux VPS hosting" name="keywords"/>
+<meta content="How LeanStack runs WordPress on Ubuntu 24.04 LTS on amd64 with Angie, PHP-FPM, MariaDB 10.11 and scheduled WordPress jobs." name="description"/>
+<meta content="WordPress architecture, Angie web server, MariaDB CPU L2 cache tuning, WordPress capacity, FastCGI microcache, Server-Side Includes, SSI hole-punching, Valkey socket, high density hosting, cPanel alternative, CloudPanel alternative, anti-thundering wp-cron queue, multi-tenant opcache, Linux VPS hosting" name="keywords"/>
 <meta content="Kuntal Ghosh" name="author"/>
 <meta content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" name="robots"/>
 <link href="https://leanstack.kuntalghosh.dev/features.html" rel="canonical"/>
@@ -22,14 +22,14 @@
 <meta content="https://leanstack.kuntalghosh.dev/features.html" property="og:url"/>
 <meta content="LeanStack" property="og:site_name"/>
 <meta content="Architecture &amp; Features — LeanStack Technical Deep Dive" property="og:title"/>
-<meta content="Comprehensive architectural blueprint: CPU L2 cache alignment, Angie HTTP/3 QUIC, MariaDB 4,812 QPS, Valkey UNIX socket, and universal SSI dynamic hole-punching." property="og:description"/>
-<meta content="https://leanstack.kuntalghosh.dev/assets/images/og-card.png" property="og:image"/>
+<meta content="How LeanStack runs WordPress on Ubuntu 24.04 LTS on amd64 with Angie, PHP-FPM, MariaDB 10.11 and scheduled WordPress jobs." property="og:description"/>
+<meta content="https://leanstack.kuntalghosh.dev/assets/img/apple-touch-icon.png" property="og:image"/>
 <!-- Twitter / X -->
-<meta content="summary_large_image" name="twitter:card"/>
+<meta content="summary" name="twitter:card"/>
 <meta content="https://leanstack.kuntalghosh.dev/features.html" name="twitter:url"/>
 <meta content="Architecture &amp; Features — LeanStack Technical Deep Dive" name="twitter:title"/>
-<meta content="Host 3x more WordPress sites on half the RAM. Comprehensive deep-dive on CPU L2 alignment, Angie HTTP/3, and zero-worker SSI hole-punching." name="twitter:description"/>
-<meta content="https://leanstack.kuntalghosh.dev/assets/images/og-card.png" name="twitter:image"/>
+<meta content="How LeanStack runs WordPress on Ubuntu 24.04 LTS on amd64 with Angie, PHP-FPM, MariaDB 10.11 and scheduled WordPress jobs." name="twitter:description"/>
+<meta content="https://leanstack.kuntalghosh.dev/assets/img/apple-touch-icon.png" name="twitter:image"/>
 <!-- Schema.org TechArticle & BreadcrumbList JSON-LD -->
 <script type="application/ld+json">
   {
@@ -39,7 +39,7 @@
         "@type": "TechArticle",
         "@id": "https://leanstack.kuntalghosh.dev/features.html#article",
         "headline": "LeanStack Architecture & Technical Deep Dive",
-        "description": "Comprehensive engineering blueprint of LeanStack: hardware-aligned CPU L2 caching, Angie HTTP/3 QUIC, MariaDB 4,812 QPS throughput, in-house anti-thundering cron queues, and universal SSI hole-punching.",
+        "description": "How LeanStack runs WordPress on Ubuntu 24.04 LTS on amd64 with Angie, PHP-FPM, MariaDB 10.11 and scheduled WordPress jobs.",
         "author": {
           "@type": "Person",
           "name": "Kuntal Ghosh",
@@ -81,18 +81,18 @@
 </head>
 <body class="bg-[#161413] text-[#F7F3F2] antialiased selection:bg-[#F72B00] selection:text-white">
 <!-- Skip to Main Content Accessibility Landmark -->
-<a class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:px-4 focus:py-2 focus:bg-[#F72B00] focus:text-white focus:rounded-md focus:shadow-lg focus:outline-none" href="#main-content">Skip to main content</a>
+<a class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-[60] focus:px-4 focus:py-2 focus:bg-[#CC1B02] focus:text-white focus:rounded-md focus:shadow-lg focus:outline-none" href="#main-content">Skip to main content</a>
 <!-- Toast Notification -->
-<div id="toast-notification">
+<div id="toast-notification" role="status">
 <svg class="w-4 h-4 text-[#00D084] flex-shrink-0" fill="none" stroke="currentColor" viewbox="0 0 24 24">
 <path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"></path>
 </svg>
-<span class="text-xs font-medium text-[#F7F3F2]" id="toast-message">Copied to clipboard!</span>
+<span class="text-xs font-medium text-[#F7F3F2]" id="toast-message"></span>
 </div>
 <!-- Announcement Bar -->
 <aside aria-label="Announcement" class="relative z-50 border-b border-[#332F2C] bg-[#110F0E] text-xs py-2.5 px-4 text-center text-[#A9A6A5]">
 <div class="max-w-editorial mx-auto flex items-center justify-center gap-2 flex-wrap">
-<span class="badge-pill badge-vermilion py-0.5 px-2.5">v1.3.0 Hyperion</span>
+<span class="badge-pill badge-vermilion py-0.5 px-2.5">Platform tests</span>
 <span class="text-[#F7F3F2] font-medium">Qualified on Ubuntu 24.04 LTS (amd64).</span>
 <span class="hidden md:inline text-[#9E9A98]">•</span>
 <a class="text-[#F72B00] hover:text-[#FF6900] underline underline-offset-4 hidden md:inline" href="index.html#roadmap">View Public Release Roadmap →</a>
@@ -117,24 +117,24 @@
 </div>
 </a>
 <!-- Desktop Nav Links -->
-<nav class="hidden md:flex items-center gap-7 text-sm font-medium">
+<nav class="hidden lg:flex items-center gap-7 text-sm font-medium">
 <a aria-label="Architecture Specifications Page" class="text-[#F72B00] font-semibold transition" href="features.html">Architecture</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#benchmarks">Benchmarks</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#features">Features</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#transparency">Transparency</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#roadmap">Roadmap</a>
-<a aria-label="Documentation Manual Page" class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="docs.html">Documentation</a>
+<a aria-label="Docs" class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="docs.html">Documentation</a>
 </nav>
 <!-- Desktop CTA Action -->
-<div class="hidden md:flex items-center gap-3">
+<div class="hidden lg:flex items-center gap-3">
 <a class="btn-vermilion text-xs py-2 px-4" href="index.html#quickstart">
 <span>Get Started</span>
 <span class="font-bold">→</span>
 </a>
 </div>
 <!-- Mobile Menu Button -->
-<div class="md:hidden flex items-center">
-<button aria-label="Toggle navigation menu" class="p-2 rounded-lg bg-[#1E1B19] border border-[#332F2C] text-[#F7F3F2]" id="mobile-menu-toggle" type="button">
+<div class="lg:hidden flex items-center">
+<button aria-label="Toggle navigation menu" class="p-2 rounded-lg bg-[#1E1B19] border border-[#332F2C] text-[#F7F3F2]" id="mobile-menu-toggle" aria-controls="mobile-menu" aria-expanded="false" type="button">
 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewbox="0 0 24 24">
 <path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path>
 </svg>
@@ -142,17 +142,17 @@
 </div>
 </div>
 <!-- Mobile Nav Drawer -->
-<div class="hidden md:hidden border-b border-[#332F2C] bg-[#161413] px-4 pt-4 pb-6 space-y-3" id="mobile-menu">
-<a aria-label="Mobile Menu: Architecture Blueprint" class="block py-2 text-[#F72B00] font-medium" href="features.html">Architecture Blueprint</a>
-<a aria-label="Mobile Menu: Benchmark Matrix" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#benchmarks">Benchmark Matrix</a>
+<div class="hidden lg:hidden border-b border-[#332F2C] bg-[#161413] px-4 pt-4 pb-6 space-y-3" id="mobile-menu" role="navigation" aria-label="Mobile">
+<a aria-label="Architecture Blueprint" class="block py-2 text-[#F72B00] font-medium" href="features.html">Architecture Blueprint</a>
+<a aria-label="Mobile Menu: Benchmarks" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#benchmarks">Benchmarks</a>
 <a aria-label="Mobile Menu: Feature Catalog" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#features">Feature Catalog</a>
-<a aria-label="Mobile Menu: Technical Transparency" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#transparency">Technical Transparency</a>
+<a aria-label="Technical Transparency" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#transparency">Technical Transparency</a>
 <a aria-label="Mobile Menu: Engineering Roadmap" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#roadmap">Engineering Roadmap</a>
-<a aria-label="Mobile Menu: Operations Docs" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="docs.html">Operations Docs</a>
+<a aria-label="Operations Docs" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="docs.html">Operations Docs</a>
 </div>
 </header>
 <!-- Main Landmark -->
-<main id="main-content" role="main">
+<main id="main-content" tabindex="-1" role="main">
 <!-- FEATURES HERO -->
 <section class="pt-20 pb-16 relative z-10 border-b border-[#332F2C]">
 <div class="max-w-editorial mx-auto px-4 sm:px-6 lg:px-8 text-center">
@@ -161,7 +161,7 @@
         Architectural Mastery.<br class="hidden sm:inline"/> Engineered from Silicon to Edge.
       </h1>
 <p class="text-base sm:text-lg text-[#A9A6A5] max-w-3xl mx-auto leading-relaxed">
-        A ground-up reimagining of high-concurrency WordPress infrastructure. Hardware-aligned CPU L2 caches, wire-speed Angie HTTP/3 transport, autonomous multi-tier memory caching, in-house anti-thundering cron queues, and zero-trust POSIX sandboxing.
+          Follow a request through Angie, PHP-FPM and MariaDB. Review runtime choices, scheduled work and upgrade checks for Ubuntu 24.04 LTS on amd64.
       </p>
 </div>
 </section>
@@ -171,7 +171,7 @@
 <div class="text-center mb-12">
 <span class="badge-pill badge-amber mb-3">System Blueprint</span>
 <h2 class="text-2xl sm:text-4xl font-serif text-[#F7F3F2] tracking-tight">Request Lifecycle &amp; Tier Isolation</h2>
-<p class="text-sm text-[#A9A6A5] mt-2 max-w-2xl mx-auto">How an incoming request travels through Angie, SSI filters, PHP-FPM, Valkey, and MariaDB with zero wasted cycles.</p>
+<p class="text-sm text-[#A9A6A5] mt-3">The web server can answer a cache hit directly. Requests that need WordPress use a tenant pool.</p>
 </div>
 <!-- Diagram Card -->
 <div class="terminal-window rounded-xl p-6 sm:p-8 font-mono text-xs sm:text-sm text-[#F7F3F2] leading-relaxed overflow-x-auto shadow-2xl">
@@ -194,7 +194,7 @@
  <span class="text-[#00D084]">│</span>      <span class="text-[#F7F3F2] font-bold">PHP-FPM MULTI-TIER</span>       <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>       <span class="text-[#F7F3F2] font-bold">OPTIONAL CROWDSEC</span>       <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • PHP 8.1, 8.2, 8.3, 8.4, 8.5<span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Local network allowlist    <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • Isolated Linux POSIX Users <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Operator-installed engine  <span class="text-[#FF6900]">│</span>
- <span class="text-[#00D084]">│</span>  • Sandboxed open_basedir     <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Bouncer setup pending      <span class="text-[#FF6900]">│</span>
+ <span class="text-[#00D084]">│</span>  • Sandboxed open_basedir     <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">│</span>  • Opt-in web filtering       <span class="text-[#FF6900]">│</span>
  <span class="text-[#00D084]">│</span>  • Per-Site FastCGI Caches  <span class="text-[#00D084]">│</span>        <span class="text-[#FF6900]">└───────────────────────────────┘</span>
  <span class="text-[#00D084]">│</span>  • Safe APCu Object Memory    <span class="text-[#00D084]">│</span>
  <span class="text-[#00D084]">└──────┬─────────────────┬──────┘</span>
@@ -204,8 +204,8 @@
  <span class="text-[#FF6900]">┌──────────────┐</span> <span class="text-[#00D084]">┌──────────────┐</span>        <span class="text-[#00D084]">┌───────────────────────────────┐</span>
  <span class="text-[#FF6900]">│</span> <span class="text-[#F7F3F2] font-bold">VALKEY CACHE</span> <span class="text-[#FF6900]">│</span> <span class="text-[#00D084]">│</span><span class="text-[#F7F3F2] font-bold">MARIADB HIGH-Q</span><span class="text-[#00D084]">│</span>        <span class="text-[#00D084]">│</span>   <span class="text-[#F7F3F2] font-bold">ls-cron-queue IN-HOUSE CRON</span> <span class="text-[#00D084]">│</span>
  <span class="text-[#FF6900]">│</span> • 10% RAM Cap<span class="text-[#FF6900]">│</span> <span class="text-[#00D084]">│</span> • READ-COMM. <span class="text-[#00D084]">│</span>        <span class="text-[#00D084]">│</span> • DISABLE_WP_CRON = true      <span class="text-[#00D084]">│</span>
- <span class="text-[#FF6900]">│</span> • LRU Evict  <span class="text-[#FF6900]">│</span> <span class="text-[#00D084]">│</span> • NVMe O_DIR <span class="text-[#00D084]">│</span>        <span class="text-[#00D084]">│</span> • Serialized systemd timer    <span class="text-[#00D084]">│</span>
- <span class="text-[#FF6900]">└──────────────┘</span> <span class="text-[#00D084]">└──────────────┘</span>        <span class="text-[#00D084]">│</span> • Zero visitor wait latency   <span class="text-[#00D084]">│</span>
+ <span class="text-[#FF6900]">│</span> • LRU Evict  <span class="text-[#FF6900]">│</span> <span class="text-[#00D084]">│</span> • NVMe O_DIR <span class="text-[#00D084]">│</span>        <span class="text-[#00D084]">│</span> • Rotating site batches       <span class="text-[#00D084]">│</span>
+ <span class="text-[#FF6900]">└──────────────┘</span> <span class="text-[#00D084]">└──────────────┘</span>        <span class="text-[#00D084]">│</span> • Scheduled WordPress jobs    <span class="text-[#00D084]">│</span>
         ▲                 ▲               <span class="text-[#00D084]">└──────────────┬────────────────┘</span>
         <span class="text-[#F72B00]">└────────┬────────┘</span>                              <span class="text-[#00D084]">│</span>
                  <span class="text-[#F72B00]">│</span>                                       <span class="text-[#00D084]">│</span>
@@ -213,8 +213,8 @@
  <span class="text-[#F72B00]">│</span>                      <span class="text-[#F7F3F2] font-bold">lsctl DECOUPLED CONTROL PLANE (LeanStack Control)</span> <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">│</span>  • High-Performance Registry         • Anti-Thundering Systemd Cron Q   <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">│</span>  • Agency Profiles Engine           • Inotify Real-Time Gatekeeper     <span class="text-[#F72B00]">│</span>
- <span class="text-[#F72B00]">│</span>  • Zero-Orphan Deep Teardown        • Autonomous Zero-Downtime Upgrade <span class="text-[#F72B00]">│</span>
- <span class="text-[#F72B00]">│</span>  • Dynamic Hardware Auto-Tuner      • Sub-15MB Idle RAM Footprint      <span class="text-[#F72B00]">│</span>
+ <span class="text-[#F72B00]">│</span>  • Reviewed site retirement         • Per-host updates and migrations  <span class="text-[#F72B00]">│</span>
+ <span class="text-[#F72B00]">│</span>  • Dynamic Hardware Auto-Tuner      • Capacity checks per site         <span class="text-[#F72B00]">│</span>
  <span class="text-[#F72B00]">└────────────────────────────────────────────────────────────────────────┘</span></pre>
 </div>
 </div>
@@ -227,38 +227,38 @@
 <div class="lg:col-span-5">
 <span class="badge-pill badge-emerald mb-3">Performance Focus</span>
 <h2 class="text-2xl sm:text-3xl font-serif text-[#F7F3F2] tracking-tight mb-4">
-            The 4,800+ QPS Database Breakthrough
+            MariaDB memory and concurrency
           </h2>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
-            In standard control panels, MariaDB chokes under concurrency at ~237 QPS because of three fundamental engineering flaws: 16MB per-query buffers overflowing CPU L2 cache into slow RAM malloc churn, InnoDB next-key gap locks freezing updates, and table cache mutex contention.
+            Individual connections can allocate sort and join buffers in addition to the shared InnoDB buffer pool. Budget for concurrent queries and compare wait times under your workload.
           </p>
 <div class="p-4 rounded-xl bg-[#1E1B19] border border-[#00D084]/30 text-xs text-[#F7F3F2] mb-4">
-<strong class="text-[#00D084] block mb-1">The LeanStack Silicon Alignment:</strong>
-            Per-query buffers are mathematically sized at <strong class="text-[#F7F3F2]">256 KB</strong>, fitting 100% inside CPU L2 cache lines. Isolation is configured to <strong class="text-[#F7F3F2]">READ-COMMITTED</strong>, eliminating gap locks and allowing parallel transaction commits at wire speed.
+<strong class="text-[#00D084] block mb-1">What the platform tests covered</strong>
+            Ubuntu 24.04 LTS on amd64 passed a MariaDB patch upgrade from 10.11.13 to 10.11.14. Changes between database engines or major series are outside this test.
           </div>
 <ul class="text-xs text-[#A9A6A5] space-y-2 font-mono">
 <li class="flex items-center gap-2">
-<span class="text-[#00D084]">✔</span> 4,812 QPS sustained throughput on 4-vCPU hardware
+<span class="text-[#00D084]">✔</span> Verified tenant grants after patching
             </li>
 <li class="flex items-center gap-2">
 <span class="text-[#00D084]">✔</span> NVMe direct block I/O (<code class="text-[#F7F3F2]">innodb_flush_method = O_DIRECT</code>)
             </li>
 <li class="flex items-center gap-2">
-<span class="text-[#00D084]">✔</span> Zero table definition cache mutex stalls
+<a class="underline" href="index.html#benchmarks">See short WordPress read measurements</a>
             </li>
 </ul>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs text-[#F7F3F2]">
-<div class="text-[#9E9A98] mb-2">// /etc/mysql/mariadb.conf.d/99-leanstack.cnf</div>
+<div class="text-[#9E9A98] mb-2">Example MariaDB settings</div>
 <pre class="overflow-x-auto text-[#A9A6A5]">
 [mysqld]
-<span class="text-[#9E9A98]"># CPU L2 Cache Alignment (Eliminates Malloc Churn)</span>
+<span class="text-[#9E9A98]"># Per-operation buffers</span>
 <span class="text-[#00D084]">sort_buffer_size</span>        = 256K
 <span class="text-[#00D084]">join_buffer_size</span>        = 256K
 <span class="text-[#00D084]">read_buffer_size</span>        = 128K
 <span class="text-[#00D084]">read_rnd_buffer_size</span>    = 256K
 
-<span class="text-[#9E9A98]"># Eliminate Next-Key Gap Locks for Concurrent Cart Updates</span>
+<span class="text-[#9E9A98]"># Transaction isolation</span>
 <span class="text-[#00D084]">transaction_isolation</span>   = READ-COMMITTED
 
 <span class="text-[#9E9A98]"># NVMe Direct Block I/O Bypass</span>
@@ -391,45 +391,28 @@
             In-House Anti-Thundering Cron Queue (ls-cron-queue)
           </h2>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
-            WordPress's native <code class="text-[#F7F3F2] font-mono">wp-cron.php</code> is executed whenever a visitor loads a page. During viral traffic spikes, dozens of concurrent requests spawn simultaneous cron jobs, locking database tables and causing catastrophic CPU spikes.
+            A site with little traffic can wait a long time for a visitor to trigger due jobs. LeanStack uses a host timer instead.
           </p>
 <div class="p-4 rounded-xl bg-[#1E1B19] border border-[#00D084]/30 text-xs text-[#F7F3F2] mb-4">
 <strong class="text-[#00D084] block mb-1">The LeanStack Solution:</strong>
-            LeanStack permanently disables visitor crons with <code class="text-[#F7F3F2] font-mono">define('DISABLE_WP_CRON', true);</code>. A centralized Linux systemd timer triggers <code class="text-[#F7F3F2] font-mono">ls-cron-queue</code> every 60 seconds, dispatching serialized WP-CLI jobs with atomic flock mutexes, strict memory bounds, and automated backoff.
+            The timer schedules a rotating batch each minute when available. Up to four sites can run concurrently. A site uses its own PHP version and account.
           </div>
 <ul class="text-xs text-[#A9A6A5] space-y-2 font-mono">
 <li class="flex items-center gap-2">
-<span class="text-[#00D084]">✔</span> Zero page load delay for real human visitors
+<span class="text-[#00D084]">✔</span> Inspect the last scheduled batch with lsctl cron:status
             </li>
 <li class="flex items-center gap-2">
-<span class="text-[#00D084]">✔</span> Atomic lock acquisition prevents duplicated email sends &amp; charges
+<span class="text-[#00D084]">✔</span> Reconcile external effects before retrying a failed hook
             </li>
 <li class="flex items-center gap-2">
-<span class="text-[#00D084]">✔</span> Configurable execution timeout kills runaway plugin tasks
+<span class="text-[#00D084]">✔</span> Allow 60 seconds per site plus termination time
             </li>
 </ul>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs text-[#F7F3F2]">
-<div class="text-[#9E9A98] mb-2">// /etc/systemd/system/ls-cron.timer &amp; Service Definition</div>
-<pre class="overflow-x-auto text-[#A9A6A5]">
-[Unit]
-Description=LeanStack Centralized Anti-Thundering WP Cron Timer
-
-[Timer]
-OnCalendar=*:*:00
-AccuracySec=1s
-Persistent=true
-
-[Service]
-Type=oneshot
-User=root
-ExecStart=/usr/local/bin/ls-cron-queue --all --timeout=120
-
-<span class="text-[#9E9A98]"># Worker Log Output (/var/log/lsctl/cron.log)</span>
-<span class="text-[#00D084]">[CRON]</span> Acquired lock /var/lock/ls-cron.lock
-<span class="text-[#00D084]">[CRON]</span> Processing shop.example.com (user: wp_shopexample)...
-<span class="text-[#00D084]">[CRON]</span> wp cron event run --due-now: 3 events executed in 0.42s
-<span class="text-[#00D084]">[CRON]</span> Released lock. Zero visitor impact.</pre>
+<div class="text-[#9E9A98] mb-2">Inspect the installed schedule</div>
+<pre class="overflow-x-auto">systemctl cat cp-cron.timer cp-cron.service
+sudo lsctl cron:status --json</pre>
 </div>
 </div>
 <!-- CHAPTER 6: WORDPRESS MUST-USE PLUGINS -->
@@ -467,27 +450,17 @@ ExecStart=/usr/local/bin/ls-cron-queue --all --timeout=120
             Autonomous Upgrade Engine &amp; Inotify Gatekeeper
           </h2>
 <p class="text-sm text-[#A9A6A5] leading-relaxed mb-4">
-            LeanStack is maintained across entire multi-server fleets with <code class="text-[#F7F3F2] font-mono">sudo lsctl update</code> (<code class="text-[#F7F3F2] font-mono">ls-upgrade</code>). It performs pre-flight Angie syntax tests, creates automated pre-upgrade system snapshots, pulls code via Git fast-forward, executes incremental forward schema migrations inside atomic transactions, and reconciles all tenant MU-plugins.
+            Use <code>sudo lsctl update --dry-run</code> on each host. Check available backups before applying an update. The registry snapshot excludes tenant databases and files.
           </p>
 <p class="text-sm text-[#A9A6A5] leading-relaxed">
             Meanwhile, <code class="text-[#F7F3F2] font-mono">ls-gatekeeper</code> continuously monitors tenant custom rules in <code class="text-[#F7F3F2] font-mono">/home/*/nginx/</code> with inotify, validating syntax via <code class="text-[#F7F3F2] font-mono">ls-nginx-linter</code> before reloading Angie. Bad syntax is blocked before it can ever touch production.
           </p>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs text-[#F7F3F2]">
-<div class="text-[#9E9A98] mb-2">// Automated Gatekeeper &amp; Upgrade Safeguards</div>
-<pre class="overflow-x-auto text-[#A9A6A5]">
-root@vps:~# sudo lsctl update
-<span class="text-[#FF6900]">&gt;&gt;&gt; Step 1: Pre-Flight Integrity Check</span>
-  ✔ angie -t: configuration syntax is ok
-<span class="text-[#FF6900]">&gt;&gt;&gt; Step 2: Atomic Database Snapshot</span>
-  ✔ Created /var/backups/lsctl/sites_pre_upgrade_20261014_010000.db
-<span class="text-[#FF6900]">&gt;&gt;&gt; Step 3: Git Pull &amp; Schema Migrations</span>
-  ✔ Applying core/migrations/0002_add_cache_and_cf_settings.py
-  ✔ Transaction committed (schema_migrations updated)
-<span class="text-[#FF6900]">&gt;&gt;&gt; Step 4: Reconcile Tenant Sites</span>
-  ✔ Synchronized leanstack-page-cache.php, leanstack-holepunch.php
-  ✔ Validated 18 tenant Angie config slots
-<span class="text-[#00D084]">✔ UPGRADE SUCCESSFUL. Zero dropped requests.</span></pre>
+<div class="text-[#9E9A98] mb-2">Check service and site health after an update</div>
+<pre class="overflow-x-auto">sudo lsctl doctor
+sudo lsctl watcher:status --json
+sudo lsctl site:list --json</pre>
 </div>
 </div>
 </div>
@@ -518,7 +491,7 @@ root@vps:~# sudo lsctl update
 <div class="max-w-editorial mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
 <div class="flex items-center gap-3">
 <div class="w-6 h-6 rounded bg-[#F72B00] text-[#FFFFFF] flex items-center justify-center font-bold text-[10px]">LS</div>
-<span class="text-[#A9A6A5]">LeanStack v1.3.0 Hyperion</span>
+<span class="text-[#A9A6A5]">LeanStack CLI</span>
 </div>
 <div class="flex flex-wrap items-center gap-5 text-[#9E9A98]">
 <a aria-label="LeanStack Homepage" class="hover:text-[#F7F3F2] transition" href="index.html">Home</a>

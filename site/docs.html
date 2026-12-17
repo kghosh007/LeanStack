@@ -22,14 +22,14 @@
 <meta content="https://leanstack.kuntalghosh.dev/docs.html" property="og:url"/>
 <meta content="LeanStack" property="og:site_name"/>
 <meta content="Documentation — LeanStack Operations &amp; CLI Reference" property="og:title"/>
-<meta content="Official operations manual and lsctl CLI reference. Step-by-step guides for site provisioning, zero-downtime upgrades, security sandboxing, and inotify gatekeeper config." property="og:description"/>
-<meta content="https://leanstack.kuntalghosh.dev/assets/images/og-card.png" property="og:image"/>
+<meta content="Official operations manual and lsctl CLI reference. Step-by-step guides for site provisioning, host upgrades, security sandboxing, and inotify gatekeeper config." property="og:description"/>
+<meta content="https://leanstack.kuntalghosh.dev/assets/img/apple-touch-icon.png" property="og:image"/>
 <!-- Twitter / X -->
-<meta content="summary_large_image" name="twitter:card"/>
+<meta content="summary" name="twitter:card"/>
 <meta content="https://leanstack.kuntalghosh.dev/docs.html" name="twitter:url"/>
 <meta content="Documentation — LeanStack Operations &amp; CLI Reference" name="twitter:title"/>
 <meta content="Operations manual and lsctl CLI command reference for LeanStack autonomous WordPress hosting engine." name="twitter:description"/>
-<meta content="https://leanstack.kuntalghosh.dev/assets/images/og-card.png" name="twitter:image"/>
+<meta content="https://leanstack.kuntalghosh.dev/assets/img/apple-touch-icon.png" name="twitter:image"/>
 <!-- Schema.org TechArticle & BreadcrumbList JSON-LD -->
 <script type="application/ld+json">
   {
@@ -81,18 +81,18 @@
 </head>
 <body class="bg-[#161413] text-[#F7F3F2] antialiased selection:bg-[#F72B00] selection:text-white">
 <!-- Skip to Main Content Accessibility Landmark -->
-<a class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:px-4 focus:py-2 focus:bg-[#F72B00] focus:text-white focus:rounded-md focus:shadow-lg focus:outline-none" href="#main-content">Skip to main content</a>
+<a class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-[60] focus:px-4 focus:py-2 focus:bg-[#CC1B02] focus:text-white focus:rounded-md focus:shadow-lg focus:outline-none" href="#main-content">Skip to main content</a>
 <!-- Toast Notification -->
-<div id="toast-notification">
+<div id="toast-notification" role="status">
 <svg class="w-4 h-4 text-[#00D084] flex-shrink-0" fill="none" stroke="currentColor" viewbox="0 0 24 24">
 <path d="M5 13l4 4L19 7" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"></path>
 </svg>
-<span class="text-xs font-medium text-[#F7F3F2]" id="toast-message">Copied to clipboard!</span>
+<span class="text-xs font-medium text-[#F7F3F2]" id="toast-message"></span>
 </div>
 <!-- Announcement Bar -->
 <aside aria-label="Announcement" class="relative z-50 border-b border-[#332F2C] bg-[#110F0E] text-xs py-2.5 px-4 text-center text-[#A9A6A5]">
 <div class="max-w-editorial mx-auto flex items-center justify-center gap-2 flex-wrap">
-<span class="badge-pill badge-vermilion py-0.5 px-2.5">v1.3.0 Hyperion</span>
+<span class="badge-pill badge-vermilion py-0.5 px-2.5">Platform tests</span>
 <span class="text-[#F7F3F2] font-medium">Qualified on Ubuntu 24.04 LTS (amd64).</span>
 <span class="hidden md:inline text-[#9E9A98]">•</span>
 <a class="text-[#F72B00] hover:text-[#FF6900] underline underline-offset-4 hidden md:inline" href="index.html#roadmap">View Public Release Roadmap →</a>
@@ -117,24 +117,24 @@
 </div>
 </a>
 <!-- Desktop Nav Links -->
-<nav class="hidden md:flex items-center gap-7 text-sm font-medium">
+<nav class="hidden lg:flex items-center gap-7 text-sm font-medium">
 <a aria-label="Architecture Specifications Page" class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="features.html">Architecture</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#benchmarks">Benchmarks</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#features">Features</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#transparency">Transparency</a>
 <a class="text-[#A9A6A5] hover:text-[#F7F3F2] transition" href="index.html#roadmap">Roadmap</a>
-<a aria-label="Documentation Manual Page" class="text-[#F72B00] font-semibold transition" href="docs.html">Documentation</a>
+<a aria-label="Docs" class="text-[#F72B00] font-semibold transition" href="docs.html">Documentation</a>
 </nav>
 <!-- Quick Action -->
-<div class="hidden md:flex items-center gap-3">
+<div class="hidden lg:flex items-center gap-3">
 <a class="btn-vermilion text-xs py-2 px-4" href="index.html#quickstart">
 <span>Install Command</span>
 <span class="font-bold">→</span>
 </a>
 </div>
 <!-- Mobile Menu Button -->
-<div class="md:hidden flex items-center">
-<button aria-label="Toggle navigation menu" class="p-2 rounded-lg bg-[#1E1B19] border border-[#332F2C] text-[#F7F3F2]" id="mobile-menu-toggle" type="button">
+<div class="lg:hidden flex items-center">
+<button aria-label="Toggle navigation menu" class="p-2 rounded-lg bg-[#1E1B19] border border-[#332F2C] text-[#F7F3F2]" id="mobile-menu-toggle" aria-controls="mobile-menu" aria-expanded="false" type="button">
 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewbox="0 0 24 24">
 <path d="M4 6h16M4 12h16M4 18h16" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"></path>
 </svg>
@@ -142,20 +142,20 @@
 </div>
 </div>
 <!-- Mobile Nav Drawer -->
-<div class="hidden md:hidden border-b border-[#332F2C] bg-[#161413] px-4 pt-4 pb-6 space-y-3" id="mobile-menu">
-<a aria-label="Mobile Menu: Architecture Blueprint" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="features.html">Architecture Blueprint</a>
-<a aria-label="Mobile Menu: Benchmark Matrix" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#benchmarks">Benchmark Matrix</a>
+<div class="hidden lg:hidden border-b border-[#332F2C] bg-[#161413] px-4 pt-4 pb-6 space-y-3" id="mobile-menu" role="navigation" aria-label="Mobile">
+<a aria-label="Architecture Blueprint" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="features.html">Architecture Blueprint</a>
+<a aria-label="Mobile Menu: Benchmarks" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#benchmarks">Benchmarks</a>
 <a aria-label="Mobile Menu: Feature Catalog" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#features">Feature Catalog</a>
-<a aria-label="Mobile Menu: Technical Transparency" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#transparency">Technical Transparency</a>
+<a aria-label="Technical Transparency" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#transparency">Technical Transparency</a>
 <a aria-label="Mobile Menu: Engineering Roadmap" class="block py-2 text-[#A9A6A5] hover:text-[#F7F3F2]" href="index.html#roadmap">Engineering Roadmap</a>
-<a aria-label="Mobile Menu: Operations Docs" class="block py-2 text-[#F72B00] font-medium" href="docs.html">Operations Docs</a>
+<a aria-label="Operations Docs" class="block py-2 text-[#F72B00] font-medium" href="docs.html">Operations Docs</a>
 </div>
 </header>
 <!-- DOCS CONTAINER -->
 <div class="max-w-editorial mx-auto px-4 sm:px-6 lg:px-8 py-10">
 <div class="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
 <!-- LEFT SIDEBAR / TABLE OF CONTENTS -->
-<aside class="lg:col-span-3 sticky top-28 max-h-[calc(100vh-8rem)] overflow-y-auto pr-3 pb-8">
+<aside class="lg:col-span-3 lg:sticky top-28 lg:max-h-[calc(100vh-8rem)] overflow-y-auto pr-3 pb-8">
 <!-- Live Search Box -->
 <div class="mb-6">
 <label class="sr-only" for="doc-search">Search Documentation</label>
@@ -189,19 +189,19 @@
 <div class="font-bold text-[#00D084] uppercase tracking-wider text-[11px] mb-2 font-mono">Fleet Operations</div>
 <div class="space-y-1">
 <a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#7-scheduled-tasks">7. In-House Cron &amp; Systemd Timers</a>
-<a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#8-fleet-upgrade">8. Autonomous Fleet Upgrades</a>
-<a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#9-disaster-recovery">9. SQLite Backups &amp; Recovery</a>
+<a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#8-fleet-upgrade">8. Host upgrades</a>
+<a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#9-disaster-recovery">9. Backups &amp; Recovery</a>
 <a class="doc-sidebar-link flex items-center py-1.5 px-2 rounded text-[#A9A6A5] hover:text-[#F7F3F2] hover:bg-[#1E1B19] transition" href="#10-troubleshooting">10. Emergency Diagnostics</a>
 </div>
 </div>
 </div>
 </aside>
 <!-- MAIN DOCUMENTATION CONTENT -->
-<main id="main-content" role="main" class="lg:col-span-9 doc-content bg-[#1E1B19]/50 p-6 sm:p-10 rounded-2xl border border-[#332F2C]">
+<main id="main-content" tabindex="-1" role="main" class="lg:col-span-9 doc-content bg-[#1E1B19]/50 p-6 sm:p-10 rounded-2xl border border-[#332F2C]">
 <!-- HEADER -->
 <div class="border-b border-[#332F2C] pb-6 mb-10">
 <div class="flex flex-wrap items-center gap-2 mb-3">
-<span class="badge-pill badge-vermilion">Documentation v1.3.0 Hyperion</span>
+<span class="badge-pill badge-vermilion">Operations guide</span>
 <span class="badge-pill badge-emerald">Ubuntu 24.04 LTS (amd64)</span>
 </div>
 <h1 class="text-3xl sm:text-4xl font-bold text-[#F7F3F2] tracking-tight">LeanStack Production Operations Manual</h1>
@@ -213,25 +213,25 @@
 <section class="doc-section scroll-mt-28" id="1-architecture-overview">
 <h2>1. Architecture Overview &amp; Ground-Up Thinking</h2>
 <p>
-            LeanStack discards legacy control panel paradigms. Instead of running persistent, memory-heavy background daemons in Java, Node.js, or Ruby that consume 1.5GB to 3GB of RAM before hosting a single website, LeanStack is built as an <strong>event-driven, decoupled control engine</strong>.
+            Manage WordPress sites with <code>lsctl</code>. Each site has its own Linux user, database and PHP pool. A host timer runs scheduled work separately from web requests.
           </p>
 <p>
-            The control plane (<code class="text-[#F7F3F2] font-mono">lsctl</code>) operates with an idle footprint of <strong>less than 15 MB RAM</strong> using SQLite in WAL mode. This guarantees that virtually 100% of your host's physical RAM is reserved for what actually drives your business: MariaDB buffer pools, Valkey object caching, and high-concurrency PHP workers.
+            The SQLite registry uses DELETE journaling by default. A host upgraded from an earlier release may still use WAL. Protect the registry and its snapshots as secrets.
           </p>
 <div class="callout callout-info">
-<strong class="text-[#F72B00]">Why Sub-15MB RAM Changes Everything:</strong>
-            On a 4GB VPS, conventional panels steal up to 40% of the server's memory for their own administrative web GUI. Under LeanStack, that entire 4GB belongs to your WordPress workloads, easily tripling your concurrent tenant density without degrading Time-to-First-Byte (TTFB).
+<strong class="text-[#F72B00]">Capacity depends on the workload</strong>
+            A short trial on 3 vCPUs and 8 GiB admitted two test stores and one WordPress site. A fourth site failed admission. <a href="index.html#benchmarks">Review the capacity measurements</a>. Sustained checkout qualification remains open.
           </div>
 </section>
 <!-- SECTION 2 -->
 <section class="doc-section scroll-mt-28" id="2-installation-methods">
 <h2>2. Installation &amp; Self-Hosting Guide</h2>
 <h3>2.1 Server Prerequisites</h3>
-<p>LeanStack is strictly verified for modern production cloud VPS and dedicated servers satisfying:</p>
+<p>Prepare a clean host and review the target revision before running the installer as root.</p>
 <ul>
 <li><strong>Operating System:</strong> Clean, minimal installation of <strong>Ubuntu 24.04 LTS</strong> on amd64 (x86_64). ARM64 qualification is deferred. Ubuntu 26.04 is a separate qualification candidate.</li>
-<li><strong>CPU:</strong> 1 vCPU minimum (2+ vCPUs strongly recommended for production multi-tenant environments).</li>
-<li><strong>RAM:</strong> 1 GB minimum (2+ GB recommended for WooCommerce or high-traffic sites).</li>
+<li><strong>Runtimes.</strong> The platform tests covered PHP 8.1–8.5 and a MariaDB 10.11 patch upgrade. Choose an installed PHP version for each site.</li>
+<li><strong>Memory and storage.</strong> Check available RAM, swap, disk space and inodes. Use <code>lsctl site:capacity</code> before provisioning.</li>
 <li><strong>Network Ports:</strong> Port <code>22</code> (SSH), Port <code>80</code> (HTTP), and Port <code>443</code> (both TCP and UDP for HTTP/3 QUIC) must be open in your cloud provider's firewall.</li>
 </ul>
 <h3>2.2 Method A: 1-Line Hosted Bootstrap (Recommended)</h3>
@@ -245,12 +245,12 @@
             LeanStack is designed from the ground up for agencies, cloud engineers, and hosting providers who require full sovereignty over their infrastructure. You can self-host LeanStack across your private cluster using non-interactive deployment flags:
           </p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code>sudo /opt/leanstack/install.sh --non-interactive --profile=agency_woocommerce --php=8.5</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo /opt/leanstack/install.sh --non-interactive --profile=agency_woocommerce --php=8.5">Copy</button>
+<code>sudo /opt/leanstack/install.sh --non-interactive --php=8.5,8.3 --database=mariadb:10.11</code>
+<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo /opt/leanstack/install.sh --non-interactive --php=8.5,8.3 --database=mariadb:10.11">Copy</button>
 </div>
 <div class="callout callout-warning">
-<strong class="text-[#FFA04D]">Public GitHub Repository:</strong>
-            The official public GitHub repository for LeanStack is scheduled for public release in <strong>Q4 2026</strong>. During this phase, enterprise installations are bootstrapped directly via the signed curl installer above.
+<strong class="text-[#FFA04D]">Site profiles</strong>
+            Select PHP and MariaDB during host installation. After installation, inspect <code>lsctl profile:list</code> and pass <code>--profile</code> to <code>lsctl wp:create</code>.
           </div>
 <h3>2.4 Cloud-Init &amp; Ansible Automation</h3>
 <p>To provision LeanStack automatically upon VPS creation in Hetzner, AWS, DigitalOcean, or Vultr, add this snippet to your Cloud-Init user data:</p>
@@ -259,7 +259,7 @@
 runcmd:
   - curl -fsSL https://leanstack.kuntalghosh.dev/install.sh -o /tmp/install.sh
   - chmod +x /tmp/install.sh
-  - /tmp/install.sh --non-interactive --profile=default --php=8.5</pre>
+  - /tmp/install.sh --non-interactive --php=8.5 --database=mariadb:10.11</pre>
 </section>
 <!-- SECTION 3 -->
 <section class="doc-section scroll-mt-28" id="3-master-cli-reference">
@@ -272,27 +272,26 @@ runcmd:
             If you have scripts or muscle memory using <code class="text-[#F7F3F2] font-mono">cpctl</code>, LeanStack provides a transparent alias wrapper at <code class="text-[#F7F3F2] font-mono">/usr/local/bin/cpctl</code> pointing directly to <code class="text-[#F7F3F2] font-mono">lsctl</code>.
           </div>
 <h3>3.1 Provisioning a WordPress Site</h3>
-<p>Creates an isolated POSIX user, dedicated PHP-FPM socket pool, MariaDB database, Valkey ACL credentials, Let's Encrypt SSL certificate, and compiled Angie virtual host:</p>
+<p>Use an available profile and a domain you control. The stock WooCommerce profile enables Cloudflare support. Preview the same options first with <code>sudo lsctl site:capacity --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --json</code>. Creation checks resources again. Check the origin certificate after issuance with <code>sudo lsctl site:tls shop.example.com</code>.</p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code>sudo lsctl site:create --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --cf</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:create --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --cf">Copy</button>
+<code>sudo lsctl site:create --domain=shop.example.com --profile=agency_woocommerce --php=8.5</code>
+<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:create --domain=shop.example.com --profile=agency_woocommerce --php=8.5">Copy</button>
 </div>
 <p class="text-xs text-[#9E9A98]">Note: <code class="text-[#A9A6A5] font-mono">sudo lsctl wp:create</code> is also accepted as a synonym.</p>
-<h3>3.2 Zero-Downtime PHP Runtime Switching</h3>
-<p>Instantly transition a live site to any installed PHP runtime (e.g. 8.3, 8.4, or 8.5) with zero dropped connections:</p>
+<h3>3.2 Switch PHP versions</h3>
+<p>Install the target version first. Allow memory for both pools during the transition. Check this site and neighboring sites after the change.</p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code>sudo lsctl site:php shop.example.com 8.5</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:php shop.example.com 8.5">Copy</button>
+<code>sudo lsctl site:php shop.example.com 8.3</code>
+<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:php shop.example.com 8.3">Copy</button>
 </div>
 <h3>3.3 Site Inventory &amp; JSON Inspection</h3>
 <p>View all provisioned tenants or inspect a single tenant's metadata formatted for terminal or automation pipes:</p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code>sudo lsctl site:list --json
-sudo lsctl site:info shop.example.com --json</code>
+<code>sudo lsctl site:list --json</code>
 <button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:list --json">Copy</button>
 </div>
-<h3>3.4 Deep Site Teardown (Zero Leftover Orphans)</h3>
-<p>Safely destroys a site while creating an atomic SQL safety snapshot in <code class="text-[#F7F3F2] font-mono">/var/backups/lsctl/trash/</code>. It removes all virtual hosts, SSL certificates, PHP-FPM pools, MariaDB database and user, Valkey keys, and Linux accounts:</p>
+<h3>3.4 Retire a site</h3>
+<p>Deletion removes site resources and data. Verify a separate backup and the current registration with <code>sudo lsctl site:info shop.example.com --json</code>. For scripted deletion, pass that ID as <code>--expected-site-id=ID</code> to guard against domain reuse.</p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
 <code>sudo lsctl site:delete shop.example.com</code>
 <button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl site:delete shop.example.com">Copy</button>
@@ -316,7 +315,8 @@ sudo lsctl site:info shop.example.com --json</code>
 <p>
             LeanStack agency profiles are configured in <code class="text-[#F7F3F2] font-mono">/etc/lsctl/profiles.yaml</code> (with fallback support for <code class="text-[#F7F3F2] font-mono">/etc/cpctl/profiles.yaml</code>). They allow operators to apply tailored PHP memory limits, caching heuristics, and worker bounds with a single flag:
           </p>
-<table>
+<div class="overflow-x-auto" tabindex="0" role="region" aria-label="Agency profiles">
+<table class="text-left">
 <thead>
 <tr>
 <th>Profile Name</th>
@@ -345,7 +345,7 @@ sudo lsctl site:info shop.example.com --json</code>
 <td><code class="text-[#F7F3F2]">high_traffic</code></td>
 <td>High-volume news &amp; publishing portals</td>
 <td>8.5</td>
-<td>512M</td>
+<td>384M</td>
 <td>Enabled</td>
 </tr>
 <tr>
@@ -357,6 +357,7 @@ sudo lsctl site:info shop.example.com --json</code>
 </tr>
 </tbody>
 </table>
+</div>
 </section>
 <!-- SECTION 5 -->
 <section class="doc-section scroll-mt-28" id="5-caching-tier">
@@ -381,7 +382,7 @@ sudo lsctl site:info shop.example.com --json</code>
 <span class="text-[#9E9A98]">&lt;!-- Batched Carousel Prices (1 Subrequest for Multiple Product Cards) --&gt;</span>
 &lt;!--# include virtual="/leanstack-esi/?action=batch_price&amp;ids=10,20,30" --&gt;</pre>
 <div class="callout callout-success">
-<strong class="text-[#00D084]">Visual Page Builder Immunity:</strong>
+<strong class="text-[#00D084]">Page builder sessions</strong>
             SSI tags are automatically disabled whenever a page builder editor session is active (e.g. <code class="text-[#F7F3F2] font-mono">?bricks=run</code>, <code class="text-[#F7F3F2] font-mono">?elementor-preview=</code>, <code class="text-[#F7F3F2] font-mono">?et_fb=</code>), ensuring visual canvases are never corrupted.
           </div>
 <p>WordPress keeps each form's action-specific nonce. Exclude custom forms with private or short-lived tokens from page and edge caches.</p>
@@ -422,27 +423,21 @@ sudo lsctl site:info shop.example.com --json</code>
           </p>
 <h3>7.1 The LeanStack Cron Architecture</h3>
 <p>
-            LeanStack eliminates this behavior at the root:
+            The host rotates through registered sites. A scheduled visit can be delayed by a busy service or a maintenance operation.
           </p>
 <ol>
-<li><strong>Global Visitor Cron Lockout:</strong> In every tenant's <code class="text-[#F7F3F2] font-mono">wp-config.php</code>, LeanStack inserts <code class="text-[#F7F3F2] font-mono">define('DISABLE_WP_CRON', true);</code>, guaranteeing that visitor requests never invoke <code class="text-[#F7F3F2] font-mono">wp-cron.php</code>.</li>
-<li><strong>Serialized Systemd Dispatcher:</strong> Native Linux systemd timer <code class="text-[#F7F3F2] font-mono">/etc/systemd/system/ls-cron.timer</code> triggers every 60 seconds with strict 1s accuracy.</li>
-<li><strong>Atomic Flock Mutex:</strong> <code class="text-[#F7F3F2] font-mono">ls-cron-queue</code> acquires an exclusive file lock (<code class="text-[#F7F3F2] font-mono">/var/lock/ls-cron.lock</code>), ensuring that previous long-running cron batches never overlap with new runs.</li>
-<li><strong>Isolated WP-CLI Execution:</strong> Each tenant's due events are executed as that tenant's POSIX user with strict memory boundaries: <code class="text-[#F7F3F2] font-mono">sudo -u wp_example wp cron event run --due-now</code>.</li>
+<li>LeanStack disables visitor-triggered WordPress cron on managed sites.</li>
+<li><code>cp-cron.timer</code> schedules a batch every minute while the service is available. At most four sites run concurrently.</li>
+<li>Each site uses its own account and PHP version. Check any interrupted hook against external effects before retrying it.</li>
 </ol>
 <h3>7.2 Cron Queue Commands</h3>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code># Run all due crons across all registered tenants:
-sudo ls-cron-queue --all
-
-# Run crons for a specific tenant:
-sudo ls-cron-queue --domain=shop.example.com
-
-# Inspect cron execution log:
-tail -f /var/log/lsctl/cron.log</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo ls-cron-queue --all">Copy</button>
+<code>sudo lsctl cron:status --json</code>
+<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl cron:status --json">Copy</button>
 </div>
-<table>
+<p>Use <code>sudo lsctl cron:run --domain=shop.example.com</code> to dispatch one registered site. Use <code>sudo lsctl cron:run</code> for a rotating batch.</p>
+<div class="overflow-x-auto" tabindex="0" role="region" aria-label="Host schedules">
+<table class="text-left">
 <thead>
 <tr>
 <th>Systemd Service / Timer</th>
@@ -452,12 +447,12 @@ tail -f /var/log/lsctl/cron.log</code>
 </thead>
 <tbody>
 <tr>
-<td><code class="text-[#F7F3F2]">ls-cron.timer</code></td>
+<td><code class="text-[#F7F3F2]">cp-cron.timer</code></td>
 <td>Every 60s</td>
-<td>Dispatches serialized WP-CLI cron queues across all sites, eliminating visitor wait latency.</td>
+<td>Dispatches a bounded batch of due WordPress jobs.</td>
 </tr>
 <tr>
-<td><code class="text-[#F7F3F2]">ls-cf-sync.timer</code></td>
+<td><code class="text-[#F7F3F2]">cp-cf-sync.timer</code></td>
 <td>Daily (03:00)</td>
 <td>Fetches current Cloudflare IPv4 &amp; IPv6 CIDRs and updates Angie real-ip directives.</td>
 </tr>
@@ -468,32 +463,26 @@ tail -f /var/log/lsctl/cron.log</code>
 </tr>
 </tbody>
 </table>
+</div>
 </section>
 <!-- SECTION 8 -->
 <section class="doc-section scroll-mt-28" id="8-fleet-upgrade">
-<h2>8. Autonomous Fleet Upgrades</h2>
+<h2>8. Host upgrades</h2>
 <p>
-            Upgrade your LeanStack installation across single servers or multi-server fleets with automated rollback protection:
+            Verify an independent backup and schedule maintenance. Preview the upgrade on one host. Review any warnings before running <code>sudo lsctl update</code>.
           </p>
 <div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code># 1-Line Remote Upgrade:
-curl -fsSL https://leanstack.kuntalghosh.dev/update.sh | sudo bash
-
-# Or directly via lsctl CLI:
-sudo lsctl update
-
-# Simulate upgrade without making any system changes:
-sudo lsctl update --dry-run</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="curl -fsSL https://leanstack.kuntalghosh.dev/update.sh | sudo bash">Copy</button>
+<code>sudo lsctl update --dry-run</code>
+<button class="btn-vermilion text-xs py-1 px-3" data-copy="sudo lsctl update --dry-run">Copy</button>
 </div>
-<p><strong>The Transactional Upgrade Pipeline automatically:</strong></p>
+<p><strong>Upgrade checks</strong></p>
 <ol>
 <li>Executes pre-flight syntax checks on Angie configuration (<code class="text-[#F7F3F2] font-mono">angie -t</code>).</li>
 <li>Creates an atomic snapshot of <code class="text-[#F7F3F2] font-mono">/var/lib/lsctl/sites.db</code> in <code class="text-[#F7F3F2] font-mono">/var/backups/lsctl/</code>.</li>
 <li>Pulls the latest git release via <code class="text-[#F7F3F2] font-mono">git pull --ff-only</code>.</li>
 <li>Applies incremental forward schema migrations inside SQLite transactions.</li>
 <li>Synchronizes Must-Use plugins across all registered tenant sites.</li>
-<li>Validates syntax again and performs zero-downtime Angie reload. On any failure, automatically rolls back to snapshot.</li>
+<li>Check the reload result, <code>sudo lsctl watcher:status</code> and site behavior. On failure, inspect recovery instructions before retrying.</li>
 </ol>
 </section>
 <!-- SECTION 9 -->
@@ -502,14 +491,16 @@ sudo lsctl update --dry-run</code>
 <p>
             LeanStack stores all site metadata, database credentials, and operational settings in SQLite at <code class="text-[#F7F3F2] font-mono">/var/lib/lsctl/sites.db</code> (with fallback resolution for <code class="text-[#F7F3F2] font-mono">/var/lib/cpctl/sites.db</code>).
           </p>
-<div class="bg-[#110F0E] border border-[#332F2C] rounded-lg p-3 my-3 font-mono text-xs text-[#F7F3F2] flex items-center justify-between gap-2">
-<code># Backup control plane database:
-sqlite3 /var/lib/lsctl/sites.db ".backup '/var/backups/lsctl/manual_backup_$(date +%F).db'"
-
-# Export single WordPress database:
-cd /home/&lt;user&gt;/htdocs &amp;&amp; sudo -u &lt;user&gt; wp db export /home/&lt;user&gt;/backup.sql</code>
-<button class="btn-vermilion text-xs py-1 px-3" data-copy="sqlite3 /var/lib/lsctl/sites.db &quot;.backup '/var/backups/lsctl/manual_backup_$(date +%F).db'&quot;">Copy</button>
-</div>
+<p>A registry snapshot excludes site files and WordPress databases. Keep a verified, independent copy of all three. Rehearse recovery with the target package versions and check orders before reopening traffic.</p>
+<h3>Choose a recovery scope</h3>
+<ul>
+<li><strong>One site.</strong> Use <code>sudo lsctl db:restore --help</code> to review the database preview. Only an explicit <code>--apply</code> replaces the live data. Fence writers and reconcile payments before applying.</li>
+<li><strong>One transaction cutoff.</strong> On a configured MariaDB 10.11 writer, check <code>sudo lsctl db:pitr status</code>. Prepare through an inclusive committed GTID and preview the prepared copy. A missing log segment blocks replay.</li>
+<li><strong>Independent storage.</strong> <code>lsctl backup:remote</code> transfers verified captures on demand. Only self-hosted Garage S3 was tested end to end. Keep keys and the verified backup ID separately.</li>
+</ul>
+<h3>Recovery drills</h3>
+<p>On a compatible replacement host, the priority store passed within 240 seconds of simulated loss. All three origins and schedules passed within 263 seconds. The recovery point was 73 seconds old.</p>
+<p>A separate local MariaDB test took 15.218 seconds from preparation through order and HTTPS cart checks on both shops. That interval excludes provisioning, transfer, human review, DNS and payment settlement. Measure your own recovery times.</p>
 </section>
 <!-- SECTION 10 -->
 <section class="doc-section scroll-mt-28" id="10-troubleshooting">
@@ -540,7 +531,7 @@ journalctl -u ls-gatekeeper -f</pre>
 <div class="max-w-editorial mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
 <div class="flex items-center gap-3">
 <div class="w-6 h-6 rounded bg-[#F72B00] text-[#FFFFFF] flex items-center justify-center font-bold text-[10px]">LS</div>
-<span class="text-[#A9A6A5]">LeanStack v1.3.0 Hyperion</span>
+<span class="text-[#A9A6A5]">LeanStack CLI</span>
 </div>
 <div class="flex flex-wrap items-center gap-5 text-[#9E9A98]">
 <a aria-label="LeanStack Homepage" class="hover:text-[#F7F3F2] transition" href="index.html">Home</a>

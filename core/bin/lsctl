@@ -1593,9 +1593,13 @@ show_help() {
 ==============================================================================
 LeanStack Engine (lsctl) - Ultra-Lightweight WordPress Control Plane
 ==============================================================================
+Qualified platform: Ubuntu 24.04 LTS on amd64 (x86_64). ARM64 is deferred.
+Tested runtimes: PHP 8.1-8.5 and MariaDB 10.11. Use an installed PHP version.
+Check site:capacity before provisioning. Review watcher:status after changes.
+
 Commands:
   wp:create       Provision a site using an agency profile (or site:create)
-  site:php        Atomic zero-downtime PHP migration (8.1 - 8.5)
+  site:php        Switch a site to an installed PHP version (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
   site:placement  Inspect or reserve worker slots for an existing site (use --help for options)
   site:delete     Retire a site. Use --expected-site-id=ID to bind and safely retry a reviewed retirement.
@@ -1622,13 +1626,13 @@ Commands:
   update:auto     Trigger autonomous software & security update run
   uninstall       Preview or apply recorded installation removal
   doctor          Comprehensive system health & diagnostic check
-  update          Autonomous zero-downtime upgrade & migration engine
+  update          Upgrade this host and reconcile sites. Preview with --dry-run.
   migrate         Run database schema migrations only
   sync-tenants    Reconcile MU-plugins and configs across all sites
   stack-upgrade   Patch a stack component (mariadb|php|angie|valkey|all) [installed MariaDB series]
   site:capacity   Preview a new site's RAM and cache filesystem costs using create options. Add --json for bytes and inodes.
-  db:restore      Preview one site backup. Add --apply to restore. See db:restore --help.
-  db:pitr         Prepare a site at a committed MariaDB GTID. See db:pitr --help.
+  db:restore      Preview one site's database. Use --apply to restore. See sudo lsctl db:restore --help.
+  db:pitr         Prepare a local copy through a committed MariaDB GTID. See db:pitr --help.
   backup:remote   Transfer, list, fetch or prune encrypted captures. See backup:remote --help.
   qm              Manage Query Monitor db.php drop-in (enable|disable|status)
 
@@ -1639,7 +1643,7 @@ Options for profile:create:
 Options for wp:create:
   sudo lsctl wp:create --domain=example.com [options]
     --profile=agency_woocommerce (Default: default)
-    --php=8.5                    (Default: 8.5)
+    --php=8.5                    (Override the profile's PHP version)
     --pool-mode=ondemand         (ondemand, dynamic, or static)
     --admin-user=user            (Default: unique random admin_<6chars>)
     --admin-email=me@site.com    (Prompted interactively if omitted)

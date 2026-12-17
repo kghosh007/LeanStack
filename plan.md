@@ -138,6 +138,12 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 2. Exercise help and examples, rebuild the shipped CSS from the lockfile, check keyboard and mobile navigation and test both telemetry stores with synthetic requests in temporary directories.
 3. After QA-03 passes, reconcile the measured and release revisions. Publish the reviewed comparison, limits and regressions in the release material. Repeat the checks on that candidate before counting QA-04. Gate 7 still requires integrated qualification.
 
+**Gate 7 preparation · integrated release qualification.** [Guarded driver and local checks](docs/implementation/evidence/Gate-7.md) at `c8c8f5e`. All eight installed stages remain pending. Keep the ongoing QA-03 comparison unchanged.
+
+1. Bind the guest checks to one full release revision on Ubuntu 24.04 amd64. Keep the stock two-shop installation and the populated historical upgrade independent. Compare both tenants and all orders across reinstall, reconciliation, reboot, scheduled cron and rotation.
+2. Verify shared-only, mixed and dedicated-only service through installed placement previews, readback and trusted checkout. Record the 6 GiB stock admission result separately from the downsized three-site pressure fixture.
+3. Reject incomplete evidence, conflicting revisions, missing reboots and lost orders. Run the installed cases on isolated overlays after QA-03 and QA-04. Review the measurements, release payload differences and cumulative quality checks before counting Gate 7.
+
 **QA-03 execution and acceptance.** The [remote run](docs/implementation/evidence/QA-03.md#remote-qualification-on-17-december-2026) supersedes the earlier deferral. Keep the two full windows independent of the documentation work.
 
 1. **Short checks passed on 16 December 2026.** [Two guarded runs](docs/implementation/evidence/QA-03.md#matched-short-runs-on-16-december-2026) at `9290dfc` and `9990e91` matched workloads and preserved all orders. The starting VM is saved and powered off. The owner deferred the two full windows.

@@ -10,6 +10,8 @@
 
 The original local CLI batch is **18/20** with 2 remaining. Alignment is **6/7** with gates 1 through 6 complete. Gate 7 covers integrated qualification. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
+**Gate 7 preparation on 17 December 2026.** The [integrated release driver](evidence/Gate-7.md) at `c8c8f5e` passed 40 focused tests. All eight guest stages remain pending. Complete QA-03 and QA-04 before qualifying the installed release. Gate 7 stays open.
+
 **OP-03 passed on Ubuntu 24.04 amd64.** At `9d4a5be`, a fresh host recovered from an independent encrypted copy while the source stayed offline. The priority shop passed within 240 seconds and all three origins within 263 seconds. [Installed evidence and limits](evidence/OP-03.md)
 
 **OP-01 passed on Ubuntu 24.04 amd64.** At `1c32a8e`, independent tenant and host probes identified isolated faults. The scheduled watcher preserved disabled services. A timer-driven rotation accounted for all 64 numbered requests on two shops. [Installed evidence and limits](evidence/OP-01.md)

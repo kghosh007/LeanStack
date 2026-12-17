@@ -514,7 +514,7 @@ LeanStack uses native Linux systemd timers instead of visitor-triggered WordPres
 | Service / Timer | Schedule | Description |
 | :--- | :--- | :--- |
 | `cp-cron.timer` | Every 60s while the service is available | Runs due WordPress hooks through each site's registered PHP CLI, with up to four sites active at once. |
-| `cp-cf-sync.timer` | Daily (03:00) | Executes `cp-cf-sync`. Fetches current Cloudflare IPv4 & IPv6 CIDR blocks, updates `cloudflare-realip.conf`, and reloads Angie. |
+| `cp-cf-sync.timer` | Weekly | Executes `cp-cf-sync`. Fetches current Cloudflare IPv4 & IPv6 CIDR blocks, updates `cloudflare-realip.conf`, and reloads Angie. |
 | `cp-gatekeeper.service` | Continuous Daemon | Inotify watcher that validates tenant custom rules and security headers via `cp-nginx-linter`. |
 
 ### Running and checking scheduled jobs

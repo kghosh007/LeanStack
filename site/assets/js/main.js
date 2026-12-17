@@ -546,8 +546,8 @@ const pipelineData = {
     title: 'Layer 1: Cloudflare Edge Mesh & Real-IP Sync',
     badge: '0-RTT Transport',
     latency: '0.8 ms',
-    desc: 'Automated daily synchronization of Cloudflare IPv4 & IPv6 CIDRs via cp-cf-sync.timer. Angie transparently restores real visitor IPs for rate limiting and audit logging.',
-    code: `# Daily CIDR sync via /etc/systemd/system/cp-cf-sync.timer
+    desc: 'The cp-cf-sync.timer unit runs weekly to refresh Cloudflare IPv4 and IPv6 ranges. Angie transparently restores real visitor IPs for rate limiting and audit logging.',
+    code: `# Weekly CIDR sync via /etc/systemd/system/cp-cf-sync.timer
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
 real_ip_header CF-Connecting-IP;`

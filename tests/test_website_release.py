@@ -54,3 +54,12 @@ class ReleasePages(unittest.TestCase):
             self.assertEqual(shown, copied)
         for page in ("index.html", "assets/js/main.js"):
             self.assertNotIn("--ssl=letsencrypt", (SITE / page).read_text())
+
+    def test_cloudflare_schedule(self):
+        timer = (ROOT / "systemd/cp-cf-sync.timer").read_text()
+        schedule = re.search(r"^OnCalendar=(.+)$", timer, re.M).group(1)
+        for page in (ROOT / "docs/OPERATIONS_MANUAL.md", SITE / "docs.html",
+                     SITE / "index.html", SITE / "assets/js/main.js"):
+            with self.subTest(page=page.name):
+                after_timer = page.read_text().partition("cp-cf-sync.timer")[2]
+                self.assertIn(schedule, after_timer[:40].lower())

@@ -355,12 +355,12 @@
 </div>
 <div class="text-2xl font-bold text-[#F7F3F2]" id="pipeline-detail-title">Layer 1: Cloudflare Edge Mesh &amp; Real-IP Sync</div>
 <p class="text-sm text-[#A9A6A5] leading-relaxed" id="pipeline-detail-desc">
-            Automated daily synchronization of Cloudflare IPv4 &amp; IPv6 CIDRs via cp-cf-sync.timer. Angie transparently restores real visitor IPs for rate limiting and audit logging.
+            The cp-cf-sync.timer unit runs weekly to refresh Cloudflare IPv4 and IPv6 ranges. Angie transparently restores real visitor IPs for rate limiting and audit logging.
           </p>
 </div>
 <div class="lg:col-span-7 terminal-window rounded-xl p-5 font-mono text-xs">
 <div class="text-[#9E9A98] mb-2">// Active Hardware &amp; Software Directives</div>
-<pre class="text-[#F7F3F2] overflow-x-auto leading-relaxed" id="pipeline-detail-code"># Daily CIDR sync via /etc/systemd/system/cp-cf-sync.timer
+<pre class="text-[#F7F3F2] overflow-x-auto leading-relaxed" id="pipeline-detail-code"># Weekly CIDR sync via /etc/systemd/system/cp-cf-sync.timer
 set_real_ip_from 173.245.48.0/20;
 set_real_ip_from 103.21.244.0/22;
 real_ip_header CF-Connecting-IP;</pre>

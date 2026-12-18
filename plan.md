@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. All 20 local CLI outcomes passed. The five remaining tasks belong to later milestones. Gate 7 still requires integrated qualification before release. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records **20/20 local CLI outcomes, 7/7 alignment gates and 48/53 overall**. The five remaining tasks belong to later milestones. [Gate 7](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on Ubuntu 24.04 amd64. The next step is a separate Webyne benchmark of the frozen candidate. Public release remains pending.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -107,7 +107,7 @@ Use a guarded disposable guest on the 16 GiB secondary for the fresh install. It
 | 4. Protect the host under pressure · capacity, systemd, storage and watcher | Passed on Ubuntu 24.04 amd64 with opt-in cgroup v2 controls and separate ext4 volumes. Verified pressure, drift, storage preflights, contention and recovery through the installed CLI. [Installed evidence](docs/implementation/evidence/Gate-4.md) | Under controlled tenant pressure, observe native limits, DB and Valkey operations, successful CLI status, control-state write and recovery within measured time. Cover FPM, WP-CLI and cron. Exercise upload/log/DB growth, backup/restore overlap, full tenant volume and inode exhaustion without losing last-good state. Report unsupported backing filesystems or controls. Measure watcher idle, peak and polling costs. |
 | 5. Pool shared capacity while preserving dedicated floors · PHP runtime, placement, lifecycle | Passed on Ubuntu 24.04 amd64 for the installed local CLI. | All ten checks have receipts, including concurrent admission, recovery, isolation and checkout. [Gate 5 checklist](docs/implementation/DELIVERY-TRACKER.md#shared-placement-acceptance-checklist) |
 | 6. Provision the agency's complete site plan · profiles, WordPress, lifecycle | Passed on Ubuntu 24.04 amd64. Two installed profiles exercised separate cache settings, required components and interrupted draft recovery. [Installed evidence](docs/implementation/evidence/Gate-6.md) | Two distinct templates give two distinct observed sites through both CLI names. Record installed core, plugins, theme, runtime, placement, permissions, cache readbacks and logs. Reject reserved default identifiers for new sites. Verify unique secrets without exposing them. Fail a required component/action before readiness. Interrupt after a non-repeatable action and reconcile its result before retrying. Keep the neighbor serving. |
-| 7. Requalify old and new behavior together · release and module owners | After gates 1–6, close remaining lifecycle, queue, isolation, security and recovery outcomes through their existing individual commits. Then run fresh and populated upgrade independently, followed by the platform matrix, matched performance runs and verified release documentation. | Re-run the unchanged stock profiles on the measured host size. Report an explicitly downsized lifecycle fixture separately. Exercise shared-only, dedicated-only and mixed placements, plus offline CLI access under RAM and disk pressure. Keep both Ubuntu 24.04 amd64 journeys, approved 24-hour-per-build performance gate and candidate-specific quality evidence. |
+| 7. Requalify old and new behavior together · release and module owners | Passed on Ubuntu 24.04 amd64 at `ced73a9`. [Eight stages and release review](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) | Fresh install, populated upgrade, both reboots, three layouts, 6 GiB stock refusal and separate offline pressure recovery passed. The receipt reconciles the QA-03 windows, installed help and candidate checks. |
 
 **Installer handoff.** After package selection (#0328), the installer now records database absence before APT and checks live MariaDB bytes inside its transaction (#0329). Recovery on the populated host reports the exact tuning shortfall under capacity preflight (#0326). Keep the package pool fully charged. The stock second shop still does not fit this guest.
 
@@ -138,13 +138,13 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 2. The clean candidate reproduced the stylesheet and both installer previews. CLI, website, tablet and mobile layouts, keyboard navigation and both telemetry stores passed their checks.
 3. Only help text changed in the runtime paths since the measured candidate. An independent Ubuntu guest verified the installed payload and both CLI names. The measurements remain tied to `9290dfc` and `1424041`.
 
-**Next milestone · Gate 7, integrated release qualification.** The [guarded driver](docs/implementation/evidence/Gate-7.md) is ready. All eight installed stages remain pending. The QA-04 help verification does not count toward them.
+**Gate 7 passed on 19 December 2026.** [All eight installed stages](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on `ced73a92cbb74687dbde95606574fb2172902ecf`. Alignment reached **7/7**. Local CLI remains **20/20** and overall delivery remains **48/53**.
 
-1. Bind the guest checks to one full release revision on Ubuntu 24.04 amd64. Keep the stock two-shop installation and the populated historical upgrade independent. Compare both tenants and all orders across reinstall, reconciliation, reboot, scheduled cron and rotation.
-2. Verify shared-only, mixed and dedicated-only service through installed placement previews, readback and trusted checkout. Record the 6 GiB stock admission result separately from the downsized three-site pressure fixture.
-3. Reject incomplete evidence, conflicting revisions, missing reboots and lost orders. Run the installed cases on isolated overlays after QA-03 and QA-04. Review the measurements, release payload differences and cumulative quality checks before counting Gate 7.
+1. The fresh journey retained five orders across reinstall, reboot and three placement layouts. The historical journey retained four across upgrade, reconciliation and reboot. Both passed scheduled cron and log rotation.
+2. The 6 GiB guest refused B with A already present. The separate three-site guest passed six pressure refusals, recovery and inventory checks with zero OOM kills.
+3. Both private reviews matched. The QA-03 disks and receipts remained intact. The [local benchmark tag and hashes](docs/implementation/evidence/Gate-7.md#review-and-benchmark-freeze) identify the tested revision.
 
-**Independent WooCommerce load test.** The [external generator](tests/integration/load/README.md) passed isolated checks on 18 December 2026. Both QA-03 windows are complete. The generator remains idle pending public setup. This work does not advance a release count.
+**Next milestone · Independent WooCommerce load test.** Use `benchmark/webyne-ced73a9` for all four origins. The [external generator](tests/integration/load/README.md) matches the frozen scripts and remains unarmed. This work does not advance the release count.
 
 1. Prepare four equivalent synthetic shops with trusted HTTPS after QA-03. Verify the direct cached and uncached routes, Cloudflare and Gcore independently. Keep test orders, emails and payments isolated.
 2. Check cache separation and reconcile a single checkout before increasing concurrency. Compare equal workloads in steps up to 1,000 virtual users. Record generator headroom, rate limits, origin health and durable orders at each step.
@@ -277,7 +277,7 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | OP-01 | Completed `1c32a8e` on Ubuntu 24.04 amd64. | [Independent probes, bounded service repairs and scheduled rotation](docs/implementation/evidence/OP-01.md) |
 | OP-03 | Completed at `9d4a5be` on Ubuntu 24.04 amd64. | [Clean host rebuild, verified tenant state and orders, and measured recovery times](docs/implementation/evidence/OP-03.md) |
 
-### 6. Qualify the local CLI · 20/20 outcomes complete · Gate 7 pending
+### 6. Qualify the local CLI · 20/20 outcomes complete · Gate 7 passed
 
 | Task | Verified revision | Evidence and limits |
 | --- | --- | --- |

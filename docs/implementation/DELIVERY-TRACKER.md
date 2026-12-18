@@ -8,9 +8,9 @@
 
 **Progress on 19 December 2026.** 48 of 53 tasks are complete within their recorded scope. All five remaining tasks belong to later milestones. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **20/20** with all original outcomes complete. Alignment is **6/7** with gates 1 through 6 complete. Gate 7 covers integrated qualification. Both the original outcomes and the alignment gates must pass before publishing the local CLI release. Record each gate's candidate and acceptance evidence in the [root plan](../../plan.md#alignment-work-in-execution-order). [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The five remaining outcomes follow the local CLI. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
-**Gate 7 preparation on 17 December 2026.** The [integrated release driver](evidence/Gate-7.md) at `c8c8f5e` passed 40 focused tests. All eight guest stages remain pending. QA-04 passed on 19 December. Gate 7 stays open until the installed journeys pass on the same release revision.
+**Gate 7 passed on 19 December 2026.** [All eight installed stages and the release review](evidence/Gate-7.md#release-candidate-ced73a9) passed at `ced73a9` on Ubuntu 24.04 amd64. The local tag `benchmark/webyne-ced73a9` freezes this candidate. Webyne remains unarmed. Public release is pending. Overall delivery remains **48/53**.
 
 **OP-03 passed on Ubuntu 24.04 amd64.** At `9d4a5be`, a fresh host recovered from an independent encrypted copy while the source stayed offline. The priority shop passed within 240 seconds and all three origins within 263 seconds. [Installed evidence and limits](evidence/OP-03.md)
 

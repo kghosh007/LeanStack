@@ -368,9 +368,41 @@ real_ip_header CF-Connecting-IP;</pre>
 </div>
 </div>
 </section>
-<!-- Short capacity trial on matched guests -->
+<!-- Separate the full checkout windows from the shorter read trials. -->
 <section class="py-24 bg-[#161413] border-b border-[#332F2C]" id="benchmarks">
 <div class="max-w-editorial mx-auto px-4 sm:px-6 lg:px-8">
+<div class="scroll-mt-28 mb-16" id="checkout">
+<div class="text-center mb-8">
+<span class="badge-pill badge-emerald mb-3">24 hours per build · 18 December 2026</span>
+<h2 class="text-3xl sm:text-5xl font-serif text-[#F7F3F2] tracking-tight">Two WooCommerce stores, one order a minute</h2>
+<p class="text-sm sm:text-base text-[#A9A6A5] mt-3 max-w-2xl mx-auto">
+We alternated test orders between two stores and checked the other store’s homepage and cart each minute. Both builds saved all 1,440 orders exactly once, with no HTTP failures.
+</p>
+</div>
+<div class="editorial-card rounded-2xl p-4 sm:p-10 grid lg:grid-cols-2 gap-8 items-center">
+<table class="w-full text-right text-xs sm:text-base text-[#A9A6A5]">
+<caption class="text-left text-lg font-bold text-[#F7F3F2] mb-3">Checkout POST latency in milliseconds</caption>
+<thead>
+<tr class="border-b border-[#332F2C]">
+<th class="text-left py-3" scope="col">Metric</th>
+<th scope="col">Baseline<br/><code>9290dfc</code></th>
+<th scope="col">Candidate<br/><code>1424041</code></th>
+</tr>
+</thead>
+<tbody class="font-mono">
+<tr><th class="text-left py-3" scope="row">Median</th><td>414.323</td><td>418.584</td></tr>
+<tr class="border-t border-b border-[#332F2C] font-bold text-[#F7F3F2]"><th class="text-left py-3" scope="row">p95</th><td>462.104</td><td>471.836</td></tr>
+<tr><th class="text-left py-3" scope="row">p99</th><td>482.186</td><td>497.114</td></tr>
+</tbody>
+</table>
+<div class="text-sm sm:text-base leading-relaxed text-[#A9A6A5]">
+<h3 class="text-xl font-bold text-[#F7F3F2] mb-3">Checkout p95 rose 2.11%</h3>
+<p>On the candidate, 95% of final checkout requests finished within 471.836 ms. The increase stayed within the 10% limit. All 96 scheduled jobs per store ran on each build.</p>
+<p class="mt-3">Each test used 3 vCPUs, 8 GiB of RAM, PHP 8.3 and local HTTPS. The timing excludes payment processing, public CDNs and simultaneous checkouts.</p>
+</div>
+</div>
+</div>
+<div class="scroll-mt-28" id="read-latency">
 <div class="text-center mb-16">
 <span class="badge-pill badge-vermilion mb-3">Short trial · 16 December 2026</span>
 <h2 class="text-3xl sm:text-5xl font-serif text-[#F7F3F2] tracking-tight">
@@ -401,9 +433,10 @@ real_ip_header CF-Connecting-IP;</pre>
 <p class="mt-3">The test admitted two stores and one WordPress site. The fourth site failed the memory check. Run <code>lsctl site:capacity</code> with your own site options before provisioning.</p>
 </div>
 <div class="editorial-card rounded-2xl p-6">
-<h3 class="text-lg font-bold text-[#F7F3F2] mb-3">What remains open</h3>
+<h3 class="text-lg font-bold text-[#F7F3F2] mb-3">Scope of the read trial</h3>
 <p>These are short reads on builds <code>9290dfc</code> and <code>9990e91</code>. Separate synthetic trials used 100 cache zones and 25 scheduled registrations. Neither count represents live sites.</p>
-<p class="mt-3">Sustained checkout qualification requires two reviewed 24-hour windows. The release comparison is pending. <a class="underline" href="docs.html#9-disaster-recovery">See verified recovery drills</a>.</p>
+<p class="mt-3"><a class="underline" href="#checkout">Compare the 24-hour checkout results</a> or <a class="underline" href="docs.html#9-disaster-recovery">review the recovery drills</a>.</p>
+</div>
 </div>
 </div>
 </div>
@@ -1260,7 +1293,7 @@ sudo lsctl wp:create \
 <span class="badge-pill badge-vermilion mb-3">Architectural Evolution</span>
 <h2 class="text-3xl sm:text-5xl font-serif text-[#F7F3F2] tracking-tight">Public Release &amp; Engineering Roadmap</h2>
 <p class="text-sm sm:text-base text-[#A9A6A5] mt-3 max-w-2xl mx-auto">
-          The local CLI release still needs sustained performance results and integrated verification.
+          Both 24-hour checkout runs passed. The local CLI still needs integrated release verification.
         </p>
 </div>
 <div class="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -1282,9 +1315,9 @@ sudo lsctl wp:create \
 <span class="badge-pill badge-vermilion">In progress</span>
 </div>
 <p class="text-xs text-[#A9A6A5] leading-relaxed mb-4">
-            Compare matched checkout workloads, review resource growth and verify the release documentation and integrated host behavior.
+            The final checks cover installation, upgrade, tenant isolation and recovery on the same release candidate.
           </p>
-<div class="text-[11px] font-mono text-[#F72B00]">Checkout results pending</div>
+<div class="text-[11px] font-mono text-[#F72B00]">Integrated verification pending</div>
 </div>
 <!-- Phase 3 -->
 <div class="editorial-card rounded-2xl p-8 border-l-4 border-l-[#FF6900]">

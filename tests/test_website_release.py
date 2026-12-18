@@ -45,6 +45,29 @@ class ReleasePages(unittest.TestCase):
                     self.assertIn(term, text, f"Missing {term} in {guide.name}")
                 self.assertNotRegex(text, r'install\.sh [^\n]*--profile=')
 
+    def test_measured_checkout(self):
+        evidence = (ROOT / "docs/implementation/evidence/QA-03.md").read_text()
+        before, after = re.search(
+            r"^\| Measurement \| Baseline `([a-f0-9]+)` \| Candidate `([a-f0-9]+)` \|$", evidence, re.M
+        ).groups()
+        row = next(line for line in evidence.splitlines() if line.startswith("| Checkout POST p50 / p95 / p99, ms"))
+        measurements = [column.strip().split(" / ") for column in row.split("|")[2:4]]
+        baseline, candidate = (values[1] for values in measurements)
+        change = f"{(float(candidate) / float(baseline) - 1) * 100:.2f}%"
+        for page in (ROOT / "README.md", ROOT / "docs/OPERATIONS_MANUAL.md"):
+            with self.subTest(page=page.name):
+                text = next((line for line in page.read_text().splitlines() if baseline in line), "")
+                for term in (before, after, baseline, candidate, change, "1,440", "10%"):
+                    self.assertIn(term, text, f"Missing checkout result {term} in {page.name}")
+                self.assertLess(text.index(baseline), text.index(candidate))
+        checkout = (SITE / "index.html").read_text().split('id="checkout">', 1)[1].split('id="read-latency"', 1)[0]
+        self.assertEqual(re.findall(r"<code>(.*?)</code>", checkout), [before, after])
+        self.assertEqual(re.findall(r"<td>(.*?)</td>", checkout),
+                         [value for pair in zip(*measurements) for value in pair])
+        for term in (change, "1,440", "10%"):
+            self.assertIn(term, checkout)
+        self.assertIn('href="index.html#checkout"', (SITE / "docs.html").read_text())
+
     def test_copy_examples(self):
         docs = (SITE / "docs.html").read_text()
         examples = re.findall(r'<code>([^<]+)</code>\s*<button [^>]*data-copy="([^"]+)"', docs)

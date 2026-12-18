@@ -73,9 +73,19 @@ Use `lsctl` to manage sites on one host. The registry, scheduled services, web w
 ### 2.1 Server Prerequisites
 Review the host before installation.
 * **Operating system.** Start with Ubuntu 24.04 LTS on amd64.
-* **Capacity.** The [short trial](implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) used three vCPUs and 8 GiB for two test stores and one WordPress site. A fourth site failed admission. The 100 cache zones and 25 scheduled registrations were separate synthetic tests. Sustained checkout qualification remains open.
+* **Capacity.** The [short trial](implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) used three vCPUs and 8 GiB for two test stores and one WordPress site. A fourth site failed admission. The 100 cache zones and 25 scheduled registrations were separate synthetic tests.
 * **Preflight.** After installation, run `sudo lsctl site:capacity --domain=shop.example.com --profile=agency_woocommerce --php=8.5 --json` with your intended site options. Check memory, worker slots, disk space and inodes. A preview reserves nothing. Confirm kernel swap availability with `swapon --show`.
 * **Network / Firewall:** Ports `22` (SSH), `80` (HTTP), and `443` (HTTPS TCP & UDP for HTTP/3 QUIC) open in cloud security groups (AWS, Hetzner, DigitalOcean, Linode, GCP, Vultr).
+
+#### Using the checkout measurements
+
+The [matched checkout runs](implementation/evidence/QA-03.md#final-review-on-18-december-2026) used identical starting data on separate Ubuntu 24.04 amd64 guests with 3 vCPUs, 8 GiB RAM, PHP 8.3.37 and no swap. Each build ran for 24 hours. The driver alternated one synthetic bank-transfer order per minute between two WooCommerce shops and read the neighboring homepage and cart. Only the final checkout POST, including local TLS, was timed.
+
+Checkout p95 rose from 462.104 ms on `9290dfc` to 471.836 ms on `1424041`. The 2.11% increase stayed within the 10% limit. Each build persisted all 1,440 orders exactly once and retained the original orders. Neither run had an HTTP failure, missed slot, reboot or OOM kill. All 96 scheduled callbacks per shop ran in each window. The longest delay was 60.426 seconds.
+
+Allow for database and disk growth. On the candidate, median MariaDB PSS rose from about 219 to 247 MiB between the first and last six hours. Available memory stayed above 6.7 GiB. The shared filesystem grew by 118.02 MiB and 11 inodes, including logs and evidence. Process and file descriptor medians stayed stable. See the [six-hour breakdown](implementation/evidence/QA-03.md#equal-six-hour-intervals) before comparing workloads.
+
+Measure your own traffic mix, cache settings and checkout plugins before sizing a host. This trial excludes public CDN traffic, simultaneous checkouts and live payment processing. Keep the earlier timing tied to the measured builds when reviewing a newer release.
 
 ### 2.2 GitHub Authentication Setup on Target VPS
 

@@ -18,7 +18,7 @@
 
 LeanStack manages WordPress sites on one host through `lsctl`. Each site has its own Linux account, PHP pool and database. Operators can preview capacity, inspect scheduled jobs and recover a site from a verified backup.
 
-**Release scope.** [Fresh installation and populated upgrade](docs/implementation/evidence/QA-02.md) passed on Ubuntu 24.04 LTS on amd64. The platform checks covered PHP 8.1–8.5 and a MariaDB 10.11 patch upgrade. These checks establish compatibility. Check upstream security support before selecting a runtime. Ubuntu 22.04 is outside the release scope. ARM64 qualification is deferred. Sustained checkout performance and integrated release qualification remain open.
+**Release scope.** [Fresh installation and populated upgrade](docs/implementation/evidence/QA-02.md) passed on Ubuntu 24.04 LTS on amd64. The platform checks covered PHP 8.1–8.5 and a MariaDB 10.11 patch upgrade. These checks establish compatibility. Check upstream security support before selecting a runtime. Ubuntu 22.04 is outside the release scope. ARM64 qualification is deferred. The [two-shop checkout test](docs/implementation/evidence/QA-03.md#final-review-on-18-december-2026) passed. Integrated release qualification remains open.
 
 LeanStack delivers:
 * **Installation.** Use the scripted options below to select PHP runtimes and pin a MariaDB series. Choose the site profile when creating the site.
@@ -542,7 +542,8 @@ A score of 100/100 covers the ten repository checks. [Platform qualification](do
 
 | Drill | Observed result | Boundary |
 | --- | --- | --- |
-| [Short capacity trial](docs/implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) | Three sites admitted on 3 vCPUs and 8 GiB. A fourth was refused. | Two test stores and one WordPress site with one worker each. The two 24-hour checkout windows still need final review. |
+| [24-hour checkout per build](docs/implementation/evidence/QA-03.md#final-review-on-18-december-2026) | Checkout POST p95 rose from 462.104 ms (`9290dfc`) to 471.836 ms (`1424041`). The 2.11% increase stayed within the 10% limit. All 1,440 orders per build persisted exactly once. | One synthetic order per minute alternating between two stores over local HTTPS. This does not establish concurrent shopper or CDN capacity. |
+| [Short capacity trial](docs/implementation/evidence/QA-03.md#density-and-resource-pressure-on-16-december-2026) | Three sites admitted on 3 vCPUs and 8 GiB. A fourth was refused. | Two test stores and one WordPress site with one worker each. |
 | [Cold host rebuild](docs/implementation/evidence/OP-03.md) | Priority shop verified within 240 seconds. All three origins and schedules verified within 263 seconds. | From simulated host loss with a 73-second-old recovery point and compatible packages. |
 | [Encrypted retrieval](docs/implementation/evidence/EX-01.md) | The recovery host fetched and verified a capture from self-hosted Garage S3. | Other cloud accounts remain unqualified. |
 | [Point-in-time recovery](docs/implementation/evidence/EX-02.md) | 15.218 seconds from local preparation through order and HTTPS cart checks on both shops. | One small MariaDB 10.11 database. Excludes provisioning, transfer, operator review, DNS and payment settlement. |

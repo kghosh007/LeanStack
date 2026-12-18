@@ -144,6 +144,11 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 2. Verify shared-only, mixed and dedicated-only service through installed placement previews, readback and trusted checkout. Record the 6 GiB stock admission result separately from the downsized three-site pressure fixture.
 3. Reject incomplete evidence, conflicting revisions, missing reboots and lost orders. Run the installed cases on isolated overlays after QA-03 and QA-04. Review the measurements, release payload differences and cumulative quality checks before counting Gate 7.
 
+**Independent WooCommerce load test.** The [external generator](tests/integration/load/README.md) passed isolated checks on 18 December 2026. Keep it idle until both QA-03 windows finish and the evidence is secured. This work does not advance a release count.
+
+1. Prepare four equivalent synthetic shops with trusted HTTPS after QA-03. Verify the direct cached and uncached routes, Cloudflare and Gcore independently. Keep test orders, emails and payments isolated.
+2. Check cache separation and reconcile a single checkout before increasing concurrency. Compare equal workloads in steps up to 1,000 virtual users. Record generator headroom, rate limits, origin health and durable orders at each step.
+
 **QA-03 execution and acceptance.** The [remote run](docs/implementation/evidence/QA-03.md#remote-qualification-on-17-december-2026) supersedes the earlier deferral. Keep the two full windows independent of the documentation work.
 
 1. **Short checks passed on 16 December 2026.** [Two guarded runs](docs/implementation/evidence/QA-03.md#matched-short-runs-on-16-december-2026) at `9290dfc` and `9990e91` matched workloads and preserved all orders. The starting VM is saved and powered off. The owner deferred the two full windows.

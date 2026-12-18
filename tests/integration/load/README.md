@@ -1,0 +1,41 @@
+# External WooCommerce load tests
+
+The external generator is ready for rehearsal. Keep store traffic off until both QA-03 windows finish and the evidence is safe. This separate experiment does not count toward release qualification.
+
+## Verified on 18 December 2026
+
+The generator runs Ubuntu 24.04 amd64 with 4 vCPUs and 7.8 GiB RAM. The installation under `/opt/leanstack-load` uses k6 2.4.0, Grafana OSS 13.4.0, Prometheus 3.17.0, Node Exporter 1.13.1 and Playwright 1.66.0 with Firefox 162.0. No origin agent was installed.
+
+- Grafana, Prometheus and Node Exporter are enabled on loopback ports 13000, 19090 and 19100. Protected endpoints returned 401 without credentials. An authenticated synthetic k6 metric reached Prometheus. All 12 dashboard queries succeeded. Four show generator health. Eight await store runs.
+- The manual k6 unit is inactive. No timer starts it. Inspected all four routes and the 1,000-user ramp. An unknown route, missing checkout authorization and 1,001 users were refused.
+- Real k6 ran in a loopback-only namespace against a temporary HTTPS fixture. Nine cases passed. All four routes succeeded with exactly one mock order across the suite. The fixture also proved refusal of an unarmed run, HTTP 429, a cached cart, missing private CDN status and a cold public cache.
+- The offline browser clicked a local test button at widths of 1440 and 390 pixels. Public TLS, provider headers, actual shop layouts, durable orders and capacity remain unverified.
+
+Repeat the isolated checks on the generator as root. The fixture supplies its own certificate and inventory.
+
+```sh
+cd /opt/leanstack-load
+systemd-run --wait --pipe --collect -p DynamicUser=yes -p PrivateNetwork=yes \
+  -p PrivateTmp=yes -p ProtectHome=yes -p NoNewPrivileges=yes -p RuntimeMaxSec=110 \
+  /usr/bin/python3 "$PWD/check_store.py" "$PWD/stores.js"
+systemctl start ls-load-browser@offline.service
+```
+
+## Before the first public request
+
+1. Use disposable, equivalent shops with trusted HTTPS, matching products and distinct databases. Keep production data, real payment methods, outbound mail and webhooks disabled. Use a virtual product, classic checkout and offline bank transfer (BACS). Record the starting order IDs.
+2. Check the private inventory at `/opt/leanstack-load/targets.json`. Each value is a hostname without a scheme or path. The proposed order is `origin` (cached), `uncached` (page cache off), `cloudflare` and `gcore`. All four names initially resolved to the origin IP. Configure and verify provider routing separately. Confirm provider load policies before increasing traffic.
+3. Review competing workloads. An older guest occupied roughly 4 GiB on the generator during setup. Isolate it before large runs. Collect origin CPU, memory, PHP pool, database and cache observations independently. Keep protection enabled. The default PHP limit is 20 requests per second per IP with a burst of 40. A 429 stops the run. Record it as a limit, separate from server saturation.
+4. Check each route with one visitor. The warm home request must show a hit on cached routes. Direct traffic uses `X-Microcache`, Cloudflare uses `CF-Cache-Status` and Gcore assumes `X-Cache`. Confirm these against real responses, especially Gcore. Expect origin `BYPASS` on private responses and `BYPASS` or `DYNAMIC` at the CDN. Investigate any missing proof before proceeding.
+5. Check the homepage, shop and cart at both viewport sizes using `ls-load-browser@<role>.service`. Then submit one synthetic order per route. Verify the correct tenant, product, totals and one durable order. Confirm neighboring carts stay empty.
+
+## Manual runs after clearance
+
+Use one route per run. Supply a root-owned mode 0600 file at `/run/leanstack-load.env` with `RUN_APPROVED=yes`, `STORE`, `JOURNEY` and `SHOPPERS`. Start `ls-load-k6.service` manually, verify startup and remove the file immediately to prevent a second start. Stop with `systemctl stop ls-load-k6.service`. The unit has a 3 GiB memory ceiling, no swap, a 12-minute limit and no automatic restart.
+
+- `verify` uses one visitor. `browse` repeats the homepage and catalog. `mixed` sends eight of ten iterations through browsing alone, one through adding an item and one through checkout. `checkout` submits an order on every iteration. These are HTTP sessions with cookies and think time. Firefox runs separately.
+- Both order modes require `TEST_ORDERS=synthetic-bacs` and a positive `PRODUCT_ID`. Set `PRODUCT_PATH` and `CHECKOUT_PATH` if the default paths `/shop/` and `/checkout/` differ. Redirects are disabled. Use canonical local permalinks.
+- Run 1, 10, 50, 100, 250, 500, 750 and 1,000 virtual users in separate steps. One visitor performs one iteration. Larger steps ramp for two minutes, hold for five and ramp down for one. Stop on errors, generator saturation, unsafe caching or order discrepancies. Review each step before advancing.
+- Compare throughput, p95 latency, errors, cache hits, accepted orders and both hosts' resource usage. Reconcile numeric IDs and counts from `/var/log/ls-load-k6/` against the database after every step, including aborted runs. Never replay an uncertain POST. Keep receipts private.
+
+Open Grafana through SSH local forwarding to `127.0.0.1:13000` at `/d/leanstack-load`. The root-only credential file is `/etc/leanstack-load/grafana.netrc`. Prometheus retains data for up to 14 days or 4 GB. Recheck the remote-write output before upgrading k6 to v3.

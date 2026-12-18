@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. Six tasks remain. QA-04 is the last local CLI outcome and five belong to later milestones. Gate 7 remains open. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records actual completions. All 20 local CLI outcomes passed. The five remaining tasks belong to later milestones. Gate 7 still requires integrated qualification before release. The alignment sequence below governs new work. The numbered outcome groups retain the original 20-task batch, evidence and projected totals.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -132,13 +132,13 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 
 **QA-03 passed on 18 December 2026.** [Two verified 24-hour windows](docs/implementation/evidence/QA-03.md#final-review-on-18-december-2026) bring delivery to **19/20 local CLI** and **47/53 overall**. Alignment remains **6/7**.
 
-**Next milestone · QA-04, release documentation and website.** [Four local checks passed](docs/implementation/evidence/QA-04.md) at `bd3e771` on 17 December. Use the reviewed QA-03 measurements and preserve both builds and their private receipts.
+**QA-04 passed on 19 December 2026.** [All five checks](docs/implementation/evidence/QA-04.md#release-candidate-4a97f06) passed on candidate `4a97f06`. The original local CLI batch is **20/20**. Overall delivery is **48/53** and alignment remains **6/7**.
 
-1. Match the README, operations manual, `lsctl help` and public pages to the tested platform, runtime choices and recovery procedures. Distinguish short measurements and simulations from sustained checkout results.
-2. Exercise help and examples, rebuild the shipped CSS from the lockfile, check keyboard and mobile navigation and test both telemetry stores with synthetic requests in temporary directories.
-3. Reconcile the measured and release revisions. Publish the reviewed comparison, limits and regressions in the release material. Repeat the checks on that candidate before counting QA-04. Gate 7 still requires integrated qualification.
+1. The README, operations manual and website now identify the two measured builds, checkout regression and workload limits. The read trial and simulations remain separate.
+2. The clean candidate reproduced the stylesheet and both installer previews. CLI, website, tablet and mobile layouts, keyboard navigation and both telemetry stores passed their checks.
+3. Only help text changed in the runtime paths since the measured candidate. An independent Ubuntu guest verified the installed payload and both CLI names. The measurements remain tied to `9290dfc` and `1424041`.
 
-**Gate 7 preparation · integrated release qualification.** [Guarded driver and local checks](docs/implementation/evidence/Gate-7.md) at `c8c8f5e`. All eight installed stages remain pending.
+**Next milestone · Gate 7, integrated release qualification.** The [guarded driver](docs/implementation/evidence/Gate-7.md) is ready. All eight installed stages remain pending. The QA-04 help verification does not count toward them.
 
 1. Bind the guest checks to one full release revision on Ubuntu 24.04 amd64. Keep the stock two-shop installation and the populated historical upgrade independent. Compare both tenants and all orders across reinstall, reconciliation, reboot, scheduled cron and rotation.
 2. Verify shared-only, mixed and dedicated-only service through installed placement previews, readback and trusted checkout. Record the 6 GiB stock admission result separately from the downsized three-site pressure fixture.
@@ -277,13 +277,13 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | OP-01 | Completed `1c32a8e` on Ubuntu 24.04 amd64. | [Independent probes, bounded service repairs and scheduled rotation](docs/implementation/evidence/OP-01.md) |
 | OP-03 | Completed at `9d4a5be` on Ubuntu 24.04 amd64. | [Clean host rebuild, verified tenant state and orders, and measured recovery times](docs/implementation/evidence/OP-03.md) |
 
-### 6. Qualify and publish the local CLI release · 2 remaining · target 20/20 local CLI
+### 6. Qualify the local CLI · 20/20 outcomes complete · Gate 7 pending
 
-| Task | Proposed commit | Evidence to close |
+| Task | Verified revision | Evidence and limits |
 | --- | --- | --- |
 | QA-02 | Completed at `36c3c54` on Ubuntu 24.04 amd64. | [Fresh install, populated upgrade and runtime transitions](docs/implementation/evidence/QA-02.md). ARM64 remains deferred. |
-| QA-03 | `test(perf): measure two-shop and density workloads` | Run the approved matched 24-hour windows. Require zero HTTP 5xx responses and OOM kills, exactly-once persistence of every acknowledged order and candidate checkout p95 at most 1.10 times baseline. [Harness and evidence](docs/implementation/evidence/QA-03.md) Compare equivalent cold and warm runs. Record p95 checkout, acknowledged and persisted orders, worker PSS, queue delay, reloads, lease time and disk/inode growth. |
-| QA-04 | `docs(release): publish verified support and operating limits` | After QA-02 and QA-03, align CLI help, README, manual and public site with the candidate's receipts. Verify site build, essential navigation, accessibility and telemetry. Report recovery measurements and known gaps. |
+| QA-03 | `9290dfc` and `1424041` with driver `22a76f5`. | [Two matched 24-hour windows](docs/implementation/evidence/QA-03.md#final-review-on-18-december-2026) with 1,440 durable orders per build and a 2.11% p95 increase within the 10% limit. |
+| QA-04 | `4a97f06` on Ubuntu 24.04 amd64. | [Release guides, installed help, website and telemetry](docs/implementation/evidence/QA-04.md#release-candidate-4a97f06) passed all five checks. Public deployment and release remain pending. |
 
 ### 7. Deliver later extensions · 5 remaining · target 53/53
 

@@ -45,6 +45,37 @@ class TestNginxLinter(unittest.TestCase):
             data = {"valid": False, "raw": res.stdout, "stderr": res.stderr}
         return res.returncode, data
 
+    def test_invalid_candidates_return_json_without_changing_input(self):
+        for mode, content in (
+            ("rules", "return 204"),
+            ("rules", 'return 200 "ok\x00";'),
+            ("rules", "location / { return 204 }"),
+            ("rules", "{ return 204; }"),
+            ("rules", "proxy_pass;"),
+            ("rules", 'fastcgi_pass "";'),
+            ("rules", "root /home/alice/htdocs extra;"),
+            ("rules", "fastcgi_pass unix:/run/php/../alice.sock;"),
+            ("headers", "add_header X-Test ok; root /tmp;"),
+            ("headers", "add_header X-Test;"),
+            ("headers", 'add_header X-Test "missing;'),
+            ("headers", 'add_header Content-Security-Policy "img-src blob:; worker-src self;" always;'),
+            ("headers", 'add_header X-Test "ok";\n' + "#" * (128 * 1024)),
+        ):
+            with self.subTest(mode=mode, content=content[:60]):
+                code, data = self.run_linter(content, mode=mode, user="alice", strict_csp=True)
+                self.assertEqual(code, 1)
+                self.assertIs(data["valid"], False)
+                self.assertTrue(data.get("error"), data)
+                self.assertIsInstance(data["line"], int)
+                with open(os.path.join(self.test_dir, "test.conf")) as stream:
+                    self.assertEqual(stream.read(), content)
+
+    def test_header_delimiters_inside_quotes_and_comments(self):
+        content = ('add_header X-Test "a;b#c"\talways; # comment\n'
+                   'add_header Content-Security-Policy "default-src blob:;";')
+        code, data = self.run_linter(content, filename="security-headers.conf", strict_csp=True)
+        self.assertEqual(code, 0, data)
+
     def test_valid_compressx_webp_rules(self):
         """Verify valid CompressX / WebP rewrite rules pass linter inspection."""
         rules = """

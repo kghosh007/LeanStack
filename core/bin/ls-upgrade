@@ -535,105 +535,81 @@ class LeanStackUpgrader:
             self.log(f"Git check skipped ({e}); proceeding with local files.", Colors.DIM, prefix="  ℹ")
             return False
 
-    # Advance the registry schema.
-    # Why: Already applied migrations must not run again.
+    # Advance the registry schema under the upgrade maintenance lease.
+    # Why: A failed batch must not leave columns or data ahead of the recorded versions.
     # Args: None.
-    # How: Compare recorded versions and execute pending SQL or Python migrations in order.
-    # Returns: Count applied on success, with failure reported to the dispatcher.
+    # How: Plan against read-only state or commit the ordered migrations and version rows together.
+    # Returns: Number planned or committed. Failures roll back the batch and propagate to recovery.
     def run_migrations(self) -> int:
-        """Executes pending forward SQLite migrations non-destructively."""
         self.log("Checking database schema migrations...", Colors.CYAN)
-        db_target = self.db_file
-        if not os.path.exists(self.db_file):
-            if self.dry_run:
-                db_target = ":memory:"
-            else:
-                os.makedirs(os.path.dirname(self.db_file), exist_ok=True)
-        else:
-            if not self.dry_run:
-                os.makedirs(os.path.dirname(self.db_file), exist_ok=True)
-
-        if self.dry_run and db_target != ":memory:":
-            from pathlib import Path
-            conn = sqlite3.connect(Path(db_target).resolve().as_uri() + "?mode=ro", uri=True)
-        else:
-            conn = sqlite3.connect(db_target)
-        cur = conn.cursor()
-
-        # Ensure migration tracking table exists
-        if not self.dry_run:
-            cur.execute("""
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                version INTEGER UNIQUE NOT NULL,
-                name TEXT NOT NULL,
-                applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-        """)
-            conn.commit()
-
-        # Fetch already applied migrations
-        applied = set()
-        if cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone():
-            applied = {row[0] for row in cur.execute("SELECT version FROM schema_migrations;")}
-
-        if not os.path.exists(self.migrations_dir):
-            conn.close()
+        directory = Path(self.migrations_dir)
+        if not directory.exists():
             return 0
 
-        # Discover migration files
-        files = os.listdir(self.migrations_dir)
-        pending: List[Tuple[int, str, str]] = []
+        migrations: list[tuple[int, Path]] = []
+        for path in directory.iterdir():
+            version = path.name.partition("_")[0]
+            if path.suffix in (".sql", ".py") and version.isdigit():
+                migrations.append((int(version), path))
 
-        for f in files:
-            if f.endswith(".sql") or f.endswith(".py"):
-                parts = f.split("_", 1)
-                if parts[0].isdigit():
-                    v = int(parts[0])
-                    pending.append((v, f, os.path.join(self.migrations_dir, f)))
+        target = Path(self.db_file)
+        if self.dry_run:
+            database = target.resolve().as_uri() + "?mode=ro" if target.exists() else ":memory:"
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            database = self.db_file
 
-        pending.sort(key=lambda x: x[0])
-        applied_count = 0
+        with closing(sqlite3.connect(database, uri=self.dry_run)) as conn, conn:
+            if not self.dry_run:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        version INTEGER UNIQUE NOT NULL,
+                        name TEXT NOT NULL,
+                        applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
 
-        for ver, fname, full_path in pending:
-            if ver in applied and not self.force:
-                continue
+            applied: set[int] = set()
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").fetchone():
+                applied = {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
 
-            self.log(f"Applying migration [{ver:04d}]: {fname}...", Colors.CYAN, prefix="  ⚡")
-
-            if self.dry_run:
-                self.log(f"[Dry-Run] Would execute migration {fname}", Colors.YELLOW, prefix="  [DRY-RUN]")
-                applied_count += 1
-                continue
-
-            try:
-                if fname.endswith(".sql"):
-                    with open(full_path, "r", encoding="utf-8") as f_sql:
-                        statements = f_sql.read()
-                    cur.executescript(statements)
-                elif fname.endswith(".py"):
-                    spec = importlib.util.spec_from_file_location(f"mig_{ver}", full_path)
-                    if spec is None or spec.loader is None:
-                        raise ImportError("Cannot load selected Python source")
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    if hasattr(mod, "migrate"):
+            pending = [(v, path) for v, path in sorted(migrations) if self.force or v not in applied]
+            for ver, path in pending:
+                if self.dry_run:
+                    self.log(f"[Dry-Run] Would execute migration {path.name}", Colors.YELLOW, prefix="  [DRY-RUN]")
+                    continue
+                self.log(f"Applying migration [{ver:04d}]: {path.name}...", Colors.CYAN, prefix="  ⚡")
+                try:
+                    if path.suffix == ".sql":
+                        # executescript() implicitly commits a pending transaction. Let SQLite
+                        # identify statement boundaries, including quoted semicolons and triggers.
+                        sql = path.read_text(encoding="utf-8")
+                        start = 0
+                        for end, char in enumerate(sql, 1):
+                            if char == ";" and sqlite3.complete_statement(sql[start:end]):
+                                conn.execute(sql[start:end])
+                                start = end
+                        if sql[start:].strip():
+                            conn.execute(sql[start:])
+                    else:
+                        spec = importlib.util.spec_from_file_location(f"mig_{ver}", path)
+                        if spec is None or spec.loader is None:
+                            raise ImportError("Cannot load selected Python source")
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
                         mod.migrate(conn)
 
-                cur.execute("INSERT OR REPLACE INTO schema_migrations (version, name) VALUES (?, ?);", (ver, fname))
-                conn.commit()
-                applied_count += 1
-                self.log(f"Migration [{ver:04d}] {fname} applied successfully.", Colors.GREEN, prefix="  ✔")
-            except Exception as e:
-                conn.rollback()
-                conn.close()
-                self.log(f"Migration {fname} failed: {e}", Colors.RED, prefix="❌")
-                raise
+                    conn.execute("INSERT OR REPLACE INTO schema_migrations (version, name) VALUES (?, ?)",
+                                 (ver, path.name))
+                except Exception as error:
+                    self.log(f"Migration {path.name} failed: {error}", Colors.RED, prefix="❌")
+                    raise
 
-        conn.close()
-        if applied_count == 0:
-            self.log("Database schema is fully up to date.", Colors.GREEN, prefix="  ✔")
-        return applied_count
+        if not pending:
+            self.log("Database schema fully up to date.", Colors.GREEN, prefix=" ✔")
+        return len(pending)
 
     # Publish the control payload.
     # Why: Compatibility links and executable bytes must agree.

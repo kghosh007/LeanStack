@@ -117,7 +117,8 @@ class GatekeeperTests(unittest.TestCase):
         self.running = None
         self.addCleanup(mock.patch.stopall)
         self.native = mock.patch.object(config, 'validate_angie_candidates', return_value=self.result()).start()
-        self.lint = mock.patch.object(config, '_check_lint').start()
+        self.lint_patch = mock.patch.object(config, '_check_lint')
+        self.lint = self.lint_patch.start()
         self.probe = mock.patch.object(config, 'active_angie_revision', side_effect=lambda token: token == self.running).start()
         self.manager = mock.patch.object(config, '_service_call', side_effect=self.manager_effect).start()
         mock.patch.object(config, '_await_probe', side_effect=lambda probe: probe()).start()
@@ -392,6 +393,26 @@ class GatekeeperTests(unittest.TestCase):
         operation, = self.operations.iterdir()
         self.assertEqual(json.loads((operation / 'operation.json').read_bytes())['phase'], 'recovery_required')
         self.assertEqual(self.apply(), result)
+
+    def test_real_linter_refusal_preserves_live_tenant_files_and_revision(self):
+        self.lint_patch.stop()
+        name = 'security-headers.conf'
+        neighbor = self.live.parent / 'other.example' / name
+        neighbor.parent.mkdir()
+        (self.inbox / name).write_text('add_header X-Test ok; root /tmp;')
+        previous = {self.live / name: b'add_header X-Test prior;', neighbor: b'add_header X-Test other;',
+                    self.marker: config.render_angie_revision('a' * 32),
+                    self.root_vhost: self.root_vhost.read_bytes()}
+        for target, body in previous.items():
+            target.write_bytes(body)
+        self.running = config.read_angie_revision(self.root, self.marker)
+        with MaintenanceLock(test_root=self.root) as lock:
+            result = config.reconcile_artifact(self.root, self.angie, self.site, name, lock,
+                                               ROOT / 'core/bin/ls-nginx-linter')
+        self.assertEqual(result['reason'], 'lint_rejected')
+        self.assertEqual({path: path.read_bytes() for path in previous}, previous)
+        self.native.assert_not_called()
+        self.assertEqual(self.reloads, [])
 
     def test_seeded_linter_missing_native_rejection_missing_candidate_and_empty_clear(self):
         draft = self.inbox / 'custom-rules.conf'

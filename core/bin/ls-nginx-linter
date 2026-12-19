@@ -4,21 +4,30 @@ LeanStack Nginx Configuration & Security Headers Linter (cp-nginx-linter)
 Enforces multi-tenant sandbox constraints, AST/token isolation, and WebAssembly CSP rules.
 """
 
-import sys
-import os
-import re
-import json
 import argparse
 import ipaddress
-import socket
+import json
+import os
+import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal, TypedDict
+from urllib.parse import urlsplit
 
-for directory in (Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
-    if (directory / 'tenant_config.py').is_file():
-        sys.path.insert(0, str(directory))
-        break
 
-from tenant_config import MAX_BYTES, parse_cache_config
+class Rejection(TypedDict):
+    valid: Literal[False]
+    error: str
+    line: int
+
+
+class Approval(TypedDict):
+    valid: Literal[True]
+    message: str
+
+
+Token = tuple[str, str, int]
+Statement = tuple[str, str, list[str], int]
 
 PROHIBITED_DIRECTIVES = {
     "user", "include", "ssi", "alias", "listen", "server_name", "ssl_certificate",
@@ -34,18 +43,30 @@ PROHIBITED_DIRECTIVES = {
     "uwsgi_pass", "scgi_pass", "grpc_pass", "memcached_pass", "resolver"
 }
 
-def _forbidden_ip(value):
+def _forbidden_ip(value: str) -> bool:
+    """Check a candidate upstream address against the public network policy.
+    Why: A tenant proxy must not reach internal or metadata services.
+    Args: value is a literal or an unresolved host name.
+    How: Classify parsed addresses with the standard IP address library.
+    Returns: True for restricted literals. Callers separately require a literal or fixture mapping.
+    """
     try:
         addr = ipaddress.ip_address(value)
     except ValueError:
         return False
     return (
-        addr.is_private or addr.is_loopback or addr.is_link_local
+        not addr.is_global or addr.is_loopback or addr.is_link_local
         or addr.is_reserved or addr.is_multicast or addr.is_unspecified
     )
 
 
-def _mapped_addresses(host):
+def _mapped_addresses(host: str) -> list[str] | None:
+    """Read an explicit address override without contacting a resolver.
+    Why: Offline checks must exercise pinned hosts without runtime DNS.
+    Args: host is the upstream host without a port.
+    How: Match the first name in LEANSTACK_RESOLVE and validate the supplied IP literal.
+    Returns: One address, an empty list for an invalid mapping, or None without a mapping.
+    """
     mapped = os.environ.get("LEANSTACK_RESOLVE", "")
     for item in mapped.split(","):
         if "=" not in item:
@@ -53,52 +74,49 @@ def _mapped_addresses(host):
         name, addr = item.split("=", 1)
         if name.strip() == host:
             addr = addr.strip()
-            return [addr] if addr else []
+            try:
+                return [str(ipaddress.ip_address(addr))]
+            except ValueError:
+                return []
     return None
 
 
-def _resolve_host(host):
-    forced = _mapped_addresses(host)
-    if forced is not None:
-        return forced
+def _proxy_host(target: str) -> str:
+    """Extract the network host from a proxy destination.
+    Why: Address checks must inspect the host independently of the port and path.
+    Args: target is a single unquoted proxy argument.
+    How: Parse HTTP or HTTPS authorities locally and check the port range.
+    Returns: The host without IPv6 brackets, or an empty string for invalid targets.
+    """
     try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return []
-    return sorted({item[4][0] for item in infos})
-
-
-def _proxy_host(target):
-    """Host of a proxy URL, after userinfo, brackets, and a single port."""
-    raw = target.strip().strip("\"'").split()[0]
-    if raw.startswith("unix:"):
+        url = urlsplit(target)
+        if url.scheme not in ("http", "https") or url.username is not None or url.port == 0:
+            return ""
+        return url.hostname or ""
+    except ValueError:
         return ""
-    if "://" in raw:
-        raw = raw.split("://", 1)[1]
-    raw = raw.split("/", 1)[0].split("?", 1)[0]
-    if "@" in raw:
-        raw = raw.rsplit("@", 1)[1]
-    if raw.startswith("["):
-        end = raw.find("]")
-        return raw[1:end] if end > 1 else ""
-    if raw.count(":") == 1:
-        raw = raw.split(":", 1)[0]
-    return raw
 
 
-def _reject_upstream(idx, directive, target, allow_unix=False, tenant_user=None):
-    """Reject variable targets, non-unix fastcgi, and any proxy host that is not a pinned public literal."""
+def _reject_upstream(idx: int, directive: str, target: str, tenant_user: str | None) -> Rejection | None:
+    """Check a proxy or FastCGI destination against tenant isolation policy.
+    Why: Only public proxy hosts and local tenant PHP sockets are permitted.
+    Args: idx is the one-based line, directive selects the protocol, target is its argument and tenant_user optionally binds the socket.
+    How: Reject variables, check socket ownership or require a pinned public address without DNS.
+    Returns: A structured rejection at the directive line, or None for an allowed destination.
+    """
     if "$" in target:
         return {
             "valid": False,
             "error": f"Line {idx}: variable proxy target",
             "line": idx,
         }
-    raw = target.strip().strip("\"'").split()[0]
+    raw = target.strip("\"'")
+    if not raw or any(char.isspace() for char in raw):
+        return {"valid": False, "error": f"Line {idx}: Invalid {directive} target.", "line": idx}
     if raw.startswith("unix:"):
-        if allow_unix:
+        if directive == "fastcgi_pass":
             socket_path = raw[5:]
-            if not socket_path.startswith(("/run/php/", "/var/run/php/")):
+            if os.path.dirname(socket_path) not in ("/run/php", "/var/run/php"):
                 return {
                     "valid": False,
                     "error": f"Line {idx}: fastcgi_pass Unix socket must reside in /run/php/.",
@@ -123,14 +141,14 @@ def _reject_upstream(idx, directive, target, allow_unix=False, tenant_user=None)
             "line": idx,
         }
 
-    if directive == "fastcgi_pass" and not raw.startswith("unix:"):
+    if directive == "fastcgi_pass":
         return {
             "valid": False,
             "error": f"Line {idx}: fastcgi_pass host is not a public address.",
             "line": idx,
         }
 
-    host = _proxy_host(target)
+    host = _proxy_host(raw)
     if not host:
         return {
             "valid": False,
@@ -144,19 +162,10 @@ def _reject_upstream(idx, directive, target, allow_unix=False, tenant_user=None)
             "line": idx,
         }
 
-    forced = _mapped_addresses(host)
-    if forced is not None:
-        if not forced or any(_forbidden_ip(addr) for addr in forced):
-            return {
-                "valid": False,
-                "error": f"Line {idx}: {directive} host '{host}' does not resolve to a public address.",
-                "line": idx,
-            }
-        addresses = forced
-    else:
+    addresses = _mapped_addresses(host)
+    if addresses is None:
         try:
-            ipaddress.ip_address(host)
-            addresses = [host]
+            addresses = [str(ipaddress.ip_address(host))]
         except ValueError:
             return {
                 "valid": False,
@@ -172,78 +181,43 @@ def _reject_upstream(idx, directive, target, allow_unix=False, tenant_user=None)
         }
     return None
 
-def lint_headers(filepath, strict_csp=False):
-    """Lints security-headers.conf to ensure only safe add_header directives exist."""
-    if not os.path.exists(filepath):
-        return {"valid": False, "error": f"File not found: {filepath}", "line": 0}
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        lines = f.readlines()
-
-    csp_found = False
-    csp_has_worker_blob = False
-
-    for idx, raw_line in enumerate(lines, 1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-
-        if not line.endswith(";"):
+def lint_headers(statements: Iterator[Statement], strict_csp: bool) -> Approval | Rejection:
+    """Check every statement in a security headers include.
+    Why: Only add_header is allowed, even when several statements share a line.
+    Args: statements supplies parsed events and strict_csp requires worker blob access in each CSP.
+    How: Validate header arguments and inspect the worker source list or its default fallback.
+    Returns: Approval or the first rejection. Token and statement errors propagate to the CLI.
+    """
+    for kind, name, args, idx in statements:
+        if kind != "STMT" or name.lower() != "add_header":
             return {
                 "valid": False,
-                "error": f"Line {idx}: Missing terminating semicolon ';'.",
+                "error": f"Line {idx}: Unauthorized directive '{name}'. Only 'add_header' is allowed in security headers.",
                 "line": idx
             }
+        if len(args) not in (2, 3) or (len(args) == 3 and args[2] != "always") or not args[0].strip("\"'"):
+            return {"valid": False, "error": f"Line {idx}: Invalid add_header arguments.", "line": idx}
 
-        tokens = line[:-1].strip().split()
-        if not tokens:
-            continue
-
-        directive = tokens[0].lower()
-        if directive != "add_header":
-            return {
-                "valid": False,
-                "error": f"Line {idx}: Unauthorized directive '{directive}'. Only 'add_header' is allowed in security headers.",
-                "line": idx
-            }
-
-        # Check for matching quotes
-        rest = " ".join(tokens[1:])
-        quote_count_single = rest.count("'")
-        quote_count_double = rest.count('"')
-        if quote_count_single % 2 != 0 or quote_count_double % 2 != 0:
-            return {
-                "valid": False,
-                "error": f"Line {idx}: Unmatched quotes in add_header directive.",
-                "line": idx
-            }
-
-        # Inspect Content-Security-Policy
-        if len(tokens) >= 2 and tokens[1].lower().strip('"\'') == "content-security-policy":
-            csp_found = True
-            csp_text = line.lower()
-            if "worker-src" in csp_text:
-                if "blob:" in csp_text:
-                    csp_has_worker_blob = True
-            else:
-                # If worker-src isn't explicitly set, check default-src
-                if "default-src" in csp_text and "blob:" in csp_text:
-                    csp_has_worker_blob = True
-
-    if csp_found and not csp_has_worker_blob:
-        msg = "Content-Security-Policy detected without 'worker-src ... blob:;'. WebAssembly client-side media requires 'worker-src \\'self\\' blob:;'."
-        if strict_csp:
-            return {"valid": False, "error": msg, "line": 0}
+        if strict_csp and args[0].strip("\"'").lower() == "content-security-policy":
+            sources: dict[str, list[str]] = {}
+            for section in args[1].strip("\"'").lower().split(";"):
+                words = section.split()
+                if words:
+                    sources.setdefault(words[0], words[1:])
+            if "blob:" not in sources.get("worker-src", sources.get("default-src", [])):
+                return {"valid": False, "error": "Content-Security-Policy requires worker-src blob:.", "line": idx}
 
     return {"valid": True, "message": "Security headers verified successfully."}
 
 
-def tokenize_nginx(text):
+def tokenize_nginx(text: str) -> Iterator[Token]:
+    """Read tenant syntax one token at a time.
+    Why: Quoted delimiters and comments must not create or conceal directives.
+    Args: text is a bounded UTF-8 configuration.
+    How: Track lines and quoted escapes while scanning words, braces and semicolons.
+    Returns: An iterator of kind, spelling and one-based line. Unmatched quotes raise ValueError.
     """
-    Tokenizes Nginx configuration text into (token_type, token_value, line_no).
-    Handles single/double quoted strings with escapes, and ignores comments (#).
-    """
-    tokens = []
     i = 0
     n = len(text)
     line_no = 1
@@ -266,15 +240,16 @@ def tokenize_nginx(text):
             continue
 
         if ch in ';{}':
-            tokens.append((ch, ch, line_no))
+            yield ch, ch, line_no
             i += 1
             continue
 
         start_line = line_no
-        token_chars = []
-        unmatched_quote = False
-        while i < n and text[i] not in ' \t\r\n;{}#':
+        token_chars: list[str] = []
+        while i < n and text[i] not in ' \t\r\n;{}':
             if text[i] in ('"', "'"):
+                if token_chars:
+                    raise ValueError(f"Line {line_no}: Unexpected quote inside word.")
                 quote_char = text[i]
                 token_chars.append(quote_char)
                 i += 1
@@ -295,80 +270,59 @@ def tokenize_nginx(text):
                         break
                     i += 1
                 if not closed:
-                    unmatched_quote = True
-                    break
+                    raise ValueError(f"Line {start_line}: Unmatched quote in directive.")
+                if i < n and text[i] not in ' \t\r\n;{}':
+                    raise ValueError(f"Line {line_no}: Expected delimiter after closing quote.")
             else:
                 token_chars.append(text[i])
                 i += 1
 
-        if unmatched_quote:
-            return None, f"Line {start_line}: Unmatched quote in directive."
-        tokens.append(('WORD', ''.join(token_chars), start_line))
-
-    return tokens, None
+        yield 'WORD', ''.join(token_chars), start_line
 
 
-def parse_statements(tokens):
+def parse_statements(tokens: Iterator[Token]) -> Iterator[Statement]:
+    """Group tokens into terminated directives and block boundaries.
+    Why: An incomplete statement must not be approved at a closing brace or end of file.
+    Args: tokens supplies lexical events with one-based source lines.
+    How: Accumulate one argument list and require a name before each semicolon or opening brace.
+    Returns: Kind, name, arguments and line per event. Malformed boundaries raise ValueError.
     """
-    Groups tokens into statement and block events.
-    Yields ('STMT', name, args, line_no) or ('BLOCK_START', name, args, line_no) or ('BLOCK_END', None, [], line_no).
+    words: list[str] = []
+    line = 1
+    for kind, value, idx in tokens:
+        if kind == "WORD":
+            if not words:
+                line = idx
+            words.append(value)
+        elif kind == "}":
+            if words:
+                raise ValueError(f"Line {line}: Missing terminating semicolon.")
+            yield "BLOCK_END", "", [], idx
+        else:
+            if not words or words[0].startswith(('"', "'")):
+                raise ValueError(f"Line {idx}: Expected directive name.")
+            yield "STMT" if kind == ";" else "BLOCK_START", words[0], words[1:], line
+            words = []
+    if words:
+        raise ValueError(f"Line {line}: Missing terminating semicolon.")
+
+
+def lint_rules(statements: Iterator[Statement], tenant_user: str | None) -> Approval | Rejection:
+    """Enforce tenant policy for custom rules and early includes.
+    Why: A tenant must not control another site's files, sockets or upstreams.
+    Args: statements provides parsed events and tenant_user optionally restricts roots and sockets.
+    How: Inspect every directive and balance nested blocks before accepting the candidate.
+    Returns: Approval or the first policy rejection. Malformed statements propagate to the CLI.
     """
-    current_words = []
-    stmt_line = None
-
-    for t_type, t_val, t_line in tokens:
-        if t_type == 'WORD':
-            if not current_words:
-                stmt_line = t_line
-            current_words.append(t_val)
-        elif t_type == ';':
-            if current_words:
-                yield ('STMT', current_words[0], current_words[1:], stmt_line)
-                current_words = []
-                stmt_line = None
-        elif t_type == '{':
-            if current_words:
-                yield ('BLOCK_START', current_words[0], current_words[1:], stmt_line)
-                current_words = []
-                stmt_line = None
-            else:
-                yield ('BLOCK_START', '', [], t_line)
-        elif t_type == '}':
-            if current_words:
-                yield ('STMT', current_words[0], current_words[1:], stmt_line)
-                current_words = []
-                stmt_line = None
-            yield ('BLOCK_END', None, [], t_line)
-
-    if current_words:
-        yield ('STMT', current_words[0], current_words[1:], stmt_line)
-
-
-def lint_rules(filepath, tenant_user=None):
-    """Lints custom-early.conf and custom-rules.conf for multi-tenant safety."""
-    if not os.path.exists(filepath):
-        return {"valid": False, "error": f"File not found: {filepath}", "line": 0}
-
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-        content = f.read()
-
-    tokens, err = tokenize_nginx(content)
-    if err:
-        return {"valid": False, "error": err, "line": 0}
-
     brace_depth = 0
-    lines_count = content.count("\n") + 1
-
-    for stmt_type, name, args, idx in parse_statements(tokens):
+    idx = 1
+    for stmt_type, name, args, idx in statements:
         if stmt_type == 'BLOCK_START':
             brace_depth += 1
         elif stmt_type == 'BLOCK_END':
             brace_depth -= 1
             if brace_depth < 0:
                 return {"valid": False, "error": f"Line {idx}: Unexpected closing brace '}}'.", "line": idx}
-            continue
-
-        if not name:
             continue
 
         directive = name.lower()
@@ -381,10 +335,12 @@ def lint_rules(filepath, tenant_user=None):
                 "line": idx
             }
 
+        if directive in ("root", "proxy_pass", "fastcgi_pass") and (
+                stmt_type != "STMT" or len(args) != 1 or not args[0].strip("\"'")):
+            return {"valid": False, "error": f"Line {idx}: Expected one {directive} argument.", "line": idx}
+
         # Check path traversal and boundaries in root
         if directive == "root":
-            if not args:
-                return {"valid": False, "error": f"Line {idx}: Directive root missing path.", "line": idx}
             target_path = os.path.normpath(args[0].strip("\"'"))
             if ".." in target_path or ".." in args[0]:
                 return {
@@ -409,42 +365,58 @@ def lint_rules(filepath, tenant_user=None):
                             "line": idx
                         }
 
-        # Check fastcgi_pass socket binding
-        elif directive == "fastcgi_pass":
-            target = " ".join(args).strip("\"'")
-            rejected = _reject_upstream(idx, "fastcgi_pass", target, allow_unix=True, tenant_user=tenant_user)
-            if rejected:
-                return rejected
-
-        # Check proxy_pass host pinning
-        elif directive == "proxy_pass":
-            target = " ".join(args).strip("\"'")
-            rejected = _reject_upstream(idx, "proxy_pass", target)
+        elif directive in ("fastcgi_pass", "proxy_pass"):
+            rejected = _reject_upstream(idx, directive, args[0], tenant_user)
             if rejected:
                 return rejected
 
     if brace_depth != 0:
-        return {"valid": False, "error": f"Unbalanced braces detected (depth: {brace_depth}).", "line": lines_count}
+        return {"valid": False, "error": f"Unbalanced braces detected (depth: {brace_depth}).", "line": idx}
 
     return {"valid": True, "message": "Tenant custom rules verified successfully."}
 
 
-def lint_cache(filepath):
-    """Use the same bounded cache parser that drives the actual TTL include."""
+def lint_file(filepath: str, mode: str, tenant_user: str | None, strict_csp: bool) -> Approval | Rejection:
+    """Read a single candidate using the same size limit and cache parser as Gatekeeper.
+    Why: Direct CLI checks and staged publication must evaluate the same bounded input.
+    Args: filepath names the file, mode selects rules, headers or cache, tenant_user scopes rules and strict_csp scopes headers.
+    How: Read at most one byte beyond the limit and dispatch to the selected validator.
+    Returns: Approval or a JSON-safe rejection for invalid or unavailable input, with line zero for file errors.
+    """
+    from tenant_config import MAX_BYTES, parse_cache_config
+
     try:
         with open(filepath, "rb") as stream:
             body = stream.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
-            raise ValueError("Cache configuration exceeds the supported size")
-        parse_cache_config(body)
+            raise ValueError("Configuration exceeds the supported size")
+        if mode == "cache":
+            parse_cache_config(body)
+            return {"valid": True, "message": "Cache configuration verified successfully."}
+        if b"\x00" in body:
+            raise ValueError("Unexpected NUL in configuration")
+        statements = parse_statements(tokenize_nginx(body.decode("utf-8")))
+        if mode == "headers":
+            return lint_headers(statements, strict_csp)
+        return lint_rules(statements, tenant_user)
     except OSError:
-        return {"valid": False, "error": "Cache configuration unavailable", "line": 0}
+        return {"valid": False, "error": "Configuration unavailable", "line": 0}
     except ValueError as error:
         return {"valid": False, "error": str(error), "line": 0}
-    return {"valid": True, "message": "Cache configuration verified successfully."}
 
 
-def main():
+def main() -> None:
+    """Run the installed linter or its compatibility alias.
+    Why: Gatekeeper consumes the exit status and direct callers need a JSON verdict.
+    Args: None.
+    How: Resolve the library and select validation by explicit mode or candidate basename.
+    Returns: Exits with zero for approval, one for rejection or two for invalid arguments.
+    """
+    for directory in (Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
+        if (directory / 'tenant_config.py').is_file():
+            sys.path.insert(0, str(directory))
+            break
+
     parser = argparse.ArgumentParser(description="LeanStack Nginx Configuration & Security Headers Linter")
     parser.add_argument("file", help="Path to Nginx configuration file to validate")
     parser.add_argument("--mode", choices=["auto", "rules", "headers", "cache"], default="auto", help="Validation mode")
@@ -462,13 +434,7 @@ def main():
         else:
             mode = "rules"
 
-    if mode == "headers":
-        result = lint_headers(args.file, strict_csp=args.strict_csp)
-    elif mode == "cache":
-        result = lint_cache(args.file)
-    else:
-        result = lint_rules(args.file, tenant_user=args.user)
-
+    result = lint_file(args.file, mode, args.user, args.strict_csp)
     print(json.dumps(result, indent=2))
     sys.exit(0 if result["valid"] else 1)
 

@@ -17,6 +17,7 @@ import tempfile
 import shutil
 import json
 import subprocess
+from contextlib import closing
 import re
 
 if __package__:
@@ -96,6 +97,118 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
 
         second_run = self.upgrader.run_migrations()
         self.assertEqual(second_run, 0)
+
+    def test_historical_cache_migration_and_forced_replay(self):
+        for name, key in (("one", "WP_REDIS_PREFIX"), ("two", "WP_CACHE_KEY_SALT")):
+            root = os.path.join(self.test_dir, name, "htdocs")
+            os.makedirs(root)
+            base = root if name == "one" else os.path.dirname(root)
+            with open(os.path.join(base, "wp-config.php"), "w") as config:
+                config.write(f"<?php define('{key}', 'shop:{name}:');")
+        with closing(sqlite3.connect(self.db_file)) as db, db:
+            db.execute("CREATE TABLE sites (id INTEGER PRIMARY KEY, user TEXT, site_path TEXT, "
+                       "cache_enabled INTEGER, cache_prefix TEXT)")
+            db.executemany("INSERT INTO sites VALUES (?, ?, ?, ?, ?)", [
+                (1, "one", os.path.join(self.test_dir, "one", "htdocs"), 0, None),
+                (2, "two", os.path.join(self.test_dir, "two", "htdocs"), 1, ""),
+                (3, "three", "", 1, ""),
+                (4, "four", "", 0, "operator:"),
+            ])
+        self.assertEqual(self.upgrader.run_migrations(), 3)
+        with closing(sqlite3.connect(self.db_file)) as db:
+            rows = "SELECT user, cache_enabled, cache_prefix, cache_ttl, cf_zone_id FROM sites ORDER BY id"
+            expected = [("one", 0, "shop:one:", "3600s", ""), ("two", 1, "shop:two:", "3600s", ""),
+                        ("three", 1, "ls_three_", "3600s", ""), ("four", 0, "operator:", "3600s", "")]
+            self.assertEqual(db.execute(rows).fetchall(), expected)
+            self.assertEqual(self.upgrader.run_migrations(), 0)
+            self.upgrader.force = True
+            self.assertEqual(self.upgrader.run_migrations(), 3)
+            self.assertEqual(db.execute(rows).fetchall(), expected)
+            self.assertEqual(db.execute("SELECT count(*) FROM schema_migrations").fetchone(), (3,))
+
+    def test_migration_batch_failure_restores_schema_rows_and_versions(self):
+        for stage, trigger in [
+            ("backfill", "BEFORE UPDATE ON sites WHEN OLD.id = 2"),
+            ("version", "BEFORE INSERT ON schema_migrations WHEN NEW.version = 3"),
+        ]:
+            with self.subTest(stage=stage), closing(sqlite3.connect(self.db_file)) as db:
+                db.executescript(f"""
+                    CREATE TABLE sites(id INTEGER PRIMARY KEY, user TEXT, site_path TEXT);
+                    INSERT INTO sites VALUES (1, 'one', ''), (2, 'two', '');
+                    CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT);
+                    INSERT INTO schema_migrations VALUES (1, '0001_initial_schema.sql');
+                    CREATE TRIGGER fail {trigger} BEGIN SELECT RAISE(ABORT, 'stop migration'); END;
+                """)
+                before = list(db.iterdump())
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "stop migration"):
+                    self.upgrader.run_migrations()
+                self.assertEqual(list(db.iterdump()), before)
+                db.execute("DROP TRIGGER fail")
+                self.assertEqual(self.upgrader.run_migrations(), 2)
+                self.assertEqual(db.execute("SELECT cache_prefix FROM sites ORDER BY id").fetchall(),
+                                 [("ls_one_",), ("ls_two_",)])
+                self.assertEqual(self.upgrader.run_migrations(), 0)
+            os.unlink(self.db_file)
+
+    def test_invalid_legacy_schema_leaves_no_new_columns_or_history(self):
+        with closing(sqlite3.connect(self.db_file)) as db:
+            db.execute("CREATE TABLE sites(id INTEGER PRIMARY KEY, user TEXT)")
+            before = list(db.iterdump())
+            with self.assertRaisesRegex(sqlite3.OperationalError, "site_path"):
+                self.upgrader.run_migrations()
+            self.assertEqual(list(db.iterdump()), before)
+
+    def test_standalone_migrations_rollback_and_retry(self):
+        with closing(sqlite3.connect(self.db_file)) as db:
+            db.executescript("CREATE TABLE sites(id INTEGER PRIMARY KEY, user TEXT, site_path TEXT);"
+                             "INSERT INTO sites VALUES (1, 'one', '');")
+            for name, blocked in (("0002_add_cache_and_cf_settings", sqlite3.SQLITE_ALTER_TABLE),
+                                  ("0003_add_cache_prefix", sqlite3.SQLITE_UPDATE)):
+                path = os.path.join(self.upgrader.migrations_dir, name + ".py")
+                spec = importlib.util.spec_from_file_location(name, path)
+                migration = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(migration)
+                before = list(db.iterdump())
+                calls = 0
+
+                def deny_write(action, table, column, database, source):
+                    nonlocal calls
+                    if action == blocked and (action == sqlite3.SQLITE_ALTER_TABLE or table == 'sites'):
+                        calls += 1
+                        if calls == (2 if action == sqlite3.SQLITE_ALTER_TABLE else 1):
+                            return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                db.set_authorizer(deny_write)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    migration.migrate(db)
+                db.set_authorizer(None)
+                self.assertFalse(db.in_transaction)
+                self.assertEqual(list(db.iterdump()), before)
+                migration.migrate(db)
+                after = list(db.iterdump())
+                self.assertNotEqual(after, before)
+                migration.migrate(db)
+                self.assertEqual(list(db.iterdump()), after)
+                self.assertFalse(db.in_transaction)
+
+    def test_sql_script_rollback_and_retry(self):
+        self.upgrader.migrations_dir = self.test_dir
+        script = os.path.join(self.test_dir, "0001_history.sql")
+        with open(script, "w") as stream:
+            stream.write("CREATE TABLE history(value TEXT); INSERT INTO history VALUES ('a;b');\n"
+                         "CREATE TRIGGER extra AFTER INSERT ON history BEGIN "
+                         "INSERT INTO history VALUES ('extra'); END; INSERT INTO history VALUES ('c')")
+        with open(os.path.join(self.test_dir, "0002_invalid.py"), "w") as stream:
+            stream.write("def migrate(conn): raise ValueError('stop')\n")
+        with self.assertRaisesRegex(ValueError, "stop"):
+            self.upgrader.run_migrations()
+        with closing(sqlite3.connect(self.db_file)) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [])
+            os.unlink(os.path.join(self.test_dir, "0002_invalid.py"))
+            self.assertEqual(self.upgrader.run_migrations(), 1)
+            self.assertEqual(db.execute("SELECT value FROM history ORDER BY rowid").fetchall(),
+                             [("a;b",), ("c",), ("extra",)])
 
     def test_pre_upgrade_database_backup(self):
         """Verify database snapshot is created before running modifications."""

@@ -765,6 +765,7 @@ class InstallerFailureTests(unittest.TestCase):
                 if "--migrate-only" in argv:
                     raise RuntimeError("schema setup failed")
             with mock.patch.object(tui, "_run", side_effect=command), \
+                 mock.patch.object(tui, "restart_payload", return_value=[]), \
                  mock.patch.object(tui, "install_helpers"), mock.patch.object(tui, "install_file"), \
                  mock.patch.object(tui, "verify_payload"), \
                  mock.patch.object(installer, "_seed_profiles"), \

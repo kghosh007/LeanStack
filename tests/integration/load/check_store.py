@@ -129,6 +129,35 @@ def run():
         server.count = 0
         env = dict(PATH=os.environ["PATH"], SSL_CERT_FILE=os.path.abspath("cert.pem"))
         Path("config.json").write_text(json.dumps({"hosts": {"store.example.test:443": "127.0.0.1:14443"}}))
+        for users in (20, 30, 40, 41):
+            trial = subprocess.run(
+                [
+                    "k6",
+                    "inspect",
+                    "-e",
+                    "JOURNEY=mixed",
+                    "-e",
+                    f"SHOPPERS={users}",
+                    "-e",
+                    "TEST_ORDERS=synthetic-bacs",
+                    "-e",
+                    "PRODUCT_ID=7",
+                    "-e",
+                    "WINDOW=short",
+                    "stores.js",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if users == 41:
+                assert trial.returncode and "supported journey" in trial.stderr
+            else:
+                assert not trial.returncode, trial.stderr[:500]
+                stages = json.loads(trial.stdout)["scenarios"]["shop"]["stages"]
+                assert [stage["target"] for stage in stages] == [users, users, 0]
+                assert stages[1]["duration"] in ("1m30s", "90s")
         refused = "Private response cache safety check failed in submit-order"
         cart_refused = "Private response cache safety check failed in empty-cart"
         cases = [
@@ -164,7 +193,7 @@ def run():
                 "config.json",
                 "--quiet",
                 "--no-usage-report",
-                "--summary-mode=disabled",
+                "--summary-export=summary.json",
                 "-e",
                 "RUN_APPROVED=" + approved,
                 "-e",
@@ -182,6 +211,17 @@ def run():
                 assert trial.returncode and failure in trial.stderr, (role, trial.stderr[:500])
             else:
                 assert not trial.returncode, trial.stderr[:500]
+                metrics = json.loads(Path("summary.json").read_text())["metrics"]
+                for step in ("home", "catalog"):
+                    assert metrics[step + "_duration"]["count"] == 1
+                    assert metrics[step + "_cache_hits"]["value"] == int(
+                        store != "uncached"
+                    )
+                for step in ("add_to_cart", "cart", "checkout_page", "checkout"):
+                    timing = metrics.get(step + "_duration", {})
+                    assert timing.get("count", 0) == int(mode == "checkout")
+                    if mode == "checkout":
+                        assert 0 <= timing["med"] <= timing["p(95)"] <= timing["p(99)"]
             print(role, mode, "ok", flush=True)
         assert server.count == 8
         server.shutdown()

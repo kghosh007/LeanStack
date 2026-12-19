@@ -14,7 +14,7 @@ if (!routes.includes(target) || !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host || ''))
     throw new Error('Unknown store');
 }
 if (!['verify', 'browse', 'mixed', 'checkout'].includes(mode) ||
-    ![1, 10, 50, 100, 250, 500, 750, 1000].includes(users) || (mode === 'verify' && users !== 1)) {
+    ![1, 10, 20, 30, 40, 50, 100, 250, 500, 750, 1000].includes(users) || (mode === 'verify' && users !== 1)) {
     throw new Error('Select a supported journey and user count. Verification requires one user.');
 }
 const product = __ENV.PRODUCT_ID || '';
@@ -32,11 +32,25 @@ const base = 'https://' + host;
 const accepted = new Counter('orders_acknowledged');
 const limited = new Counter('rate_limited');
 const hits = new Rate('public_cache_hits');
-const latency = new Trend('checkout_duration', true);
+const pageHits = { home: new Rate('home_cache_hits'), catalog: new Rate('catalog_cache_hits') };
+const durations = {
+    home: new Trend('home_duration', true),
+    catalog: new Trend('catalog_duration', true),
+    'add-to-cart': new Trend('add_to_cart_duration', true),
+    cart: new Trend('cart_duration', true),
+    'checkout-page': new Trend('checkout_page_duration', true),
+    'submit-order': new Trend('checkout_duration', true),
+};
+const short = __ENV.WINDOW === 'short';
+if (__ENV.WINDOW && (!short || mode !== 'mixed' || ![10, 20, 30, 40].includes(users))) {
+    throw new Error('Short comparisons require mixed traffic and 10, 20, 30 or 40 users.');
+}
 const once = { executor: 'shared-iterations', vus: 1, iterations: 1, maxDuration: '90s' };
 const ramp = {
     executor: 'ramping-vus', startVUs: 1,
-    stages: [{ duration: '2m', target: users }, { duration: '5m', target: users },
+    stages: short ? [
+        { duration: '30s', target: users }, { duration: '90s', target: users }, { duration: '15s', target: 0 },
+    ] : [{ duration: '2m', target: users }, { duration: '5m', target: users },
              { duration: '1m', target: 0 }],
     gracefulRampDown: '45s', gracefulStop: '45s',
 };
@@ -45,6 +59,7 @@ export const options = {
     scenarios: { shop: users === 1 ? once : ramp },
     tags: { store: target, journey: mode },
     systemTags: ['status', 'method', 'name', 'scenario', 'expected_response'],
+    summaryTrendStats: ['count', 'min', 'avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
     maxRedirects: 0,
     discardResponseBodies: true,
     thresholds: {
@@ -72,7 +87,10 @@ function request(name, path, isPublic, body = null) {
         if (!status) exec.test.abort('Missing expected cache header for ' + target);
         if (target === 'uncached' && origin !== 'BYPASS') exec.test.abort('Page cache was not bypassed');
         if (name === 'home-warm' && !hit.test(status)) exec.test.abort('Expected a warm public cache');
-        if (name === 'home' || name === 'catalog') hits.add(hit.test(status));
+        if (pageHits[name]) {
+            hits.add(hit.test(status));
+            pageHits[name].add(hit.test(status));
+        }
     } else {
         // Angie omits upstream cache status for POST outside its cacheable methods.
         const policy = (r.headers['Cache-Control'] || '').toLowerCase().split(',').map(s => s.trim());
@@ -88,6 +106,8 @@ function request(name, path, isPublic, body = null) {
             exec.test.abort('Private response cache safety check failed in ' + name);
         }
     }
+    // Exclude setup probes from every page timing.
+    if (durations[name]) durations[name].add(r.timings.duration);
     return r;
 }
 
@@ -124,7 +144,6 @@ export default function () {
         billing_email: 'shopper-' + exec.scenario.iterationInTest + '@example.test',
         payment_method: 'bacs', terms: 'on', 'terms-field': '1',
     });
-    latency.add(result.timings.duration);
     const order = result.json();
     const match = /(?:\/order-received\/|[?&]order-received=)([1-9][0-9]*)(?:[/?&]|$)/.exec(order.redirect || '');
     if (order.result !== 'success' || !match ||

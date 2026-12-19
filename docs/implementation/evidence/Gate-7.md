@@ -1,5 +1,16 @@
 # Gate 7 · Integrated release qualification
 
+## Engineering candidate f7b4b26
+
+**All eight stages passed on 20 December 2026 IST.** The local and
+private lab reviews matched for `f7b4b26ff18a060225e11f2d163815c313380d61`.
+The [installed results](../../audits/2026-12-19/phase-7-javascript.md#installed-release-qualification)
+record five fresh and four historical orders, safe refusal on the 6 GiB
+guest, six pressure refusals and zero OOM kills. The review also covers
+the excluded attempts and operator intervention for WooCommerce cron.
+Delivery remains **7/7 alignment, 20/20 local CLI and 53/53 overall**.
+Public release stays on hold. The benchmark below remains frozen.
+
 ## Release candidate ced73a9
 
 **Passed on 19 December 2026 IST.** All eight installed stages and the

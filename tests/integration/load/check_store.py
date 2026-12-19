@@ -19,7 +19,24 @@ class MockStore(http.server.BaseHTTPRequestHandler):
     def reply(self, text, public=False):
         role = self.server.role
         self.send_response(429 if role == "limited" else 200)
-        self.send_header("X-Microcache", "HIT" if public and role != "uncached" else "BYPASS")
+        if self.command == "POST" and role.startswith("post-"):
+            self.send_header(
+                "Cache-Control",
+                {
+                    "post-storable": "private, no-cache",
+                    "post-shared": "no-store",
+                }.get(role, "no-cache, must-revalidate, max-age=0, no-store, private"),
+            )
+            if role == "post-hit":
+                self.send_header("X-Microcache", "HIT")
+            if role == "post-aged":
+                self.send_header("Age", "1")
+        elif not public and role == "get-missing":
+            self.send_header("Cache-Control", "no-store, private")
+        else:
+            self.send_header(
+                "X-Microcache", "HIT" if public and role != "uncached" else "BYPASS"
+            )
         if role in ("gcore", "cold"):
             edge = "HIT" if public else "BYPASS"
             self.send_header("X-Cache", "MISS" if role == "cold" else edge)
@@ -101,7 +118,14 @@ def run():
         server.count = 0
         env = dict(PATH=os.environ["PATH"], SSL_CERT_FILE=os.path.abspath("cert.pem"))
         Path("config.json").write_text(json.dumps({"hosts": {"store.example.test:443": "127.0.0.1:14443"}}))
+        refused = "Private response cache safety check failed in submit-order"
         cases = [
+            ("post-private", "origin", "checkout", None),
+            ("post-storable", "origin", "checkout", refused),
+            ("post-shared", "origin", "checkout", refused),
+            ("post-aged", "origin", "checkout", refused),
+            ("post-hit", "origin", "checkout", refused),
+            ("get-missing", "origin", "verify", "Private response cache safety check failed in empty-cart"),
             ("unarmed", "origin", "verify", "Run is inactive"),
             ("limited", "origin", "verify", "HTTP failure in home-preflight (429)"),
             ("unsafe", "cloudflare", "verify", "Private response cache safety check failed"),
@@ -141,7 +165,7 @@ def run():
             else:
                 assert not trial.returncode, trial.stderr[:500]
             print(role, mode, "ok", flush=True)
-        assert server.count == 1
+        assert server.count == 6
         server.shutdown()
         server.server_close()
 

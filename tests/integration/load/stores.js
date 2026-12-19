@@ -70,9 +70,15 @@ function request(name, path, isPublic, body = null) {
         if (target === 'uncached' && origin !== 'BYPASS') exec.test.abort('Page cache was not bypassed');
         if (name === 'home-warm' && !hit.test(status)) exec.test.abort('Expected a warm public cache');
         if (name === 'home' || name === 'catalog') hits.add(hit.test(status));
-    } else if (origin !== 'BYPASS' || ((cdn || edge) && !/^(BYPASS|DYNAMIC)$/i.test(edge || '')) ||
-               Number(r.headers.Age || 0) !== 0) {
-        exec.test.abort('Private response cache safety check failed in ' + name);
+    } else {
+        // Angie omits upstream cache status for POST outside its cacheable methods.
+        const policy = (r.headers['Cache-Control'] || '').toLowerCase().split(',').map(s => s.trim());
+        const privatePost = name === 'submit-order' && body !== null && !origin &&
+            policy.includes('no-store') && policy.includes('private') && !policy.includes('public');
+        if ((origin !== 'BYPASS' && !privatePost) ||
+            ((cdn || edge) && !/^(BYPASS|DYNAMIC)$/i.test(edge || '')) || Number(r.headers.Age || 0) !== 0) {
+            exec.test.abort('Private response cache safety check failed in ' + name);
+        }
     }
     return r;
 }

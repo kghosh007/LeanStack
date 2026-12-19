@@ -45,8 +45,8 @@ test1, test3 and test4 went from `MISS` to `HIT`. Both test2 pages always
 returned `BYPASS`. Object caching stayed enabled on all four. Cart GETs
 returned `BYPASS`. Adding an item to either direct test cart left a new
 session and all neighboring carts empty. Firefox 162 passed home, shop and
-cart checks at 1440 and 390 pixels on all four direct origins. Test3 and
-test4 have no verified CDN results.
+cart checks at 1440 and 390 pixels on all four direct origins. These
+checks preceded the CDN changes below.
 
 ## Checkout verification
 
@@ -120,9 +120,8 @@ safe operating limit.
   empty batch queues and absence of a scheduled successor. The exact
   occurrences were acknowledged without replay. Two subsequent scheduled
   batches visited four shops with no failures, deferrals or timeouts.
-- Webyne was disarmed. The HTTPS relay stopped and both public web
-  ports closed. The origin guest and receipts remain private. Keep the
-  limiter enabled. Do not count 50, higher steps, or either CDN as passed.
+- Webyne was disarmed. The direct HTTPS relay stopped and both public
+  web ports closed. No step at 50 users or above qualified.
 
 The private SHA-256 manifests passed readback. Their digests are
 `27f13a7f13d75a2f9ff47e0aa09a3816a09954cdaf0ceac9fda063d7b9394cd7`
@@ -130,12 +129,77 @@ for the guest and
 `b200d795edb4cd9cc99fb3aa54d7d4bcad262bbcbba55cceab863202aa6f6d97`
 for Webyne.
 
+## Restricted CDN checks on 19 December 2026
+
+The frozen runtime stayed at `ced73a9`. Test1 and test2 kept their original
+DNS records. Test3 used Cloudflare proxying with strict origin TLS scoped
+to its hostname. Test4 used a DNS-only CNAME to Gcore Free with a managed
+Let's Encrypt certificate, HTTPS origin pulls and explicit Host and SNI.
+Both providers admitted only Webyne's IPv4 address. Outside Webyne both
+HTTPS requests returned 403. Direct TLS failed for all four hostnames.
+Use HTTPS. A Webyne HTTP HEAD returned 521 on test3 and redirected to
+HTTPS on test4. Origin port 80 remained closed.
+
+The temporary relay admitted the provider's addresses and matching SNI.
+Its 256-connection ceiling is a separate constraint for future load tests.
+An isolated Angie gateway checked Host, SNI and the provider's client IP
+header before forwarding over verified TLS. The original vhosts stayed
+unchanged. Only anonymous GET and HEAD requests for `/` and `/shop/`
+without a query, cookies or authorization qualified for public caching.
+The gateway also required a successful cacheable origin response without
+Set-Cookie or existing cache directives. It sent a 60-second shared TTL
+and varied on Cookie and Authorization. Cloudflare returned a 3,600-second
+browser max-age and Gcore returned 60 seconds.
+
+Gcore's origin-controlled **Do not cache** default prevented public hits.
+With a one-minute fallback, both providers served warm hits on both pages.
+For each provider the gateway recorded two public fetches and all six
+private requests in the paired check. Private GETs had origin `BYPASS`.
+Cloudflare reported `DYNAMIC`. Gcore reported `Cache: MISS` on GET and
+omitted `Cache` on POST. The [driver](../../../tests/integration/load/README.md#gcore-private-responses)
+checked a unique gateway echo, edge identity and private storage policy
+on every Gcore private response. A miss alone cannot prove isolation.
+
+The previous driver failed the Gcore loopback fixture. Driver `b88ac15`
+passed 21 isolated cases. Its `stores.js` SHA-256 was
+`87aafaa2c0c4142cae0b5bb6b487d6aa8b2c5c9cdbb0d73eb60a60c72fc899e9`.
+Firefox 162 rendered home, shop and cart at 1440 and 390 pixels on both
+CDNs. Each populated cart retained its own item. A new session and the
+neighboring shop stayed empty. Home with a cart bypassed the warm page.
+
+| One visitor per run | Read-only requests | Checkout journey requests | Checkout POST | Matched orders |
+| --- | ---: | ---: | ---: | ---: |
+| Cloudflare, test3 | 5/5 | 9/9 | 1,384.713 ms | 1 |
+| Gcore, test4 | 5/5 | 9/9 | 1,576.650 ms | 1 |
+
+These are single POST timings. All 28 k6 requests passed across four runs.
+Earlier diagnostics included a loopback 502 before correcting the TLS
+verification depth, a canceled GET (499) and a 403 with Python's default
+client identification. The named LeanStack cart verifier passed with
+unchanged access rules.
+
+After each checkout the numeric acknowledgement matched the correct
+database. Both stores independently issued the same numeric ID. Each
+held one synthetic USD 10 BACS order with the expected item and quantity.
+Final counts were 125, 69, 1 and 1. Both direct order digests stayed
+unchanged. All 196 orders passed validation. Two scheduled cron batches
+visited four tenants with zero failures, deferrals or timeouts. No OOM
+kills occurred.
+
+The guest and Webyne manifests passed private readback. Their respective
+SHA-256 digests were
+`1f1c1ba87be0609dbc183c3bd028214fd8b621d3e1cb963b9004b256b06881a5`
+and `c05b0984d3e3595c9a187ecb9a1b74763f57ccccb8737a52e30ffb4e1b2cc8c1`.
+Webyne was disarmed after checkout. The restricted relay was scheduled
+to expire at 03:43 UTC on 19 December. DNS and provider rules persist
+after expiry. Revalidate the relay before any new run.
+
 ## Next checks
 
-The active Cloudflare account did not contain the test zone. Gcore
-required sign-in. Before switching DNS, verify the correct accounts,
-provider testing policies, a restricted origin path and edge rules for
-the two test names only. Verify HTTPS, cache separation, Firefox and one
-reconciled synthetic order per provider. Keep initial CDN validation
-separate from any further load. For a finer direct limit, test intermediate
-steps between 10 and 50 under the same protections and a healthy scheduler.
+No concurrent CDN workload ran. Verify each provider's testing conditions
+and available quotas before increasing traffic. Review the
+[Gcore service terms](https://gcore.com/legal) and
+[billing limits](https://docs.gcore.com/cdn/how-the-cdn-service-and-its-additional-options-are-billed).
+Keep the per-IP limit active. For the direct comparison, add intermediate
+steps between 10 and 50 users to the driver and verify each step against
+healthy cron, gateway logs and fresh order counts before advancing.

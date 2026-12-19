@@ -144,11 +144,12 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 2. The 6 GiB guest refused B with A already present. The separate three-site guest passed six pressure refusals, recovery and inventory checks with zero OOM kills.
 3. Both private reviews matched. The QA-03 disks and receipts remained intact. The [local benchmark tag and hashes](docs/implementation/evidence/Gate-7.md#review-and-benchmark-freeze) identify the tested revision.
 
-**In progress · Independent WooCommerce load test.** The [Webyne results](docs/implementation/evidence/Webyne.md) use the frozen runtime at `benchmark/webyne-ced73a9` and the [external generator](tests/integration/load/README.md) at `3e6ae51`. This experiment does not advance the release count.
+**In progress · Independent WooCommerce load test.** The [Webyne results](docs/implementation/evidence/Webyne.md) use the frozen runtime at `benchmark/webyne-ced73a9` and the [external generator](tests/integration/load/README.md) at `3e6ae51` for direct runs and `b88ac15` for CDN checks. This experiment does not advance the release count.
 
 1. **Direct checks completed on 19 December 2026.** Four isolated synthetic shops passed public TLS and browser checks. Cached and uncached mixed runs held 10 virtual users each. All 3,645 requests succeeded and 141 orders matched MariaDB.
 2. **Stopped during the 50-user ramp.** Angie returned HTTP 429 at the per-IP limit. All 194 orders across all stages were reconciled, including one diagnostic order and three commits during cancellation. Webyne is disarmed. No 50-user or higher result is qualified.
-3. **Next.** Verify the Cloudflare test zone and Gcore account, provider policies, restricted routing, cache isolation and one checkout per CDN. Recheck scheduled cron health before further load. Preserve the per-IP limit and measure intermediate direct steps before reconsidering the ramp toward 1,000 users.
+3. **Restricted CDN checks completed on 19 December 2026.** Cloudflare on test3 and Gcore on test4 passed warm cache, cart isolation, Firefox and one synthetic checkout each. All 28 k6 requests succeeded. The four stores held 196 verified orders. The origin relay has a time limit. DNS and access rules persist.
+4. **Next.** Confirm provider testing policies and free allowances before concurrent CDN tests. Recheck relay restrictions and scheduled cron. Keep the per-IP limit and add intermediate direct steps between 10 and 50 users before considering larger runs.
 
 **QA-03 execution and acceptance.** The [remote run](docs/implementation/evidence/QA-03.md#remote-qualification-on-17-december-2026) supersedes the earlier deferral.
 

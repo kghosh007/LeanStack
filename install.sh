@@ -17,6 +17,10 @@ TUNING_RECORD="${RECOVERY_RUNNER%/*}/bootstrap-tuning.json"
 PRODUCTION_CHECKOUT="/opt/leanstack"
 export PYTHONDONTWRITEBYTECODE=1
 
+# Drop this process's inherited lease before a preview or ordinary external command.
+# Args: none. LEANSTACK_MAINTENANCE_FD optionally identifies an open descriptor above two.
+# Stdout: none.
+# Returns: zero after clearing the descriptor variable.
 bootstrap_close_descriptor() {
     if [[ "${LEANSTACK_MAINTENANCE_FD:-}" =~ ^[0-9]+$ ]] && [ "$LEANSTACK_MAINTENANCE_FD" -ge 3 ]; then
         exec {LEANSTACK_MAINTENANCE_FD}>&-
@@ -24,6 +28,10 @@ bootstrap_close_descriptor() {
     unset LEANSTACK_MAINTENANCE_FD
 }
 
+# Run a tool in a subshell that cannot pass the bootstrap lease to descendants.
+# Args: the executable name or path followed by its arguments.
+# Stdout: the tool's output.
+# Returns: the tool's exit status or an execution error.
 bootstrap_external() (
     bootstrap_close_descriptor
     exec "$@"
@@ -395,6 +403,10 @@ bootstrap_maintenance_acquire() {
     fi
 }
 
+# Verify the journal is a private directory at the canonical recovery path.
+# Args: none. BOOTSTRAP_STATE names the directory.
+# Stdout: none.
+# Returns: zero for an effective-user-owned directory with mode 0700, nonzero otherwise.
 bootstrap_safe_state() {
     [ "$(readlink -m "$BOOTSTRAP_STATE")" = "$BOOTSTRAP_STATE" ] &&
         [ -d "$BOOTSTRAP_STATE" ] && [ "$(stat -c '%u:%a' "$BOOTSTRAP_STATE")" = "${EUID}:700" ]
@@ -414,6 +426,10 @@ bootstrap_begin() {
     bootstrap_safe_state
 }
 
+# Persist package baselines and the attempt marker before invoking APT.
+# Args: none. The bootstrap shell owns host maintenance.
+# Stdout: none.
+# Returns: zero after syncing the journal, nonzero if capture fails.
 bootstrap_packages_before() {
     bootstrap_begin || return 1
     local name
@@ -424,6 +440,10 @@ bootstrap_packages_before() {
     sync -f "$BOOTSTRAP_STATE"
 }
 
+# Record the operator's external checkpoint before changes requiring exact recovery.
+# Args: none. HAS_CHECKPOINT selects the validated CHECKPOINT identifier.
+# Stdout: none. Export the identifier for the installer only after syncing it.
+# Returns: zero when omitted or persisted, one for a journal failure.
 bootstrap_checkpoint() {
     [ "$HAS_CHECKPOINT" -eq 1 ] || return 0
     bootstrap_begin || return 1
@@ -432,6 +452,10 @@ bootstrap_checkpoint() {
     export LEANSTACK_INSTALL_CHECKPOINT="$CHECKPOINT"
 }
 
+# Compare package state with the baseline or verify an explicit acceptance with dpkg.
+# Args: none. ACCEPT_PACKAGES permits reviewed changes after a clean audit.
+# Stdout: none. Report retained changes or required review on stderr.
+# Returns: zero when unchanged, unattempted or accepted, one if review remains.
 bootstrap_packages_restored() {
     [ -f "$BOOTSTRAP_STATE/packages-attempted" ] || return 0
     local name before audit
@@ -448,11 +472,16 @@ bootstrap_packages_restored() {
     done
 }
 
+# Withdraw only the recorded staging tree or its unchanged published checkout.
+# Args: none. The journal binds the private staging path, inode and published revision.
+# Stdout: none. Report conflicts on stderr.
+# Returns: zero after removal or when absent, one if verification or cleanup fails.
 bootstrap_checkout_restore() {
     [ -f "$BOOTSTRAP_STATE/checkout" ] || return 0
-    local staging identity path git_state
+    local staging identity path git_state head recorded
     { IFS= read -r staging && IFS= read -r identity; } < "$BOOTSTRAP_STATE/checkout" || return 1
-    [[ "$staging" == "$(dirname "$PRODUCTION_CHECKOUT")"/.leanstack-install.* ]] || return 1
+    [[ "${staging%/*}" == "${PRODUCTION_CHECKOUT%/*}" &&
+       "${staging##*/}" =~ ^\.leanstack-install\.[a-zA-Z0-9]{8}$ ]] || return 1
     for path in "$staging" "$PRODUCTION_CHECKOUT"; do
         if [ ! -e "$path" ] && [ ! -L "$path" ]; then continue; fi
         if [ -L "$path" ] || [ "$(stat -c '%d:%i' "$path")" != "$identity" ]; then
@@ -462,7 +491,9 @@ bootstrap_checkout_restore() {
         fi
         if [ "$path" = "$PRODUCTION_CHECKOUT" ]; then
             git_state="$(bootstrap_external git -C "$path" status --porcelain --untracked-files=all --ignored)" || return 1
-            if [ -n "$git_state" ] || [ "$(bootstrap_external git -C "$path" rev-parse HEAD)" != "$(cat "$BOOTSTRAP_STATE/head")" ]; then
+            head="$(bootstrap_external git -C "$path" rev-parse HEAD)" || return 1
+            recorded=$(cat "$BOOTSTRAP_STATE/head") || return 1
+            if [[ -n "$git_state" || -z "$head" || "$head" != "$recorded" ]]; then
                 echo "ERROR: Bootstrap checkout has changes: $path" >&2
                 return 1
             fi
@@ -476,6 +507,10 @@ bootstrap_checkout_restore() {
     done
 }
 
+# Move the verified bootstrap journal into private history after reconciliation.
+# Args: none. The caller holds host maintenance.
+# Stdout: none.
+# Returns: zero once the archive is synced, nonzero on verification or I/O failure.
 bootstrap_archive() {
     local archive
     bootstrap_safe_state || return 1
@@ -534,6 +569,10 @@ bootstrap_recover() {
     fi
 }
 
+# Recover failed bootstrap work while preserving the original status for the operator.
+# Args: none. Read the incoming EXIT trap status before running cleanup.
+# Stdout: the recovery report, if attempted. Pending recovery goes to stderr.
+# Returns: exits with the original status even when recovery needs another attempt.
 bootstrap_exit() {
     local result=$?
     trap - EXIT
@@ -546,6 +585,9 @@ bootstrap_exit() {
 }
 
 # Keep the lease in the waiting shell, beyond the lifetime of the outer bootstrap.
+# Args: a package or checkout command followed by its arguments.
+# Stdout: command output unchanged.
+# Returns: the command's exit status after the waiting subshell releases its lease copy.
 bootstrap_child() (
     local result=0
     bootstrap_external "$@" || result=$?
@@ -611,9 +653,10 @@ if [ "$DRY_RUN" -eq 0 ]; then
     unset LEANSTACK_INSTALL_CHECKPOINT
     shopt -s expand_aliases
     for bootstrap_command in apt-get dpkg dpkg-query curl git rm find mkdir chmod; do
-        alias "$bootstrap_command=bootstrap_external $bootstrap_command"
+        binding="$bootstrap_command=bootstrap_external $bootstrap_command"
+        alias "$binding"
     done
-    unset bootstrap_command
+    unset binding bootstrap_command
 fi
 
 if (( NON_INTERACTIVE )); then
@@ -743,7 +786,9 @@ except Exception as error:
     exit 1
 fi
 if [ "$PAYLOAD" != "$INSTALL_DIR" ]; then
-    git -C "$PAYLOAD" rev-parse HEAD > "$BOOTSTRAP_STATE/head"
+    head=$(git -C "$PAYLOAD" rev-parse HEAD)
+    [[ -n "$head" ]] || exit 1
+    printf '%s\n' "$head" > "$BOOTSTRAP_STATE/head"
     sync -f "$BOOTSTRAP_STATE"
     mv --no-clobber -T "$PAYLOAD" "$INSTALL_DIR"
     [ ! -e "$PAYLOAD" ] || exit 1

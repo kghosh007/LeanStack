@@ -9,6 +9,10 @@ dir="${LEANSTACK_VALKEY_RUN:-/run/valkey}"
 group="${LEANSTACK_VALKEY_SOCKET_GROUP:-tenants}"
 owner="${LEANSTACK_VALKEY_SOCKET_OWNER:-valkey}"
 
+# Attempt group access to the cache runtime directory or socket before ACL authentication.
+# Args: $1 is the runtime path and $2 is its octal mode, 750 or 660 respectively.
+# Stdout: none.
+# Returns: zero even for absent paths or failed grants. Callers verify access separately.
 grant() {
     local path="$1"
     local mode="$2"

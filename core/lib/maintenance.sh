@@ -4,6 +4,10 @@
 
 _LEANSTACK_MAINTENANCE_HELPER="${BASH_SOURCE[0]%/*}/maintenance.py"
 
+# Acquire the canonical host lease or adopt a validated inherited descriptor.
+# Args: $1 optionally bounds the wait in seconds, finite and nonnegative. Default zero.
+# Stdout: none. LEANSTACK_MAINTENANCE_RESULT holds the JSON result for the caller.
+# Returns: zero with the owned descriptor exported, 75 if busy, otherwise nonzero on error.
 leanstack_maintenance_acquire() {
     local wait_seconds="${1:-0}" path fd incoming="${LEANSTACK_MAINTENANCE_FD-}" result
     if [[ -n "${_LEANSTACK_MAINTENANCE_OWNED_FD-}" ]]; then
@@ -43,6 +47,10 @@ leanstack_maintenance_acquire() {
     fi
 }
 
+# Close only this shell's lease and clear the descriptor passed to nested commands.
+# Args: none.
+# Stdout: none. The release result stays in the calling shell.
+# Returns: zero on release or when no lease is owned.
 leanstack_maintenance_release() {
     if [[ -n "${_LEANSTACK_MAINTENANCE_OWNED_FD-}" ]]; then
         exec {_LEANSTACK_MAINTENANCE_OWNED_FD}>&-
@@ -51,6 +59,31 @@ leanstack_maintenance_release() {
     fi
 }
 
+# Reserve systemd's successful skip status for contention before any timer work.
+# Args: none. The one-shot caller must leave the EXIT trap installed.
+# Stdout: none. Report acquisition errors and unexpected child status 75 on stderr.
+# Returns: zero with the lease held, 75 for contention, or another acquisition error.
+leanstack_maintenance_timer_start() {
+    local result
+    leanstack_maintenance_acquire 0 || {
+        result=$?
+        printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
+        return "$result"
+    }
+    trap '
+        result=$?
+        leanstack_maintenance_release
+        if (( result == 75 )); then
+            echo "ERROR: Timer work failed after acquiring maintenance (exit 75)." >&2
+            exit 1
+        fi
+    ' EXIT
+}
+
+# Replace the external command's subshell after dropping its copy of the lease.
+# Args: executable name or path followed by its arguments.
+# Stdout: command output unchanged.
+# Returns: one for an unadopted descriptor, otherwise the execution status.
 _leanstack_maintenance_exec() {
     # Called only inside the wrapper's one subshell, including background jobs.
     local fd="${_LEANSTACK_MAINTENANCE_OWNED_FD-}"
@@ -64,6 +97,10 @@ _leanstack_maintenance_exec() {
     exec "$@"
 }
 
+# Run an unrelated executable without extending the lifetime of host maintenance.
+# Args: optional --background, then the executable name or path and its arguments.
+# Stdout: command output unchanged.
+# Returns: foreground exit status or asynchronous launch status. Use $! to wait.
 leanstack_maintenance_external() {
     if [[ "${1-}" == --background ]]; then
         shift

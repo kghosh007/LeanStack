@@ -255,6 +255,9 @@ if (name=='dpkg' and operation=='-s') or (name=='dpkg-query' and operation=='-W'
     if sys.argv[-1] in os.environ.get('TEST_MISSING_PACKAGES','').split(','): raise SystemExit(1)
     if name=='dpkg-query': print(os.environ.get('TEST_PACKAGE_STATE','installed'))
 if name=='apt-get' and operation==os.environ.get('TEST_APT_FAILURE'): raise SystemExit(17)
+if name=='git' and sys.argv[-2:]==['rev-parse','HEAD']:
+    print(('b' if os.environ.get('TEST_HEAD')=='changed' else 'a') * 40)
+    if os.environ.get('TEST_HEAD')=='error': raise SystemExit(1)
 if name=='git' and operation=='clone':
     target=Path(sys.argv[-1])
     if os.environ.get('TEST_PARTIAL_CLONE'):

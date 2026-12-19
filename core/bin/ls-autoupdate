@@ -16,38 +16,42 @@ if [ ! -f "$MAINTENANCE_LIB/maintenance.sh" ]; then
     exit 1
 fi
 source "$MAINTENANCE_LIB/maintenance.sh"
-if leanstack_maintenance_acquire 0; then
-    trap leanstack_maintenance_release EXIT
-else
-    result=$?
-    printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
-    exit "$result"
-fi
+leanstack_maintenance_timer_start
 
 # Ordinary executables close the lock FD; known control dispatch uses command/exec.
 # Presence/path probes use type -P so aliases never pretend a tool is installed.
 shopt -s expand_aliases
 for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
-    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    binding="$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    alias "$binding"
 done
-unset maintenance_command
+unset binding maintenance_command
 
 # 2. Logging Setup
 LOG_DIR="/var/log/lsctl"
 if [ ! -d "$LOG_DIR" ] && [ -d "/var/log/cpctl" ]; then
     LOG_DIR="/var/log/cpctl"
 fi
-mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
 LOG_FILE="${LOG_DIR}/autoupdate.log"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_FILE=/dev/null
 
+# Timestamp one event for the journal and mirror it to the host log when available.
+# Args: message words joined with spaces. Do not include credentials.
+# Stdout: one timestamped message.
+# Returns: zero after reporting the event. The file copy is best effort.
 log() {
-    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    local msg
+    printf -v msg '[%(%Y-%m-%d %H:%M:%S)T] %s' -1 "$*"
     echo "$msg"
-    echo "$msg" >> "$LOG_FILE" 2>/dev/null || true
+    echo "$msg" 2>/dev/null >> "$LOG_FILE" || true
 }
 
 BACKUP_DIR="/var/backups/lsctl/pre_upgrade_$(date +%Y%m%d_%H%M%S)"
 
+# Run a single upgrade stage with the caller's lease and verified backup path.
+# Args: $1 is prepare, core or complete.
+# Stdout: upgrader output or a missing-engine diagnostic.
+# Returns: the engine status, or 127 when the engine is missing.
 nightly_upgrade() {
     local upgrader
     for upgrader in "/opt/leanstack/core/bin/ls-upgrade" "${SCRIPT_DIR}/ls-upgrade" "/usr/local/bin/ls-upgrade"; do
@@ -60,6 +64,10 @@ nightly_upgrade() {
     return 127
 }
 
+# Identify the failed stage and retained evidence without replaying an upgrade.
+# Args: $1 is the failure status, $2 the stage name and $3 the operator action.
+# Stdout: recovery instructions and the backup and operation paths.
+# Returns: the original failure status.
 recovery_required() {
     local code="$1" stage="$2" action="$3"
     log "[FATAL] Recovery required after $stage (exit $code)."
@@ -68,7 +76,10 @@ recovery_required() {
     return "$code"
 }
 
-# 3. Pre-Flight Syntax & Resource Validation
+# Check Angie syntax when installed and require at least 200 MiB on the root filesystem.
+# Args: none.
+# Stdout: validation progress and refusal reason.
+# Returns: zero on success. Exit one before backup or package changes on failure.
 preflight_syntax_check() {
     log "[PREFLIGHT] Checking Angie web server syntax before proceeding..."
     if type -P angie &>/dev/null; then
@@ -78,11 +89,13 @@ preflight_syntax_check() {
         fi
     fi
 
-    # Disk Space Guardrail: Ensure at least 200MB free space
     local avail_mb
-    avail_mb=$(df -P -m / 2>/dev/null | awk 'NR==2 {print $4}' || echo "")
-    if [ -n "$avail_mb" ] && [ "$avail_mb" -lt 200 ]; then
-        log "[ERROR] Insufficient disk space for update (${avail_mb}MB free < 200MB). Aborting to prevent package corruption."
+    if ! avail_mb=$(df -P -m / 2>/dev/null | awk 'NR==2 {print $4}') || [[ ! "$avail_mb" =~ ^[0-9]+$ ]]; then
+        log "[ERROR] Cannot verify free disk space for the update."
+        exit 1
+    fi
+    if [ "$avail_mb" -lt 200 ]; then
+        log "[ERROR] Insufficient disk space for update (${avail_mb} MiB free < 200 MiB). Aborting to prevent package corruption."
         exit 1
     fi
 
@@ -112,7 +125,10 @@ create_snapshot() {
     log "[SNAPSHOT] Snapshot saved at ${BACKUP_DIR}."
 }
 
-# 5. APT Stack Package Updates
+# Use the installed upgrader to configure the PHP repository only when absent.
+# Args: none.
+# Stdout: helper diagnostics or a missing-engine error.
+# Returns: zero for an existing or configured repository, nonzero on failure.
 configure_php_repository() {
     [ -f "/etc/apt/sources.list.d/sury-php.list" ] && return 0
     local upgrader="${SCRIPT_DIR}/ls-upgrade"
@@ -124,6 +140,10 @@ configure_php_repository() {
     command python3 -c 'import importlib.util, sys; from importlib.machinery import SourceFileLoader; spec = importlib.util.spec_from_loader("lsu", SourceFileLoader("lsu", sys.argv[1])); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); sys.exit(0 if module.LeanStackUpgrader().configure_sury_php_repo() else 1)' "$upgrader" || return $?
 }
 
+# Refresh APT and upgrade only installed stack packages after the recovery checkpoint.
+# Args: none. The caller holds the host lease.
+# Stdout: package selection, APT output and failure diagnostics.
+# Returns: zero on success or the failed prerequisite, discovery or APT status.
 update_system_packages() {
     if ! type -P apt-get &>/dev/null; then
         log "[FATAL] Required apt-get executable unavailable."
@@ -145,23 +165,24 @@ update_system_packages() {
     local patterns=("angie" "angie-module-*" "php*-fpm" "mariadb-server*" "mariadb-client*" "valkey*" "crowdsec*" "crowdsec-firewall-bouncer*")
 
     log "[APT] Scanning for installed stack packages..."
+    local pat matches pkg status code
     for pat in "${patterns[@]}"; do
-        local matches
-        matches=$(dpkg-query -W -f='${binary:Package} ${Status}\n' "$pat" 2>/dev/null | grep 'install ok installed' | awk '{print $1}' || true)
-        if [ -n "$matches" ]; then
-            while read -r p; do
-                [ -n "$p" ] && pkgs_to_update+=("$p")
-            done <<< "$matches"
-        fi
+        matches=$(dpkg-query -W -f='${binary:Package} ${Status}\n' "$pat" 2>/dev/null) || {
+            code=$?
+            # A single optional pattern with no matches returns one.
+            if [[ "$code" == 1 && -z "$matches" ]]; then continue; fi
+            log "[FATAL] Package discovery failed (exit $code)."
+            return "$code"
+        }
+        while read -r pkg status; do
+            if [[ "$status" == "install ok installed" ]]; then pkgs_to_update+=("$pkg"); fi
+        done <<< "$matches"
     done
 
     if [ ${#pkgs_to_update[@]} -gt 0 ]; then
         # Deduplicate packages
-        local unique_pkgs=()
-        while IFS= read -r pkg; do
-            [ -n "$pkg" ] && unique_pkgs+=("$pkg")
-        done < <(printf '%s\n' "${pkgs_to_update[@]}" | sort -u)
-        pkgs_to_update=("${unique_pkgs[@]}")
+        matches=$(printf '%s\n' "${pkgs_to_update[@]}" | sort -u) || return $?
+        mapfile -t pkgs_to_update <<< "$matches" || return $?
 
         log "[APT] Upgrading stack packages with non-interactive flags: ${pkgs_to_update[*]}..."
         apt-get install -y --only-upgrade \
@@ -201,7 +222,10 @@ update_crowdsec() {
     fi
 }
 
-# 7. WP-CLI Binary Update
+# Attempt the optional WP-CLI binary update outside the inherited lease.
+# Args: none.
+# Stdout: progress, WP-CLI output and a warning on failure.
+# Returns: zero when absent, updated or reported as an optional failure.
 update_wp_cli() {
     local wp_bin="/usr/local/bin/wp"
     type -P wp &>/dev/null && wp_bin=$(type -P wp)
@@ -211,7 +235,10 @@ update_wp_cli() {
     fi
 }
 
-# 8. LeanStack Core & Migrations Update
+# Apply the core payload and registry migrations using the prepared operation.
+# Args: none. BACKUP_DIR identifies the operation.
+# Stdout: stage progress and recovery instructions on failure.
+# Returns: the core stage exit status.
 update_leanstack_core() {
     log "[CORE] Updating LeanStack core control plane and database schema..."
     nightly_upgrade core || recovery_required "$?" "core update and schema migration" \
@@ -248,6 +275,10 @@ post_upgrade_verification() {
 
 }
 
+# Run the nightly stages in order and retain the first required failure.
+# Args: none. The timer already owns host maintenance.
+# Stdout: progress, backup location, recovery instructions or final success.
+# Returns: zero after verified completion, otherwise the failed stage status.
 main() {
     log "=========================================================="
     log "🚀 Starting LeanStack Autonomous Software & Security Update"

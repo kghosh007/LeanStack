@@ -507,6 +507,27 @@ class ControlMutationTests(LockProcessFixture):
         self.assertTrue(entry.is_file(), "watcher deleted a cache entry by modification age")
         self.assertEqual((cache.stat().st_ctime_ns, entry.stat().st_ctime_ns), before)
 
+    def test_registration_id_limits_before_mutation(self):
+        shutil.copy2(LIB.parent / 'bin/cpctl', self.bin / 'cpctl')
+        domain = 'bound.example.test'
+        registry = Path(self.env["LEANSTACK_DB"])
+        maximum = 2**63 - 1
+        for name in ('lsctl', 'cpctl'):
+            for value in ('0', '01', '-1', '+1', '1+1', str(maximum + 1), '9' * 19, '1' * 20):
+                with self.subTest(name=name, value=value):
+                    option = f'--expected-site-id={value}'
+                    for action in ('site:delete', 'site:pool'):
+                        result = self.control(name, action, domain, '--force', option)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertFalse(registry.exists())
+        self.assert_ok(self.create(domain))
+        with closing(sqlite3.connect(registry)) as db, db:
+            db.execute("UPDATE sites SET id=?", (maximum,))
+        self.assert_ok(self.control('cpctl', 'site:delete', domain, '--force', '--expected-site-id', str(maximum)))
+        replay = self.control('lsctl', 'site:delete', domain, '--force', f'--expected-site-id={maximum}')
+        self.assert_ok(replay)
+        self.assertIn('already retired', replay.stdout)
+
     def test_retirement_rejects_a_reused_domain_with_a_stale_registration_id(self) -> None:
         """A delayed deletion must retain the new registration that reused a reviewed domain."""
         domain = "reused.example.test"
@@ -641,11 +662,45 @@ esac''')
 
     def test_background_owners_report_busy_without_work(self):
         self.hold_maintenance()
-        for name in ("ls-watcher", "ls-autoupdate"):
+        for alias in ("cp-watcher", "cp-autoupdate"):
+            shutil.copy2(LIB.parent / "bin" / alias, self.bin / alias)
+        for name in ("ls-watcher", "ls-autoupdate", "cp-watcher", "cp-autoupdate"):
             with self.subTest(name=name):
                 result = self.control(name)
                 self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
                 self.assertIn("busy", result.stdout + result.stderr)
+                self.assertFalse((self.host / "var").exists())
+
+    def test_timer_child_failure_is_not_a_busy_skip(self):
+        for name in ("ls-watcher", "ls-autoupdate"):
+            self.edit(name, 'main "$@"', 'main() { return "$CHILD_EXIT"; }\nmain "$@"')
+            for code in (23, 75):
+                with self.subTest(name=name, code=code):
+                    self.env["CHILD_EXIT"] = str(code)
+                    result = self.control(name)
+                    self.assertEqual(result.returncode, 1 if code == 75 else code)
+                    if code == 75:
+                        self.assertIn("75", result.stderr)
+                    self.assert_ok(self.contender())
+
+    def test_watcher_registry_failure_preserves_independent_checks(self):
+        registry = self.initialize_nightly_control_database()
+        self.stub("sqlite3", 'echo "partial|8.5"; exit 2')
+        self.edit("ls-watcher", 'main "$@"', '''check_angie() { :; }
+check_mariadb() { :; }
+check_valkey() { :; }
+heal_tenant_permissions() { :; }
+cleanup_disk_and_inodes() { :; }
+check_cron_queue() { echo cron-checked; }
+check_php_hardening_revert() { :; }
+main "$@"''')
+        before = registry.read_bytes()
+        result = self.control("ls-watcher")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("cron-checked", result.stdout)
+        self.assertNotIn("partial", result.stdout + result.stderr)
+        self.assertEqual(registry.read_bytes(), before)
+        self.assert_ok(self.contender())
 
     def test_two_creates_cannot_admit_same_capacity(self):
         # The first two-worker site fits with its temporary provisioning process. A second one cannot fit.
@@ -750,6 +805,30 @@ fi
         self.stub("angie", f'[[ "$(cat {shlex.quote(str(operator))})" == original* ]]')
         self.inject_python("ls-upgrade", "LeanStackUpgrader._run_upgrade = lambda self: True")
         return control, tenant, operator
+
+    def test_nightly_preflight_requires_verified_free_space(self):
+        for probe in ('exit 2', 'echo header; echo "disk 900 100 800"; exit 2',
+                      'echo header; echo "disk 900 701 199"'):
+            with self.subTest(probe=probe):
+                self.stub("df", probe)
+                result = self.control("ls-autoupdate")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("disk space", result.stdout)
+                self.assertNotIn("[SNAPSHOT]", result.stdout)
+                self.assert_ok(self.contender())
+
+    def test_nightly_package_scan_failure_stops_before_install(self):
+        control, tenant, operator = self._nightly_package_fixture()
+        self.stub("dpkg-query", 'echo "angie install ok installed"; exit 2')
+        result = self.control("ls-autoupdate")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Recovery required", result.stdout)
+        self.assertNotIn("finished cleanly", result.stdout)
+        self.assertEqual(operator.read_text(), "original operator configuration\n")
+        for database in (control, tenant):
+            with closing(sqlite3.connect(database)) as connection:
+                self.assertEqual(connection.execute("SELECT * FROM sentinel").fetchall(), [])
+        self.assert_ok(self.contender())
 
     def test_nightly_postcheck_failure_preserves_newer_state(self):
         control, tenant, operator = self._nightly_package_fixture()

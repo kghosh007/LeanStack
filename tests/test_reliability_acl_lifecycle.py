@@ -1072,7 +1072,11 @@ fi''')
         info = self.fixture.control('lsctl', 'site:info', domain, '--json')
         site_id = json.loads(info.stdout)['id']
         bound = ('lsctl', 'site:delete', domain, '--force', f'--expected-site-id={site_id}')
+        hosts = self.host / 'etc/hosts'
+        retained = '127.0.0.1 selectedxexample.test\n192.0.2.10 selected.example.test\n'
+        hosts.write_text(retained + f'127.0.0.1 {domain}\n')
         self.fixture.assert_ok(self.fixture.control(*bound))
+        self.assertEqual(hosts.read_text(), retained)
         self.services.write_text('')
         replay = self.fixture.control(*bound)
         self.fixture.assert_ok(replay)
@@ -1135,6 +1139,24 @@ fi''')
         self.fixture.assert_ok(self.fixture.control('lsctl', 'site:delete', 'selected.example.test', '--force'))
         self.assertEqual(self.rows(), [])
         self.assertIsNone(valkey.get_user(self.credentials, self.socket, user))
+        self.unchanged_other()
+
+    def test_force_cannot_redirect_deletion_backups(self):
+        user, _, _, config = self.selected()
+        trash = self.host / 'var/backups/lsctl/trash'
+        trash.parent.mkdir(parents=True, exist_ok=True)
+        other = self.root / 'operator-backups'
+        other.mkdir(mode=0o750)
+        before = other.stat().st_mode
+        trash.symlink_to(other)
+        failed = self.delete()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('host-owned deletion backup', failed.stderr)
+        self.assertEqual(other.stat().st_mode, before)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertEqual(self.rows(), [('selected.example.test', user)])
+        self.assertTrue(config.is_file())
+        self.assertFalse(self.user_deleted.exists())
         self.unchanged_other()
 
     def test_database_teardown_failure_reserves_registration_and_verified_dump(self) -> None:

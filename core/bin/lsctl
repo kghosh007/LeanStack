@@ -28,7 +28,10 @@ if [ -z "${_LEANSTACK_LSCTL_DELEGATED:-}" ] && [ -f "/opt/leanstack/core/bin/lsc
     fi
 fi
 
-# Configuration & Templates Paths
+# Set DB_DIR and DB_FILE for the offline root, explicit database or current and legacy layouts.
+# Args: none. LEANSTACK_ROOT takes precedence over LEANSTACK_DB.
+# Stdout: none.
+# Returns: zero after selecting paths without creating or migrating the registry.
 resolve_db_file() {
     if [ -n "${LEANSTACK_DB:-}" ]; then
         DB_FILE="$LEANSTACK_DB"
@@ -91,10 +94,15 @@ source "${LIB_DIR}/maintenance.sh"
 # Presence/path probes use type -P so aliases never pretend a tool is installed.
 shopt -s expand_aliases
 for maintenance_command in systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof; do
-    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    binding="$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    alias "$binding"
 done
-unset maintenance_command
+unset binding maintenance_command
 
+# Locate the PHP configuration tree used for tenant pools.
+# Args: none. LEANSTACK_ROOT optionally selects an offline host.
+# Stdout: the PHP directory path.
+# Returns: the output command's status.
 php_pool_root() {
     if [ -n "${LEANSTACK_ROOT:-}" ]; then
         echo "${LEANSTACK_ROOT}/etc/php"
@@ -103,6 +111,10 @@ php_pool_root() {
     fi
 }
 
+# Resolve Angie, cache and PHP runtime paths for the selected site.
+# Args: none. DOMAIN is validated and offline overrides must stay under LEANSTACK_ROOT.
+# Stdout: none. Sets the directory variables, ZONE_FILE and SITE_CACHE_DIR.
+# Returns: zero on success. Exit one if a path escapes the offline host.
 site_resource_paths() {
     if [ -n "${LEANSTACK_ROOT:-}" ]; then
         ANGIE_CONF_DIR="${LEANSTACK_ROOT}/etc/angie"
@@ -142,6 +154,10 @@ admit_site_capacity() {
         "$4" "$5" "${ANGIE_CONF_DIR}/angie.conf" "$ZONE_FILE" "$SITE_CACHE_DIR" "${@:6}"
 }
 
+# Derive ordered dynamic pool limits from the admitted worker count.
+# Args: $1 is the positive maximum number of workers.
+# Stdout: none. Sets SITE_START, SITE_MIN_SPARE and SITE_MAX_SPARE.
+# Returns: zero after bounding all three counts between one and the cap.
 fill_spare_servers() {
     local n="$1"
     SITE_START=$(( n / 4 ))
@@ -156,6 +172,10 @@ fill_spare_servers() {
     return 0
 }
 
+# Check a dotted hostname before using it in registry queries or paths.
+# Args: $1 is the candidate domain, at most 253 characters with labels of 1 to 63.
+# Stdout: none. Validation diagnostics go to stderr.
+# Returns: zero for an accepted domain, one otherwise.
 validate_domain() {
     local d="$1"
     if [ -z "$d" ]; then
@@ -173,6 +193,20 @@ validate_domain() {
     return 0
 }
 
+# Check the positive SQLite row ID as decimal text before any signed arithmetic.
+# Args: $1 is the untrusted ID, without a sign, whitespace or leading zeros.
+# Stdout: none.
+# Returns: zero for 1 through 9223372036854775807, one otherwise.
+valid_site_id() {
+    local LC_ALL=C
+    [[ $1 =~ ^[1-9][0-9]{0,18}$ ]] &&
+        [[ ${#1} -lt 19 || ! "id:$1" > "id:9223372036854775807" ]]
+}
+
+# Protect reserved accounts from tenant lifecycle operations.
+# Args: $1 is the candidate Unix account name.
+# Stdout: none.
+# Returns: zero for an empty or protected name, one otherwise.
 is_system_user() {
     local u="$1"
     case "$u" in
@@ -556,6 +590,10 @@ restore_config_revision() {
     rm -- "$backup"
 }
 
+# Invoke the cache ACL owner under the current maintenance lease.
+# Args: $1 is the action. Remaining arguments are action-specific fields sent on stdin.
+# Stdout: the ACL helper's result.
+# Returns: the pipeline status, including ACL or identity failures.
 valkey_acl() {
     local action="$1"
     shift
@@ -565,6 +603,10 @@ valkey_acl() {
         --registry "$DB_FILE" || return $?
 }
 
+# Refuse existing tenant targets, including dangling symlinks, before creation.
+# Args: zero or more proposed paths.
+# Stdout: none. Report the first conflict on stderr.
+# Returns: zero if all paths are absent, one on a conflict.
 create_require_unused_paths() {
     local path
     for path in "$@"; do
@@ -575,6 +617,10 @@ create_require_unused_paths() {
     done
 }
 
+# Reserve an unused path and record it for rollback only after successful creation.
+# Args: $1 is a checked file path under the creation lease.
+# Stdout: none. Appends the path to CREATE_FILES.
+# Returns: zero on success or the failed noclobber redirection status.
 create_claim_file() {
     (set -o noclobber; : > "$1") || return $?
     CREATE_FILES+=("$1")
@@ -1059,6 +1105,10 @@ create_release_slot() {
     rmdir -- "$CREATE_HOME_SLOT"
 }
 
+# Remove the files, directories and local hosts entry claimed by this creation.
+# Args: none. CREATE_FILES, CREATE_DIRS and CREATE_HOSTS track ownership.
+# Stdout: none. Report individual cleanup failures on stderr and continue.
+# Returns: zero after best-effort cleanup so the original creation error survives.
 create_cleanup_paths() {
     local path
     for path in "${CREATE_FILES[@]}"; do
@@ -1072,6 +1122,10 @@ create_cleanup_paths() {
     fi
 }
 
+# Drop only the local MariaDB user and schema allocated by the failed creation.
+# Args: none. CREATE_DB_USER and CREATE_DB guard the selected database names.
+# Stdout: any MariaDB output. Cleanup warnings go to stderr.
+# Returns: zero after best-effort cleanup so the original creation error survives.
 create_cleanup_databases() {
     if [[ "$CREATE_DB_USER" == 1 ]]; then
         mariadb -e "DROP USER IF EXISTS '${DB_USER}'@'localhost';" || echo "ERROR: Rollback could not remove DB user ${DB_USER}@localhost." >&2
@@ -1173,6 +1227,10 @@ create_finish() {
     exit "$status"
 }
 
+# Refresh shared cache socket access after publishing tenant credentials.
+# Args: none. Selects the sibling or installed socket helper.
+# Stdout: none.
+# Returns: zero even when the optional helper is unavailable or fails.
 grant_valkey_socket() {
     local script="${SCRIPT_DIR}/ls-valkey-sockets"
     [ -x "$script" ] || script="/opt/leanstack/core/bin/ls-valkey-sockets"
@@ -1350,7 +1408,7 @@ prepare_deletion_backup() {
             echo "ERROR: Expected a host-owned deletion backup directory at $directory." >&2
             return 1
         fi
-        mkdir -p -m 700 "$directory"
+        (umask 077; mkdir -p -- "$directory")
         chmod 700 "$directory"
     done
     db_exec "CREATE TABLE IF NOT EXISTS pending_site_deletions (
@@ -1563,6 +1621,10 @@ install_angie_snippets(Path(sys.argv[2]), Path(sys.argv[3]) / "snippets")
     ensure_angie_modules
 }
 
+# Reconcile the cache purge loader with the installed Angie module.
+# Args: none. The caller owns host maintenance.
+# Stdout: any service manager output.
+# Returns: zero after reconciliation. File errors are fatal and restarts are best effort.
 ensure_angie_modules() {
     # Scaffold Angie cache-purge module loader if shared library exists
     if [ -f /usr/lib/angie/modules/ngx_http_cache_purge_module.so ] || [ -f /etc/angie/modules/ngx_http_cache_purge_module.so ]; then
@@ -1674,7 +1736,10 @@ EOF
 }
 
 
-# Privilege Guard for state-modifying operations
+# Require effective root privileges before a live host mutation.
+# Args: optional command words for the sudo hint.
+# Stdout: none. Privilege diagnostics go to stderr.
+# Returns: zero for root. Exit one otherwise.
 require_root() {
     if [ "$EUID" -ne 0 ]; then
         echo "❌ Error: lsctl $COMMAND requires administrative privileges." >&2
@@ -1813,6 +1878,10 @@ case "$COMMAND" in
             else echo "Usage: lsctl watcher:status [domain] [--json]" >&2; exit 2
             fi
         done
+        # Interpret systemd observations without treating a failed lookup as inactivity.
+        # Args: $1 is the fixed timer or service name.
+        # Stdout: a recognized state or unknown.
+        # Returns: the status of printing the observation.
         watcher_unit_state() {
             local state result=0
             state=$(LC_ALL=C systemctl is-active "$1" 2>/dev/null) || result=$?
@@ -1836,14 +1905,10 @@ case "$COMMAND" in
         FILESYSTEM_SAMPLE=$(LC_ALL=C df --block-size=1 --output=size,avail,pcent,itotal,iavail,ipcent -- "$ROOT_PATH" 2>/dev/null) || FILESYSTEM_SAMPLE=""
 
         LOCK_HELD="false"
-        for lf in "${LEANSTACK_ROOT:-}/run/ls-maintenance.lock"; do
-            if [ -e "$lf" ]; then
-                if ! flock -s -n "$lf" true 2>/dev/null; then
-                    LOCK_HELD="true"
-                    break
-                fi
-            fi
-        done
+        lock_file="${LEANSTACK_ROOT:-}/run/ls-maintenance.lock"
+        if [[ -e "$lock_file" ]] && ! flock -s -n "$lock_file" true 2>/dev/null; then
+            LOCK_HELD="true"
+        fi
 
         leanstack_maintenance_external python3 -I - "$JSON_OUT" "$WATCHER_TIMER" "$WATCHER_SVC" \
             "$AUTOUPDATE_TIMER" "$AUTOUPDATE_SVC" "$LOCK_HELD" "$ROOT_PATH" "$FILESYSTEM_SAMPLE" "$LIB_DIR" "$HEALTH_DOMAIN" << 'PY'
@@ -2100,7 +2165,7 @@ PY
             echo "❌ Error: Domain '$DOMAIN' not found in LeanStack database."
             exit 1
         fi
-        IFS='|' read -r U_NAME S_PATH P_VER <<< "$SITE_ROW"
+        IFS='|' read -r U_NAME S_PATH _ <<< "$SITE_ROW"
         QM_PLUGIN="${S_PATH}/wp-content/plugins/query-monitor"
         QM_SOURCE="${QM_PLUGIN}/wp-content/db.php"
         QM_DROPIN="${S_PATH}/wp-content/db.php"
@@ -2637,7 +2702,7 @@ else:
                 --force) ;;
                 --mode=*) NEW_MODE="${1#--mode=}" ;;
                 --expected-site-id=*)
-                    [[ -z "$EXPECTED_SITE_ID" && "${1#*=}" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "ERROR: Supply one positive registration ID." >&2; exit 2; }
+                    [[ -z "$EXPECTED_SITE_ID" ]] && valid_site_id "${1#*=}" || { echo "ERROR: Supply one positive registration ID." >&2; exit 2; }
                     EXPECTED_SITE_ID="${1#*=}" ;;
                 --recover-only) RESIZE_ACTION=recover ;;
                 --max-children=*) NEW_MAX="${1#--max-children=}"; [[ "$NEW_MAX" =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
@@ -2797,8 +2862,7 @@ else:
                     else
                         EXPECTED_SITE_ID="${1#*=}"
                     fi
-                    if ! [[ "$EXPECTED_SITE_ID" =~ ^[1-9][0-9]{0,18}$ ]] ||
-                            [[ ${#EXPECTED_SITE_ID} == 19 && "$EXPECTED_SITE_ID" > 9223372036854775807 ]]; then
+                    if ! valid_site_id "$EXPECTED_SITE_ID"; then
                         echo "ERROR: Expected a positive SQLite registration ID." >&2
                         exit 2
                     fi ;;
@@ -2934,7 +2998,7 @@ else:
         rm -rf "$SITE_CACHE_DIR"
         rm -rf "${ANGIE_CONF_DIR}/tenant-custom/${DOMAIN}" 2>/dev/null || true
         # Historical accounts lack the creation token. The TLS owner reports and preserves their state.
-        ACME_ACCOUNT= ACME_TOKEN= ACME_LOOKUP=0
+        ACME_ACCOUNT="" ACME_TOKEN="" ACME_LOOKUP=0
         ACME_ACCOUNT=$(getent passwd "$USER_NAME") || ACME_LOOKUP=$?
         [[ "$ACME_LOOKUP" == 0 || "$ACME_LOOKUP" == 2 ]] || exit "$ACME_LOOKUP"
         if [[ "$ACME_ACCOUNT" =~ ^[^:]+:x:[1-9][0-9]*:[1-9][0-9]*:,,,,LeanStack-([0-9a-f]{32}): &&
@@ -2968,7 +3032,7 @@ EOF
         if [[ -z "${LEANSTACK_ROOT:-}" && -f "/var/log/lsctl/sites/${USER_NAME}/.leanstack-owner" ]]; then
             leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" retire "$DOMAIN" "$USER_NAME"
         fi
-        sed -i "/ ${DOMAIN}$/d" /etc/hosts 2>/dev/null || true
+        sed -i "/^127\.0\.0\.1 ${DOMAIN//./\\.}$/d" /etc/hosts 2>/dev/null || true
         crontab -u "$USER_NAME" -r 2>/dev/null || true
         # userdel may refuse a busy account. Keep its home and the retirement checkpoint on failure.
         account_status=0
@@ -3139,7 +3203,7 @@ EOF
         CLEAN_DOMAIN=$(echo "$DOMAIN" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '_')
         SHORT_SLUG=$(echo "$CLEAN_DOMAIN" | cut -c 1-14 | sed 's/_$//')
         [[ "$SHORT_SLUG" =~ ^[0-9] ]] && SHORT_SLUG="s_${SHORT_SLUG}"
-        CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN= CREATE_ACCOUNT_IDS=
+        CREATE_ACCOUNT_PRESENT=0 CREATE_ACCOUNT_TOKEN="" CREATE_ACCOUNT_IDS=""
         if [[ -n "$ACCOUNT_BINDING" ]]; then
             IFS='|' read -r BOUND_DOMAIN USER_NAME CREATE_ACCOUNT_TOKEN <<< "$ACCOUNT_BINDING"
             if [[ "${BOUND_DOMAIN,,}" != "${DOMAIN,,}" || ! "$USER_NAME" =~ ^${SHORT_SLUG}_[0-9a-f]{4}$ ||
@@ -3214,7 +3278,7 @@ EOF
         fi
 
         CREATE_PHASE=new SQL_STATE=absent ACL_STATE=absent
-        HOME_DIGEST= POOL_DIGEST= CACHE_DIGEST= VHOST_DIGEST=
+        HOME_DIGEST="" POOL_DIGEST="" CACHE_DIGEST="" VHOST_DIGEST=""
         CREATE_HOSTS=0
         DB_NAME="${USER_NAME}_db" DB_USER="${USER_NAME}_u"
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
@@ -3249,7 +3313,7 @@ EOF
         RESERVED_WORKERS=0
         if [[ "$PLACEMENT" == dedicated ]]; then RESERVED_WORKERS=$SITE_MAX_CHILDREN; fi
         CREATE_OWNER="$BASHPID"
-        CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING= CREATE_ACL=
+        CREATE_FILES=() CREATE_DIRS=() CREATE_PENDING="" CREATE_ACL=""
         CREATE_USER=0 CREATE_ACME_STATE=0 CREATE_DB=0 CREATE_DB_USER=0 FPM_RELOAD_UNIT="" CREATE_ANGIE_RELOADED=0
         CREATE_STAGE="identity preflight for $DOMAIN"
         # A retry retains the original resources if any later step is uncertain.
@@ -3872,6 +3936,10 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         echo "🩺 LeanStack Diagnostic & Doctor Self-Healing Check"
         echo "=========================================================="
 
+        # Report service liveness and attempt timer recovery as root under a fresh lease.
+        # Args: $1 is the unit name and $2 optionally names its compatibility alias.
+        # Stdout: pass, recovery, contention or failure diagnostics for doctor.
+        # Returns: zero after reporting, including a failed or skipped timer repair.
         check_svc() {
             local svc="$1"
             local alt="${2:-}"
@@ -3907,6 +3975,10 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             fi
         }
 
+        # Inspect a local socket path without connecting to the service.
+        # Args: $1 is the expected Unix socket path.
+        # Stdout: a pass or warning for doctor.
+        # Returns: the output status, including for an absent socket.
         check_socket() {
             local sock="$1"
             if [ -S "$sock" ]; then

@@ -15,34 +15,34 @@ if [ ! -f "$MAINTENANCE_LIB/maintenance.sh" ]; then
     exit 1
 fi
 source "$MAINTENANCE_LIB/maintenance.sh"
-if leanstack_maintenance_acquire 0; then
-    trap leanstack_maintenance_release EXIT
-else
-    result=$?
-    printf '%s\n' "$LEANSTACK_MAINTENANCE_RESULT" >&2
-    exit "$result"
-fi
+leanstack_maintenance_timer_start
 
 # Ordinary executables close the lock FD; known control dispatch uses command/exec.
 # Presence/path probes use type -P so aliases never pretend a tool is installed.
 shopt -s expand_aliases
 for maintenance_command in timeout systemctl angie php-fpm apt-get dpkg-query cscli curl wp mysql mariadb mariadb-dump valkey-cli redis-cli sudo sendmail mysqltuner inotifywait bash sqlite3 find xargs gzip useradd userdel groupadd pkill crontab setfacl chmod chown cp mv rm mkdir touch ln sed awk grep cut head tail sort tr cat date sleep openssl stat dirname basename readlink df free id getent mktemp journalctl pidof cmp; do
-    alias "$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    binding="$maintenance_command=leanstack_maintenance_external $maintenance_command"
+    alias "$binding"
 done
-unset maintenance_command
+unset binding maintenance_command
 
 # 2. Logging Setup
 LOG_DIR="/var/log/lsctl"
 if [ ! -d "$LOG_DIR" ] && [ -d "/var/log/cpctl" ]; then
     LOG_DIR="/var/log/cpctl"
 fi
-mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
 LOG_FILE="${LOG_DIR}/watcher.log"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_FILE=/dev/null
 
+# Timestamp one event for the journal and mirror it to the host log when available.
+# Args: message words joined with spaces. Do not include credentials.
+# Stdout: one timestamped message.
+# Returns: zero after reporting the event. The file copy is best effort.
 log() {
-    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    local msg
+    printf -v msg '[%(%Y-%m-%d %H:%M:%S)T] %s' -1 "$*"
     echo "$msg"
-    echo "$msg" >> "$LOG_FILE" 2>/dev/null || true
+    echo "$msg" 2>/dev/null >> "$LOG_FILE" || true
 }
 
 # 3. Database Resolution
@@ -56,24 +56,26 @@ else
     DB_FILE="/var/lib/lsctl/sites.db"
 fi
 
+# Read the registry without creating a database when the path disappears.
+# Args: $1 is a fixed SELECT statement for the configured sites database.
+# Stdout: pipe-delimited rows. Discard all output on failure.
+# Returns: zero on success or an absent registry, otherwise the reader's error.
 db_query() {
     local sql="$1"
     if [ ! -f "$DB_FILE" ]; then
         return 0
     fi
     if type -P sqlite3 &>/dev/null; then
-        sqlite3 -separator '|' "$DB_FILE" "$sql" 2>/dev/null || true
-    elif type -P python3 &>/dev/null; then
-        leanstack_maintenance_external python3 -c "
+        sqlite3 -readonly -separator '|' "$DB_FILE" "$sql" 2>/dev/null
+    else
+        leanstack_maintenance_external python3 -I -c "
 import sqlite3, sys
-conn = sqlite3.connect('$DB_FILE')
-cur = conn.cursor()
-try:
-    for row in cur.execute(sys.argv[1]):
+from contextlib import closing
+from pathlib import Path
+with closing(sqlite3.connect(Path(sys.argv[1]).absolute().as_uri() + '?mode=ro', uri=True)) as conn:
+    for row in conn.execute(sys.argv[2]):
         print('|'.join(str(v) if v is not None else '' for v in row))
-finally:
-    conn.close()
-" "$sql" 2>/dev/null || true
+" "$DB_FILE" "$sql" 2>/dev/null
     fi
 }
 
@@ -83,14 +85,14 @@ finally:
 # Stdout: diagnostics for suppressed actions.
 # Returns: zero only after recording a monotonic attempt, including failed actions.
 claim_repair() {
-    local unit="$1" state_dir="/run/lsctl" now ignored last enabled
+    local unit="$1" state_dir="/run/lsctl" now last enabled
     local stamp="$state_dir/$unit-restart.uptime"
     enabled=$(timeout 3 systemctl is-enabled "$unit" 2>/dev/null) || enabled=unknown
     case "$enabled" in
         enabled|enabled-runtime) ;;
         *) log "[WARN] $unit recovery skipped: not confirmed enabled."; return 1 ;;
     esac
-    if ! read -r now ignored < /proc/uptime || [[ ! "$now" =~ ^[0-9]+[.][0-9]+$ ]]; then
+    if ! read -r now _ < /proc/uptime || [[ ! "$now" =~ ^[0-9]+[.][0-9]+$ ]]; then
         log "[ERROR] $unit recovery deferred: invalid monotonic clock."
         return 1
     fi
@@ -224,8 +226,13 @@ check_valkey() {
 # Returns: zero after observation. Failed repairs are reported by main.
 check_php_fpm_pools() {
     [[ -f "$DB_FILE" ]] || return 0
-    local user version unit socket action
+    local user version unit socket action rows
     local -A attempted=()
+    if ! rows=$(db_query "SELECT user, php_version FROM sites;"); then
+        log "[ERROR] Cannot read the site registry. PHP pool recovery skipped."
+        repair_failed=1
+        return 0
+    fi
     while IFS='|' read -r user version; do
         [[ "$user" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$version" =~ ^8[.][1-5]$ ]] || continue
         [[ -f "/etc/php/$version/fpm/pool.d/$user.conf" ]] || continue
@@ -237,14 +244,14 @@ check_php_fpm_pools() {
             action=restart
             if timeout 3 systemctl is-active --quiet "$unit"; then action=reload; fi
             repair_service "$unit" "$action" || continue
-            attempted[$unit]=done
+            attempted[$unit]="done"
         fi
-        [[ ${attempted[$unit]} == done ]] || continue
+        [[ ${attempted[$unit]} == "done" ]] || continue
         if [[ ! -S "$socket" ]]; then
             log "[WARN] $unit socket missing for $user after recovery check."
             repair_failed=1
         fi
-    done <<< "$(db_query "SELECT user, php_version FROM sites;")"
+    done <<< "$rows"
 }
 
 # Reconcile known permission targets for registered sites under the watcher lease.
@@ -290,7 +297,9 @@ check_cron_queue() {
     local timer load state enablement
     type -P systemctl &>/dev/null || return 0
     for timer in cp-cron.timer ls-cron.timer; do
-        load=$(timeout 3 systemctl show --property=LoadState --value "$timer" 2>/dev/null) || :
+        load=$(timeout 3 systemctl show --property=LoadState --value "$timer" 2>/dev/null) || {
+            [[ $? == 4 && "$load" == not-found ]] || load=""
+        }
         case "$load" in
             not-found) continue ;;
             masked) return 0 ;;
@@ -304,11 +313,13 @@ check_cron_queue() {
             active|inactive|activating|deactivating|reloading|maintenance|refreshing) return 0 ;;
             *) log "[WARN] Cannot observe cron timer $timer (active state: ${state:-unknown})."; return 1 ;;
         esac
-        enablement=$(timeout 3 systemctl is-enabled "$timer" 2>/dev/null) || :
+        enablement=$(timeout 3 systemctl is-enabled "$timer" 2>/dev/null) || {
+            [[ $? == 1 ]] || enablement=""
+        }
         case "$enablement" in
             enabled|enabled-runtime) ;;
-            "") log "[WARN] Cannot observe enablement for $timer."; return 1 ;;
-            *) return 0 ;;
+            disabled|masked|masked-runtime|static|indirect|alias|linked|linked-runtime|generated|transient) return 0 ;;
+            *) log "[WARN] Cannot observe enablement for $timer."; return 1 ;;
         esac
         claim_repair "$timer" || return 1
         log "[WARN] Starting failed cron timer $timer."
@@ -322,6 +333,9 @@ check_cron_queue() {
 }
 
 # 11. Expire confirmed PHP benchmark windows through the checked Gatekeeper path.
+# Args: none. Gatekeeper inherits the watcher lease.
+# Stdout: Gatekeeper results or a warning if expiry cannot be confirmed.
+# Returns: zero after this advisory check, including when Gatekeeper is unavailable.
 check_php_hardening_revert() {
     local gatekeeper="${SCRIPT_DIR}/ls-gatekeeper"
     [ -x "$gatekeeper" ] || gatekeeper="/usr/local/bin/ls-gatekeeper"

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import unittest
 
@@ -317,6 +318,50 @@ class BootstrapReliabilityTests(unittest.TestCase):
         result = self.run_bootstrap('--exact-checkpoint=', TEST_MISSING_PACKAGES='sqlite3')
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse(self.calls())
+
+    def test_interrupted_checkout_requires_verified_head_before_recovery(self):
+        self.fresh_payload()
+        source = self.script.read_text()
+        handoff = 'command python3 -B "${INSTALL_DIR}/installer/tui.py"'
+        self.assertIn(handoff, source)
+        self.script.write_text(source.replace(handoff, 'kill -KILL "$$"\n    ' + handoff))
+        result = self.run_bootstrap('--php=8.4')
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.script.write_text(source)
+        state = self.root / 'var/lib/leanstack/bootstrap-recovery'
+        settings = state.parent / 'install-settings.pending'
+        checkout = self.root / 'opt/leanstack'
+        original = settings.read_bytes()
+        self.assertIn(b'php=8.4', original)
+        self.assertTrue((checkout / 'installer/tui.py').exists())
+        self.assertIn('recovery is pending', self.run_bootstrap().stderr)
+        for failure in ('error', 'changed'):
+            result = self.run_bootstrap('--recover', TEST_HEAD=failure)
+            self.assertNotEqual(result.returncode, 0, failure)
+            self.assertTrue(state.is_dir())
+            self.assertTrue(checkout.is_dir())
+            self.assertEqual(settings.read_bytes(), original)
+        for _ in range(2):
+            result = self.run_bootstrap('--recover')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(checkout.exists())
+        self.assertFalse(state.exists())
+        self.assertEqual(len(list(state.parent.glob('bootstrap-recovery.history.*'))), 1)
+        retry = self.run_bootstrap(TEST_CHILD_EXIT='0')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertIn('8.4', json.loads((self.root / 'child-args').read_text()))
+        self.assertFalse(settings.exists())
+
+    def test_recovery_refuses_nested_staging_path(self):
+        state = self.root / 'var/lib/leanstack/bootstrap-recovery'
+        state.mkdir(mode=0o700, parents=True)
+        unrelated = self.root / 'opt/.leanstack-install.12345678/operator'
+        unrelated.mkdir(parents=True)
+        identity = unrelated.stat()
+        (state / 'checkout').write_text(f'{unrelated}\n{identity.st_dev}:{identity.st_ino}\n')
+        self.assertNotEqual(self.run_bootstrap('--recover').returncode, 0)
+        self.assertTrue(unrelated.is_dir())
+        self.assertTrue(state.is_dir())
 
     def test_interrupted_package_bootstrap_holds_recovery_marker(self):
         result = self.run_bootstrap('--exact-checkpoint=external-fixture', TEST_MISSING_PACKAGES='sqlite3',

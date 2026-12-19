@@ -115,7 +115,7 @@ exit "$CURL_EXIT"''')
   show)
     if [[ "$2" = --property=ActiveState ]]; then echo "$ACTIVE"
     elif [[ "$4" = ls-cron.timer ]]; then echo loaded
-    else echo "$LOAD"; fi;;
+      else echo "$LOAD"; exit "$LOAD_EXIT"; fi;;
   is-active) exit "$OBSERVED";;
   is-enabled) echo "$ENABLEMENT";;
   start|enable) echo "$*" >> "$FIXTURE/actions";;
@@ -128,7 +128,9 @@ esac''')
                 ("loaded", "active", "enabled", 0, 0, ""),
                 ("loaded", "failed", "disabled", 0, 0, ""),
                 ("masked", "failed", "enabled", 0, 0, ""),
-                ("", "failed", "enabled", 0, 1, ""),
+            ("", "failed", "enabled", 0, 1, ""),
+            ("loaded", "failed", "unknown", 0, 1, ""),
+            ("partial", "failed", "enabled", 0, 1, ""),
                 ("loaded", "failed", "enabled", 0, 0, "start cp-cron.timer\n"),
                 ("loaded", "failed", "enabled", 3, 1, "start cp-cron.timer\n"),
                 ("not-found", "failed", "enabled-runtime", 0, 0, "start ls-cron.timer\n")):
@@ -136,7 +138,8 @@ esac''')
                 actions.write_text("")
                 (self.root / "state/cp-cron.timer-restart.uptime").unlink(missing_ok=True)
                 env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", FIXTURE=str(self.root),
-                           LOAD=load, ACTIVE=active, ENABLEMENT=enablement, OBSERVED=str(observed))
+                    LOAD="loaded" if load == "partial" else load, LOAD_EXIT="1" if load == "partial" else "0",
+                    ACTIVE=active, ENABLEMENT=enablement, OBSERVED=str(observed))
                 result = subprocess.run(["bash", "-ec", self.script + "\nlog() { :; }\n" + function + "\ncheck_cron_queue"],
                                         env=env, timeout=5)
                 self.assertEqual(result.returncode, status)

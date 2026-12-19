@@ -140,6 +140,7 @@ lsctl() {
             entry.write_text("entry bytes")
             (checkout / "install.sh").write_bytes(entry.read_bytes())
             files = phase8.REQUIRED_PAYLOAD | {"core/lib/log_rotation.py", "core/lib/tenant_grants.py",
+                                               "core/lib/needrestart.conf", "core/lib/management.py",
                                                "core/templates/leanstack-page-cache.php.tpl"}
             manifest = tuple(sorted(Path(path).name for path in files if path.startswith("core/lib/")))
             targets = {"bin": "usr/local/bin", "lib": "etc/lsctl/lib", "templates": "etc/lsctl/templates"}
@@ -158,6 +159,12 @@ lsctl() {
                 check(checkout, revision, entry, "HEAD:install.sh", installed)
             (installed / "etc/lsctl/lib/tenant_grants.py").write_text("core/lib/tenant_grants.py")
             self.assertEqual(len(check(checkout, revision, entry, "HEAD:install.sh", installed)), 64)
+            for helper in ("management.py", "needrestart.conf"):
+                deployed = installed / "etc/lsctl/lib" / helper
+                deployed.write_text("stale")
+                with self.assertRaisesRegex(ValueError, helper):
+                    check(checkout, revision, entry, "HEAD:install.sh", installed)
+                deployed.write_text("core/lib/" + helper)
             with self.assertRaisesRegex(ValueError, "wrong revision"):
                 check(checkout, "0" * 40, entry, "HEAD:install.sh", installed)
             entry.write_text("different entry")

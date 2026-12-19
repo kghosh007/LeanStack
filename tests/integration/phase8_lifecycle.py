@@ -59,7 +59,8 @@ def verify_payload(checkout: Path, revision: str, entry: Path, script: str, inst
     require(len(declarations) == 1, "missing or ambiguous deployment helper manifest")
     helpers = ast.literal_eval(declarations[0])
     require(isinstance(helpers, tuple) and "deployment.py" in helpers
-            and all(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]+\.(?:py|sh)", name) for name in helpers),
+            and all(name == "needrestart.conf" or isinstance(name, str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]+\.(?:py|sh)", name) for name in helpers),
             "invalid deployment helper manifest")
     pairs = {f"core/lib/{name}": f"etc/lsctl/lib/{name}" for name in helpers}
     files = git(checkout, "ls-tree", "-rz", revision, "--", "core/bin", "core/templates")

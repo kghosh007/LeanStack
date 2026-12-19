@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#201d1b">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; frame-src 'none'">
+  <title>LeanStack Fleet</title>
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/fleet.css">
+  <script type="module" src="/fleet.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <img src="/icon-192.png" alt="" width="38" height="38">
+    <strong>LeanStack</strong><span class="product">Fleet</span>
+    <button id="lock" hidden>Sign out</button>
+  </div></header>
+  <main>
+    <noscript>Enable JavaScript to use this private console.</noscript>
+    <p id="notice" role="status"></p>
+    <section id="welcome">
+      <div class="intro">
+        <div class="eyebrow">Operator access</div>
+        <h1>Manage your fleet</h1>
+        <p>Check site health, adjust PHP workers and verify results across your hosts.</p>
+        <svg viewBox="0 0 330 98" aria-hidden="true" fill="none">
+          <path d="M36 49H135M71 49q16 0 16-16t16-16h32M71 49q16 0 16 16t16 16h32M195 17h40v64h-40M195 49h88" stroke="#87766a" stroke-width="2"/>
+          <g stroke="#fa7832" stroke-width="2"><rect x="135" y="5" width="60" height="24" rx="6"/><rect x="135" y="37" width="60" height="24" rx="6"/><rect x="135" y="69" width="60" height="24" rx="6"/></g>
+          <path d="M147 17h8m-8 32h8m-8 32h8M28 49h8m247 0h8" stroke="#5de1b3" stroke-width="6" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <form id="login" autocomplete="off">
+        <label for="names">Host names</label>
+        <input id="names" placeholder="east, west" required maxlength="519" autocapitalize="none" spellcheck="false" aria-describedby="hint">
+        <small id="hint">Enter up to eight enrolled names, separated by commas.</small>
+        <label for="key">Operator key file</label>
+        <input type="file" id="key" required aria-describedby="privacy">
+        <small id="privacy">Used in this tab only. Select your operator key, never a host key.</small>
+        <button class="primary">Connect to fleet</button>
+      </form>
+    </section>
+
+    <section id="workspace" hidden>
+      <div class="line">
+        <h1>Managed hosts</h1>
+        <button id="refresh">Refresh</button>
+      </div>
+      <p id="connection" role="status"></p>
+      <div id="hosts"></div>
+      <section class="panel audit">
+        <h2>Audit receipts</h2>
+        <p>Save the operation ID before closing this tab. Look it up here after signing in again.</p>
+        <form id="lookup" autocomplete="off">
+          <label>Host<select id="target"></select></label>
+          <label>Operation ID<input id="operation" maxlength="32" pattern="[0-9a-f]{32}" title="32 lowercase hexadecimal characters" required spellcheck="false" autocapitalize="none"></label>
+          <button>Look up</button>
+        </form>
+        <div id="receipts" aria-live="polite"></div>
+      </section>
+    </section>
+  </main>
+
+  <template id="host">
+    <article class="panel">
+      <div class="line"><h2></h2><span class="badge"></span></div>
+      <p class="contact"></p>
+      <form>
+        <label>Site and permitted action<select required></select></label>
+        <label hidden>PHP worker cap<input type="number" min="1" max="999999999" step="1" required disabled></label>
+        <button class="primary" disabled>Review request</button>
+      </form>
+    </article>
+  </template>
+
+  <dialog aria-labelledby="review-title">
+    <h2 id="review-title">Review request</h2>
+    <p></p>
+    <form method="dialog" class="line">
+      <button autofocus>Cancel</button>
+      <button class="primary" value="send">Submit request</button>
+    </form>
+  </dialog>
+</body>
+</html>

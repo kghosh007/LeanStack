@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -22,6 +23,47 @@ BUILD = "b" * 40
 ID = {"operation": "1" * 32}
 CHANGE = {**HOST, **ID, "version": BUILD, "site": 1, "action": "site:pool", "workers": 3}
 JOB = {**CHANGE, "state": "running"}
+
+
+class ChannelTests(unittest.TestCase):
+    def test_ssh_pins_one_alias_and_sends_the_task_only_on_stdin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pins, key = Path(folder) / "known", Path(folder) / "key"
+            args = Namespace(host="east", address="192.0.2.1", user="fleet", port=22,
+                             known_hosts=pins, identity=key)
+            for path in (pins, key):
+                path.write_text("east ssh-ed25519 example\n")
+                path.chmod(0o600)
+            launch = subprocess.Popen
+            with patch.object(subprocess, "Popen", side_effect=lambda cmd, **kw: launch(["cat"], **kw)) as child:
+                self.assertEqual(transport.ssh(args, JOB), {"api": 1, **HOST, "task": JOB})
+                cmd = child.call_args.args[0]
+                self.assertEqual(cmd[-1], "sudo -n /usr/local/bin/lsctl fleet receive")
+                self.assertNotIn(ID["operation"], " ".join(cmd))
+                for option in ("StrictHostKeyChecking=yes", "HostKeyAlias=east", "IdentityAgent=none",
+                               "GlobalKnownHostsFile=/dev/null", "UserKnownHostsFile=" + str(pins)):
+                    self.assertIn("-o" + option, cmd)
+                pins.write_text("west ssh-ed25519 example\n")
+                with self.assertRaises(fleet.Refusal):
+                    transport.ssh(args, JOB)
+                self.assertEqual(child.call_count, 1)
+
+    def test_agent_refuses_other_origins_and_redirects(self):
+        with patch.object(transport.http.client, "HTTPSConnection") as connect, \
+                patch.object(transport.ssl, "create_default_context") as trust:
+            ca = Path("/private/controller.pem")
+            for url in ("http://fleet.test", "https://user@fleet.test", "https://fleet.test/path",
+                        "https://fleet.test/?next=elsewhere"):
+                with self.assertRaises(ValueError):
+                    transport.https(url, ca, KEY, "claim", HOST)
+            connect.assert_not_called()
+            connect.return_value.getresponse.return_value.status = 307
+            with self.assertRaises(fleet.Refusal):
+                transport.https("https://fleet.test", ca, KEY, "claim", HOST)
+            trust.assert_called_once_with(cafile=str(ca))
+            connect.assert_called_once_with("fleet.test", None, timeout=15, context=trust.return_value)
+            self.assertEqual(connect.return_value.request.call_count, 1)
+            connect.return_value.close.assert_called_once()
 
 
 class TransportTests(unittest.TestCase):

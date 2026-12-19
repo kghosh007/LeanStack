@@ -494,7 +494,7 @@ def render_files(profile: TuningDocument, php_versions: Sequence[str], *,
         "etc/angie/modules.d/cache-purge.conf": "load_module modules/ngx_http_cache_purge_module.so;\n",
     }
     if policy is None:
-        policy = db_policy.resolve_policy()  # type: ignore[no-untyped-call]
+        policy = db_policy.resolve_policy()
     for directory in db_policy.PROFILE_DIRS:
         path = policy.mysql_dir / directory / db_policy.PROFILE_NAME
         body = policy.render(path, _mariadb_cnf(profile))
@@ -1179,15 +1179,16 @@ def _install_database_policy(profile: TuningDocument, lock: MaintenanceLock, *, 
     if state.returncode not in (0, 3):
         raise db_policy.PolicyError('Determine MariaDB service state before applying configuration')
     active = state.returncode == 0
-    values, origins = db_policy.live_snapshot(required=active)  # type: ignore[no-untyped-call]
+    values, origins = db_policy.live_snapshot(required=active)
     if not active and values:
         raise db_policy.PolicyError('MariaDB socket belongs to a server outside the managed service')
-    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(live=values, origins=origins)  # type: ignore[no-untyped-call]
+    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(live=values, origins=origins)
     query: Callable[[str], list[list[str]] | None] = db_policy.default_query
     if fresh and active:
         schemas = ("SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN "
                    "('information_schema','mysql','performance_schema','sys') LIMIT 1;")
-        if (not policy.can_retune or values.get('datadir', '').rstrip('/') != '/var/lib/mysql'
+        datadir = values.get('datadir')
+        if (not policy.can_retune or not isinstance(datadir, str) or datadir.rstrip('/') != '/var/lib/mysql'
                 or query(schemas) != []):
             raise ProvisionError('database activation', 'MariaDB', 'Cannot verify an empty package-created server')
     body = _mariadb_cnf(profile)
@@ -1217,11 +1218,11 @@ def _install_database_policy(profile: TuningDocument, lock: MaintenanceLock, *, 
         return subprocess.run(['systemctl', 'stop', 'mariadb'], timeout=30, check=False).returncode == 0
 
     activate = fresh or not active
-    report = db_policy.apply_policy(policy, bodies, lambda: db_policy.open_transaction('/', lock), native=True,  # type: ignore[no-untyped-call]
+    report = db_policy.apply_policy(policy, bodies, lambda: db_policy.open_transaction('/', lock), native=True,
                                     query=query, start=start if activate else None,
                                     stop=stop if activate else None)
     _run(['systemctl', 'enable', 'mariadb'], phase='database activation')
-    print('\n'.join(db_policy.status_lines(report)))  # type: ignore[no-untyped-call]
+    print('\n'.join(db_policy.status_lines(report)))
 
 
 def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: str, dry_run: bool,
@@ -1237,7 +1238,7 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
         update_php_capacity(profile, php_versions)
     # An explicit unknown version skips the host probe and rejects version-specific options.
     preview_version = database.removeprefix("mariadb:") or "unknown"
-    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(  # type: ignore[no-untyped-call]
+    policy: db_policy.DatabasePolicy = db_policy.resolve_policy(
         root, version=preview_version if dry_run else None)
     files = render_files(profile, php_versions, policy=policy)
     lines = dry_run_lines(php_versions, files)
@@ -1250,7 +1251,7 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
             surplus = php["capacity"]["surplus_bytes"] / MIB
             print(f"PHP estimate: {php['pm_max_children']} workers at {php['reference_worker_memory_limit']} "
                   f"plus native margin; {surplus:+.1f} MiB before site pools and cron.")
-        print("\n".join(db_policy.status_lines(policy.summary())))  # type: ignore[no-untyped-call]
+        print("\n".join(db_policy.status_lines(policy.summary())))
         return lines
     live = os.path.abspath(root) == "/"
     if live and os.geteuid() != 0:
@@ -1320,7 +1321,7 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
                 phase = "Angie module setup"
                 reconcile_brotli(root, files)
             phase = "configuration publication"
-            db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()  # type: ignore[no-untyped-call]
+            db_policy.candidate_options(policy, {str(policy.root / path): content for path, content in files.items()
                                                  if path.startswith('etc/mysql/')})
         with scope.record(receipt, phase, files):
             write_files(root, files)

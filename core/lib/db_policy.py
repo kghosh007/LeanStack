@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -12,7 +13,57 @@ import re
 import shlex
 import shutil
 import subprocess
+from typing import TYPE_CHECKING, TypedDict
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from maintenance import MaintenanceLock
+    from recovery import ConfigTransaction
+
+Query = Callable[[str], list[list[str]] | None]
+Live = Mapping[str, str | bool]  # Only replica_channels_configured is a flag.
+Profiles = dict[Path, tuple[str, str]]
+Option = tuple[Path, str, str | None, str]
+Settings = dict[str, tuple[str | bool | None, str]]
+
+
+class BinlogSpace(TypedDict):
+    path: str
+    required_bytes: int
+    available_bytes: int
+    available_inodes: int
+    sufficient: bool
+
+
+class BackupExposure(TypedDict):
+    last_verified_backup: str | None
+    backup_age_seconds: int | None
+
+
+class PolicySummary(TypedDict):
+    flush_target: int
+    flush_source: str
+    flush_live: str | None
+    flush_configured: int
+    flush_can_apply: bool
+    relaxed_write_risk: str | None
+    binlog_sync_live: str | None
+    binlog_live: str | None
+    binlog_configured: bool
+    binlog_target: bool
+    binlog_space: BinlogSpace | None
+    restart_required: bool
+    binlog_restart_required: bool
+    binlog_startup_override: bool
+    backup_exposure: BackupExposure | None
+    notices: list[str]
+
+
+class PolicyReport(PolicySummary, total=False):
+    changed_files: list[str]
+    tuning_applied_live: dict[str, str]
+    tuning_failed_live: list[str]
+    pending_startup_settings: list[str]
 
 
 FLUSH = 'innodb_flush_log_at_trx_commit'
@@ -49,11 +100,23 @@ class PolicyError(ValueError):
     """An input or candidate needs an operator decision before publication."""
 
 
-def _digest(text):
+def _digest(text: str) -> str:
+    """Fingerprint managed configuration.
+    Why: Ownership depends on exact content.
+    Args: text is the unmodified profile or body.
+    How: Hash its UTF-8 bytes with SHA-256.
+    Returns: Lowercase hexadecimal digest.
+    """
     return sha256(text.encode()).hexdigest()
 
 
-def _profile_owner(path, content):
+def _profile_owner(path: Path, content: str) -> str:
+    """Classify a configuration file before rewriting it.
+    Why: Unknown or edited profiles must survive upgrades.
+    Args: path is a regular file and content is its exact UTF-8 text.
+    How: Check owner and mode, then compare seals and historical templates.
+    Returns: Managed, migrated, legacy or operator ownership.
+    """
     metadata = path.lstat()
     if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o022:
         return 'operator'
@@ -67,7 +130,13 @@ def _profile_owner(path, content):
     return 'operator'
 
 
-def _option(line):
+def _option(line: str) -> tuple[str | None, str | None]:
+    """Parse one option assignment.
+    Why: MariaDB accepts multiple spellings for a setting.
+    Args: line is stripped option text.
+    How: Normalize hyphens, case and the loose prefix.
+    Returns: Name and optional raw value, or two missing values for a non-option.
+    """
     match = OPTION.fullmatch(line)
     if not match:
         return None, None
@@ -75,7 +144,13 @@ def _option(line):
     return name, match[2]
 
 
-def _values(raw, path, version):
+def _values(raw: str, path: Path, version: str | None) -> Iterator[tuple[str, str | None, str]]:
+    """Select server options and include directives.
+    Why: Client settings must not change the server policy.
+    Args: raw is configuration text, path identifies the source and version selects a server series.
+    How: Track the current group and parse relevant assignments in file order.
+    Returns: An iterator of name, value and location. Ambiguous version groups or invalid includes raise PolicyError.
+    """
     group = ''
     for number, line in enumerate(raw.splitlines(), 1):
         line = line.strip()
@@ -96,7 +171,7 @@ def _values(raw, path, version):
             yield directive, target, location
             continue
         name, value = _option(line)
-        if name not in POLICY_OPTIONS:
+        if name is None or name not in POLICY_OPTIONS:
             continue
         version_group = VERSION_GROUP.fullmatch(group)
         if group in SERVER_GROUPS or (version_group and version and version_group[2] == version):
@@ -105,7 +180,13 @@ def _values(raw, path, version):
             raise PolicyError(f'Determine the MariaDB version for {location} before applying policy')
 
 
-def _value(value, location):
+def _value(value: str | None, location: str) -> str | None:
+    """Decode a MariaDB option value.
+    Why: Comments and quotes do not belong in the effective value.
+    Args: value is the optional raw assignment and location identifies its source.
+    How: Tokenize quoted words and remove trailing comments.
+    Returns: Decoded text or None for a bare flag. Invalid quotes raise PolicyError.
+    """
     if value is None:
         return None
     try:
@@ -115,12 +196,25 @@ def _value(value, location):
     return ' '.join(tokens).split(' ;', 1)[0].strip()
 
 
-def _under_root(root, path):
+def _under_root(root: Path, path: str | Path) -> Path:
+    """Map an absolute host path into the target filesystem.
+    Why: Offline checks must examine the selected installation.
+    Args: root is the resolved filesystem root and path is an absolute host or mapped path.
+    How: Retain mapped paths and rebase the others once.
+    Returns: Path under the selected root.
+    """
     path = Path(path)
     return path if path.is_relative_to(root) else root / path.relative_to('/')
 
 
-def _option_files(root, mysql_dir, profiles, overlay, version):
+def _option_files(root: Path, mysql_dir: Path, profiles: Iterable[Path], overlay: Mapping[Path, str],
+                  version: str | None) -> list[Option]:
+    """Read server policy in startup order.
+    Why: Validation needs the effective combination of existing and staged files.
+    Args: root identifies the host, mysql_dir holds my.cnf, profiles are fallback paths, overlay holds candidates and version selects groups.
+    How: Visit both primary locations or use profile directories before package setup.
+    Returns: Ordered option records including their sources.
+    """
     primary = mysql_dir / 'my.cnf'
     files = [primary]
     alternate = root / 'etc/my.cnf'
@@ -133,7 +227,14 @@ def _option_files(root, mysql_dir, profiles, overlay, version):
     return [entry for path in files for entry in _read_options(path, root, overlay, version, ())]
 
 
-def _read_options(path, root, overlay, version, chain):
+def _read_options(path: Path, root: Path, overlay: Mapping[Path, str], version: str | None,
+                  chain: tuple[Path, ...]) -> Iterator[Option]:
+    """Expand configuration includes.
+    Why: An included file may override the selected policy.
+    Args: path is the next input, root confines reads, overlay maps staged files, version selects groups and chain tracks ancestors.
+    How: Resolve paths, reject cycles at depth 16 and read sorted directory entries with candidate precedence.
+    Returns: An iterator of file, name, value and location. Unsafe includes raise PolicyError.
+    """
     target = path.resolve()
     if root != Path('/') and not target.is_relative_to(root):
         if not path.is_symlink():
@@ -157,15 +258,21 @@ def _read_options(path, root, overlay, version, chain):
     content = staged if staged is not None else target.read_text()
     for name, value, source in _values(content, path, version):
         if name.startswith('!'):
-            if not Path(value).is_absolute():
+            if not value or not Path(value).is_absolute():
                 raise PolicyError(f'Use an absolute MariaDB include path at {source}')
             yield from _read_options(_under_root(root, value), root, overlay, version, chain)
         else:
             yield path, name, value, source
 
 
-def _effective(options):
-    values = {}
+def _effective(options: Iterable[Option]) -> Settings:
+    """Resolve the last assignment for each setting.
+    Why: Logging flags and their path need separate comparisons.
+    Args: options are in MariaDB read order.
+    How: Normalize positive and negative binlog switches while retaining the source.
+    Returns: Effective settings paired with locations.
+    """
+    values: Settings = {}
     for _, name, value, source in options:
         if name in ('skip_log_bin', 'disable_log_bin'):
             if str(value).lower() not in ('0', 'off', 'false'):
@@ -178,14 +285,28 @@ def _effective(options):
     return values
 
 
-def _int_option(value, source):
+def _int_option(value: str | bool | None, source: str) -> int:
+    """Require an integer option.
+    Why: Missing or ambiguous settings cannot authorize a change.
+    Args: value is the parsed option and source is its location.
+    How: Reject flags and convert numeric text.
+    Returns: Integer value or PolicyError naming the source.
+    """
+    if not isinstance(value, str):
+        raise PolicyError(f'Invalid integer MariaDB option at {source}')
     try:
         return int(value)
     except (ValueError, TypeError) as error:
         raise PolicyError(f'Invalid integer MariaDB option at {source}') from error
 
 
-def _read_opt_in(root):
+def _read_opt_in(root: Path) -> dict[str, int] | None:
+    """Validate explicit binary log enrollment.
+    Why: Enabling logs requires identity, retention and storage bounds.
+    Args: root identifies the installation containing db-policy.json.
+    How: Check the exact JSON keys, positive integers, server limits and recovery window.
+    Returns: Validated settings or None for absence. Invalid input raises PolicyError.
+    """
     path = root / OPT_IN
     if not path.exists():
         return None
@@ -203,15 +324,25 @@ def _read_opt_in(root):
         raise PolicyError(f'Binlog server ID or retention is outside MariaDB limits at {path}')
     if binlog['retention_seconds'] < binlog['recovery_window_seconds']:
         raise PolicyError(f'Binlog retention must cover the recovery window at {path}')
-    return binlog
+    return {key: binlog[key] for key in keys}
 
 
-def _binlog_space(root, options, live, request, *, enabling):
-    datadir = Path(live.get('datadir') or options.get('datadir', ('/var/lib/mysql',))[0])
+def _binlog_space(root: Path, options: Settings, live: Live, request: Mapping[str, int], *,
+                  enabling: bool) -> BinlogSpace:
+    """Check space for the requested retention period.
+    Why: New binary logs must leave disk and inode headroom.
+    Args: root selects the filesystem, options and live locate logs, request supplies bytes per day and seconds, enabling selects enforcement.
+    How: Compare projected bytes plus reserve and 16 inodes with the nearest existing filesystem.
+    Returns: Storage report in bytes and inodes. Insufficient space blocks enrollment.
+    """
+    directory = live.get('datadir') or options.get('datadir', ('/var/lib/mysql', 'default'))[0]
+    if not isinstance(directory, str):
+        raise PolicyError('Binlog opt-in requires an absolute MariaDB datadir')
+    datadir = Path(directory)
     if not datadir.is_absolute():
         raise PolicyError('Binlog opt-in requires an absolute MariaDB datadir')
     log_path = live.get('log_bin_basename') or options.get('log_bin_path', (None,))[0]
-    location = _under_root(root, (datadir / log_path).parent if log_path else datadir)
+    location = _under_root(root, (datadir / log_path).parent if isinstance(log_path, str) and log_path else datadir)
     while not location.exists() and location != root:
         location = location.parent
     space = os.statvfs(location)
@@ -226,11 +357,18 @@ def _binlog_space(root, options, live, request, *, enabling):
             'available_inodes': space.f_favail, 'sufficient': sufficient}
 
 
-def _binlog_settings(root, options, live, origins, request):
+def _binlog_settings(root: Path, options: Settings, live: Live, origins: Mapping[str, str],
+                     request: Mapping[str, int] | None) -> tuple[dict[str, str | int], BinlogSpace | None]:
+    """Reconcile opt-in with existing logging.
+    Why: Retuning must preserve replication identity and recovery history.
+    Args: root selects the host, options are protected settings, live and origins describe SQL state and request is validated opt-in.
+    How: Compare retention, server identity, startup flags and free space before filling gaps.
+    Returns: Missing assignments and optional space report. Conflicts raise PolicyError.
+    """
     if request is None:
         return {}, None
     configured = options.get('log_bin', (None,))[0]
-    wanted = {'server_id': request['server_id'], 'sync_binlog': 1,
+    wanted: dict[str, int | str] = {'server_id': request['server_id'], 'sync_binlog': 1,
               'binlog_expire_logs_seconds': request['retention_seconds']}
     for name, expected in wanted.items():
         if name in options and _int_option(*options[name]) != expected:
@@ -238,7 +376,7 @@ def _binlog_settings(root, options, live, origins, request):
     if 'expire_logs_days' in options:
         days, path = options['expire_logs_days']
         try:
-            matches = float(days) * DAY == request['retention_seconds']
+            matches = isinstance(days, str) and float(days) * DAY == request['retention_seconds']
         except (TypeError, ValueError):
             matches = False
         if not matches:
@@ -262,20 +400,36 @@ def _binlog_settings(root, options, live, origins, request):
             _binlog_space(root, options, live, request, enabling=True))
 
 
-def _backup_exposure(root):
+def _backup_time(candidate: Path) -> datetime | None:
+    """Read one host backup timestamp.
+    Why: Partial and unreadable manifests cannot establish coverage.
+    Args: candidate is a manifest path.
+    How: Check verification scope, database inclusion and timezone.
+    Returns: Aware start time or None when unsuitable.
+    """
+    try:
+        record = json.loads(candidate.read_text())
+        if (record['verification'] == 'structurally_verified' and record['mariadb_required'] is True
+                and 'selected_tenant' not in record):
+            date = datetime.fromisoformat(record['started_at'].replace('Z', '+00:00'))
+            if date.tzinfo is not None:
+                return date
+    except (OSError, KeyError, AttributeError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _backup_exposure(root: Path) -> BackupExposure:
+    """Estimate backup age without binary logging.
+    Why: Operators need the latest verified host recovery point.
+    Args: root selects the backup directory.
+    How: Select the newest eligible start time no later than now.
+    Returns: ISO timestamp and age in seconds, both absent if unknown.
+    """
     now = datetime.now(timezone.utc)
-    stamp = None
     folder = root / 'var/backups/lsctl'
-    for candidate in folder.glob('[!.]*/manifest.json'):
-        try:
-            record = json.loads(candidate.read_text())
-            if (record['verification'] == 'structurally_verified' and record['mariadb_required'] is True
-                    and 'selected_tenant' not in record):
-                date = datetime.fromisoformat(record['started_at'].replace('Z', '+00:00'))
-                if date.tzinfo is not None and date <= now and (stamp is None or date > stamp):
-                    stamp = date
-        except (OSError, KeyError, AttributeError, TypeError, ValueError):
-            continue
+    dates = (_backup_time(path) for path in folder.glob('[!.]*/manifest.json'))
+    stamp = max((date for date in dates if date is not None and date <= now), default=None)
     if stamp is None:
         return {'last_verified_backup': None, 'backup_age_seconds': None}
     return {'last_verified_backup': stamp.isoformat(),
@@ -288,37 +442,47 @@ class DatabasePolicy:
 
     root: Path
     mysql_dir: Path
-    profiles: dict
-    configured: dict
-    flush: int | None
+    profiles: Profiles
+    configured: Settings
+    flush: int
     source: str
-    live: dict
-    origins: dict
+    live: Live
+    origins: Mapping[str, str]
     version: str | None
-    notices: list = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
     emit_flush: bool = False
     apply_flush: bool = False
-    binlog: dict = field(default_factory=dict)
-    binlog_space: dict | None = None
+    binlog: dict[str, int | str] = field(default_factory=dict)
+    binlog_space: BinlogSpace | None = None
     opt_in: bool = False
 
     @property
-    def can_retune(self):
-        """Require proven ownership of every existing profile before changing tuning values."""
+    def can_retune(self) -> bool:
+        """Check ownership across all profiles.
+        Why: Tuning changes affect the whole server.
+        Args: None.
+        How: Allow only managed files and unused paths.
+        Returns: True if every profile permits retuning.
+        """
         return all(owner in ('managed', 'missing') for owner, _ in self.profiles.values())
 
-    def summary(self, current=None, configured=None):
-        """Return actionable desired and observed values, including backup exposure."""
+    def summary(self, current: Live | None = None, configured: Settings | None = None) -> PolicyReport:
+        """Describe desired and observed durability.
+        Why: Pending startup settings must remain distinct from live SQL state.
+        Args: current and configured optionally replace the original live and disk observations.
+        How: Compare flush and logging policy, then report restart needs and backup exposure.
+        Returns: Operator report with unchecked live values represented by None.
+        """
         current = self.live if current is None else current
-        running_log = current.get('log_bin')
+        running_log = _variable(current, 'log_bin')
         configured_values = self.configured if configured is None else configured
-        configured_log = configured_values.get('log_bin', (False,))[0]
+        configured_log = configured_values.get('log_bin', (False,))[0] is True
         desired_log = configured_log or bool(self.binlog.get('log_bin'))
-        disk_flush = configured_values.get(FLUSH, (str(COMMIT_DEFAULT),))[0]
+        disk_flush = configured_values.get(FLUSH, (str(COMMIT_DEFAULT), 'MariaDB default'))
         startup_override = self.origins.get('log_bin') == 'COMMAND-LINE'
         needs_restart = running_log == 'OFF' and configured_log is True and not startup_override
-        return {'flush_target': self.flush, 'flush_source': self.source, 'flush_live': current.get(FLUSH),
-                'flush_configured': int(disk_flush), 'binlog_sync_live': current.get('sync_binlog'),
+        return {'flush_target': self.flush, 'flush_source': self.source, 'flush_live': _variable(current, FLUSH),
+                'flush_configured': _int_option(*disk_flush), 'binlog_sync_live': _variable(current, 'sync_binlog'),
                 'flush_can_apply': self.apply_flush, 'relaxed_write_risk': RELAXED_RISK if
                 2 in (self.flush, _reported_flush(current)) else None,
                 'binlog_live': running_log, 'binlog_configured': configured_log, 'binlog_target': desired_log,
@@ -327,12 +491,17 @@ class DatabasePolicy:
                 'backup_exposure': _backup_exposure(self.root) if running_log == 'OFF' else None,
                 'notices': self.notices}
 
-    def render(self, path, body):
-        """Preserve operator files and interpolate only resolved durability settings."""
+    def render(self, path: Path, body: str) -> str | None:
+        """Render a sealed MariaDB candidate.
+        Why: Historical tuning and operator settings must survive migration.
+        Args: path identifies a resolved profile and body supplies proposed tuning text.
+        How: Keep protected content, insert sorted policy settings and seal the exact result.
+        Returns: Candidate text or None when the file must be left alone.
+        """
         owner, original = self.profiles[path]
         if owner == 'operator' or (owner == 'missing' and not self.can_retune):
             return None
-        lines = dict(self.binlog)
+        lines: dict[str, str | int | None] = dict(self.binlog)
         if self.emit_flush:
             lines[FLUSH] = self.flush
         if owner in ('managed', 'migrated', 'legacy'):
@@ -355,15 +524,50 @@ class DatabasePolicy:
         return seal + _digest(content) + '\n' + content
 
 
-def _reported_flush(live):
-    value = live.get(FLUSH)
-    return int(value) if str(value) in ('0', '1', '2', '3') else None
+def _variable(live: Live, name: str) -> str | None:
+    """Read a textual server variable.
+    Why: The synthetic replica flag is not a SQL value.
+    Args: live is the snapshot and name identifies a server variable.
+    How: Reject a boolean in a text field.
+    Returns: Variable text or None if absent.
+    """
+    value = live.get(name)
+    if isinstance(value, bool):
+        raise PolicyError(f'Invalid MariaDB variable {name}')
+    return value
 
 
-def _flush_target(options, profiles, live, origins):
+def _reported_flush(live: Live) -> int | None:
+    """Read the observed redo flush mode.
+    Why: Only known values can guide activation or rollback.
+    Args: live contains server observations.
+    How: Match supported integer spellings zero through three.
+    Returns: Numeric mode or None for an unknown observation.
+    """
+    value = _variable(live, FLUSH)
+    return int(value) if value is not None and value in ('0', '1', '2', '3') else None
+
+
+def _flush_target(options: Sequence[Option], profiles: Profiles, live: Live,
+                  origins: Mapping[str, str]) -> tuple[int, str, bool, bool]:
+    """Select the effective commit policy.
+    Why: Explicit operator choices outrank generated defaults.
+    Args: options follow startup order, profiles track ownership, live holds variables and origins identifies overrides.
+    How: Compare the last external setting, runtime overrides and historical ownership.
+    Returns: Target mode, provenance and flags permitting file emission and SQL activation.
+    """
     observed = _reported_flush(live)
     flush_options = [entry for entry in options if entry[1] == FLUSH]
-    ownership = lambda entry: profiles.get(entry[0], ('operator',))[0]
+
+    def ownership(entry: Option) -> str:
+        """Find the owner of a flush assignment.
+        Why: Untracked sources belong to the operator.
+        Args: entry is one parsed assignment.
+        How: Look up its file in the resolved profiles.
+        Returns: Ownership class with operator as the fallback.
+        """
+        return profiles.get(entry[0], ('operator', ''))[0]
+
     external = [entry for entry in flush_options if ownership(entry) == 'operator']
     latest = flush_options[-1] if flush_options else None
     owned_match = (latest and ownership(latest) in ('managed', 'migrated')
@@ -376,12 +580,18 @@ def _flush_target(options, profiles, live, origins):
         _, _, value, source = external[-1]
         target = _int_option(value, source)
         return target, source, False, target in (1, 2)
-    if observed not in (None, COMMIT_DEFAULT) and not (latest and ownership(latest) in ('legacy', 'managed', 'migrated')):
+    if observed is not None and observed != COMMIT_DEFAULT and not (latest and ownership(latest) in ('legacy', 'managed', 'migrated')):
         return observed, 'unattributed running MariaDB policy', False, False
     return COMMIT_DEFAULT, 'LeanStack durable default', True, True
 
 
-def _server_version():
+def _server_version() -> str | None:
+    """Probe the installed server series.
+    Why: Versioned groups require a matching major and minor version.
+    Args: None.
+    How: Run the local server version command without reading defaults for at most ten seconds.
+    Returns: Series text or None if unavailable.
+    """
     binary = shutil.which('mariadbd') or shutil.which('mysqld')
     if binary:
         result = subprocess.run([binary, '--no-defaults', '--version'], capture_output=True, text=True, timeout=10)
@@ -391,18 +601,25 @@ def _server_version():
     return None
 
 
-def resolve_policy(root='/', *, mysql_dir=None, paths=None, live=None, origins=None, version=None):
-    """Resolve policy for the target root and the files the caller can edit."""
+def resolve_policy(root: str | os.PathLike[str] = '/', *, mysql_dir: str | Path | None = None,
+                   paths: Sequence[Path] | None = None, live: Live | None = None,
+                   origins: Mapping[str, str] | None = None, version: str | None = None) -> DatabasePolicy:
+    """Resolve durability for one installation without writing.
+    Why: Every configuration writer must honor the same operator policy.
+    Args: root selects the host, mysql_dir and paths override locations, live and origins supply SQL observations and version selects the series.
+    How: Classify profiles, expand includes and reconcile flush policy with optional binlog enrollment.
+    Returns: Resolved policy or PolicyError for unsafe or conflicting inputs.
+    """
     root = Path(root).resolve()
     mysql_dir = Path(mysql_dir or root / 'etc/mysql').absolute()
     if root != Path('/') and not mysql_dir.resolve().is_relative_to(root):
         raise PolicyError(f'MariaDB configuration directory escapes the target root at {mysql_dir}')
     paths = paths or [mysql_dir / folder / PROFILE_NAME for folder in PROFILE_DIRS]
     live, origins = live or {}, origins or {}
-    reported_version = version or live.get('version') or (_server_version() if root == Path('/') else None)
+    reported_version = version or _variable(live, 'version') or (_server_version() if root == Path('/') else None)
     version_match = re.match(r'\d+\.\d+', reported_version or '')
     version = version_match[0] if version_match else None
-    profiles = {}
+    profiles: Profiles = {}
     for path in sorted(set(map(Path, paths)) | {mysql_dir / folder / PROFILE_NAME for folder in PROFILE_DIRS}):
         if not path.parent.resolve().is_relative_to(mysql_dir.resolve()):
             profiles[path] = ('operator', '')
@@ -411,7 +628,7 @@ def resolve_policy(root='/', *, mysql_dir=None, paths=None, live=None, origins=N
         elif path.is_symlink() or not path.is_file():
             profiles[path] = ('operator', '')
         else:
-            original = path.read_text()
+            original = path.read_bytes().decode('utf-8')
             profiles[path] = (_profile_owner(path, original), original)
     options = _option_files(root, mysql_dir, paths, {}, version)
     configured = _effective(options)
@@ -430,8 +647,13 @@ def resolve_policy(root='/', *, mysql_dir=None, paths=None, live=None, origins=N
                           apply_flush=apply, binlog=settings, binlog_space=space, opt_in=request is not None)
 
 
-def default_query(sql):
-    """Run a bounded local administrative MariaDB query without accepting a remote host."""
+def default_query(sql: str) -> list[list[str]] | None:
+    """Run a local administrative statement.
+    Why: Policy activation requires a bounded socket client.
+    Args: sql is a trusted policy query or assignment.
+    How: Run the installed client over a Unix socket with a ten second timeout.
+    Returns: Tabular rows, an empty list for acknowledgement or None on absence or rejection. Timeouts propagate.
+    """
     client = shutil.which('mariadb') or shutil.which('mysql')
     if client is None:
         return None
@@ -443,25 +665,36 @@ def default_query(sql):
     return [line.split('\t') for line in result.stdout.splitlines()]
 
 
-def live_snapshot(query=default_query, *, required=False):
-    """Read effective variables and MariaDB's reported value origins over SQL."""
+def live_snapshot(query: Query = default_query, *, required: bool = False) -> tuple[Live, dict[str, str]]:
+    """Read live SQL variables and their provenance.
+    Why: Overrides and configured replica channels constrain policy changes.
+    Args: query executes local SQL and required enforces readiness.
+    How: Read global variables, origins and MariaDB replica presence.
+    Returns: Live values and origins, empty when optional and unavailable. Missing or invalid required flush data raises PolicyError.
+    """
     rows = query('SHOW GLOBAL VARIABLES;')
     if not rows:
         if required:
             raise PolicyError('MariaDB SQL readiness failed. Verify local administrative socket access.')
         return {}, {}
-    values = {row[0].lower(): row[1] for row in rows if len(row) >= 2}
-    if required and FLUSH not in values:
-        raise PolicyError('MariaDB SQL readiness did not return the commit flush variable')
+    values: dict[str, str | bool] = {row[0].lower(): row[1] for row in rows if len(row) >= 2}
+    if required and _reported_flush(values) is None:
+        raise PolicyError('MariaDB SQL readiness did not return a valid commit flush variable')
     origins = query('SELECT VARIABLE_NAME, GLOBAL_VALUE_ORIGIN FROM information_schema.SYSTEM_VARIABLES;')
-    if 'MariaDB' in values.get('version', ''):
+    if 'MariaDB' in (_variable(values, 'version') or ''):
         replicas = query('SHOW ALL SLAVES STATUS;')
         if replicas is not None:
             values['replica_channels_configured'] = bool(replicas)
     return values, {row[0].lower(): row[1].upper() for row in (origins or []) if len(row) >= 2}
 
 
-def _profile_changes(policy, bodies):
+def _profile_changes(policy: DatabasePolicy, bodies: Mapping[Path, str]) -> dict[str, str]:
+    """Select changed managed profiles.
+    Why: A converged run should avoid publication.
+    Args: policy holds ownership and bodies maps target paths to proposed text.
+    How: Render each eligible file and compare against the original.
+    Returns: Changed text indexed by path string.
+    """
     changes = {}
     for path, body in bodies.items():
         path = Path(path)
@@ -471,8 +704,13 @@ def _profile_changes(policy, bodies):
     return changes
 
 
-def candidate_options(policy, changes):
-    """Validate the resolved policy and active recovery chain against the full include view."""
+def candidate_options(policy: DatabasePolicy, changes: Mapping[str, str]) -> Settings:
+    """Validate the complete candidate policy.
+    Why: A later include can override an otherwise valid file.
+    Args: policy describes the host and changes maps file names to candidate text.
+    How: Overlay the candidates and compare flush, identity, retention and chain settings.
+    Returns: Effective options or PolicyError before publication.
+    """
     overlay = {Path(path): content for path, content in changes.items()}
     options = _effective(_option_files(policy.root, policy.mysql_dir, policy.profiles, overlay, policy.version))
     wanted = options.get(FLUSH, (str(COMMIT_DEFAULT), 'MariaDB default'))
@@ -495,18 +733,24 @@ def candidate_options(policy, changes):
     return options
 
 
-def _check_live_chain(policy, options):
+def _check_live_chain(policy: DatabasePolicy, options: Settings) -> None:
+    """Protect the running binary log chain.
+    Why: An incompatible configuration can break recovery at next startup.
+    Args: policy holds the running identity and options are effective candidates.
+    How: Compare logging source, basename and server ID when logging is active.
+    Returns: None on agreement. Conflicts raise PolicyError.
+    """
     if policy.live.get('log_bin') != 'ON':
         return
-    log = options.get('log_bin', (None,))
+    log = options.get('log_bin', (None, 'MariaDB default'))
     if log[0] is False:
         raise PolicyError(f'Enabled live binary logging conflicts with startup configuration at {log[1]}')
     if log[0] is None and policy.origins.get('log_bin') != 'COMMAND-LINE':
         raise PolicyError('Find the running binary log startup source before editing MariaDB configuration')
     basename = options.get('log_bin_path', (None,))[0]
-    live_basename = policy.live.get('log_bin_basename')
-    if basename and live_basename and not options.get('log_basename'):
-        configured = Path(policy.live.get('datadir') or '/var/lib/mysql') / basename
+    live_basename = _variable(policy.live, 'log_bin_basename')
+    if isinstance(basename, str) and basename and live_basename and not options.get('log_basename'):
+        configured = Path(_variable(policy.live, 'datadir') or '/var/lib/mysql') / basename
         if configured != Path(live_basename):
             raise PolicyError(f'Binary log path conflicts with the running recovery chain at {options["log_bin_path"][1]}')
     server_id = options.get('server_id')
@@ -514,7 +758,13 @@ def _check_live_chain(policy, options):
         raise PolicyError(f'MariaDB server ID conflicts with the running identity at {server_id[1]}')
 
 
-def _verify_live(policy, options, query, start):
+def _verify_live(policy: DatabasePolicy, options: Settings, query: Query, start: bool) -> Live:
+    """Confirm activation against SQL.
+    Why: A successful write alone cannot prove durability.
+    Args: policy holds the target, options describe disk, query executes SQL and start indicates fresh activation.
+    How: Read back startup values or apply a permitted flush change and compare recovery variables.
+    Returns: Verified live variables. Missing acknowledgement or drift raises PolicyError.
+    """
     ready, _ = live_snapshot(query, required=True)
     if policy.apply_flush and _reported_flush(ready) != policy.flush:
         if start or query(f'SET GLOBAL {FLUSH} = {policy.flush};') is None:
@@ -534,10 +784,16 @@ def _verify_live(policy, options, query, start):
     return ready
 
 
-def _recover_live(policy, query, stop):
+def _recover_live(policy: DatabasePolicy, query: Query | None, stop: Callable[[], bool] | None) -> bool:
+    """Restore the prior runtime after failed activation.
+    Why: Disk rollback alone leaves dynamic changes active.
+    Args: policy stores the previous state, query accesses live SQL and stop undoes an installer start.
+    How: Stop a new process or restore the prior flush value and compare recovery variables.
+    Returns: True for verified restoration or no SQL work. Readiness errors propagate.
+    """
     if stop is not None:
         return stop()
-    if not policy.live:
+    if not policy.live or query is None:
         return True
     ready, _ = live_snapshot(query, required=True)
     previous = _reported_flush(policy.live)
@@ -549,8 +805,13 @@ def _recover_live(policy, query, stop):
         ready.get(name) == policy.live.get(name) for name in LIVE_CHAIN if name in policy.live)
 
 
-def open_transaction(root, lock):
-    """Open a private bounded SQL configuration transaction beneath existing recovery storage."""
+def open_transaction(root: str | Path, lock: MaintenanceLock) -> ConfigTransaction:
+    """Open a private database configuration transaction.
+    Why: Each attempt needs distinct recovery evidence.
+    Args: root selects backup storage and lock holds maintenance ownership.
+    How: Create the operation under the existing backup area with a unique ID.
+    Returns: Transaction owned by the caller.
+    """
     from recovery import ConfigTransaction
 
     parent = Path(root) / 'var/backups/lsctl/operations'
@@ -558,39 +819,70 @@ def open_transaction(root, lock):
     return ConfigTransaction(parent / ('mariadb-' + uuid4().hex), lock)
 
 
-def apply_policy(policy, bodies, transaction_factory, *, native, query=None, start=None, stop=None):
-    """Stage and validate before SQL activation. Restore disk and live state on failure."""
+def apply_policy(policy: DatabasePolicy, bodies: Mapping[Path, str],
+                 transaction_factory: Callable[[], ConfigTransaction], *, native: bool, query: Query | None = None,
+                 start: Callable[[], None] | None = None, stop: Callable[[], bool] | None = None) -> PolicyReport:
+    """Publish and verify the resolved policy under maintenance ownership.
+    Why: Configuration and SQL changes must recover together.
+    Args: policy holds the snapshot, bodies proposes profiles, transaction_factory opens the journal, native selects server validation, query runs SQL and start and stop control installation.
+    How: Validate the overlay, stage differences, record prior state and verify activation with rollback on failure.
+    Returns: Policy report and changed paths. Failed activation raises PolicyError with the operation location.
+    """
     from recovery import validate_mariadb_candidates
 
     changes = _profile_changes(policy, bodies)
     options = candidate_options(policy, changes)
     if not changes and start is None and (query is None or not policy.apply_flush
                                          or _reported_flush(policy.live) == policy.flush):
-        return policy.summary(configured=options) | {'changed_files': []}
+        report = policy.summary(configured=options)
+        report['changed_files'] = []
+        return report
     transaction = transaction_factory()
-    transaction.record.update(validation_scope='native-mariadb' if native else 'offline-structure-only',
-                              runtime_scope='live' if query else 'offline')
+    transaction.record['validation_scope'] = 'native-mariadb' if native else 'offline-structure-only'
+    transaction.record['runtime_scope'] = 'live' if query else 'offline'
     transaction.record['mariadb_policy'] = {'flush_before': _reported_flush(policy.live),
                                             'flush_target': policy.flush,
-                                            'log_bin_before': policy.live.get('log_bin')}
+                                            'log_bin_before': _variable(policy.live, 'log_bin')}
     for path, content in changes.items():
         transaction.stage(path, content)
 
-    def native_valid(candidates):
+    def native_valid(candidates: dict[str, str]) -> bool:
+        """Check a candidate or restored configuration.
+        Why: Both generations must satisfy the selected parser.
+        Args: candidates maps active paths to staged files and is empty for restoration.
+        How: Recheck proposed settings and invoke native validation when enabled.
+        Returns: True on acceptance. Policy errors abort publication.
+        """
         if candidates:
             candidate_options(policy, changes)
         return not native or validate_mariadb_candidates(policy.mysql_dir, candidates, transaction.directory).returncode == 0
 
     transaction.validate(native_valid)
     ready = _publish_policy(transaction, policy, options, native_valid, query, start, stop)
-    return policy.summary(ready, options) | {'changed_files': list(changes)}
+    report = policy.summary(ready, options)
+    report['changed_files'] = list(changes)
+    return report
 
 
-def _publish_policy(transaction, policy, options, native_valid, query, start, stop):
+def _publish_policy(transaction: ConfigTransaction, policy: DatabasePolicy, options: Settings,
+                    native_valid: Callable[[dict[str, str]], bool], query: Query | None,
+                    start: Callable[[], None] | None, stop: Callable[[], bool] | None) -> Live:
+    """Coordinate publication and runtime recovery.
+    Why: Live changes can fail even when no file changed.
+    Args: transaction owns publication, policy and options define expected state, native_valid checks restored files, query runs SQL and start and stop control installation.
+    How: Use checked publication and handle SQL-only rollback when no file was attempted.
+    Returns: Observed variables or PolicyError chained to the failed operation.
+    """
     ready = policy.live
     activation_started = False
 
-    def activate():
+    def activate() -> bool:
+        """Activate a published generation once.
+        Why: Rollback also calls this callback after restoring runtime state.
+        Args: None.
+        How: Skip restoration, otherwise start the service if requested and verify available SQL.
+        Returns: True after activation. Service and SQL errors propagate.
+        """
         nonlocal ready, activation_started
         if transaction.record['phase'] == 'restoring_configuration':
             return True  # Recovery validation has already restored live state.
@@ -601,7 +893,13 @@ def _publish_policy(transaction, policy, options, native_valid, query, start, st
             ready = _verify_live(policy, options, query, start is not None)
         return True
 
-    def restore():
+    def restore() -> bool:
+        """Verify recovery after reversing file changes.
+        Why: The previous service and configuration must agree.
+        Args: None.
+        How: Undo attempted activation and revalidate the restored files.
+        Returns: True when both checks succeed.
+        """
         if activation_started and not _recover_live(policy, query, stop):
             return False
         return native_valid({})
@@ -615,8 +913,13 @@ def _publish_policy(transaction, policy, options, native_valid, query, start, st
     return ready
 
 
-def status_lines(report):
-    """Explain runtime and restart state in the existing human-readable operator output."""
+def status_lines(report: PolicyReport) -> list[str]:
+    """Explain durability and restart state.
+    Why: Operators need to distinguish pending settings from active protection.
+    Args: report contains resolved policy and optional tuning results.
+    How: Format observations, risks, failed settings and backup coverage.
+    Returns: Human-readable lines without executing SQL.
+    """
     target, running = report['flush_target'], report['flush_live']
     lines = [f'MariaDB commit flush target {target} ({report["flush_source"]}); live {running or "unchecked"}.']
     if running is not None and str(report['flush_configured']) != str(running):
@@ -636,6 +939,8 @@ def status_lines(report):
         lines.append('MariaDB runtime unchecked. Files require activation before taking effect.')
     if report['binlog_live'] == 'ON' and report['binlog_sync_live'] not in ('1', None):
         lines.append(f'Running binary logs use sync_binlog={report["binlog_sync_live"]}. A host failure can lose binlog events.')
+    if report.get('tuning_failed_live'):
+        lines.append('MariaDB did not acknowledge live tuning for ' + ', '.join(report['tuning_failed_live']) + '.')
     if report.get('pending_startup_settings'):
         lines.append('Static tuning remains pending until a maintenance-window restart.')
     if report['binlog_space']:

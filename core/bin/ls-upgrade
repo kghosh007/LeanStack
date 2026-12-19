@@ -1533,18 +1533,18 @@ class LeanStackUpgrader:
         if live and not self.dry_run and not service:
             raise db_policy.PolicyError('No active MariaDB service identity. Active files remain unchanged.')
         root = Path('/') if mysql_dir == Path('/etc/mysql') else Path(os.environ.get('LEANSTACK_ROOT') or mysql_dir)
-        values, origins = db_policy.live_snapshot(required=True) if service else ({}, {})  # type: ignore[no-untyped-call]  # Legacy DB policy API.
+        values, origins = db_policy.live_snapshot(required=True) if service else ({}, {})
         paths = [mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS] if (
             directory.name in db_policy.PROFILE_DIRS) else [path]
-        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)  # type: ignore[no-untyped-call]  # Legacy DB policy API.
+        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)
         if service and policy.can_retune:
             from capacity import guard_tuning
             guard_tuning(root, Path(self.db_file), database=content)
-        report = policy.summary() if self.dry_run else db_policy.apply_policy(  # type: ignore[no-untyped-call]  # Legacy DB policy API.
+        report = policy.summary() if self.dry_run else db_policy.apply_policy(
             policy, dict.fromkeys(paths, content), lambda: self._configuration_transaction(
                 'mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live),
             native=native, query=db_policy.default_query if service else None)
-        for line in db_policy.status_lines(report):  # type: ignore[no-untyped-call]  # Legacy DB policy API.
+        for line in db_policy.status_lines(report):
             self.log(line, Colors.YELLOW)
         return True
 

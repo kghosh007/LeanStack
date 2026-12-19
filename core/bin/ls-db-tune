@@ -18,14 +18,73 @@ import argparse
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import TypedDict
 
-for directory in (Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib'), Path('/etc/lsctl/lib')):
-    if (directory / 'db_policy.py').is_file():
-        sys.path.insert(0, str(directory))
-        break
+sys.path.insert(0, next((str(directory) for directory in (
+    Path(__file__).resolve().parent.parent / 'lib', Path('/opt/leanstack/core/lib')
+) if (directory / 'db_policy.py').is_file()), '/etc/lsctl/lib'))
 import db_policy
 from maintenance import MaintenanceBusy, MaintenanceLock
+
+Tuning = dict[str, str | int]
+
+
+class Hardware(TypedDict):
+    ram_mb: int
+    cores: int
+    is_nvme: bool
+    is_rotational: bool
+    disk_type: str
+
+
+class Fragment(TypedDict):
+    schema: str
+    table: str
+    data_free: int
+    data_length: int
+    index_length: int
+
+
+class Analysis(TypedDict):
+    score: int
+    version: str
+    is_live: bool
+    checks: list[dict[str, str]]
+    recommendations: list[str]
+    ideal_tuning: Tuning
+    fragmented_tables: list[Fragment]
+    durability: db_policy.PolicyReport
+
+
+class OptionSize(TypedDict):
+    option_name: str
+    bytes: int
+
+
+class FormattedOption(OptionSize):
+    formatted: str
+
+
+class OptionTotals(TypedDict):
+    schema: str
+    table: str
+    autoload_bytes: int
+    autoload_count: int
+    total_bytes: int
+    total_count: int
+
+
+class OptionSample(OptionTotals):
+    top_options: list[OptionSize]
+
+
+class AutoloadReport(OptionTotals):
+    autoload_bytes_formatted: str
+    total_bytes_formatted: str
+    health: str
+    health_label: str
+    top_options: list[FormattedOption]
+
 
 # ANSI Colors & Formatting
 class Colors:
@@ -39,7 +98,12 @@ class Colors:
     RESET = "\033[0m"
 
 def format_bytes(b: int) -> str:
-    """Converts bytes to human readable string (KB, MB, GB)."""
+    """Format a byte count.
+    Why: Reports need compact sizes.
+    Args: b is a byte count.
+    How: Choose a binary unit and round larger sizes to one decimal.
+    Returns: Text in B, KB, MB or GB.
+    """
     if b >= 1024 ** 3:
         return f"{round(b / (1024 ** 3), 1)}GB"
     elif b >= 1024 ** 2:
@@ -48,8 +112,13 @@ def format_bytes(b: int) -> str:
         return f"{round(b / 1024, 1)}KB"
     return f"{b}B"
 
-def parse_size_to_mb(val: Any) -> int:
-    """Parses human-readable size string (e.g. '512M', '2G', '64K', or bytes integer) to MB."""
+def parse_size_to_mb(val: int | float | str) -> int:
+    """Read a tuning size in MiB.
+    Why: Hardware comparisons use a common unit.
+    Args: val is a byte count or a K, M or G size.
+    How: Scale by powers of 1024 and truncate fractions.
+    Returns: Whole MiB with a 512 MiB fallback for unreadable bare values.
+    """
     if isinstance(val, (int, float)):
         return max(1, int(val // (1024 * 1024)))
     s = str(val).strip().upper()
@@ -68,8 +137,13 @@ def parse_size_to_mb(val: Any) -> int:
     except Exception:
         return 512
 
-def parse_size_to_bytes(val: Any) -> int:
-    """Parses human-readable size string to bytes."""
+def parse_size_to_bytes(val: int | float | str) -> int:
+    """Read a tuning size in bytes.
+    Why: SQL assignments require numeric byte counts.
+    Args: val is a byte count or a K, M or G size.
+    How: Scale by powers of 1024 and truncate fractions.
+    Returns: Whole bytes or zero for unreadable bare values.
+    """
     if isinstance(val, (int, float)):
         return int(val)
     s = str(val).strip().upper()
@@ -88,11 +162,21 @@ def parse_size_to_bytes(val: Any) -> int:
         return 0
 
 def strip_ansi(text: str) -> str:
-    """Strips ANSI escape sequences from text for accurate visual width measurement."""
+    """Remove terminal styling.
+    Why: Control codes do not occupy columns.
+    Args: text is a colored report fragment.
+    How: Strip ANSI control sequences with a regular expression.
+    Returns: Unstyled text.
+    """
     return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', text)
 
 def box_row(content: str, width: int = 72) -> str:
-    """Formats content inside vertical box borders with exact visual width padding."""
+    """Pad one report row.
+    Why: Styled reports need aligned borders.
+    Args: content is the row text and width is the minimum interior character count.
+    How: Measure unstyled text and append spaces between borders.
+    Returns: One bordered line without a newline.
+    """
     vis_len = len(strip_ansi(content))
     pad = max(0, width - vis_len)
     return f"│{content}{' ' * pad}│"
@@ -100,7 +184,13 @@ def box_row(content: str, width: int = 72) -> str:
 class HostProbe:
     """Probes host hardware resources (RAM, CPU cores, Storage type, NVMe)."""
     @staticmethod
-    def get_hardware() -> Dict[str, Any]:
+    def get_hardware() -> Hardware:
+        """Probe host resources.
+        Why: Tuning estimates depend on RAM, cores and storage.
+        Args: None.
+        How: Read procfs, CPU count and block device hints with conservative fallbacks.
+        Returns: Memory in MiB, logical cores and disk classification.
+        """
         ram_mb = 2048
         if os.path.exists("/proc/meminfo"):
             try:
@@ -188,11 +278,23 @@ class HostProbe:
 
 class MariaDBLiveCollector:
     """Collects real-time performance telemetry from MariaDB / MySQL server."""
-    def __init__(self, socket_path: Optional[str] = None):
+    def __init__(self, socket_path: str | None = None) -> None:
+        """Prepare a local SQL collector.
+        Why: Audits can run without an installed database.
+        Args: socket_path optionally selects a Unix socket.
+        How: Discover the local client and any unspecified socket.
+        Returns: None. Unavailable tools remain unset.
+        """
         self.socket_path = socket_path or self._find_socket()
         self.cli_cmd = self._find_cli()
 
-    def _find_socket(self) -> Optional[str]:
+    def _find_socket(self) -> str | None:
+        """Find a local database socket path.
+        Why: The server can use different runtime directories.
+        Args: None.
+        How: Check known locations in preference order.
+        Returns: First existing path or None to use client defaults.
+        """
         candidates = [
             "/run/mysqld/mysqld.sock",
             "/var/run/mysqld/mysqld.sock",
@@ -203,14 +305,26 @@ class MariaDBLiveCollector:
                 return c
         return None
 
-    def _find_cli(self) -> Optional[str]:
+    def _find_cli(self) -> str | None:
+        """Locate the SQL client.
+        Why: MariaDB and MySQL package names differ.
+        Args: None.
+        How: Search PATH in MariaDB preference order.
+        Returns: Client path or None when unavailable.
+        """
         for bin_name in ["mariadb", "mysql"]:
             p = shutil.which(bin_name)
             if p:
                 return p
         return None
 
-    def query(self, sql: str) -> Optional[List[List[str]]]:
+    def query(self, sql: str) -> list[list[str]] | None:
+        """Execute one local SQL statement.
+        Why: Collection and tuning need to distinguish failure from an empty acknowledgement.
+        Args: sql is the requested statement.
+        How: Run a socket client in batch mode with a ten second timeout and split successful rows.
+        Returns: Rows, an empty acknowledgement or None when the command fails.
+        """
         if not self.cli_cmd:
             return None
         cmd = [self.cli_cmd, "--protocol=socket", "--batch", "--skip-column-names"]
@@ -220,15 +334,18 @@ class MariaDBLiveCollector:
         try:
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
             if res.returncode == 0:
-                rows = []
-                for line in res.stdout.strip().splitlines():
-                    rows.append(line.split("\t"))
-                return rows
-        except Exception:
-            pass
+                return [line.split("\t") for line in res.stdout.splitlines()]
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            return None
         return None
 
-    def get_key_value_map(self, sql: str) -> Dict[str, str]:
+    def get_key_value_map(self, sql: str) -> dict[str, str]:
+        """Index status or variable rows.
+        Why: The analyzer reads counters by name.
+        Args: sql selects names and values.
+        How: Use the first two columns with an empty value for a missing second column.
+        Returns: String map, empty on failure.
+        """
         rows = self.query(sql)
         res = {}
         if rows:
@@ -239,9 +356,12 @@ class MariaDBLiveCollector:
                     res[r[0]] = ""
         return res
 
-    def collect(self) -> Tuple[bool, Dict[str, str], Dict[str, str], List[Dict[str, Any]]]:
-        """
-        Returns (is_live, status_vars, global_vars, fragmented_tables)
+    def collect(self) -> tuple[bool, dict[str, str], dict[str, str], list[Fragment]]:
+        """Collect a live tuning snapshot.
+        Why: Partial telemetry must not be treated as a live server.
+        Args: None.
+        How: Require status and variables, then read up to ten tables with over 5 MiB free.
+        Returns: Availability, counters, variables and fragmented tables with byte counts.
         """
         if not self.socket_path or not os.path.exists(self.socket_path):
             self.socket_path = self._find_socket()
@@ -259,7 +379,7 @@ class MariaDBLiveCollector:
             "ORDER BY data_free DESC LIMIT 10;"
         )
         frag_rows = self.query(frag_sql) or []
-        frag_tables = []
+        frag_tables: list[Fragment] = []
         for r in frag_rows:
             if len(r) >= 5:
                 try:
@@ -281,7 +401,14 @@ class DatabaseTuningAnalyzer:
     Performs deterministic and telemetry-based performance auditing,
     scoring, and actionable recommendation generation.
     """
-    def __init__(self, hardware: Dict[str, Any], is_live: bool, status: Dict[str, str], variables: Dict[str, str], fragmented_tables: List[Dict[str, Any]], policy=None):
+    def __init__(self, hardware: Hardware, is_live: bool, status: dict[str, str], variables: dict[str, str],
+                 fragmented_tables: list[Fragment], policy: db_policy.DatabasePolicy | None = None) -> None:
+        """Prepare one database audit.
+        Why: The score must use the selected host policy.
+        Args: hardware holds resource limits, is_live indicates SQL readiness, status and variables hold telemetry, fragmented_tables lists reclaimable space and policy optionally supplies resolved settings.
+        How: Store observations, resolve missing policy and initialize the score to 100.
+        Returns: None.
+        """
         self.hw = hardware
         self.is_live = is_live
         self.status = status
@@ -289,24 +416,41 @@ class DatabaseTuningAnalyzer:
         self.frag_tables = fragmented_tables
         self.policy = policy or db_policy.resolve_policy(os.environ.get("LEANSTACK_ROOT") or "/", live=variables)
         self.score = 100
-        self.checks: List[Dict[str, Any]] = []
-        self.recommendations: List[str] = []
-        self.tuning_actions: Dict[str, Any] = {}
+        self.checks: list[dict[str, str]] = []
+        self.recommendations: list[str] = []
+        self.tuning_actions: Tuning = {}
 
     def get_status_int(self, key: str, default: int = 0) -> int:
+        """Read a numeric status counter.
+        Why: Incomplete telemetry should not break scoring.
+        Args: key selects the counter and default supplies a fallback.
+        How: Convert the observed value to an integer.
+        Returns: Counter or default on missing or invalid data.
+        """
         try:
             return int(self.status.get(key, default))
         except (ValueError, TypeError):
             return default
 
     def get_var_int(self, key: str, default: int = 0) -> int:
+        """Read a numeric server variable.
+        Why: Some variables are unavailable on older versions.
+        Args: key selects the variable and default supplies a fallback.
+        How: Convert its text to an integer.
+        Returns: Value or default on missing or invalid data.
+        """
         try:
             return int(self.vars.get(key, default))
         except (ValueError, TypeError):
             return default
 
-    def _check_durability(self):
-        report = self.policy.summary()
+    def _check_durability(self, report: db_policy.PolicyReport) -> None:
+        """Score commit durability.
+        Why: A deliberate operator override must not trigger an automatic reset.
+        Args: report holds resolved and observed flush modes.
+        How: Record a warning and deduct 15 points only for an actionable mismatch.
+        Returns: None. Updates checks and recommendations in place.
+        """
         target, observed = report['flush_target'], report['flush_live']
         mismatch = observed is not None and str(observed) != str(target) and report['flush_can_apply']
         self.checks.append({
@@ -319,7 +463,13 @@ class DatabaseTuningAnalyzer:
             self.recommendations.append(f'Apply the resolved commit policy {db_policy.FLUSH} = {target}.')
             self.score -= 15
 
-    def analyze(self) -> Dict[str, Any]:
+    def analyze(self) -> Analysis:
+        """Build an audit and proposed tuning profile.
+        Why: Dry runs and live tuning need consistent recommendations.
+        Args: None.
+        How: Derive hardware targets, compare telemetry, score risks and include the durability report.
+        Returns: Score from zero to 100, checks, proposed settings and observed table data.
+        """
         hw = self.hw
         ram_mb = hw["ram_mb"]
         cores = hw["cores"]
@@ -448,7 +598,6 @@ class DatabaseTuningAnalyzer:
         # Evaluate Buffer Pool Sizing against hardware RAM
         bp_diff = cur_bp_mb - ideal_bp_mb
         is_bp_undersized = cur_bp_mb < ideal_bp_mb - 128
-        is_bp_oversized = cur_bp_mb > ideal_bp_mb + 128
 
         if abs(bp_diff) <= 128:
             self.checks.append({
@@ -554,7 +703,8 @@ class DatabaseTuningAnalyzer:
             self.recommendations.append("Set transaction_isolation = READ-COMMITTED to eliminate InnoDB next-key gap locks.")
             self.score -= 15
 
-        self._check_durability()
+        durability = self.policy.summary()
+        self._check_durability(durability)
 
         # 5. In-Memory Sorting & Sort Merge Passes
         sort_merges = self.get_status_int("Sort_merge_passes", 0)
@@ -621,9 +771,6 @@ class DatabaseTuningAnalyzer:
             })
 
         # 6. Table Open Cache & CPU Partitioning
-        open_tbls = self.get_status_int("Open_tables", 0)
-        opened_tbls = self.get_status_int("Opened_tables", 0)
-        cur_tbl_cache = self.get_var_int("table_open_cache", 4096)
         cur_tbl_inst = self.get_var_int("table_open_cache_instances", ideal_table_inst)
 
         # In MariaDB 10.2+, table cache partitioning is dynamically managed and auto-partitioned by the engine.
@@ -852,10 +999,17 @@ class DatabaseTuningAnalyzer:
             "checks": self.checks,
             "recommendations": self.recommendations,
             "ideal_tuning": self.tuning_actions,
+            "durability": durability,
             "fragmented_tables": self.frag_tables
         }
 
-    def render_report(self, analysis: Dict[str, Any]) -> str:
+    def render_report(self, analysis: Analysis) -> str:
+        """Render the terminal audit.
+        Why: Operators need a readable summary of the proposed changes.
+        Args: analysis is a completed audit.
+        How: Format score, checks, recommendations and hardware targets.
+        Returns: Multiline text with ANSI styling.
+        """
         score = analysis["score"]
         if score >= 90:
             score_color = Colors.GREEN
@@ -939,49 +1093,54 @@ class DatabaseTuningAnalyzer:
         return "\n".join(lines)
 
 
-def _dynamic_tuning(ideal, collector):
-    applied_live = []
-    failed_live = []
-    if collector is not None:
-        dynamic_specs = [
-            ("innodb_buffer_pool_size", parse_size_to_bytes(ideal.get("innodb_buffer_pool_size", "512M")), f"{ideal.get('innodb_buffer_pool_size')} ({parse_size_to_bytes(ideal.get('innodb_buffer_pool_size', '512M'))} bytes)"),
-            ("table_open_cache", ideal.get("table_open_cache", 4096), str(ideal.get("table_open_cache", 4096))),
-            ("max_connections", ideal.get("max_connections", 300), str(ideal.get("max_connections", 300))),
-            ("innodb_io_capacity", ideal.get("innodb_io_capacity", 2000), f"{ideal.get('innodb_io_capacity', 2000)} IOPS"),
-            ("innodb_io_capacity_max", ideal.get("innodb_io_capacity_max", 4000), f"{ideal.get('innodb_io_capacity_max', 4000)} IOPS"),
-            ("innodb_flush_neighbors", ideal.get("innodb_flush_neighbors", 0), str(ideal.get("innodb_flush_neighbors", 0))),
-            ("sort_buffer_size", parse_size_to_bytes(ideal.get("sort_buffer_size", "2M")), f"{ideal.get('sort_buffer_size')} ({parse_size_to_bytes(ideal.get('sort_buffer_size', '2M'))} bytes)"),
-            ("join_buffer_size", parse_size_to_bytes(ideal.get("join_buffer_size", "2M")), f"{ideal.get('join_buffer_size')} ({parse_size_to_bytes(ideal.get('join_buffer_size', '2M'))} bytes)"),
-            ("read_buffer_size", parse_size_to_bytes(ideal.get("read_buffer_size", "512K")), f"{ideal.get('read_buffer_size', '512K')} ({parse_size_to_bytes(ideal.get('read_buffer_size', '512K'))} bytes)"),
-            ("read_rnd_buffer_size", parse_size_to_bytes(ideal.get("read_rnd_buffer_size", "1M")), f"{ideal.get('read_rnd_buffer_size')} ({parse_size_to_bytes(ideal.get('read_rnd_buffer_size', '1M'))} bytes)"),
-            ("aria_sort_buffer_size", parse_size_to_bytes(ideal.get("aria_sort_buffer_size", "32M")), f"{ideal.get('aria_sort_buffer_size', '32M')} ({parse_size_to_bytes(ideal.get('aria_sort_buffer_size', '32M'))} bytes)"),
-            ("table_definition_cache", ideal.get("table_definition_cache", 2048), str(ideal.get("table_definition_cache", 2048))),
-            ("thread_cache_size", 128, "128"),
-            ("tmp_table_size", parse_size_to_bytes(ideal.get("tmp_table_size", "64M")), f"64M ({parse_size_to_bytes('64M')} bytes)"),
-            ("max_heap_table_size", parse_size_to_bytes(ideal.get("max_heap_table_size", "64M")), f"64M ({parse_size_to_bytes('64M')} bytes)"),
-        ]
+def _dynamic_tuning(ideal: Tuning, collector: MariaDBLiveCollector) -> tuple[dict[str, str], list[str]]:
+    """Apply supported live performance settings.
+    Why: Rejected assignments must remain visible without printing SQL errors.
+    Args: ideal contains calculated settings and collector runs local SQL.
+    How: Try both isolation names, convert buffer sizes to bytes and record each acknowledgement.
+    Returns: Acknowledged assignments and names of unconfirmed settings.
+    """
+    applied: dict[str, str] = {}
+    failed: list[str] = []
+    for name in ("transaction_isolation", "tx_isolation"):
+        if collector.query(f"SET GLOBAL {name} = 'READ-COMMITTED';") is not None:
+            applied[name] = "'READ-COMMITTED'"
+            break
+    else:
+        failed.append("transaction_isolation")
 
-        tx_iso = "READ-COMMITTED"
-        for tx_name in ["transaction_isolation", "tx_isolation"]:
-            try:
-                res = collector.query(f"SET GLOBAL {tx_name} = '{tx_iso}';")
-                if res is not None:
-                    applied_live.append((tx_name, f"'{tx_iso}'", tx_iso))
-                    break
-            except Exception:
-                pass
+    dynamic = {
+        "innodb_buffer_pool_size": parse_size_to_bytes(ideal.get("innodb_buffer_pool_size", "512M")),
+        "table_open_cache": ideal.get("table_open_cache", 4096),
+        "max_connections": ideal.get("max_connections", 300),
+        "innodb_io_capacity": ideal.get("innodb_io_capacity", 2000),
+        "innodb_io_capacity_max": ideal.get("innodb_io_capacity_max", 4000),
+        "innodb_flush_neighbors": ideal.get("innodb_flush_neighbors", 0),
+        "sort_buffer_size": parse_size_to_bytes(ideal.get("sort_buffer_size", "2M")),
+        "join_buffer_size": parse_size_to_bytes(ideal.get("join_buffer_size", "2M")),
+        "read_buffer_size": parse_size_to_bytes(ideal.get("read_buffer_size", "512K")),
+        "read_rnd_buffer_size": parse_size_to_bytes(ideal.get("read_rnd_buffer_size", "1M")),
+        "aria_sort_buffer_size": parse_size_to_bytes(ideal.get("aria_sort_buffer_size", "32M")),
+        "table_definition_cache": ideal.get("table_definition_cache", 2048),
+        "thread_cache_size": 128,
+        "tmp_table_size": parse_size_to_bytes(ideal.get("tmp_table_size", "64M")),
+        "max_heap_table_size": parse_size_to_bytes(ideal.get("max_heap_table_size", "64M")),
+    }
+    for name, value in dynamic.items():
+        if collector.query(f"SET GLOBAL {name} = {value};") is None:
+            failed.append(name)
+        else:
+            applied[name] = str(value)
+    return applied, failed
 
-        for var_name, var_val, human_str in dynamic_specs:
-            try:
-                res = collector.query(f"SET GLOBAL {var_name} = {var_val};")
-                if res is not None:
-                    applied_live.append((var_name, str(var_val), human_str))
-            except Exception as e:
-                failed_live.append((var_name, str(e)))
-    return applied_live, failed_live
 
-
-def _tuning_body(ideal):
+def _tuning_body(ideal: Tuning) -> str:
+    """Render the performance profile.
+    Why: Durability assignments belong to the shared policy writer.
+    Args: ideal holds the selected hardware targets.
+    How: Interpolate performance values into the historical server sections.
+    Returns: Unsealed MariaDB configuration text.
+    """
     return f"""[mysqld]
 # ==============================================================================
 # LeanStack MariaDB High-QPS Tuning Profile (Auto-Tuned by ls-db-tune)
@@ -1080,8 +1239,13 @@ innodb_flush_neighbors         = {ideal['innodb_flush_neighbors']}
 """
 
 
-def _static_tuning(ideal, current_vars):
-    # Check whether static variables require a server restart
+def _static_tuning(ideal: Tuning, current_vars: db_policy.Live) -> list[str]:
+    """Identify settings pending startup.
+    Why: A live retune must not restart the server.
+    Args: ideal contains targets and current_vars supplies SQL observations.
+    How: Compare sizes and startup values while allowing automatic cache partitioning.
+    Returns: Reasons for a maintenance restart or an empty list.
+    """
     static_reasons = []
     if current_vars:
         # MariaDB dynamically auto-partitions and manages table_open_cache_instances (e.g., 3 on 4 vCPUs).
@@ -1111,7 +1275,7 @@ def _static_tuning(ideal, current_vars):
         if cur_aria_page and ideal_aria_page and abs(cur_aria_page - ideal_aria_page) > 16 * 1024 * 1024:
             static_reasons.append(f"aria_pagecache_buffer_size: {format_bytes(cur_aria_page)} -> {format_bytes(ideal_aria_page)}")
 
-        if current_vars.get("performance_schema", "").upper() == "ON":
+        if str(current_vars.get("performance_schema", "")).upper() == "ON":
             static_reasons.append("performance_schema: ON -> OFF")
 
         if str(current_vars.get("query_cache_type", "0")) != "0":
@@ -1120,9 +1284,16 @@ def _static_tuning(ideal, current_vars):
     return static_reasons
 
 
-def apply_optimizations(ideal, conf_dir='/etc/mysql/mariadb.conf.d', collector=None, current_vars=None,
-                        show_log=True, *, lock=None, policy=None):
-    """Validate tuning files, confirm live commit policy and leave static changes for maintenance."""
+def apply_optimizations(ideal: Tuning, conf_dir: str | Path = '/etc/mysql/mariadb.conf.d',
+                        collector: MariaDBLiveCollector | None = None, current_vars: dict[str, str] | None = None,
+                        show_log: bool = True, *, lock: MaintenanceLock | None = None,
+                        policy: db_policy.DatabasePolicy | None = None) -> db_policy.PolicyReport:
+    """Publish a validated profile and apply permitted live changes.
+    Why: The CLI and compatibility alias must share maintenance and capacity checks.
+    Args: ideal contains targets, conf_dir selects profiles, collector and current_vars supply SQL state, show_log enables output, lock and policy optionally supply the caller's lease and resolution.
+    How: Hold maintenance ownership, check capacity, publish through the policy transaction and report deferred or unconfirmed tuning.
+    Returns: Policy report. Publication errors propagate with recovery context.
+    """
     directory = Path(conf_dir).resolve()
     path = directory / db_policy.PROFILE_NAME
     mysql_dir = directory.parent if directory.name in db_policy.PROFILE_DIRS else directory
@@ -1130,14 +1301,14 @@ def apply_optimizations(ideal, conf_dir='/etc/mysql/mariadb.conf.d', collector=N
     root = Path(os.environ.get('LEANSTACK_ROOT') or ('/' if native else mysql_dir))
     paths = ([mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS]
              if directory.name in db_policy.PROFILE_DIRS else [path])
-    query = collector.query if collector and getattr(collector, 'cli_cmd', None) else None
-    if policy is None:
-        values, origins = db_policy.live_snapshot(query) if query else ({}, {})
-        policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths,
-                                          live=values, origins=origins)
-    query = query if policy.live else None
-    body = _tuning_body(ideal)
     with nullcontext(lock) if lock is not None else MaintenanceLock(test_root=None if native else root) as owner:
+        query = collector.query if collector and getattr(collector, 'cli_cmd', None) else None
+        if policy is None:
+            values, origins = db_policy.live_snapshot(query) if query else ({}, {})
+            policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths,
+                                              live=values, origins=origins)
+        query = query if policy.live else None
+        body = _tuning_body(ideal)
         if policy.can_retune:
             from capacity import guard_tuning
             registry = Path(os.environ.get('LEANSTACK_DB') or root / 'var/lib/lsctl/sites.db')
@@ -1147,10 +1318,8 @@ def apply_optimizations(ideal, conf_dir='/etc/mysql/mariadb.conf.d', collector=N
         report = db_policy.apply_policy(policy, dict.fromkeys(paths, body),
                                         lambda: db_policy.open_transaction(root, owner), native=native, query=query)
         # Preserve live tuning on a host with unowned configuration until the operator reconciles it.
-        if query and policy.can_retune:
-            applied, failed = _dynamic_tuning(ideal, collector)
-            report['tuning_applied_live'] = {name: value for name, value, _ in applied}
-            report['tuning_failed_live'] = [name for name, _ in failed]
+        if query and collector is not None and policy.can_retune:
+            report['tuning_applied_live'], report['tuning_failed_live'] = _dynamic_tuning(ideal, collector)
     pending = _static_tuning(ideal, current_vars or policy.live)
     if pending and policy.can_retune:
         report['pending_startup_settings'] = pending
@@ -1164,8 +1333,13 @@ def apply_optimizations(ideal, conf_dir='/etc/mysql/mariadb.conf.d', collector=N
 apply_tuning_profile = apply_optimizations
 
 
-def run_table_optimization(collector: MariaDBLiveCollector, fragmented: List[Dict[str, Any]]):
-    """Runs OPTIMIZE TABLE on fragmented tenant tables."""
+def run_table_optimization(collector: MariaDBLiveCollector, fragmented: list[Fragment]) -> None:
+    """Request table maintenance.
+    Why: The operator explicitly selected optimization.
+    Args: collector runs SQL and fragmented lists tables with free bytes.
+    How: Submit one OPTIMIZE statement per table and print progress.
+    Returns: None.
+    """
     if not fragmented:
         print(f"\n{Colors.GREEN}✔ No fragmented tables requiring optimization.{Colors.RESET}")
         return
@@ -1189,12 +1363,25 @@ class WPAutoloadAnalyzer:
     - 800 KB - 1200 KB: Warning (moderate bloat, review large options)
     - > 1200 KB: Critical (excessive memory spikes, TTFB degradation)
     """
-    def __init__(self, collector: Optional[MariaDBLiveCollector] = None, target_db: Optional[str] = None, mock_data: Optional[List[Dict[str, Any]]] = None):
+    def __init__(self, collector: MariaDBLiveCollector | None = None, target_db: str | None = None,
+                 mock_data: list[OptionSample] | None = None) -> None:
+        """Configure the autoload audit.
+        Why: A caller may restrict analysis to one schema or supply offline observations.
+        Args: collector optionally runs SQL, target_db selects a database and mock_data provides measurements.
+        How: Retain the selected inputs without executing SQL.
+        Returns: None.
+        """
         self.collector = collector
         self.target_db = target_db
         self.mock_data = mock_data
 
-    def analyze(self) -> List[Dict[str, Any]]:
+    def analyze(self) -> list[AutoloadReport]:
+        """Measure WordPress autoload data.
+        Why: Large autoloaded options increase per-request memory demand.
+        Args: None.
+        How: Read counts, byte totals and up to ten largest options per matching table or use supplied measurements.
+        Returns: Per-table reports or an empty list without a collector or matching data.
+        """
         if self.mock_data is not None:
             return self._process_data(self.mock_data)
 
@@ -1215,7 +1402,7 @@ class WPAutoloadAnalyzer:
             )
 
         tables = self.collector.query(schemas_query) or []
-        raw_items = []
+        raw_items: list[OptionSample] = []
         for row in tables:
             if len(row) < 2:
                 continue
@@ -1248,14 +1435,9 @@ class WPAutoloadAnalyzer:
                 f"ORDER BY sz DESC LIMIT 10;"
             )
             top_res = self.collector.query(top_query) or []
-            top_options = []
-            for tr in top_res:
-                if len(tr) >= 2:
-                    top_options.append({
-                        "option_name": tr[0],
-                        "bytes": int(tr[1])
-                    })
-
+            top_options: list[OptionSize] = [
+                {"option_name": tr[0], "bytes": int(tr[1])} for tr in top_res if len(tr) >= 2
+            ]
             raw_items.append({
                 "schema": schema,
                 "table": table,
@@ -1268,8 +1450,14 @@ class WPAutoloadAnalyzer:
 
         return self._process_data(raw_items)
 
-    def _process_data(self, raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        results = []
+    def _process_data(self, raw_items: list[OptionSample]) -> list[AutoloadReport]:
+        """Classify autoload measurements.
+        Why: Collected and offline data must use the same thresholds.
+        Args: raw_items holds counts, sizes in bytes and large option names.
+        How: Compare autoload size against 800 and 1200 KiB and format sizes.
+        Returns: Reports containing labels, totals and formatted options.
+        """
+        results: list[AutoloadReport] = []
         for item in raw_items:
             al_bytes = int(item.get("autoload_bytes", 0))
             al_count = int(item.get("autoload_count", 0))
@@ -1287,7 +1475,7 @@ class WPAutoloadAnalyzer:
                 health = "critical"
                 label = "CRITICAL (>1200KB)"
 
-            top_opts = []
+            top_opts: list[FormattedOption] = []
             for tr in item.get("top_options", []):
                 opt_sz = int(tr.get("bytes", 0))
                 top_opts.append({
@@ -1311,7 +1499,13 @@ class WPAutoloadAnalyzer:
             })
         return results
 
-    def render_report(self, results: List[Dict[str, Any]]) -> str:
+    def render_report(self, results: list[AutoloadReport]) -> str:
+        """Render autoload audit results.
+        Why: Operators need table names and sizes without option values.
+        Args: results contains one report per measured table.
+        How: Format health labels, counts and largest option names.
+        Returns: Multiline terminal output including an empty-state message.
+        """
         lines = []
         lines.append("┌" + "─" * 72 + "┐")
         lines.append(box_row(f"{Colors.BOLD}{Colors.CYAN}       WORDPRESS AUTOLOAD OPTIONS HEALTH & BLOAT AUDITOR        {Colors.RESET}"))
@@ -1362,8 +1556,13 @@ class WPAutoloadAnalyzer:
         return "\n".join(lines)
 
 
-def run_external_mysqltuner():
-    """Executes external mysqltuner perl utility if present, or provides instructions to install."""
+def run_external_mysqltuner() -> bool:
+    """Launch the optional external MySQLTuner utility.
+    Why: The explicit compatibility command supports an independent audit.
+    Args: None.
+    How: Locate the executable, try package installation as root when absent and launch it when found.
+    Returns: True if launched regardless of child exit status, otherwise False.
+    """
     mt_bin = shutil.which("mysqltuner")
     if not mt_bin:
         # If running as root, attempt auto-install via apt
@@ -1390,7 +1589,13 @@ def run_external_mysqltuner():
         return False
 
 
-def main():
+def main() -> int:
+    """Dispatch the database tuning CLI.
+    Why: Mutating runs need privilege and exclusive maintenance ownership.
+    Args: None. Reads process arguments.
+    How: Select the requested mode, acquire a nonblocking lease for writes and report failures in the selected format.
+    Returns: Exit code zero for completion, 75 for contention or one for failure. Standalone modes may exit directly.
+    """
     parser = argparse.ArgumentParser(description="LeanStack Autonomous MariaDB & MySQL Performance Tuner")
     parser.add_argument("--apply", "--auto-tune", action="store_true", dest="apply", help="Automatically write and apply optimal tuning parameters to MariaDB config")
     parser.add_argument("--dry-run", action="store_true", help="Simulate tuning execution without applying changes")
@@ -1450,7 +1655,13 @@ def main():
             return 1
 
 
-def run_analysis(args, lock=None):
+def run_analysis(args: argparse.Namespace, lock: MaintenanceLock | None = None) -> int:
+    """Run a live or offline database audit.
+    Why: Dry runs and alternate roots must avoid unintended SQL writes.
+    Args: args supplies CLI selections and lock holds maintenance ownership for mutation.
+    How: Probe resources, resolve policy, apply requested changes outside dry runs and refresh available live telemetry.
+    Returns: Zero after printing JSON or text. Policy and service errors propagate to the CLI.
+    """
     hw = HostProbe.get_hardware()
     if args.simulate_ram:
         hw["ram_mb"] = args.simulate_ram
@@ -1460,7 +1671,7 @@ def run_analysis(args, lock=None):
     root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
     collector = MariaDBLiveCollector() if root == Path('/') else None
     is_live, status, variables, frag_tables = collector.collect() if collector else (False, {}, {}, [])
-    values, origins = db_policy.live_snapshot(collector.query, required=True) if is_live else ({}, {})
+    values, origins = db_policy.live_snapshot(collector.query, required=True) if collector is not None and is_live else ({}, {})
     policy = db_policy.resolve_policy(root, live=values, origins=origins)
 
     analyzer = DatabaseTuningAnalyzer(
@@ -1472,7 +1683,6 @@ def run_analysis(args, lock=None):
         policy=policy
     )
     analysis = analyzer.analyze()
-    analysis["durability"] = policy.summary()
 
     if args.apply and not args.dry_run:
         target_conf_dir = root / 'etc/mysql/mariadb.conf.d'
@@ -1480,15 +1690,17 @@ def run_analysis(args, lock=None):
                                                       collector=collector, current_vars=variables,
                                                       show_log=False, lock=lock, policy=policy)
 
-    if args.optimize and is_live and not args.dry_run:
+    if args.optimize and collector is not None and is_live and not args.dry_run:
         run_table_optimization(collector, frag_tables)
 
-    if is_live and not args.dry_run and (args.apply or args.optimize):
+    if collector is not None and is_live and not args.dry_run and (args.apply or args.optimize):
         live, refreshed_status, refreshed_vars, tables = collector.collect()
         if live:
             policy.live = refreshed_vars
             analyzer = DatabaseTuningAnalyzer(hw, live, refreshed_status, refreshed_vars, tables, policy=policy)
-            analysis = analyzer.analyze() | {'durability': analysis['durability']}
+            refreshed = analyzer.analyze()
+            refreshed['durability'] = analysis['durability']
+            analysis = refreshed
 
     if args.json:
         print(json.dumps(analysis, indent=2))

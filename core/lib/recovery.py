@@ -163,6 +163,7 @@ class ConfigurationRecord(ConfigurationInventory, total=False):
     limits_effect: str
     role: str
     runtime_scope: str
+    mariadb_policy: dict[str, str | int | None]
     validation_scope: str
     error_type: str
     native_validation: str

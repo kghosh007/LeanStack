@@ -603,7 +603,7 @@ class TuningCalculator:
             "innodb_log_file_size": f"{log_file_size_mb}M",
             "innodb_log_buffer_size": "64M",
             # The legacy resolver validates the selected configuration and returns its flush policy.
-            **({FLUSH: resolve_policy(self.root).flush} if include_durability else {}),  # type: ignore[no-untyped-call]
+            **({FLUSH: resolve_policy(self.root).flush} if include_durability else {}),
             "innodb_flush_method": "O_DIRECT",
             "innodb_adaptive_hash_index": 1,
             "innodb_change_buffering": "all",

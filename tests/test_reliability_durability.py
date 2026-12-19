@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -132,6 +133,63 @@ class PolicyFixture(unittest.TestCase):
 
 
 class DurabilityTests(PolicyFixture):
+    def test_required_sql_rejects_unrecoverable_flush_values(self):
+        for value in ('', 'invalid', '4'):
+            with self.subTest(value=value):
+                query = mock.Mock(return_value=[[FLUSH, value]])
+                with self.assertRaisesRegex(db_policy.PolicyError, 'commit flush'):
+                    db_policy.live_snapshot(query, required=True)
+                query.assert_called_once_with('SHOW GLOBAL VARIABLES;')
+
+    def test_operator_line_endings_and_invalid_utf8_do_not_authorize_replacement(self):
+        self.publish(self.resolver())
+        path = self.paths[1]
+        edited = path.read_bytes().replace(b'\n', b'\r\n')
+        path.write_bytes(edited)
+        self.body = '[mysqld]\nmax_connections = 100\n'
+        self.assertFalse(self.resolver().can_retune)
+        self.assertNotIn(str(path), self.publish(self.resolver())['changed_files'])
+        self.assertEqual(self.publish(self.resolver())['changed_files'], [])
+        self.assertEqual(path.read_bytes(), edited)
+        path.write_bytes(edited + b'\xff')
+        with self.assertRaises(ValueError):
+            self.publish(self.resolver())
+        self.assertEqual(path.read_bytes(), edited + b'\xff')
+
+    def test_tuner_reports_rejected_dynamic_settings_and_isolation_fallback(self):
+        tuner = runpy.run_path(str(ROOT / 'core/bin/ls-db-tune'))
+        collector = mock.Mock(cli_cmd='mariadb')
+
+        def query(sql):
+            if sql == 'SHOW GLOBAL VARIABLES;':
+                return [[FLUSH, '1'], ['log_bin', 'OFF']]
+            if sql.startswith(('SET GLOBAL transaction_isolation', 'SET GLOBAL max_connections')):
+                return None
+            return []
+
+        collector.query.side_effect = query
+        analyzer = tuner['DatabaseTuningAnalyzer'](tuner['HostProbe'].get_hardware(), False, {}, {}, [],
+                                                    policy=self.resolver())
+        ideal = analyzer.analyze()['ideal_tuning']
+        report = tuner['apply_optimizations'](ideal, self.dirs[1], collector, show_log=False)
+        self.assertEqual(report['tuning_failed_live'], ['max_connections'])
+        self.assertNotIn('max_connections', report['tuning_applied_live'])
+        self.assertIn('tx_isolation', report['tuning_applied_live'])
+        self.assertIn('max_connections', '\n'.join(db_policy.status_lines(report)))
+
+    def test_missing_collector_dry_run_never_touches_sql_or_configuration(self):
+        self.write_legacy(self.paths[1])
+        command = [sys.executable, str(ROOT / 'core/bin/ls-db-tune'), '--apply', '--optimize',
+                   '--dry-run', '--json', '--simulate-ram=2048']
+        result = json.loads(subprocess.check_output(command, text=True,
+                            env=os.environ | {'LEANSTACK_ROOT': str(self.root), 'PATH': str(self.root)}))
+        self.assertFalse(result['is_live'])
+        self.assertIsNone(result['durability']['flush_live'])
+        self.assertNotIn('changed_files', result['durability'])
+        self.assertEqual(self.paths[1].read_text(), LEGACY_PROFILE)
+        self.assertFalse(self.paths[0].exists())
+        self.assertFalse((self.root / 'var').exists())
+
     def test_fresh_probe_and_installer_ignore_legacy_profile_value(self):
         hw = HardwareProbe(sim_ram_mb=2048, sim_cores=2).probe_all()
         profile = TuningCalculator(hw, root=self.root).to_document()
@@ -388,6 +446,43 @@ class NativeMariaDBDurabilityTests(PolicyFixture):
         self.assertEqual((result['flush_live'], result['binlog_live']), ('1', 'OFF'))
         self.assertEqual(self.query('SELECT 1;'), [['1']])
 
+    def test_tuner_configuration_and_committed_orders_survive_server_crash(self):
+        tuner = runpy.run_path(str(ROOT / 'core/bin/ls-db-tune'))
+        hardware = tuner['HostProbe'].get_hardware()
+        hardware.update(ram_mb=2048, cores=2)
+        policy = self.resolver()
+        analyzer = tuner['DatabaseTuningAnalyzer'](hardware, False, {}, {}, [], policy=policy)
+        ideal = analyzer.analyze()['ideal_tuning']
+        self.body = tuner['_tuning_body'](ideal)
+        self.publish(policy, native=True, query=self.query, start=self.start, stop=self.stop)
+        collector = tuner['MariaDBLiveCollector'](str(self.socket))
+        collector.cli_cmd = str(self.client)
+        (self.root / '.my.cnf').write_text('[client]\nuser=root\n')
+        client_env = mock.patch.dict(os.environ, HOME=str(self.root))
+        client_env.start()
+        self.addCleanup(client_env.stop)
+        live, _, variables, _ = collector.collect()
+        self.assertTrue(live)
+        self.assertEqual(variables[FLUSH], '1')
+        self.assertEqual(variables['innodb_buffer_pool_size'], str(512 * 1024**2))
+        self.assertEqual(self.query('SET GLOBAL max_connections = 100;'), [])
+        pid = self.pid.read_bytes()
+        result = tuner['apply_optimizations'](ideal, self.dirs[1], collector, variables, show_log=False)
+        self.assertEqual(result['changed_files'], [])
+        self.assertEqual(result['tuning_failed_live'], [])
+        self.assertEqual(self.query('SELECT @@GLOBAL.max_connections;'), [['150']])
+        self.assertEqual(self.pid.read_bytes(), pid)
+        for schema in ('shop', 'neighbor'):
+            self.assertEqual(self.query(f'CREATE DATABASE {schema}; '
+                                        f'CREATE TABLE {schema}.orders (id INT PRIMARY KEY) ENGINE=InnoDB; '
+                                        f'INSERT INTO {schema}.orders VALUES (101),(102);'), [])
+        self.process.kill()
+        self.process.wait(timeout=10)
+        self.start()
+        self.assertEqual(self.snapshots()[0][FLUSH], '1')
+        for schema in ('shop', 'neighbor'):
+            self.assertEqual(self.query(f'SELECT id FROM {schema}.orders ORDER BY id;'), [['101'], ['102']])
+
     def test_legacy_to_durable_then_explicit_binlog_pending_and_live(self):
         self.write_legacy(self.paths[1])
         self.start()
@@ -454,3 +549,13 @@ class NativeMariaDBDurabilityTests(PolicyFixture):
         self.assertEqual(self.snapshots()[0][FLUSH], '2')
         self.assertEqual(self.paths[1].read_text(), LEGACY_PROFILE)
         self.assertFalse(self.paths[0].exists())
+        # Rollback uses SET GLOBAL. A new operator cannot distinguish that from a manual override.
+        restored = self.resolver(*self.snapshots())
+        self.assertEqual(restored.origins[FLUSH], 'SQL')
+        self.assertEqual(restored.flush, 2)
+        self.assertFalse(restored.apply_flush)
+        self.stop()
+        self.start()
+        retried = self.publish(self.resolver(*self.snapshots()), native=True, query=self.query)
+        self.assertEqual(retried['flush_live'], '1')
+        self.assertEqual(self.publish(self.resolver(*self.snapshots()), native=True, query=self.query)['changed_files'], [])

@@ -33,7 +33,7 @@ from valkey import TENANT_ACL_COMMANDS as TENANT_ACL_COMMANDS, tenant_acl_line a
 from installer.probe import HardwareProbe, TuningCalculator, TuningDocument, update_php_capacity
 from installer import install_scope as scope
 
-# The recovery and cache modules predate the typed installer. Bind their installer interfaces here.
+# Bind the recovery interface used by the installer.
 unit_details: Callable[[str, str], dict[str, str]] = query_unit
 CACHE_DROPIN = 'etc/systemd/system/valkey-server.service.d/10-leanstack.conf'
 CACHE_OPERATIONS = Path('/var/backups/lsctl/operations')
@@ -1068,7 +1068,7 @@ def validate_host(php_versions: Sequence[str]) -> None:
         _run([f"php-fpm{ver}", "-t"], phase="configuration validation")
 
 
-def host_services(php_versions: Sequence[str], cache_before: Mapping[str, object], cache_socket: str,
+def host_services(php_versions: Sequence[str], cache_before: valkey.CacheState, cache_socket: str,
                   maintenance_lock: MaintenanceLock, profile: TuningDocument | None = None, *,
                   fresh_database: bool = False) -> None:
     """Activate validated services.
@@ -1083,7 +1083,7 @@ def host_services(php_versions: Sequence[str], cache_before: Mapping[str, object
     _run(["sysctl", "-p", "/etc/sysctl.d/99-leanstack.conf"], phase="optional kernel tuning", required=False)
     _run(["systemctl", "daemon-reload"])
     _run(["systemctl", "enable", "--now", "disable-thp.service"], phase="optional THP tuning", required=False)
-    valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)  # type: ignore[no-untyped-call]
+    valkey.activate_cache(cache_before, '/' + valkey.ADMIN_CREDENTIAL, cache_socket, maintenance_lock)
     if profile is not None:
         _install_database_policy(profile, maintenance_lock, fresh=fresh_database)
     for service in ["angie", *[f"php{ver}-fpm" for ver in php_versions]]:
@@ -1137,15 +1137,14 @@ def apply_document(profile: TuningDocument, php_versions: Sequence[str], root: s
             return _apply_document(profile, php_versions, root, dry_run, lock, receipt, database)
 
 
-def preflight_cache(files: Mapping[str, str], socket: str, lock: MaintenanceLock) -> dict[str, object]:
+def preflight_cache(files: Mapping[str, str], socket: str, lock: MaintenanceLock) -> valkey.CacheState:
     """Check cache ownership before and after package work.
     Why: A running cache must retain its service identity.
     Args: files contains proposed configuration, socket selects Valkey and lock owns the host.
     How: Inspect the cache and reject missing tools or unit changes while active.
     Returns: The observed cache state. Unsafe changes raise AdminUnavailable.
     """
-    inspect_cache: Callable[[str, str, str, str, str, MaintenanceLock], dict[str, object]] = valkey.cache_preflight
-    state = inspect_cache('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
+    state = valkey.cache_preflight('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
                                    '/etc/valkey/valkey.conf', files['etc/valkey/valkey.conf'], socket, lock)
     if state['active']:
         if not shutil.which('valkey-server') or not shutil.which('valkey-cli'):
@@ -1330,7 +1329,7 @@ def _apply_document(profile: TuningDocument, php_versions: Sequence[str], root: 
             if operation is not None:
                 phase = 'cache identity preparation'
                 with scope.record(receipt, phase, ('etc/valkey/users.acl', valkey.ADMIN_CREDENTIAL)):
-                    valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,  # type: ignore[no-untyped-call]
+                    valkey.prepare_admin('/etc/valkey/users.acl', '/' + valkey.ADMIN_CREDENTIAL,
                                          operation / 'identity', maintenance_lock)
                 completed.append(phase)
             phase = "configuration validation"

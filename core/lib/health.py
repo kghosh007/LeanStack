@@ -162,9 +162,8 @@ def dependencies() -> tuple[str, str]:
     except OSError:
         pass
     try:
-        # The legacy client validates file ownership, schema and the returned JSON scalar.
-        credentials = valkey.load_admin(Path("/") / valkey.ADMIN_CREDENTIAL)  # type: ignore[no-untyped-call]
-        reply = valkey.command(credentials, "/run/valkey/valkey.sock", "PING")  # type: ignore[no-untyped-call]
+        credentials = valkey.load_admin(Path("/") / valkey.ADMIN_CREDENTIAL)
+        reply = valkey.command(credentials, "/run/valkey/valkey.sock", "PING")
         cache = "ready" if reply == "PONG" else "failed"
     except valkey.AdminUnavailable:
         cache = "failed"

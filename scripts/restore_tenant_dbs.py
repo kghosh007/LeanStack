@@ -600,13 +600,13 @@ echo '{nonce}';
         config = self.wordpress_config(site)
         socket = self.root / "run/valkey/valkey.sock"
         acl = self.root / "etc/valkey/users.acl"
-        # The legacy Valkey owner validates these interfaces at runtime. Keep its credential parser,
-        # ownership checks and binary-safe cursor shared with retirement. No admin data commands are used.
-        credentials = valkey.check_acl(acl, self.root / valkey.ADMIN_CREDENTIAL, socket, self.lock)  # type: ignore[no-untyped-call]
-        password, prefix = valkey._tenant_cache_settings(config, user, registered_prefix)  # type: ignore[no-untyped-call]
-        valkey._registered_cache(self.registry, domain, user, prefix)  # type: ignore[no-untyped-call]
-        valkey._verify_cache_scope(acl.read_text(), credentials, socket, user, prefix)  # type: ignore[no-untyped-call]
-        active = valkey.get_user(credentials, socket, user)  # type: ignore[no-untyped-call]
+        # Use the same credential, ownership and binary key checks as tenant retirement.
+        # Only the tenant login may operate on data.
+        credentials = valkey.check_acl(acl, self.root / valkey.ADMIN_CREDENTIAL, socket, self.lock)
+        password, prefix = valkey._tenant_cache_settings(config, user, registered_prefix)
+        valkey._registered_cache(self.registry, domain, user, prefix)
+        valkey._verify_cache_scope(acl.read_text(), credentials, socket, user, prefix)
+        active = valkey.get_user(credentials, socket, user)
         if (not active or "on" not in active["flags"] or "nopass" in active["flags"] or active.get("selectors")
                 or active.get("keys") != f"~{prefix}*" or active.get("passwords") != [hashlib.sha256(password.encode()).hexdigest()]):
             raise ValueError("Valkey login does not match the registered tenant and literal prefix")
@@ -615,7 +615,7 @@ echo '{nonce}';
                 return
             deadline = time.monotonic() + 20
             for remove in (True, False):
-                valkey._sweep_tenant(connection_socket, stream, prefix.encode(), deadline, remove=remove)  # type: ignore[no-untyped-call]
+                valkey._sweep_tenant(connection_socket, stream, prefix.encode(), deadline, remove=remove)
 
     def import_selected(self, sql_file: BinaryIO, user: str) -> None:
         """Run a whole per-database dump with a schema-scoped MariaDB login.

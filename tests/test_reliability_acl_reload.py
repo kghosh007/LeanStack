@@ -73,9 +73,19 @@ class AdministrationTests(unittest.TestCase):
         for changes in ({'schema_version': True}, {'username': 'default'}, {'username': 'bad user'}, {'password': ''}, {'password': 'nul\0byte'}):
             with self.assertRaises(valkey.AdminUnavailable):
                 valkey.admin_acl_line(dict(self.credentials, **changes))
-        with mock.patch.object(valkey, 'command', return_value=['flags']):
-            with self.assertRaises(valkey.AdminUnavailable):
-                valkey.get_user(self.credentials, '/fixture/socket', 'selected')
+        for reply in (['flags'], [[], 'ignored', 'flags', ['on']], ['flags', ['off'], 'flags', ['on']],
+                      {'flags': [True]}, {'flags': ['on'], 'passwords': 'invalid'}):
+            with self.subTest(reply=reply), mock.patch.object(valkey, 'command', return_value=reply):
+                with self.assertRaises(valkey.AdminUnavailable):
+                    valkey.get_user(self.credentials, '/fixture/socket', 'selected')
+
+    def test_user_map_and_legacy_pairs_preserve_live_fields_and_absence(self):
+        user = {'flags': ['on'], 'passwords': [], 'keys': '~selected:*', 'commands': '-@all +ping'}
+        pairs = [part for item in user.items() for part in item]
+        for reply in (user, pairs, None):
+            with mock.patch.object(valkey, 'command', return_value=reply):
+                self.assertEqual(valkey.get_user(self.credentials, '/fixture/socket', 'selected'),
+                                 user if reply is not None else None)
 
     def test_client_uses_environment_and_preserves_errors_without_secrets(self):
         result = subprocess.CompletedProcess([], 0, '"PONG"\n', '')
@@ -770,7 +780,8 @@ class TuningAdministrationTests(unittest.TestCase):
         for reply in ({'maxmemory':'123'}, ['maxmemory','123']):
             with mock.patch.object(valkey, 'command', return_value=reply):
                 self.assertEqual(valkey.get_maxmemory(self.credentials, '/fixture'), 123)
-        for reply in ({}, [], ['maxmemory'], {'maxmemory':True}, {'maxmemory':'-1'}, {'maxmemory':'invalid'}):
+        for reply in ({}, [], ['maxmemory'], {'maxmemory':True}, {'maxmemory':'-1'}, {'maxmemory':'invalid'},
+                      ['maxmemory', '0', 'maxmemory', '123'], [[], 'invalid', 'maxmemory', '123']):
             with mock.patch.object(valkey, 'command', return_value=reply):
                 with self.assertRaises(valkey.AdminUnavailable):
                     valkey.get_maxmemory(self.credentials, '/fixture')

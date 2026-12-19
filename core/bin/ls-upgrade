@@ -2054,7 +2054,7 @@ opcache.jit_hot_loop = 1
             if type(megabytes) is not int or megabytes <= 0:
                 raise ValueError("Invalid Valkey memory budget")
             content = path.read_bytes().decode('utf-8')
-            candidate = valkey.maxmemory_candidate(content, megabytes)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            candidate = valkey.maxmemory_candidate(content, megabytes)
             live = root == Path("/") and self._live_configuration_root(path.parent, [path], "/etc/valkey") is not None
             if not live:
                 if candidate == content:
@@ -2065,7 +2065,7 @@ opcache.jit_hot_loop = 1
                     'isolated-maxmemory-remapped-io' if native else 'offline-structure-only', [], False)
                 operation = transaction.directory
                 transaction.stage(path, candidate)
-                transaction.validate(lambda paths: not native or valkey.validate_maxmemory_candidate(  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                transaction.validate(lambda paths: not native or valkey.validate_maxmemory_candidate(
                     paths[str(path.resolve())], transaction.directory, self._held_lease()))
                 transaction.publish_checked(lambda: True, lambda: True)
                 self.log("Offline Valkey memory file reconciled; runtime unchecked.", Colors.YELLOW)
@@ -2075,14 +2075,14 @@ opcache.jit_hot_loop = 1
             register = self.recovery_operation.add_configuration if self.recovery_operation is not None else None
             socket = next((name for name in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                              "/var/run/valkey/valkey.sock") if os.path.exists(name)), "/run/valkey/valkey.sock")
-            valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            valkey.ensure_tuning_admin("/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
                 parent / ('valkey-capability-' + uuid.uuid4().hex), self._held_lease(), on_prepared=register)
-            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")  # type: ignore[no-untyped-call]  # Legacy Valkey API.
-            current_cap = valkey.get_maxmemory(credentials, socket)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")
+            current_cap = valkey.get_maxmemory(credentials, socket)
             if current_cap and megabytes * MIB > current_cap:
                 guard_tuning(root, Path(self.db_file), valkey_cap=megabytes * MIB)
             operation = parent / ('valkey-memory-' + uuid.uuid4().hex)
-            result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            result = valkey.apply_maxmemory(path, "/etc/valkey/users.acl", "/etc/leanstack/valkey-admin.json", socket,
                 megabytes, operation, self._held_lease(),
                 allow_eviction=self.allow_cache_eviction, on_prepared=register)
             self.log(f"Verified Valkey memory ({megabytes}mb), status={result['status']}.", Colors.GREEN, prefix="  ✔")
@@ -2288,7 +2288,8 @@ www-data hard nofile 65535
             transaction.record['runtime_scope'] = 'kernel-keys-only' if live else 'offline'
             transaction.record['runtime_before'] = before
             transaction.record['runtime_target'] = desired
-            transaction.record['runtime_attempts'] = []
+            kernel_attempts: list[KernelAttempt] = []
+            transaction.record['runtime_attempts'] = kernel_attempts
             transaction.record['limits_effect'] = 'future-sessions-pending'
             transaction.record['unchanged_files'] = {str(p): value for p, value in unchanged.items()}
             transaction._write_record()
@@ -2323,7 +2324,7 @@ www-data hard nofile 65535
                 if runtime(key) != expected:
                     raise RuntimeError('Kernel state changed externally: ' + key)
                 attempt: KernelAttempt = {'key':key, 'value':value, 'purpose':purpose, 'verified':False}
-                transaction.record['runtime_attempts'].append(attempt)
+                kernel_attempts.append(attempt)
                 transaction._write_record()
                 runtime(key, value)
                 if runtime(key) != value:
@@ -2364,7 +2365,7 @@ www-data hard nofile 65535
                         elif content_metadata(current) not in known:
                             raise RuntimeError('Operator kernel file changed; recovery refused')
                     if live:
-                        attempts = list(transaction.record['runtime_attempts'])
+                        attempts = list(kernel_attempts)
                         for attempt in reversed(attempts):
                             key = attempt['key']
                             observed = runtime(key)
@@ -2555,11 +2556,11 @@ www-data hard nofile 65535
         self.upgrade_stage = "tenant ACL reconciliation"
         socket = socket or next((path for path in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                                   "/var/run/valkey/valkey.sock") if os.path.exists(path)), "/run/valkey/valkey.sock")
-        credentials = valkey.check_acl(acl_file, credential_file, socket, self._held_lease())  # type: ignore[no-untyped-call]  # Legacy Valkey API.
-        content = valkey.default_off_acl(Path(acl_file).read_bytes().decode('utf-8'))  # type: ignore[no-untyped-call]  # Legacy Valkey API.
-        expected: dict[str, dict[str, object]] = {'default': {'enabled': False}}
+        credentials = valkey.check_acl(acl_file, credential_file, socket, self._held_lease())
+        content = valkey.default_off_acl(Path(acl_file).read_bytes().decode('utf-8'))
+        expected: dict[str, dict[str, object] | None] = {'default': {'enabled': False}}
         for user, (password, prefix) in updates.items():
-            content, checks = valkey.tenant_acl_update(content, user, password=password, prefix=prefix)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            content, checks = valkey.tenant_acl_update(content, user, password=password, prefix=prefix)
             expected.update(checks)
         lines = []
         for line in content.splitlines(keepends=True):
@@ -2568,11 +2569,12 @@ www-data hard nofile 65535
             if (len(fields) >= 3 and fields[0] == 'user' and fields[1] not in ('default', credentials['username'])
                     and '-@admin' in body and body.rfind('+info') < body.rfind('-@admin')):
                 user = fields[1]
-                state = valkey.get_user(credentials, socket, user)  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                state = valkey.get_user(credentials, socket, user)
                 if state is None:
                     raise valkey.AdminUnavailable('Legacy ACL user is absent from live cache; controlled recovery required')
-                expected[user] = {key: value for key, value in state.items() if key != 'commands'}
-                expected[user]['command_tokens'] = ['+info']
+                fields_before = {key: value for key, value in state.items() if key != 'commands'}
+                fields_before['command_tokens'] = ['+info']
+                expected[user] = fields_before
                 line = body.replace(' +info', '').strip() + ' +info' + (line[len(body):] or '\n')
             lines.append(line)
         parent = self.recovery_operation.directory if self.recovery_operation is not None else Path(self.backup_dir)
@@ -2580,7 +2582,7 @@ www-data hard nofile 65535
         operation = parent / ('valkey-acl-' + uuid.uuid4().hex)
         register = self.recovery_operation.add_configuration if self.recovery_operation is not None else None
         try:
-            result = valkey.reload_acl(acl_file, credential_file, socket, ''.join(lines), expected,  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+            result = valkey.reload_acl(acl_file, credential_file, socket, ''.join(lines), expected,
                                        operation, self._held_lease(), on_prepared=register)
         except Exception:
             self.log(f"Valkey ACL reconciliation failed; retain recovery artifacts at {operation}", Colors.RED)
@@ -2928,7 +2930,7 @@ www-data hard nofile 65535
             try:
                 socket = next((path for path in ("/run/valkey/valkey.sock", "/run/redis/redis-server.sock",
                                                 "/var/run/valkey/valkey.sock") if os.path.exists(path)), "/run/valkey/valkey.sock")
-                valkey.check_acl(acl_file, "/etc/leanstack/valkey-admin.json", socket, self._held_lease())  # type: ignore[no-untyped-call]  # Legacy Valkey API.
+                valkey.check_acl(acl_file, "/etc/leanstack/valkey-admin.json", socket, self._held_lease())
             except Exception:
                 conn.close()
                 raise

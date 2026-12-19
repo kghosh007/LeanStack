@@ -1052,16 +1052,15 @@ def _valkey_reservation(root: Path, fallback: int) -> int:
     if root == Path("/"):
         import valkey
         try:
-            # The legacy client validates its private credential file and returned ACL fields.
-            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")  # type: ignore[no-untyped-call]
+            credentials = valkey.load_admin("/etc/leanstack/valkey-admin.json")
             socket = "/run/valkey/valkey.sock"
-            user = valkey.get_user(credentials, socket, credentials["username"])  # type: ignore[no-untyped-call]
+            user = valkey.get_user(credentials, socket, credentials["username"])
             baseline = {"-@all", "+acl|load", "+acl|getuser", "+ping"}
-            commands = (user or {}).get("commands")
+            commands = user.get("commands") if user is not None else None
             if not isinstance(commands, str):
                 raise ValueError(f"{path}: cannot verify the authenticated Valkey administration profile")
             if set(commands.split()) != baseline:
-                live = valkey.get_maxmemory(credentials, socket)  # type: ignore[no-untyped-call]
+                live = valkey.get_maxmemory(credentials, socket)
                 cap = max(cap, parse_memory_limit(live, f"{path}: live maxmemory"))
         except valkey.AdminUnavailable as error:
             raise ValueError(f"{path}: {error}") from None

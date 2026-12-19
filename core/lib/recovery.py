@@ -134,6 +134,18 @@ class KernelAttempt(TypedDict):
     verified: bool
 
 
+class _CacheWrite(TypedDict):
+    value: int
+    purpose: str
+    acknowledged: bool
+
+
+class CacheAttempt(_CacheWrite, total=False):
+    """A memory write gains the verified field only after successful readback."""
+
+    verified: bool
+
+
 class ConfigurationRecord(ConfigurationInventory, total=False):
     """Additional fields used by the shared reader and native validation owner."""
 
@@ -141,9 +153,13 @@ class ConfigurationRecord(ConfigurationInventory, total=False):
     profiles_action: str
     rendered_validation: str
     profile_semantics: str
-    runtime_before: dict[str, str]
-    runtime_target: dict[str, str]
-    runtime_attempts: list[KernelAttempt]
+    runtime_before: dict[str, str] | int
+    runtime_target: dict[str, str] | int
+    runtime_attempts: list[KernelAttempt] | list[CacheAttempt]
+    allow_cache_eviction: bool
+    maxmemory_probe: int
+    live_users_before: Mapping[str, Mapping[str, object] | None]
+    live_admin_before: Mapping[str, object] | None
     limits_effect: str
     role: str
     runtime_scope: str

@@ -1,0 +1,1037 @@
+Phase,File at 33c14b7,Line,Tool,Rule or callable,Diagnostic
+1,core/lib/valkey.py,38,Catalog,validate_admin,"parameter:value, return, doc"
+1,core/lib/valkey.py,38,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,48,Catalog,new_admin,"return, doc"
+1,core/lib/valkey.py,48,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,52,Catalog,load_admin,"parameter:path, return, doc"
+1,core/lib/valkey.py,52,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,60,mypy,no-untyped-call,"Call to untyped function ""validate_admin"" in typed context"
+1,core/lib/valkey.py,65,Catalog,admin_acl_line,"parameter:credentials, return, doc"
+1,core/lib/valkey.py,65,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,66,mypy,no-untyped-call,"Call to untyped function ""validate_admin"" in typed context"
+1,core/lib/valkey.py,72,Catalog,tuning_admin_acl_line,"parameter:credentials, return, doc"
+1,core/lib/valkey.py,72,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,73,mypy,no-untyped-call,"Call to untyped function ""admin_acl_line"" in typed context"
+1,core/lib/valkey.py,76,Catalog,command,"parameter:credentials, parameter:socket, parameter:arguments, return, doc"
+1,core/lib/valkey.py,76,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,77,mypy,no-untyped-call,"Call to untyped function ""validate_admin"" in typed context"
+1,core/lib/valkey.py,95,Catalog,get_user,"parameter:credentials, parameter:socket, parameter:username, return, doc"
+1,core/lib/valkey.py,95,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,96,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,100,Ruff,B905,`zip()` without an explicit `strict=` parameter
+1,core/lib/valkey.py,106,Catalog,_admin_matches,"parameter:content, parameter:username, return, doc"
+1,core/lib/valkey.py,106,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,115,Catalog,_known_admin_rule,"parameter:content, parameter:credentials, return, doc"
+1,core/lib/valkey.py,115,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,116,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,117,mypy,no-untyped-call,"Call to untyped function ""admin_acl_line"" in typed context"
+1,core/lib/valkey.py,117,mypy,no-untyped-call,"Call to untyped function ""tuning_admin_acl_line"" in typed context"
+1,core/lib/valkey.py,122,Catalog,prepare_admin,"parameter:acl_path, parameter:credential_path, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,122,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,128,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,128,mypy,no-untyped-call,"Call to untyped function ""new_admin"" in typed context"
+1,core/lib/valkey.py,133,mypy,no-untyped-call,"Call to untyped function ""admin_acl_line"" in typed context"
+1,core/lib/valkey.py,134,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,137,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,142,mypy,call-arg,"Unexpected keyword argument ""role"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,142,mypy,call-arg,"Unexpected keyword argument ""runtime_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,142,mypy,call-arg,"Unexpected keyword argument ""services"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,147,Catalog,prepare_admin.validate,"parameter:candidates, return, doc"
+1,core/lib/valkey.py,147,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,150,mypy,no-untyped-call,"Call to untyped function ""admin_acl_line"" in typed context"
+1,core/lib/valkey.py,150,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,153,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,169,Catalog,verify_admin,"parameter:credential_path, parameter:socket, return, doc"
+1,core/lib/valkey.py,169,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,170,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,171,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,173,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,179,Catalog,_systemctl,"parameter:arguments, return, doc"
+1,core/lib/valkey.py,179,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,187,Catalog,_cache_processes,"return, doc"
+1,core/lib/valkey.py,187,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,208,Catalog,cache_inventory,"return, doc"
+1,core/lib/valkey.py,208,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,215,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+1,core/lib/valkey.py,240,mypy,no-untyped-call,"Call to untyped function ""_cache_processes"" in typed context"
+1,core/lib/valkey.py,248,Catalog,cache_preflight,"parameter:acl_path, parameter:credential_path, parameter:config_path, parameter:desired, parameter:socket, parameter:lock, return, doc"
+1,core/lib/valkey.py,248,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,251,mypy,no-untyped-call,"Call to untyped function ""cache_inventory"" in typed context"
+1,core/lib/valkey.py,252,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,256,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,260,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,264,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,270,Catalog,_pending_package_policy,"parameter:record, parameter:path, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,270,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,281,Catalog,_retained_package_policy,"parameter:path, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,281,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,295,mypy,no-untyped-call,"Call to untyped function ""_pending_package_policy"" in typed context"
+1,core/lib/valkey.py,314,Catalog,_audit_retry_packages,"return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,314,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,325,Catalog,recover_package_start_policy,"parameter:path, parameter:operations, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,325,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,332,mypy,no-untyped-call,"Call to untyped function ""_retained_package_policy"" in typed context"
+1,core/lib/valkey.py,340,Catalog,_stage_package_policy,"parameter:path, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,340,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,347,mypy,call-arg,"Unexpected keyword argument ""role"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,347,mypy,call-arg,"Unexpected keyword argument ""runtime_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,356,Catalog,package_start_policy,"parameter:policy_path, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,356,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,362,mypy,no-untyped-call,"Call to untyped function ""_retained_package_policy"" in typed context"
+1,core/lib/valkey.py,366,mypy,no-untyped-call,"Call to untyped function ""_audit_retry_packages"" in typed context"
+1,core/lib/valkey.py,371,mypy,no-untyped-call,"Call to untyped function ""_stage_package_policy"" in typed context"
+1,core/lib/valkey.py,388,Catalog,activate_cache,"parameter:before, parameter:credential_path, parameter:socket, parameter:lock, return, doc"
+1,core/lib/valkey.py,388,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,391,mypy,no-untyped-call,"Call to untyped function ""cache_inventory"" in typed context"
+1,core/lib/valkey.py,397,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+1,core/lib/valkey.py,399,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+1,core/lib/valkey.py,401,mypy,no-untyped-call,"Call to untyped function ""cache_inventory"" in typed context"
+1,core/lib/valkey.py,405,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,409,Catalog,reload_acl,"parameter:acl_path, parameter:credential_path, parameter:socket, parameter:content, parameter:expected_users, parameter:operation, parameter:lock, parameter:on_prepared, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,409,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,413,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,430,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,431,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,433,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,434,mypy,no-untyped-call,"Call to untyped function ""_admin_profile_matches"" in typed context"
+1,core/lib/valkey.py,434,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,436,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,438,Catalog,reload_acl.matches,"parameter:actual, parameter:expected, return, doc"
+1,core/lib/valkey.py,438,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,458,Catalog,reload_acl.live_matches,"parameter:expected, return, doc"
+1,core/lib/valkey.py,458,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,459,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,459,mypy,no-untyped-call,"Call to untyped function ""matches"" in typed context"
+1,core/lib/valkey.py,461,mypy,no-untyped-call,"Call to untyped function ""matches"" in typed context"
+1,core/lib/valkey.py,464,mypy,call-arg,"Unexpected keyword argument ""live_users_before"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,464,mypy,call-arg,"Unexpected keyword argument ""role"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,464,mypy,call-arg,"Unexpected keyword argument ""runtime_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,470,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,471,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,476,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,478,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,479,mypy,no-untyped-call,"Call to untyped function ""live_matches"" in typed context"
+1,core/lib/valkey.py,489,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,490,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,491,mypy,no-untyped-call,"Call to untyped function ""live_matches"" in typed context"
+1,core/lib/valkey.py,491,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,500,Catalog,tenant_acl_line,"parameter:user, parameter:password, parameter:prefix, return, doc"
+1,core/lib/valkey.py,500,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,507,Catalog,default_off_acl,"parameter:content, return, doc"
+1,core/lib/valkey.py,507,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,513,Catalog,tenant_acl_update,"parameter:original, parameter:user, parameter:password, parameter:prefix, return, doc"
+1,core/lib/valkey.py,513,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,516,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,520,mypy,no-untyped-call,"Call to untyped function ""tenant_acl_line"" in typed context"
+1,core/lib/valkey.py,521,mypy,no-untyped-call,"Call to untyped function ""default_off_acl"" in typed context"
+1,core/lib/valkey.py,523,mypy,assignment,"Incompatible types in assignment (expression has type ""dict[str, object]"", target has type ""None"")"
+1,core/lib/valkey.py,524,mypy,assignment,"Incompatible types in assignment (expression has type ""dict[str, bool]"", target has type ""None"")"
+1,core/lib/valkey.py,528,Catalog,update_tenant_acl,"parameter:acl_path, parameter:credential_path, parameter:socket, parameter:user, parameter:operation, parameter:lock, parameter:password, parameter:prefix, return, doc"
+1,core/lib/valkey.py,528,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,531,mypy,no-untyped-call,"Call to untyped function ""tenant_acl_update"" in typed context"
+1,core/lib/valkey.py,532,mypy,no-untyped-call,"Call to untyped function ""reload_acl"" in typed context"
+1,core/lib/valkey.py,535,Catalog,check_acl,"parameter:acl_path, parameter:credential_path, parameter:socket, parameter:lock, return, doc"
+1,core/lib/valkey.py,535,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,538,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,539,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,540,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,541,mypy,no-untyped-call,"Call to untyped function ""_admin_profile_matches"" in typed context"
+1,core/lib/valkey.py,541,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,550,Catalog,_overlapping_prefix,"parameter:left, parameter:right, return, doc"
+1,core/lib/valkey.py,550,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,554,Catalog,_exclusive_tenant_prefix,"parameter:content, parameter:credentials, parameter:user, parameter:prefix, return, doc"
+1,core/lib/valkey.py,554,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,572,mypy,no-untyped-call,"Call to untyped function ""_overlapping_prefix"" in typed context"
+1,core/lib/valkey.py,576,Catalog,_require_absent_tenant,"parameter:acl, parameter:credentials, parameter:socket, parameter:user, parameter:prefix, return, doc"
+1,core/lib/valkey.py,576,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,577,mypy,no-untyped-call,"Call to untyped function ""tenant_acl_line"" in typed context"
+1,core/lib/valkey.py,578,mypy,no-untyped-call,"Call to untyped function ""_exclusive_tenant_prefix"" in typed context"
+1,core/lib/valkey.py,579,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,579,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,583,Catalog,_read_tenant_config,"parameter:path, return, doc"
+1,core/lib/valkey.py,583,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,607,Catalog,_tenant_cache_settings,"parameter:path, parameter:user, parameter:registered_prefix, return, doc"
+1,core/lib/valkey.py,607,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,608,mypy,no-untyped-call,"Call to untyped function ""_read_tenant_config"" in typed context"
+1,core/lib/valkey.py,618,Catalog,_tenant_cache_settings.literal,"parameter:name, parameter:pattern, return, doc"
+1,core/lib/valkey.py,618,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,621,mypy,no-untyped-call,"Call to untyped function ""literal"" in typed context"
+1,core/lib/valkey.py,622,mypy,no-untyped-call,"Call to untyped function ""literal"" in typed context"
+1,core/lib/valkey.py,623,mypy,no-untyped-call,"Call to untyped function ""literal"" in typed context"
+1,core/lib/valkey.py,631,Catalog,_resp_send,"parameter:connection, parameter:parts, return, doc"
+1,core/lib/valkey.py,631,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,638,Catalog,_resp_line,"parameter:stream, parameter:kind, return, doc"
+1,core/lib/valkey.py,638,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,645,Catalog,_resp_bulk,"parameter:stream, parameter:limit, return, doc"
+1,core/lib/valkey.py,645,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,646,mypy,no-untyped-call,"Call to untyped function ""_resp_line"" in typed context"
+1,core/lib/valkey.py,656,Catalog,_tenant_connection,"parameter:socket_path, parameter:user, parameter:password, return, doc"
+1,core/lib/valkey.py,656,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,661,mypy,no-untyped-call,"Call to untyped function ""_resp_send"" in typed context"
+1,core/lib/valkey.py,662,mypy,no-untyped-call,"Call to untyped function ""_resp_line"" in typed context"
+1,core/lib/valkey.py,667,Catalog,_sweep_tenant,"parameter:connection, parameter:stream, parameter:prefix, parameter:deadline, parameter:remove, return, doc"
+1,core/lib/valkey.py,667,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,674,mypy,no-untyped-call,"Call to untyped function ""_resp_send"" in typed context"
+1,core/lib/valkey.py,675,mypy,no-untyped-call,"Call to untyped function ""_resp_line"" in typed context"
+1,core/lib/valkey.py,677,mypy,no-untyped-call,"Call to untyped function ""_resp_bulk"" in typed context"
+1,core/lib/valkey.py,678,mypy,no-untyped-call,"Call to untyped function ""_resp_line"" in typed context"
+1,core/lib/valkey.py,686,mypy,no-untyped-call,"Call to untyped function ""_resp_bulk"" in typed context"
+1,core/lib/valkey.py,695,mypy,no-untyped-call,"Call to untyped function ""_resp_send"" in typed context"
+1,core/lib/valkey.py,696,mypy,no-untyped-call,"Call to untyped function ""_resp_line"" in typed context"
+1,core/lib/valkey.py,702,Catalog,_registered_cache,"parameter:registry, parameter:domain, parameter:user, parameter:prefix, return, doc"
+1,core/lib/valkey.py,702,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,717,Catalog,_verify_cache_scope,"parameter:acl, parameter:credentials, parameter:socket, parameter:user, parameter:prefix, return, doc"
+1,core/lib/valkey.py,717,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,718,mypy,no-untyped-call,"Call to untyped function ""_exclusive_tenant_prefix"" in typed context"
+1,core/lib/valkey.py,720,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,724,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,728,mypy,no-untyped-call,"Call to untyped function ""_exclusive_tenant_prefix"" in typed context"
+1,core/lib/valkey.py,731,Catalog,_cleanup_receipt,"parameter:parent, parameter:registry, parameter:domain, parameter:user, return, doc"
+1,core/lib/valkey.py,731,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,736,Catalog,_retry_revoked,"parameter:receipt, parameter:registry, parameter:domain, parameter:user, parameter:prefix, parameter:socket_identity, return, doc"
+1,core/lib/valkey.py,736,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,742,mypy,no-untyped-call,"Call to untyped function ""_registered_cache"" in typed context"
+1,core/lib/valkey.py,748,Catalog,_fence_tenant,"parameter:args, parameter:lock, parameter:credentials, parameter:acl, parameter:active, parameter:user, parameter:password, parameter:prefix, parameter:operation, return, doc"
+1,core/lib/valkey.py,748,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,749,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,762,mypy,no-untyped-call,"Call to untyped function ""reload_acl"" in typed context"
+1,core/lib/valkey.py,766,Catalog,_verify_fenced_tenant,"parameter:args, parameter:credentials, parameter:user, parameter:expected_acl, parameter:expected_user, return, doc"
+1,core/lib/valkey.py,766,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,767,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,774,Catalog,purge_tenant,"parameter:args, parameter:fields, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,774,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,778,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,780,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,781,mypy,no-untyped-call,"Call to untyped function ""_cleanup_receipt"" in typed context"
+1,core/lib/valkey.py,784,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,785,mypy,no-untyped-call,"Call to untyped function ""_retry_revoked"" in typed context"
+1,core/lib/valkey.py,786,mypy,no-untyped-call,"Call to untyped function ""_verify_cache_scope"" in typed context"
+1,core/lib/valkey.py,788,mypy,no-untyped-call,"Call to untyped function ""_tenant_cache_settings"" in typed context"
+1,core/lib/valkey.py,789,mypy,no-untyped-call,"Call to untyped function ""_registered_cache"" in typed context"
+1,core/lib/valkey.py,790,mypy,no-untyped-call,"Call to untyped function ""_verify_cache_scope"" in typed context"
+1,core/lib/valkey.py,792,mypy,no-untyped-call,"Call to untyped function ""_fence_tenant"" in typed context"
+1,core/lib/valkey.py,795,mypy,no-untyped-call,"Call to untyped function ""_sweep_tenant"" in typed context"
+1,core/lib/valkey.py,796,mypy,no-untyped-call,"Call to untyped function ""_sweep_tenant"" in typed context"
+1,core/lib/valkey.py,797,mypy,no-untyped-call,"Call to untyped function ""_verify_fenced_tenant"" in typed context"
+1,core/lib/valkey.py,801,mypy,no-untyped-call,"Call to untyped function ""update_tenant_acl"" in typed context"
+1,core/lib/valkey.py,804,Catalog,get_maxmemory,"parameter:credentials, parameter:socket, return, doc"
+1,core/lib/valkey.py,804,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,805,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,807,Ruff,B905,`zip()` without an explicit `strict=` parameter
+1,core/lib/valkey.py,814,Catalog,_admin_profile_matches,"parameter:user, parameter:credentials, parameter:rule, return, doc"
+1,core/lib/valkey.py,814,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,822,Catalog,ensure_tuning_admin,"parameter:acl_path, parameter:credential_path, parameter:socket, parameter:operation, parameter:lock, parameter:on_prepared, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,822,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,826,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,828,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,829,mypy,no-untyped-call,"Call to untyped function ""tuning_admin_acl_line"" in typed context"
+1,core/lib/valkey.py,830,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,831,mypy,no-untyped-call,"Call to untyped function ""_admin_profile_matches"" in typed context"
+1,core/lib/valkey.py,834,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,839,mypy,call-arg,"Unexpected keyword argument ""live_admin_before"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,839,mypy,call-arg,"Unexpected keyword argument ""role"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,839,mypy,call-arg,"Unexpected keyword argument ""runtime_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,845,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,846,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,850,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,852,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,853,mypy,no-untyped-call,"Call to untyped function ""_admin_profile_matches"" in typed context"
+1,core/lib/valkey.py,853,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,855,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,855,mypy,typeddict-unknown-key,"TypedDict ""ConfigurationRecord"" has no key ""maxmemory_probe"""
+1,core/lib/valkey.py,863,mypy,no-untyped-call,"Call to untyped function ""load_admin"" in typed context"
+1,core/lib/valkey.py,864,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,865,mypy,no-untyped-call,"Call to untyped function ""verify_admin"" in typed context"
+1,core/lib/valkey.py,866,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,875,Catalog,validate_maxmemory_candidate,"parameter:candidate, parameter:operation, parameter:lock, parameter:startup_seconds, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,875,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,908,Catalog,validate_maxmemory_candidate.limits,"return, doc"
+1,core/lib/valkey.py,908,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,956,mypy,no-untyped-call,"Call to untyped function ""new_admin"" in typed context"
+1,core/lib/valkey.py,957,mypy,no-untyped-call,"Call to untyped function ""admin_acl_line"" in typed context"
+1,core/lib/valkey.py,972,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,1006,Catalog,maxmemory_candidate,"parameter:content, parameter:megabytes, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,1006,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1023,Catalog,apply_maxmemory,"parameter:config_path, parameter:acl_path, parameter:credential_path, parameter:socket, parameter:megabytes, parameter:operation, parameter:lock, parameter:allow_eviction, parameter:on_prepared, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,1023,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1035,mypy,no-untyped-call,"Call to untyped function ""maxmemory_candidate"" in typed context"
+1,core/lib/valkey.py,1037,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,1038,mypy,no-untyped-call,"Call to untyped function ""_known_admin_rule"" in typed context"
+1,core/lib/valkey.py,1038,mypy,no-untyped-call,"Call to untyped function ""tuning_admin_acl_line"" in typed context"
+1,core/lib/valkey.py,1042,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1044,Catalog,apply_maxmemory.lowers,"parameter:new, parameter:old, return, doc"
+1,core/lib/valkey.py,1044,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1047,mypy,no-untyped-call,"Call to untyped function ""lowers"" in typed context"
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""allow_cache_eviction"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""role"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""runtime_attempts"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""runtime_before"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""runtime_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""runtime_target"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1055,mypy,call-arg,"Unexpected keyword argument ""validation_scope"" for ""update"" of ""TypedDict"""
+1,core/lib/valkey.py,1060,Catalog,apply_maxmemory.channel,"return, doc"
+1,core/lib/valkey.py,1060,mypy,no-untyped-def,Function is missing a return type annotation
+1,core/lib/valkey.py,1064,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,1067,Catalog,apply_maxmemory.set_memory,"parameter:value, parameter:expected, parameter:purpose, return, doc"
+1,core/lib/valkey.py,1067,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1068,mypy,no-untyped-call,"Call to untyped function ""channel"" in typed context"
+1,core/lib/valkey.py,1069,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1071,mypy,no-untyped-call,"Call to untyped function ""lowers"" in typed context"
+1,core/lib/valkey.py,1074,mypy,arg-type,"Argument 1 to ""append"" of ""list"" has incompatible type ""dict[str, Any]""; expected ""KernelAttempt"""
+1,core/lib/valkey.py,1076,mypy,no-untyped-call,"Call to untyped function ""command"" in typed context"
+1,core/lib/valkey.py,1080,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1092,mypy,no-untyped-call,"Call to untyped function ""validate_maxmemory_candidate"" in typed context"
+1,core/lib/valkey.py,1094,mypy,no-untyped-call,"Call to untyped function ""channel"" in typed context"
+1,core/lib/valkey.py,1095,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1099,mypy,no-untyped-call,"Call to untyped function ""set_memory"" in typed context"
+1,core/lib/valkey.py,1100,mypy,no-untyped-call,"Call to untyped function ""channel"" in typed context"
+1,core/lib/valkey.py,1104,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1114,mypy,no-untyped-call,"Call to untyped function ""channel"" in typed context"
+1,core/lib/valkey.py,1121,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1127,mypy,no-untyped-call,"Call to untyped function ""set_memory"" in typed context"
+1,core/lib/valkey.py,1128,Catalog,apply_maxmemory.verify_runtime,"parameter:paths, return, doc"
+1,core/lib/valkey.py,1128,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1129,mypy,no-untyped-call,"Call to untyped function ""channel"" in typed context"
+1,core/lib/valkey.py,1130,mypy,no-untyped-call,"Call to untyped function ""get_maxmemory"" in typed context"
+1,core/lib/valkey.py,1143,Catalog,main,"parameter:argv, return, doc"
+1,core/lib/valkey.py,1143,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1159,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,1172,mypy,no-untyped-call,"Call to untyped function ""purge_tenant"" in typed context"
+1,core/lib/valkey.py,1174,mypy,no-untyped-call,"Call to untyped function ""apply_tenant_action"" in typed context"
+1,core/lib/valkey.py,1188,Catalog,apply_tenant_action,"parameter:args, parameter:fields, parameter:operation, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+1,core/lib/valkey.py,1188,mypy,no-untyped-def,Function is missing a type annotation
+1,core/lib/valkey.py,1192,mypy,no-untyped-call,"Call to untyped function ""check_acl"" in typed context"
+1,core/lib/valkey.py,1196,mypy,no-untyped-call,"Call to untyped function ""tenant_acl_line"" in typed context"
+1,core/lib/valkey.py,1197,mypy,no-untyped-call,"Call to untyped function ""get_user"" in typed context"
+1,core/lib/valkey.py,1198,mypy,no-untyped-call,"Call to untyped function ""_admin_matches"" in typed context"
+1,core/lib/valkey.py,1202,mypy,no-untyped-call,"Call to untyped function ""_require_absent_tenant"" in typed context"
+1,core/lib/valkey.py,1206,mypy,no-untyped-call,"Call to untyped function ""update_tenant_acl"" in typed context"
+1,core/lib/valkey.py,1210,mypy,no-untyped-call,"Call to untyped function ""main"" in typed context"
+2,core/lib/log_rotation.py,43,Catalog,block,"parameter:paths, parameter:settings, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,43,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,48,Catalog,host_rule,"parameter:root, parameter:valkey, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,48,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,53,mypy,no-untyped-call,"Call to untyped function ""block"" in typed context"
+2,core/lib/log_rotation.py,54,mypy,no-untyped-call,"Call to untyped function ""block"" in typed context"
+2,core/lib/log_rotation.py,55,mypy,no-untyped-call,"Call to untyped function ""block"" in typed context"
+2,core/lib/log_rotation.py,65,mypy,no-untyped-call,"Call to untyped function ""block"" in typed context"
+2,core/lib/log_rotation.py,69,Catalog,account_identity,"parameter:user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,69,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,81,Catalog,site_rule,"parameter:root, parameter:user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,81,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,84,mypy,no-untyped-call,"Call to untyped function ""block"" in typed context"
+2,core/lib/log_rotation.py,87,Catalog,_debug,"parameter:config, return, doc"
+2,core/lib/log_rotation.py,87,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,95,Catalog,_validate,"parameter:root, parameter:changes, parameter:temporary, return, doc"
+2,core/lib/log_rotation.py,95,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,103,mypy,operator,"Unsupported operand types for + (""bytes"" and ""str"")"
+2,core/lib/log_rotation.py,114,mypy,no-untyped-call,"Call to untyped function ""_debug"" in typed context"
+2,core/lib/log_rotation.py,123,Catalog,_owned_rule,"parameter:path, return, doc"
+2,core/lib/log_rotation.py,123,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,130,mypy,no-untyped-call,"Call to untyped function ""_seal"" in typed context"
+2,core/lib/log_rotation.py,135,Catalog,_seal,"parameter:body, return, doc"
+2,core/lib/log_rotation.py,135,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,139,Catalog,_replace_rules,"parameter:directory, parameter:pending, parameter:before, parameter:temporary, return, doc"
+2,core/lib/log_rotation.py,139,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,144,mypy,no-untyped-call,"Call to untyped function ""_owned_rule"" in typed context"
+2,core/lib/log_rotation.py,155,mypy,no-untyped-call,"Call to untyped function ""_owned_rule"" in typed context"
+2,core/lib/log_rotation.py,159,Ruff,B904,"Within an `except` clause, raise exceptions with `raise ... from err` or `raise ... from None` to distinguish them from errors in exception handling"
+2,core/lib/log_rotation.py,169,Catalog,publish,"parameter:root, parameter:changes, parameter:check, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,169,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,174,mypy,no-untyped-call,"Call to untyped function ""_seal"" in typed context"
+2,core/lib/log_rotation.py,178,mypy,no-untyped-call,"Call to untyped function ""_owned_rule"" in typed context"
+2,core/lib/log_rotation.py,185,mypy,no-untyped-call,"Call to untyped function ""_validate"" in typed context"
+2,core/lib/log_rotation.py,187,mypy,no-untyped-call,"Call to untyped function ""_replace_rules"" in typed context"
+2,core/lib/log_rotation.py,190,Catalog,_directory,"parameter:path, parameter:mode, parameter:group, return, doc"
+2,core/lib/log_rotation.py,190,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,201,Catalog,_site_marker,"parameter:path, parameter:domain, parameter:uid, parameter:create, return, doc"
+2,core/lib/log_rotation.py,201,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,214,Catalog,prepare_site,"parameter:root, parameter:domain, parameter:account, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,214,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,220,mypy,no-untyped-call,"Call to untyped function ""_directory"" in typed context"
+2,core/lib/log_rotation.py,221,mypy,no-untyped-call,"Call to untyped function ""_directory"" in typed context"
+2,core/lib/log_rotation.py,226,mypy,no-untyped-call,"Call to untyped function ""_site_marker"" in typed context"
+2,core/lib/log_rotation.py,227,mypy,no-untyped-call,"Call to untyped function ""_directory"" in typed context"
+2,core/lib/log_rotation.py,229,mypy,no-untyped-call,"Call to untyped function ""_site_marker"" in typed context"
+2,core/lib/log_rotation.py,245,Catalog,migrate_site_logs,"parameter:vhost, parameter:pool, parameter:user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,245,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,258,Ruff,B023,Function definition does not bind loop variable `name`
+2,core/lib/log_rotation.py,275,Catalog,retire_site,"parameter:root, parameter:domain, parameter:account, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,275,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,281,mypy,no-untyped-call,"Call to untyped function ""_site_marker"" in typed context"
+2,core/lib/log_rotation.py,284,mypy,no-untyped-call,"Call to untyped function ""_angie_master"" in typed context"
+2,core/lib/log_rotation.py,284,mypy,no-untyped-call,"Call to untyped function ""_writer_fds"" in typed context"
+2,core/lib/log_rotation.py,288,mypy,no-untyped-call,"Call to untyped function ""publish"" in typed context"
+2,core/lib/log_rotation.py,293,Catalog,publish_site,"parameter:root, parameter:domain, parameter:user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,293,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,295,mypy,no-untyped-call,"Call to untyped function ""account_identity"" in typed context"
+2,core/lib/log_rotation.py,299,mypy,no-untyped-call,"Call to untyped function ""prepare_site"" in typed context"
+2,core/lib/log_rotation.py,301,mypy,no-untyped-call,"Call to untyped function ""effective_host_rule"" in typed context"
+2,core/lib/log_rotation.py,301,mypy,no-untyped-call,"Call to untyped function ""publish"" in typed context"
+2,core/lib/log_rotation.py,301,mypy,no-untyped-call,"Call to untyped function ""site_rule"" in typed context"
+2,core/lib/log_rotation.py,307,Catalog,_systemctl,"parameter:args, return, doc"
+2,core/lib/log_rotation.py,307,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,311,Catalog,_angie_master,"return, doc"
+2,core/lib/log_rotation.py,311,mypy,no-untyped-def,Function is missing a return type annotation
+2,core/lib/log_rotation.py,313,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+2,core/lib/log_rotation.py,322,Catalog,_writer_fds,"parameter:master, parameter:directory, return, doc"
+2,core/lib/log_rotation.py,322,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,333,Ruff,PERF203,`try`-`except` within a loop incurs performance overhead
+2,core/lib/log_rotation.py,340,Catalog,_has_archive,"parameter:master, parameter:directory, return, doc"
+2,core/lib/log_rotation.py,340,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,342,mypy,no-untyped-call,"Call to untyped function ""_writer_fds"" in typed context"
+2,core/lib/log_rotation.py,345,Catalog,angie_reopen,"parameter:directory, parameter:only_if_needed, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,345,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,347,mypy,no-untyped-call,"Call to untyped function ""_angie_master"" in typed context"
+2,core/lib/log_rotation.py,348,mypy,no-untyped-call,"Call to untyped function ""_has_archive"" in typed context"
+2,core/lib/log_rotation.py,350,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+2,core/lib/log_rotation.py,353,mypy,no-untyped-call,"Call to untyped function ""_has_archive"" in typed context"
+2,core/lib/log_rotation.py,359,Catalog,effective_host_rule,"parameter:root, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,359,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,364,mypy,no-untyped-call,"Call to untyped function ""host_rule"" in typed context"
+2,core/lib/log_rotation.py,367,mypy,no-untyped-call,"Call to untyped function ""host_rule"" in typed context"
+2,core/lib/log_rotation.py,370,mypy,no-untyped-call,"Call to untyped function ""host_rule"" in typed context"
+2,core/lib/log_rotation.py,371,mypy,no-untyped-call,"Call to untyped function ""_debug"" in typed context"
+2,core/lib/log_rotation.py,372,mypy,no-untyped-call,"Call to untyped function ""host_rule"" in typed context"
+2,core/lib/log_rotation.py,375,Catalog,install_host,"parameter:root, return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,375,mypy,no-untyped-def,Function is missing a type annotation
+2,core/lib/log_rotation.py,380,mypy,no-untyped-call,"Call to untyped function ""_directory"" in typed context"
+2,core/lib/log_rotation.py,381,mypy,no-untyped-call,"Call to untyped function ""effective_host_rule"" in typed context"
+2,core/lib/log_rotation.py,381,mypy,no-untyped-call,"Call to untyped function ""publish"" in typed context"
+2,core/lib/log_rotation.py,383,mypy,no-untyped-call,"Call to untyped function ""report_schedule"" in typed context"
+2,core/lib/log_rotation.py,386,Catalog,report_schedule,"return, doc:Why, doc:Args, doc:How, doc:Returns"
+2,core/lib/log_rotation.py,386,mypy,no-untyped-def,Function is missing a return type annotation
+2,core/lib/log_rotation.py,389,mypy,no-untyped-call,"Call to untyped function ""_systemctl"" in typed context"
+2,core/lib/log_rotation.py,398,Catalog,main,"return, doc"
+2,core/lib/log_rotation.py,398,mypy,no-untyped-def,Function is missing a return type annotation
+2,core/lib/log_rotation.py,406,mypy,no-untyped-call,"Call to untyped function ""install_host"" in typed context"
+2,core/lib/log_rotation.py,408,mypy,no-untyped-call,"Call to untyped function ""publish_site"" in typed context"
+2,core/lib/log_rotation.py,411,mypy,no-untyped-call,"Call to untyped function ""account_identity"" in typed context"
+2,core/lib/log_rotation.py,411,mypy,no-untyped-call,"Call to untyped function ""retire_site"" in typed context"
+2,core/lib/log_rotation.py,413,mypy,no-untyped-call,"Call to untyped function ""angie_reopen"" in typed context"
+2,core/lib/log_rotation.py,421,mypy,no-untyped-call,"Call to untyped function ""main"" in typed context"
+3,core/bin/ls-db-tune,27,Ruff,E402,Module level import not at top of file
+3,core/bin/ls-db-tune,28,Ruff,E402,Module level import not at top of file
+3,core/bin/ls-db-tune,41,Catalog,format_bytes,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,51,Catalog,parse_size_to_mb,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,51,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,71,Catalog,parse_size_to_bytes,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,71,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,90,Catalog,strip_ansi,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,94,Catalog,box_row,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,103,Catalog,HostProbe.get_hardware,doc
+3,core/bin/ls-db-tune,103,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,191,Catalog,MariaDBLiveCollector.__init__,"return, doc"
+3,core/bin/ls-db-tune,195,Catalog,MariaDBLiveCollector._find_socket,doc
+3,core/bin/ls-db-tune,206,Catalog,MariaDBLiveCollector._find_cli,doc
+3,core/bin/ls-db-tune,213,Catalog,MariaDBLiveCollector.query,doc
+3,core/bin/ls-db-tune,225,Ruff,PERF401,Use a list comprehension to create a transformed list
+3,core/bin/ls-db-tune,231,Catalog,MariaDBLiveCollector.get_key_value_map,doc
+3,core/bin/ls-db-tune,242,Catalog,MariaDBLiveCollector.collect,"doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,242,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,284,Catalog,DatabaseTuningAnalyzer.__init__,"parameter:policy, return, doc"
+3,core/bin/ls-db-tune,284,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,284,mypy,no-untyped-def,Function is missing a type annotation for one or more arguments
+3,core/bin/ls-db-tune,290,mypy,no-untyped-call,"Call to untyped function ""resolve_policy"" in typed context"
+3,core/bin/ls-db-tune,292,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,294,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,296,Catalog,DatabaseTuningAnalyzer.get_status_int,doc
+3,core/bin/ls-db-tune,302,Catalog,DatabaseTuningAnalyzer.get_var_int,doc
+3,core/bin/ls-db-tune,308,Catalog,DatabaseTuningAnalyzer._check_durability,"return, doc"
+3,core/bin/ls-db-tune,308,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/bin/ls-db-tune,322,Catalog,DatabaseTuningAnalyzer.analyze,doc
+3,core/bin/ls-db-tune,322,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,451,Ruff,F841,Local variable `is_bp_oversized` is assigned to but never used
+3,core/bin/ls-db-tune,557,mypy,no-untyped-call,"Call to untyped function ""_check_durability"" in typed context"
+3,core/bin/ls-db-tune,624,Ruff,F841,Local variable `open_tbls` is assigned to but never used
+3,core/bin/ls-db-tune,625,Ruff,F841,Local variable `opened_tbls` is assigned to but never used
+3,core/bin/ls-db-tune,626,Ruff,F841,Local variable `cur_tbl_cache` is assigned to but never used
+3,core/bin/ls-db-tune,858,Catalog,DatabaseTuningAnalyzer.render_report,doc
+3,core/bin/ls-db-tune,858,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,942,Catalog,_dynamic_tuning,"parameter:ideal, parameter:collector, return, doc"
+3,core/bin/ls-db-tune,942,mypy,no-untyped-def,Function is missing a type annotation
+3,core/bin/ls-db-tune,979,Ruff,PERF203,`try`-`except` within a loop incurs performance overhead
+3,core/bin/ls-db-tune,984,Catalog,_tuning_body,"parameter:ideal, return, doc"
+3,core/bin/ls-db-tune,984,mypy,no-untyped-def,Function is missing a type annotation
+3,core/bin/ls-db-tune,1083,Catalog,_static_tuning,"parameter:ideal, parameter:current_vars, return, doc"
+3,core/bin/ls-db-tune,1083,mypy,no-untyped-def,Function is missing a type annotation
+3,core/bin/ls-db-tune,1123,Catalog,apply_optimizations,"parameter:ideal, parameter:conf_dir, parameter:collector, parameter:current_vars, parameter:show_log, parameter:lock, parameter:policy, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,1123,mypy,no-untyped-def,Function is missing a type annotation
+3,core/bin/ls-db-tune,1135,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/bin/ls-db-tune,1136,mypy,no-untyped-call,"Call to untyped function ""resolve_policy"" in typed context"
+3,core/bin/ls-db-tune,1139,mypy,no-untyped-call,"Call to untyped function ""_tuning_body"" in typed context"
+3,core/bin/ls-db-tune,1147,mypy,no-untyped-call,"Call to untyped function ""apply_policy"" in typed context"
+3,core/bin/ls-db-tune,1148,mypy,no-untyped-call,"Call to untyped function ""open_transaction"" in typed context"
+3,core/bin/ls-db-tune,1151,mypy,no-untyped-call,"Call to untyped function ""_dynamic_tuning"" in typed context"
+3,core/bin/ls-db-tune,1154,mypy,no-untyped-call,"Call to untyped function ""_static_tuning"" in typed context"
+3,core/bin/ls-db-tune,1159,mypy,no-untyped-call,"Call to untyped function ""status_lines"" in typed context"
+3,core/bin/ls-db-tune,1167,Catalog,run_table_optimization,"return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,1167,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,1167,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/bin/ls-db-tune,1192,Catalog,WPAutoloadAnalyzer.__init__,"return, doc"
+3,core/bin/ls-db-tune,1192,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,1197,Catalog,WPAutoloadAnalyzer.analyze,doc
+3,core/bin/ls-db-tune,1197,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,1254,Ruff,PERF401,Use a list comprehension to create a transformed list
+3,core/bin/ls-db-tune,1271,Catalog,WPAutoloadAnalyzer._process_data,doc
+3,core/bin/ls-db-tune,1271,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,1314,Catalog,WPAutoloadAnalyzer.render_report,doc
+3,core/bin/ls-db-tune,1314,mypy,explicit-any,"Explicit ""Any"" is not allowed"
+3,core/bin/ls-db-tune,1365,Catalog,run_external_mysqltuner,"return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/bin/ls-db-tune,1365,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/bin/ls-db-tune,1393,Catalog,main,"return, doc"
+3,core/bin/ls-db-tune,1393,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/bin/ls-db-tune,1407,mypy,no-untyped-call,"Call to untyped function ""run_external_mysqltuner"" in typed context"
+3,core/bin/ls-db-tune,1444,mypy,no-untyped-call,"Call to untyped function ""run_analysis"" in typed context"
+3,core/bin/ls-db-tune,1453,Catalog,run_analysis,"parameter:args, parameter:lock, return, doc"
+3,core/bin/ls-db-tune,1453,mypy,no-untyped-def,Function is missing a type annotation
+3,core/bin/ls-db-tune,1463,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/bin/ls-db-tune,1463,mypy,union-attr,"Item ""None"" of ""MariaDBLiveCollector | None"" has no attribute ""query"""
+3,core/bin/ls-db-tune,1464,mypy,no-untyped-call,"Call to untyped function ""resolve_policy"" in typed context"
+3,core/bin/ls-db-tune,1479,mypy,no-untyped-call,"Call to untyped function ""apply_optimizations"" in typed context"
+3,core/bin/ls-db-tune,1484,mypy,arg-type,"Argument 1 to ""run_table_optimization"" has incompatible type ""MariaDBLiveCollector | None""; expected ""MariaDBLiveCollector"""
+3,core/bin/ls-db-tune,1487,mypy,union-attr,"Item ""None"" of ""MariaDBLiveCollector | None"" has no attribute ""collect"""
+3,core/bin/ls-db-tune,1497,mypy,no-untyped-call,"Call to untyped function ""status_lines"" in typed context"
+3,core/bin/ls-db-tune,1505,mypy,no-untyped-call,"Call to untyped function ""main"" in typed context"
+3,core/lib/db_policy.py,52,Catalog,_digest,"parameter:text, return, doc"
+3,core/lib/db_policy.py,52,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,56,Catalog,_profile_owner,"parameter:path, parameter:content, return, doc"
+3,core/lib/db_policy.py,56,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,61,mypy,no-untyped-call,"Call to untyped function ""_digest"" in typed context"
+3,core/lib/db_policy.py,63,mypy,no-untyped-call,"Call to untyped function ""_digest"" in typed context"
+3,core/lib/db_policy.py,65,mypy,no-untyped-call,"Call to untyped function ""_digest"" in typed context"
+3,core/lib/db_policy.py,70,Catalog,_option,"parameter:line, return, doc"
+3,core/lib/db_policy.py,70,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,78,Catalog,_values,"parameter:raw, parameter:path, parameter:version, return, doc"
+3,core/lib/db_policy.py,78,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,98,mypy,no-untyped-call,"Call to untyped function ""_option"" in typed context"
+3,core/lib/db_policy.py,103,mypy,no-untyped-call,"Call to untyped function ""_value"" in typed context"
+3,core/lib/db_policy.py,108,Catalog,_value,"parameter:value, parameter:location, return, doc"
+3,core/lib/db_policy.py,108,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,118,Catalog,_under_root,"parameter:root, parameter:path, return, doc"
+3,core/lib/db_policy.py,118,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,123,Catalog,_option_files,"parameter:root, parameter:mysql_dir, parameter:profiles, parameter:overlay, parameter:version, return, doc"
+3,core/lib/db_policy.py,123,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,133,mypy,no-untyped-call,"Call to untyped function ""_read_options"" in typed context"
+3,core/lib/db_policy.py,136,Catalog,_read_options,"parameter:path, parameter:root, parameter:overlay, parameter:version, parameter:chain, return, doc"
+3,core/lib/db_policy.py,136,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,141,mypy,no-untyped-call,"Call to untyped function ""_under_root"" in typed context"
+3,core/lib/db_policy.py,150,mypy,no-untyped-call,"Call to untyped function ""_read_options"" in typed context"
+3,core/lib/db_policy.py,158,mypy,no-untyped-call,"Call to untyped function ""_values"" in typed context"
+3,core/lib/db_policy.py,162,mypy,no-untyped-call,"Call to untyped function ""_read_options"" in typed context"
+3,core/lib/db_policy.py,162,mypy,no-untyped-call,"Call to untyped function ""_under_root"" in typed context"
+3,core/lib/db_policy.py,167,Catalog,_effective,"parameter:options, return, doc"
+3,core/lib/db_policy.py,167,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,181,Catalog,_int_option,"parameter:value, parameter:source, return, doc"
+3,core/lib/db_policy.py,181,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,188,Catalog,_read_opt_in,"parameter:root, return, doc"
+3,core/lib/db_policy.py,188,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,209,Catalog,_binlog_space,"parameter:root, parameter:options, parameter:live, parameter:request, parameter:enabling, return, doc"
+3,core/lib/db_policy.py,209,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,214,mypy,no-untyped-call,"Call to untyped function ""_under_root"" in typed context"
+3,core/lib/db_policy.py,229,Catalog,_binlog_settings,"parameter:root, parameter:options, parameter:live, parameter:origins, parameter:request, return, doc"
+3,core/lib/db_policy.py,229,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,236,mypy,no-untyped-call,"Call to untyped function ""_int_option"" in typed context"
+3,core/lib/db_policy.py,249,mypy,no-untyped-call,"Call to untyped function ""_binlog_space"" in typed context"
+3,core/lib/db_policy.py,262,mypy,no-untyped-call,"Call to untyped function ""_binlog_space"" in typed context"
+3,core/lib/db_policy.py,265,Catalog,_backup_exposure,"parameter:root, return, doc"
+3,core/lib/db_policy.py,265,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,277,Ruff,PERF203,`try`-`except` within a loop incurs performance overhead
+3,core/lib/db_policy.py,291,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,292,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,295,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,296,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,298,mypy,type-arg,"Missing type parameters for generic type ""list"""
+3,core/lib/db_policy.py,301,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,302,mypy,type-arg,"Missing type parameters for generic type ""dict"""
+3,core/lib/db_policy.py,306,Catalog,DatabasePolicy.can_retune,"return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,306,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/lib/db_policy.py,310,Catalog,DatabasePolicy.summary,"parameter:current, parameter:configured, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,310,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,323,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,327,mypy,no-untyped-call,"Call to untyped function ""_backup_exposure"" in typed context"
+3,core/lib/db_policy.py,330,Catalog,DatabasePolicy.render,"parameter:path, parameter:body, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,330,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,339,mypy,no-untyped-call,"Call to untyped function ""_values"" in typed context"
+3,core/lib/db_policy.py,348,mypy,no-untyped-call,"Call to untyped function ""_option"" in typed context"
+3,core/lib/db_policy.py,355,mypy,no-untyped-call,"Call to untyped function ""_digest"" in typed context"
+3,core/lib/db_policy.py,358,Catalog,_reported_flush,"parameter:live, return, doc"
+3,core/lib/db_policy.py,358,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,363,Catalog,_flush_target,"parameter:options, parameter:profiles, parameter:live, parameter:origins, return, doc"
+3,core/lib/db_policy.py,363,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,364,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,366,Ruff,E731,"Do not assign a `lambda` expression, use a `def`"
+3,core/lib/db_policy.py,367,mypy,no-untyped-call,Call to untyped function (unknown) in typed context
+3,core/lib/db_policy.py,369,mypy,no-untyped-call,Call to untyped function (unknown) in typed context
+3,core/lib/db_policy.py,377,mypy,no-untyped-call,"Call to untyped function ""_int_option"" in typed context"
+3,core/lib/db_policy.py,379,mypy,no-untyped-call,Call to untyped function (unknown) in typed context
+3,core/lib/db_policy.py,384,Catalog,_server_version,"return, doc"
+3,core/lib/db_policy.py,384,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/lib/db_policy.py,394,Catalog,resolve_policy,"parameter:root, parameter:mysql_dir, parameter:paths, parameter:live, parameter:origins, parameter:version, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,394,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,402,mypy,no-untyped-call,"Call to untyped function ""_server_version"" in typed context"
+3,core/lib/db_policy.py,415,mypy,no-untyped-call,"Call to untyped function ""_profile_owner"" in typed context"
+3,core/lib/db_policy.py,416,mypy,no-untyped-call,"Call to untyped function ""_option_files"" in typed context"
+3,core/lib/db_policy.py,417,mypy,no-untyped-call,"Call to untyped function ""_effective"" in typed context"
+3,core/lib/db_policy.py,418,mypy,no-untyped-call,"Call to untyped function ""_flush_target"" in typed context"
+3,core/lib/db_policy.py,425,mypy,no-untyped-call,"Call to untyped function ""_read_opt_in"" in typed context"
+3,core/lib/db_policy.py,426,mypy,no-untyped-call,"Call to untyped function ""_effective"" in typed context"
+3,core/lib/db_policy.py,427,mypy,no-untyped-call,"Call to untyped function ""_binlog_settings"" in typed context"
+3,core/lib/db_policy.py,433,Catalog,default_query,"parameter:sql, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,433,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,446,Catalog,live_snapshot,"parameter:query, parameter:required, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,446,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,464,Catalog,_profile_changes,"parameter:policy, parameter:bodies, return, doc"
+3,core/lib/db_policy.py,464,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,474,Catalog,candidate_options,"parameter:policy, parameter:changes, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,474,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,477,mypy,no-untyped-call,"Call to untyped function ""_effective"" in typed context"
+3,core/lib/db_policy.py,477,mypy,no-untyped-call,"Call to untyped function ""_option_files"" in typed context"
+3,core/lib/db_policy.py,479,mypy,no-untyped-call,"Call to untyped function ""_int_option"" in typed context"
+3,core/lib/db_policy.py,484,mypy,no-untyped-call,"Call to untyped function ""_check_live_chain"" in typed context"
+3,core/lib/db_policy.py,498,Catalog,_check_live_chain,"parameter:policy, parameter:options, return, doc"
+3,core/lib/db_policy.py,498,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,513,mypy,no-untyped-call,"Call to untyped function ""_int_option"" in typed context"
+3,core/lib/db_policy.py,517,Catalog,_verify_live,"parameter:policy, parameter:options, parameter:query, parameter:start, return, doc"
+3,core/lib/db_policy.py,517,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,518,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/lib/db_policy.py,519,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,522,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/lib/db_policy.py,523,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,537,Catalog,_recover_live,"parameter:policy, parameter:query, parameter:stop, return, doc"
+3,core/lib/db_policy.py,537,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,542,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/lib/db_policy.py,543,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,544,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,547,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/lib/db_policy.py,548,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,552,Catalog,open_transaction,"parameter:root, parameter:lock, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,552,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,561,Catalog,apply_policy,"parameter:policy, parameter:bodies, parameter:transaction_factory, parameter:native, parameter:query, parameter:start, parameter:stop, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,561,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,565,mypy,no-untyped-call,"Call to untyped function ""_profile_changes"" in typed context"
+3,core/lib/db_policy.py,566,mypy,no-untyped-call,"Call to untyped function ""candidate_options"" in typed context"
+3,core/lib/db_policy.py,568,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,573,mypy,no-untyped-call,"Call to untyped function ""_reported_flush"" in typed context"
+3,core/lib/db_policy.py,579,Catalog,apply_policy.native_valid,"parameter:candidates, return, doc"
+3,core/lib/db_policy.py,579,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,581,mypy,no-untyped-call,"Call to untyped function ""candidate_options"" in typed context"
+3,core/lib/db_policy.py,585,mypy,no-untyped-call,"Call to untyped function ""_publish_policy"" in typed context"
+3,core/lib/db_policy.py,589,Catalog,_publish_policy,"parameter:transaction, parameter:policy, parameter:options, parameter:native_valid, parameter:query, parameter:start, parameter:stop, return, doc"
+3,core/lib/db_policy.py,589,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,593,Catalog,_publish_policy.activate,"return, doc"
+3,core/lib/db_policy.py,593,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/lib/db_policy.py,601,mypy,no-untyped-call,"Call to untyped function ""_verify_live"" in typed context"
+3,core/lib/db_policy.py,604,Catalog,_publish_policy.restore,"return, doc"
+3,core/lib/db_policy.py,604,mypy,no-untyped-def,Function is missing a return type annotation
+3,core/lib/db_policy.py,605,mypy,no-untyped-call,"Call to untyped function ""_recover_live"" in typed context"
+3,core/lib/db_policy.py,612,mypy,no-untyped-call,"Call to untyped function ""_recover_live"" in typed context"
+3,core/lib/db_policy.py,618,Catalog,status_lines,"parameter:report, return, doc:Why, doc:Args, doc:How, doc:Returns"
+3,core/lib/db_policy.py,618,mypy,no-untyped-def,Function is missing a type annotation
+3,core/lib/db_policy.py,659,mypy,no-untyped-call,"Call to untyped function ""live_snapshot"" in typed context"
+3,core/lib/db_policy.py,660,mypy,no-untyped-call,"Call to untyped function ""resolve_policy"" in typed context"
+3,core/lib/db_policy.py,660,mypy,no-untyped-call,"Call to untyped function ""status_lines"" in typed context"
+4,core/bin/ls-nginx-linter,9,Ruff,F401,`re` imported but unused
+4,core/bin/ls-nginx-linter,21,Ruff,E402,Module level import not at top of file
+4,core/bin/ls-nginx-linter,37,Catalog,_forbidden_ip,"parameter:value, return, doc"
+4,core/bin/ls-nginx-linter,37,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,48,Catalog,_mapped_addresses,"parameter:host, return, doc"
+4,core/bin/ls-nginx-linter,48,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,60,Catalog,_resolve_host,"parameter:host, return, doc"
+4,core/bin/ls-nginx-linter,60,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,61,mypy,no-untyped-call,"Call to untyped function ""_mapped_addresses"" in typed context"
+4,core/bin/ls-nginx-linter,71,Catalog,_proxy_host,"parameter:target, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,71,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,89,Catalog,_reject_upstream,"parameter:idx, parameter:directive, parameter:target, parameter:allow_unix, parameter:tenant_user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,89,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,133,mypy,no-untyped-call,"Call to untyped function ""_proxy_host"" in typed context"
+4,core/bin/ls-nginx-linter,140,mypy,no-untyped-call,"Call to untyped function ""_forbidden_ip"" in typed context"
+4,core/bin/ls-nginx-linter,147,mypy,no-untyped-call,"Call to untyped function ""_mapped_addresses"" in typed context"
+4,core/bin/ls-nginx-linter,149,mypy,no-untyped-call,"Call to untyped function ""_forbidden_ip"" in typed context"
+4,core/bin/ls-nginx-linter,167,mypy,no-untyped-call,"Call to untyped function ""_forbidden_ip"" in typed context"
+4,core/bin/ls-nginx-linter,175,Catalog,lint_headers,"parameter:filepath, parameter:strict_csp, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,175,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,241,Catalog,tokenize_nginx,"parameter:text, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,241,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,311,Catalog,parse_statements,"parameter:tokens, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,311,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,316,mypy,var-annotated,"Need type annotation for ""current_words"" (hint: ""current_words: list[<type>] = ..."")"
+4,core/bin/ls-nginx-linter,347,Catalog,lint_rules,"parameter:filepath, parameter:tenant_user, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,347,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,355,mypy,no-untyped-call,"Call to untyped function ""tokenize_nginx"" in typed context"
+4,core/bin/ls-nginx-linter,362,mypy,no-untyped-call,"Call to untyped function ""parse_statements"" in typed context"
+4,core/bin/ls-nginx-linter,415,mypy,no-untyped-call,"Call to untyped function ""_reject_upstream"" in typed context"
+4,core/bin/ls-nginx-linter,422,mypy,no-untyped-call,"Call to untyped function ""_reject_upstream"" in typed context"
+4,core/bin/ls-nginx-linter,432,Catalog,lint_cache,"parameter:filepath, return, doc:Why, doc:Args, doc:How, doc:Returns"
+4,core/bin/ls-nginx-linter,432,mypy,no-untyped-def,Function is missing a type annotation
+4,core/bin/ls-nginx-linter,447,Catalog,main,"return, doc"
+4,core/bin/ls-nginx-linter,447,mypy,no-untyped-def,Function is missing a return type annotation
+4,core/bin/ls-nginx-linter,466,mypy,no-untyped-call,"Call to untyped function ""lint_headers"" in typed context"
+4,core/bin/ls-nginx-linter,468,mypy,no-untyped-call,"Call to untyped function ""lint_cache"" in typed context"
+4,core/bin/ls-nginx-linter,470,mypy,no-untyped-call,"Call to untyped function ""lint_rules"" in typed context"
+4,core/bin/ls-nginx-linter,477,mypy,no-untyped-call,"Call to untyped function ""main"" in typed context"
+4,core/migrations/0002_add_cache_and_cf_settings.py,6,Catalog,migrate,"parameter:conn, return, doc"
+4,core/migrations/0002_add_cache_and_cf_settings.py,6,mypy,no-untyped-def,Function is missing a type annotation
+4,core/migrations/0003_add_cache_prefix.py,9,Catalog,migrate,"parameter:conn, return, doc"
+4,core/migrations/0003_add_cache_prefix.py,9,mypy,no-untyped-def,Function is missing a type annotation
+5,core/bin/ls-autoupdate,31,ShellCheck,SC2139,"This expands when defined, not when used. Consider escaping."
+5,core/bin/ls-autoupdate,43,Catalog,log,"doc, Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,44,ShellCheck,SC2155,Declare and assign separately to avoid masking return values.
+5,core/bin/ls-autoupdate,51,Catalog,nightly_upgrade,"doc, Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,63,Catalog,recovery_required,"doc, Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,72,Catalog,preflight_syntax_check,"Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,116,Catalog,configure_php_repository,"Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,127,Catalog,update_system_packages,"doc, Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,205,Catalog,update_wp_cli,"Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,215,Catalog,update_leanstack_core,"Args, Returns, Stdout"
+5,core/bin/ls-autoupdate,251,Catalog,main,"doc, Args, Returns, Stdout"
+5,core/bin/ls-valkey-sockets,12,Catalog,grant,"doc, Args, Returns, Stdout"
+5,core/bin/ls-watcher,30,ShellCheck,SC2139,"This expands when defined, not when used. Consider escaping."
+5,core/bin/ls-watcher,42,Catalog,log,"doc, Args, Returns, Stdout"
+5,core/bin/ls-watcher,43,ShellCheck,SC2155,Declare and assign separately to avoid masking return values.
+5,core/bin/ls-watcher,59,Catalog,db_query,"doc, Args, Returns, Stdout"
+5,core/bin/ls-watcher,93,ShellCheck,SC2034,ignored appears unused. Verify use (or export if used externally).
+5,core/bin/ls-watcher,240,ShellCheck,SC1010,Use semicolon or linefeed before 'done' (or quote to make it literal).
+5,core/bin/ls-watcher,242,ShellCheck,SC1010,Use semicolon or linefeed before 'done' (or quote to make it literal).
+5,core/bin/ls-watcher,325,Catalog,check_php_hardening_revert,"Args, Returns, Stdout"
+5,core/bin/lsctl,32,Catalog,resolve_db_file,"Args, Returns, Stdout"
+5,core/bin/lsctl,94,ShellCheck,SC2139,"This expands when defined, not when used. Consider escaping."
+5,core/bin/lsctl,98,Catalog,php_pool_root,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,106,Catalog,site_resource_paths,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,145,Catalog,fill_spare_servers,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,159,Catalog,validate_domain,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,176,Catalog,is_system_user,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,559,Catalog,valkey_acl,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,568,Catalog,create_require_unused_paths,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,578,Catalog,create_claim_file,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1062,Catalog,create_cleanup_paths,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1075,Catalog,create_cleanup_databases,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1176,Catalog,grant_valkey_socket,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1353,ShellCheck,SC2174,"When used with -p, -m only applies to the deepest directory."
+5,core/bin/lsctl,1566,Catalog,ensure_angie_modules,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1678,Catalog,require_root,"Args, Returns, Stdout"
+5,core/bin/lsctl,1816,Catalog,watcher_unit_state,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,1839,ShellCheck,SC2066,"Since you double quoted this, it will not word split, and the loop will only run once."
+5,core/bin/lsctl,2103,ShellCheck,SC2034,P_VER appears unused. Verify use (or export if used externally).
+5,core/bin/lsctl,2801,ShellCheck,SC2071,> is for string comparisons. Use -gt instead.
+5,core/bin/lsctl,2937,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,2937,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3142,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3217,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3217,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3217,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3252,ShellCheck,SC1007,"Remove space after = if trying to assign a value (for empty string, use var='' ... )."
+5,core/bin/lsctl,3875,Catalog,check_svc,"doc, Args, Returns, Stdout"
+5,core/bin/lsctl,3910,Catalog,check_socket,"doc, Args, Returns, Stdout"
+5,core/lib/maintenance.sh,7,Catalog,leanstack_maintenance_acquire,"doc, Args, Returns, Stdout"
+5,core/lib/maintenance.sh,46,Catalog,leanstack_maintenance_release,"doc, Args, Returns, Stdout"
+5,core/lib/maintenance.sh,50,ShellCheck,SC2034,LEANSTACK_MAINTENANCE_RESULT appears unused. Verify use (or export if used externally).
+5,core/lib/maintenance.sh,54,Catalog,_leanstack_maintenance_exec,"doc, Args, Returns, Stdout"
+5,core/lib/maintenance.sh,67,Catalog,leanstack_maintenance_external,"doc, Args, Returns, Stdout"
+5,install.sh,20,Catalog,bootstrap_close_descriptor,"doc, Args, Returns, Stdout"
+5,install.sh,27,Catalog,bootstrap_external,"doc, Args, Returns, Stdout"
+5,install.sh,398,Catalog,bootstrap_safe_state,"doc, Args, Returns, Stdout"
+5,install.sh,417,Catalog,bootstrap_packages_before,"doc, Args, Returns, Stdout"
+5,install.sh,427,Catalog,bootstrap_checkpoint,"doc, Args, Returns, Stdout"
+5,install.sh,435,Catalog,bootstrap_packages_restored,"doc, Args, Returns, Stdout"
+5,install.sh,451,Catalog,bootstrap_checkout_restore,"doc, Args, Returns, Stdout"
+5,install.sh,479,Catalog,bootstrap_archive,"doc, Args, Returns, Stdout"
+5,install.sh,537,Catalog,bootstrap_exit,"doc, Args, Returns, Stdout"
+5,install.sh,549,Catalog,bootstrap_child,"Args, Returns, Stdout"
+5,install.sh,614,ShellCheck,SC2139,"This expands when defined, not when used. Consider escaping."
+5,update.sh,28,ShellCheck,SC2034,YELLOW appears unused. Verify use (or export if used externally).
+6,core/templates/leanstack-apcu.php.tpl,21,Catalog,LeanStackAPCu.get_instance,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,28,Catalog,LeanStackAPCu.__construct,doc
+6,core/templates/leanstack-apcu.php.tpl,58,Catalog,LeanStackAPCu.is_enabled,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,62,Catalog,LeanStackAPCu.get_prefix,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,66,Catalog,LeanStackAPCu.key,"doc, parameter:$group, parameter:$key, return"
+6,core/templates/leanstack-apcu.php.tpl,71,Catalog,LeanStackAPCu.get_indexed_transients,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,80,Catalog,LeanStackAPCu.add_indexed_transient,"doc, parameter:$type, parameter:$transient, parameter:$ttl, return"
+6,core/templates/leanstack-apcu.php.tpl,93,Catalog,LeanStackAPCu.remove_indexed_transient,"doc, parameter:$type, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,104,Catalog,LeanStackAPCu.register_cached_transient_hooks,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,118,Catalog,LeanStackAPCu.handle_pre_transient,"doc, parameter:$pre, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,140,Catalog,LeanStackAPCu.handle_pre_site_transient,"doc, parameter:$pre, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,162,Catalog,LeanStackAPCu.get_transient,"doc, parameter:$pre, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,166,Catalog,LeanStackAPCu.set_transient,"doc, parameter:$transient, parameter:$value, parameter:$expiration, return"
+6,core/templates/leanstack-apcu.php.tpl,176,Catalog,LeanStackAPCu.set_site_transient,"doc, parameter:$transient, parameter:$value, parameter:$expiration, return"
+6,core/templates/leanstack-apcu.php.tpl,186,Catalog,LeanStackAPCu.delete_transient,"doc, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,194,Catalog,LeanStackAPCu.delete_site_transient,"doc, parameter:$transient, return"
+6,core/templates/leanstack-apcu.php.tpl,203,Catalog,LeanStackAPCu.check_cron_status_invalidation,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,235,Catalog,LeanStackAPCu.get_alloptions,"doc, parameter:$pre, parameter:$force_cache, return"
+6,core/templates/leanstack-apcu.php.tpl,250,Catalog,LeanStackAPCu.cache_alloptions,"doc, parameter:$alloptions, return"
+6,core/templates/leanstack-apcu.php.tpl,267,Catalog,LeanStackAPCu.invalidate_alloptions,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,276,Catalog,LeanStackAPCu.get_fragment,"doc, parameter:$id, return"
+6,core/templates/leanstack-apcu.php.tpl,285,Catalog,LeanStackAPCu.set_fragment,"doc, parameter:$id, parameter:$content, parameter:$ttl, return"
+6,core/templates/leanstack-apcu.php.tpl,292,Catalog,LeanStackAPCu.flush_tenant_cache,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,339,Catalog,LeanStackAPCu.get_stats,"doc, return"
+6,core/templates/leanstack-apcu.php.tpl,361,Catalog,leanstack_apcu_get,"doc, parameter:$id, return"
+6,core/templates/leanstack-apcu.php.tpl,365,Catalog,leanstack_apcu_set,"doc, parameter:$id, parameter:$content, parameter:$ttl, return"
+6,core/templates/leanstack-cron.php.tpl,63,Catalog,LeanStack_Cron_State.open_lock,doc
+6,core/templates/leanstack-cron.php.tpl,90,Catalog,LeanStack_Cron_State.check_directory,doc
+6,core/templates/leanstack-cron.php.tpl,98,Catalog,LeanStack_Cron_State.check_file,"doc, parameter:$stream"
+6,core/templates/leanstack-cron.php.tpl,138,Catalog,LeanStack_Cron_State.valid_event,"doc, parameter:$id, parameter:$event"
+6,core/templates/leanstack-cron.php.tpl,152,Catalog,LeanStack_Cron_State.valid_times,"doc, parameter:$times"
+6,core/templates/leanstack-cron.php.tpl,156,Catalog,LeanStack_Cron_State.valid_run,"doc, parameter:$run"
+6,core/templates/leanstack-cron.php.tpl,162,Catalog,LeanStack_Cron_State.legacy,doc
+6,core/templates/leanstack-cron.php.tpl,176,Catalog,LeanStack_Cron_State.summary_fields,doc
+6,core/templates/leanstack-cron.php.tpl,189,Catalog,LeanStack_Cron_State.blocked_rows,"doc, parameter:$rows"
+6,core/templates/leanstack-cron.php.tpl,202,Catalog,LeanStack_Cron_State.summary_row,doc
+6,core/templates/leanstack-cron.php.tpl,221,Catalog,LeanStack_Cron_State.public_id,"doc, parameter:$id"
+6,core/templates/leanstack-cron.php.tpl,271,Catalog,LeanStack_Cron_State.sync_directory,doc
+6,core/templates/leanstack-cron.php.tpl,408,Catalog,LeanStack_Cron_Runner.dispatch,doc
+6,core/templates/leanstack-cron.php.tpl,434,Catalog,LeanStack_Cron_Runner.claim,"doc, parameter:$data"
+6,core/templates/leanstack-cron.php.tpl,476,Catalog,LeanStack_Cron_Runner.safe_args,"doc, parameter:$value"
+6,core/templates/leanstack-cron.php.tpl,494,Catalog,LeanStack_Cron_Runner.args,doc
+6,core/templates/leanstack-cron.php.tpl,506,Catalog,LeanStack_Cron_Runner.original_present,doc
+6,core/templates/leanstack-cron.php.tpl,518,Catalog,LeanStack_Cron_Runner.future,doc
+6,core/templates/leanstack-cron.php.tpl,533,Catalog,LeanStack_Cron_Runner.recurrence_exists,doc
+6,core/templates/leanstack-cron.php.tpl,543,Catalog,LeanStack_Cron_Runner.reschedule,doc
+6,core/templates/leanstack-cron.php.tpl,573,Catalog,LeanStack_Cron_Runner.record_successor,doc
+6,core/templates/leanstack-cron.php.tpl,589,Catalog,LeanStack_Cron_Runner.prepare,doc
+6,core/templates/leanstack-cron.php.tpl,611,Catalog,LeanStack_Cron_Runner.perform,doc
+6,core/templates/leanstack-cron.php.tpl,629,Catalog,LeanStack_Cron_Runner.failure,doc
+6,core/templates/leanstack-cron.php.tpl,641,Catalog,LeanStack_Cron_Runner.idempotent,doc
+6,core/templates/leanstack-cron.php.tpl,645,Catalog,LeanStack_Cron_Runner.auto_eligible,doc
+6,core/templates/leanstack-cron.php.tpl,651,Catalog,LeanStack_Cron_Runner.replay,doc
+6,core/templates/leanstack-cron.php.tpl,668,Catalog,LeanStack_Cron_Runner.review,doc
+6,core/templates/leanstack-cron.php.tpl,682,Catalog,LeanStack_Cron_Runner.acknowledge,doc
+6,core/templates/leanstack-cron.php.tpl,694,Catalog,LeanStack_Cron_Runner.finish,doc
+6,core/templates/leanstack-holepunch.php.tpl,42,Catalog,LeanStackHolePunch.get_instance,"doc, return"
+6,core/templates/leanstack-holepunch.php.tpl,49,Catalog,LeanStackHolePunch.__construct,doc
+6,core/templates/leanstack-holepunch.php.tpl,59,Catalog,LeanStackHolePunch.is_editor_active,"doc, return"
+6,core/templates/leanstack-holepunch.php.tpl,70,Catalog,LeanStackHolePunch.start_buffer,"doc, return"
+6,core/templates/leanstack-holepunch.php.tpl,77,Catalog,LeanStackHolePunch.filter_output_for_ssi,"doc, parameter:$html, parameter:$phase, return"
+6,core/templates/leanstack-holepunch.php.tpl,106,Catalog,LeanStackHolePunch.render_ssi_shortcode,"doc, parameter:$atts, parameter:$content, return"
+6,core/templates/leanstack-holepunch.php.tpl,131,Catalog,leanstack_handle_esi_subrequest,return
+6,core/templates/leanstack-shield.php.tpl,51,Catalog,leanstack_enforce_cookie_security_flags,"doc, return"
+6,core/templates/leanstack-shield.php.tpl,181,Catalog,leanstack_suppress_non_canonical_cast_notices,"doc, return"
+6,core/templates/leanstack-smtp.php.tpl,18,Catalog,LeanStackSMTP.get_instance,"doc, return"
+6,core/templates/leanstack-smtp.php.tpl,25,Catalog,LeanStackSMTP.__construct,doc
+6,core/templates/leanstack-smtp.php.tpl,142,Catalog,LeanStackSMTP.configure_phpmailer,"parameter:$phpmailer, return"
+6,core/templates/leanstack-smtp.php.tpl,184,Catalog,LeanStackSMTP.log_mail_failure,"parameter:$wp_error, return"
+6,core/templates/leanstack-smtp.php.tpl,204,Catalog,LeanStackSMTP.log_mail_success,"parameter:$mail_data, return"
+6,core/templates/leanstack-smtp.php.tpl,281,Catalog,leanstack_get_smtp_config,"doc, return"
+6,core/templates/leanstack-smtp.php.tpl,287,Catalog,leanstack_sync_msmtprc,"doc, parameter:$cfg, return"
+6,site/api/telemetry/index.php,52,Catalog,verifyAuth,"doc, parameter:$passPath, return"
+6,site/api/telemetry/index.php,88,Catalog,getDb,"doc, parameter:$dbPath, return"
+6,site/api/telemetry/index.php,193,Catalog,getAnonymizedIp,"doc, return"
+7,core/pwa/sw.js,6,checkJs,TS2339,Property 'waitUntil' does not exist on type 'Event'.
+7,core/pwa/sw.js,12,checkJs,TS2339,Property 'waitUntil' does not exist on type 'Event'.
+7,core/pwa/sw.js,14,checkJs,TS2551,Property 'clients' does not exist on type 'WorkerGlobalScope & typeof globalThis'. Did you mean 'Clients'?
+7,core/pwa/sw.js,18,checkJs,TS2339,Property 'request' does not exist on type 'Event'.
+7,core/pwa/sw.js,22,checkJs,TS2339,Property 'respondWith' does not exist on type 'Event'.
+7,site/analytics.html,357,Catalog,sha256,"doc, parameter:message, return"
+7,site/analytics.html,357,checkJs,TS7006,Parameter 'message' implicitly has an 'any' type.
+7,site/analytics.html,365,Catalog,escapeHtml,"doc, parameter:str, return"
+7,site/analytics.html,365,checkJs,TS7006,Parameter 'str' implicitly has an 'any' type.
+7,site/analytics.html,375,Catalog,getActivePass,"doc, return"
+7,site/analytics.html,379,Catalog,isAuthed,"doc, return"
+7,site/analytics.html,394,checkJs,TS2339,Property 'type' does not exist on type 'HTMLElement'.
+7,site/analytics.html,395,checkJs,TS2339,Property 'type' does not exist on type 'HTMLElement'.
+7,site/analytics.html,398,checkJs,TS2339,Property 'type' does not exist on type 'HTMLElement'.
+7,site/analytics.html,404,Catalog,showDashboard,"doc, parameter:preloadedData, return"
+7,site/analytics.html,404,checkJs,TS7006,Parameter 'preloadedData' implicitly has an 'any' type.
+7,site/analytics.html,405,checkJs,TS18047,'gateScreen' is possibly 'null'.
+7,site/analytics.html,406,checkJs,TS18047,'dashView' is possibly 'null'.
+7,site/analytics.html,407,checkJs,TS18047,'authActions' is possibly 'null'.
+7,site/analytics.html,408,checkJs,TS18047,'authActions' is possibly 'null'.
+7,site/analytics.html,416,Catalog,showGate,"doc, return"
+7,site/analytics.html,417,checkJs,TS18047,'dashView' is possibly 'null'.
+7,site/analytics.html,418,checkJs,TS18047,'authActions' is possibly 'null'.
+7,site/analytics.html,419,checkJs,TS18047,'authActions' is possibly 'null'.
+7,site/analytics.html,420,checkJs,TS18047,'gateScreen' is possibly 'null'.
+7,site/analytics.html,430,checkJs,TS18047,'authForm' is possibly 'null'.
+7,site/analytics.html,432,checkJs,TS18047,'passInput' is possibly 'null'.
+7,site/analytics.html,432,checkJs,TS2339,Property 'value' does not exist on type 'HTMLElement'.
+7,site/analytics.html,436,checkJs,TS18047,'btnUnlock' is possibly 'null'.
+7,site/analytics.html,437,checkJs,TS18047,'btnUnlock' is possibly 'null'.
+7,site/analytics.html,438,checkJs,TS18047,'btnUnlock' is possibly 'null'.
+7,site/analytics.html,438,checkJs,TS2339,Property 'disabled' does not exist on type 'HTMLElement'.
+7,site/analytics.html,445,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,445,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,447,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,452,checkJs,TS18046,'err' is of type 'unknown'.
+7,site/analytics.html,474,checkJs,TS18047,'errorMsg' is possibly 'null'.
+7,site/analytics.html,477,checkJs,TS18047,'errorMsg' is possibly 'null'.
+7,site/analytics.html,478,checkJs,TS18047,'passInput' is possibly 'null'.
+7,site/analytics.html,481,checkJs,TS18047,'errorMsg' is possibly 'null'.
+7,site/analytics.html,483,checkJs,TS18047,'btnUnlock' is possibly 'null'.
+7,site/analytics.html,484,checkJs,TS18047,'btnUnlock' is possibly 'null'.
+7,site/analytics.html,484,checkJs,TS2339,Property 'disabled' does not exist on type 'HTMLElement'.
+7,site/analytics.html,488,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,491,checkJs,TS18047,'passInput' is possibly 'null'.
+7,site/analytics.html,491,checkJs,TS2339,Property 'value' does not exist on type 'HTMLElement'.
+7,site/analytics.html,496,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,497,checkJs,TS2339,Property 'value' does not exist on type 'HTMLElement'.
+7,site/analytics.html,497,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,503,checkJs,TS18047,'status' is possibly 'null'.
+7,site/analytics.html,504,checkJs,TS18047,'status' is possibly 'null'.
+7,site/analytics.html,505,checkJs,TS18047,'status' is possibly 'null'.
+7,site/analytics.html,506,checkJs,TS2339,Property 'value' does not exist on type 'HTMLElement'.
+7,site/analytics.html,506,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,513,Catalog,fetchAndRenderData,"doc, return"
+7,site/analytics.html,517,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,517,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,519,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,521,checkJs,TS18046,'err' is of type 'unknown'.
+7,site/analytics.html,529,Catalog,renderDashboard,"doc, parameter:serverData, return"
+7,site/analytics.html,529,checkJs,TS7006,Parameter 'serverData' implicitly has an 'any' type.
+7,site/analytics.html,534,checkJs,TS18047,'sourceBadge' is possibly 'null'.
+7,site/analytics.html,535,checkJs,TS18047,'sourceBadge' is possibly 'null'.
+7,site/analytics.html,538,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,539,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,540,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,542,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,543,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,545,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,546,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,555,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,556,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,557,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,558,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,565,checkJs,TS18047,'sourceBadge' is possibly 'null'.
+7,site/analytics.html,566,checkJs,TS18047,'sourceBadge' is possibly 'null'.
+7,site/analytics.html,568,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,569,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,570,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,571,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,575,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,576,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,577,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,582,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,583,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,585,checkJs,TS7006,Parameter 'e' implicitly has an 'any' type.
+7,site/analytics.html,586,checkJs,TS7006,Parameter 'e' implicitly has an 'any' type.
+7,site/analytics.html,587,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,588,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,591,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,592,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,593,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,594,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,595,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,596,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,600,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,601,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,602,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,603,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,604,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,605,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,615,checkJs,TS2339,Property 'requestStart' does not exist on type 'PerformanceEntry'.
+7,site/analytics.html,615,checkJs,TS2339,Property 'responseStart' does not exist on type 'PerformanceEntry'.
+7,site/analytics.html,615,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,616,checkJs,TS2339,Property 'nextHopProtocol' does not exist on type 'PerformanceEntry'.
+7,site/analytics.html,616,checkJs,TS2339,Property 'nextHopProtocol' does not exist on type 'PerformanceEntry'.
+7,site/analytics.html,616,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,622,Catalog,renderActivityStream,"doc, parameter:history, return"
+7,site/analytics.html,622,checkJs,TS7006,Parameter 'history' implicitly has an 'any' type.
+7,site/analytics.html,625,checkJs,TS2339,Property 'value' does not exist on type 'HTMLElement'.
+7,site/analytics.html,625,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,629,checkJs,TS7006,Parameter 'e' implicitly has an 'any' type.
+7,site/analytics.html,643,checkJs,TS7006,Parameter 'ev' implicitly has an 'any' type.
+7,site/analytics.html,670,checkJs,TS7006,Parameter 'ev' implicitly has an 'any' type.
+7,site/analytics.html,697,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,698,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,699,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,700,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,700,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,703,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,707,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,707,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,709,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/analytics.html,717,checkJs,TS7034,Variable 'refreshTimer' implicitly has type 'any' in some locations where its type cannot be determined.
+7,site/analytics.html,718,checkJs,TS2531,Object is possibly 'null'.
+7,site/analytics.html,719,checkJs,TS18047,'e.target' is possibly 'null'.
+7,site/analytics.html,719,checkJs,TS2339,Property 'checked' does not exist on type 'EventTarget'.
+7,site/analytics.html,721,checkJs,TS7005,Variable 'refreshTimer' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,17,checkJs,TS2339,Property 'LEANSTACK_ANALYTICS_ENDPOINT' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,27,checkJs,TS7034,Variable 'visitorId' implicitly has type 'any' in some locations where its type cannot be determined.
+7,site/assets/js/analytics.js,28,checkJs,TS7034,Variable 'sessionId' implicitly has type 'any' in some locations where its type cannot be determined.
+7,site/assets/js/analytics.js,42,Catalog,generateUUID,return
+7,site/assets/js/analytics.js,56,Catalog,initIdentity,return
+7,site/assets/js/analytics.js,94,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,95,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,102,Catalog,getAcquisitionContext,return
+7,site/assets/js/analytics.js,139,Catalog,getEnvironmentContext,return
+7,site/assets/js/analytics.js,153,checkJs,TS2339,Property 'brave' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,153,checkJs,TS2551,Property 'userAgentData' does not exist on type 'Navigator'. Did you mean 'userAgent'?
+7,site/assets/js/analytics.js,153,checkJs,TS2551,Property 'userAgentData' does not exist on type 'Navigator'. Did you mean 'userAgent'?
+7,site/assets/js/analytics.js,153,checkJs,TS2551,Property 'userAgentData' does not exist on type 'Navigator'. Did you mean 'userAgent'?
+7,site/assets/js/analytics.js,153,checkJs,TS7006,Parameter 'b' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,179,checkJs,TS2339,Property 'connection' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,181,checkJs,TS2339,Property 'connection' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,182,checkJs,TS2339,Property 'connection' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,183,checkJs,TS2339,Property 'connection' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,184,checkJs,TS2339,Property 'connection' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,200,checkJs,TS2339,Property 'deviceMemory' does not exist on type 'Navigator'.
+7,site/assets/js/analytics.js,219,Catalog,getPerformanceMetrics,return
+7,site/assets/js/analytics.js,227,checkJs,TS2339,Property 'domainLookupEnd' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,227,checkJs,TS2339,Property 'domainLookupStart' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,228,checkJs,TS2339,Property 'connectEnd' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,228,checkJs,TS2339,Property 'connectStart' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,229,checkJs,TS2339,Property 'requestStart' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,229,checkJs,TS2339,Property 'responseStart' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,230,checkJs,TS2339,Property 'responseEnd' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,230,checkJs,TS2339,Property 'responseStart' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,231,checkJs,TS2339,Property 'domContentLoadedEventEnd' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,232,checkJs,TS2339,Property 'loadEventEnd' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,233,checkJs,TS2339,Property 'nextHopProtocol' does not exist on type 'PerformanceEntry'.
+7,site/assets/js/analytics.js,240,Catalog,recordLocalEvent,"parameter:payload, return"
+7,site/assets/js/analytics.js,240,checkJs,TS7006,Parameter 'payload' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,259,Catalog,dispatchPayload,"parameter:payload, return"
+7,site/assets/js/analytics.js,259,checkJs,TS7006,Parameter 'payload' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,263,checkJs,TS2339,Property 'gtag' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,265,checkJs,TS2339,Property 'gtag' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,274,checkJs,TS2339,Property 'plausible' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,276,checkJs,TS2339,Property 'plausible' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,319,Catalog,trackEvent,"parameter:name, parameter:data, parameter:category, return"
+7,site/assets/js/analytics.js,319,checkJs,TS7006,Parameter 'name' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,321,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,322,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,346,Catalog,trackPageview,return
+7,site/assets/js/analytics.js,353,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,354,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,376,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,393,Catalog,setupDwellTimeTracker,return
+7,site/assets/js/analytics.js,434,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,435,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,447,Catalog,setupScrollTracking,return
+7,site/assets/js/analytics.js,450,Catalog,setupScrollTracking.checkScroll,"doc, return"
+7,site/assets/js/analytics.js,490,Catalog,setupSectionObserver,return
+7,site/assets/js/analytics.js,517,Catalog,setupEventDelegation,return
+7,site/assets/js/analytics.js,520,checkJs,TS18047,'e.target' is possibly 'null'.
+7,site/assets/js/analytics.js,520,checkJs,TS2339,Property 'closest' does not exist on type 'EventTarget'.
+7,site/assets/js/analytics.js,533,checkJs,TS18047,'e.target' is possibly 'null'.
+7,site/assets/js/analytics.js,533,checkJs,TS2339,Property 'closest' does not exist on type 'EventTarget'.
+7,site/assets/js/analytics.js,541,checkJs,TS18047,'e.target' is possibly 'null'.
+7,site/assets/js/analytics.js,541,checkJs,TS2339,Property 'closest' does not exist on type 'EventTarget'.
+7,site/assets/js/analytics.js,564,Catalog,toggleDashboard,return
+7,site/assets/js/analytics.js,613,checkJs,TS2531,Object is possibly 'null'.
+7,site/assets/js/analytics.js,614,checkJs,TS2531,Object is possibly 'null'.
+7,site/assets/js/analytics.js,622,Catalog,renderHudContent,"doc, return"
+7,site/assets/js/analytics.js,632,checkJs,TS7006,Parameter 'e' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,633,checkJs,TS7006,Parameter 'e' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,641,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,714,checkJs,TS7006,Parameter 'ev' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,732,Catalog,printConsoleReport,return
+7,site/assets/js/analytics.js,739,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,740,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,759,Catalog,exportLogs,return
+7,site/assets/js/analytics.js,763,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,764,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,774,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,785,Catalog,init,"doc, return"
+7,site/assets/js/analytics.js,801,checkJs,TS2339,Property 'LeanStackAnalytics' does not exist on type 'Window & typeof globalThis'.
+7,site/assets/js/analytics.js,803,Catalog,getVisitorId,"doc, return"
+7,site/assets/js/analytics.js,803,checkJs,TS7005,Variable 'visitorId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,804,Catalog,getSessionId,"doc, return"
+7,site/assets/js/analytics.js,804,checkJs,TS7005,Variable 'sessionId' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,808,Catalog,getLogs,"doc, return"
+7,site/assets/js/analytics.js,810,Catalog,getEndpoint,"doc, return"
+7,site/assets/js/analytics.js,811,Catalog,fetchServerData,"doc, parameter:authKey, return"
+7,site/assets/js/analytics.js,811,checkJs,TS7006,Parameter 'authKey' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,840,checkJs,TS18046,'err' is of type 'unknown'.
+7,site/assets/js/analytics.js,846,Catalog,clearServerData,"doc, parameter:authKey, return"
+7,site/assets/js/analytics.js,846,checkJs,TS7006,Parameter 'authKey' implicitly has an 'any' type.
+7,site/assets/js/analytics.js,875,checkJs,TS18046,'err' is of type 'unknown'.
+7,site/assets/js/main.js,824,Catalog,initCacheArchitectureSimulator.resetAllCards,"doc, return"
+7,site/assets/js/main.js,1269,Catalog,initSharedInfraIsolationInspector,return

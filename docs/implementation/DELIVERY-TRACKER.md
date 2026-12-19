@@ -6,9 +6,9 @@
 
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 19 December 2026.** 52 of 53 tasks are complete within their recorded scope. Only the native mobile client remains. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
+**Progress on 19 December 2026.** 53 of 53 tasks are complete within their recorded scope. [Engineering repairs and release qualification](../audits/2026-12-19/REPORT.md) remain separate. Public release is on hold. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. The [fleet controller](evidence/FL-01.md) passed six of six contract tests. The [fleet transports](evidence/FL-02.md) passed all four installed checks. The [private management PWA](evidence/UI-02.md) passed four of four checks. UI-03 is ready. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. The [fleet controller](evidence/FL-01.md) passed six of six contract tests. The [fleet transports](evidence/FL-02.md) passed all four installed checks. The [private management PWA](evidence/UI-02.md) passed four of four checks. The [native Android client](evidence/UI-03.md) passed five of five emulator checks. The user deferred iOS. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
 **Gate 7 passed on 19 December 2026.** [All eight installed stages and the release review](evidence/Gate-7.md#release-candidate-ced73a9) passed at `ced73a9` on Ubuntu 24.04 amd64. The local tag `benchmark/webyne-ced73a9` freezes this candidate. Webyne remains unarmed. Public release is pending. Overall delivery was **48/53** at Gate 7.
 
@@ -230,7 +230,7 @@ Recovery and release evidence belongs to the specific candidate and environment.
 | FL-01 | Done on Ubuntu 24.04 amd64 | Fleet API | UI-01 | At `c12a308`, two simulated host identities passed enrollment, capability and scope checks, rotation, revocation, stale status and redacted operation readback. Both installed CLI names worked offline. [Evidence](evidence/FL-01.md) |
 | FL-02 | Done on Ubuntu 24.04 amd64 | Fleet transport | FL-01 | At `7a0e5e2`, pinned SSH and the outbound HTTPS agent passed identity, compatibility and recovery checks on one isolated guest. Each worker change published once across lost replies and concurrent retries. [Evidence](evidence/FL-02.md) |
 | UI-02 | Done in Chromium on Ubuntu 24.04 amd64 | PWA | FL-02 | At `a70bd76`, two installed hosts enforced site grants. Pending operations survived disconnection and reconnected by ID. All eight receipts matched after controller restart and fresh sign-in. [Evidence](evidence/UI-02.md) |
-| UI-03 | Ready | Native mobile | FL-02 | Ship each selected mobile platform against the same API. Verify device revocation, scoped status, retry, audit readback and protection of local credentials. |
+| UI-03 | Done on Android 15 emulator | Native mobile | FL-02 | At `33c14b7`, Android Keystore, scope, interrupted retry, audit and device revocation passed against fleet v1 with synthetic host delivery. iOS deferred. [Evidence](evidence/UI-03.md) |
 
 ## Delivery review
 

@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records **20/20 local CLI outcomes, 7/7 alignment gates and 48/53 overall**. The five remaining tasks belong to later milestones. [Gate 7](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on Ubuntu 24.04 amd64. The next step is a separate Webyne benchmark of the frozen candidate. Public release remains pending.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records **20/20 local CLI outcomes, 7/7 alignment gates and 48/53 overall**. The five remaining tasks belong to later milestones. [Gate 7](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on Ubuntu 24.04 amd64. The [Webyne benchmark](docs/implementation/evidence/Webyne.md) passed both direct 10-user runs and stopped at the next step. Public release remains pending.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -144,10 +144,11 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 2. The 6 GiB guest refused B with A already present. The separate three-site guest passed six pressure refusals, recovery and inventory checks with zero OOM kills.
 3. Both private reviews matched. The QA-03 disks and receipts remained intact. The [local benchmark tag and hashes](docs/implementation/evidence/Gate-7.md#review-and-benchmark-freeze) identify the tested revision.
 
-**Next milestone · Independent WooCommerce load test.** Use `benchmark/webyne-ced73a9` for all four origins. The [external generator](tests/integration/load/README.md) matches the frozen scripts and remains unarmed. This work does not advance the release count.
+**In progress · Independent WooCommerce load test.** The [Webyne results](docs/implementation/evidence/Webyne.md) use the frozen runtime at `benchmark/webyne-ced73a9` and the [external generator](tests/integration/load/README.md) at `3e6ae51`. This experiment does not advance the release count.
 
-1. Prepare four equivalent synthetic shops with trusted HTTPS after QA-03. Verify the direct cached and uncached routes, Cloudflare and Gcore independently. Keep test orders, emails and payments isolated.
-2. Check cache separation and reconcile a single checkout before increasing concurrency. Compare equal workloads in steps up to 1,000 virtual users. Record generator headroom, rate limits, origin health and durable orders at each step.
+1. **Direct checks completed on 19 December 2026.** Four isolated synthetic shops passed public TLS and browser checks. Cached and uncached mixed runs held 10 virtual users each. All 3,645 requests succeeded and 141 orders matched MariaDB.
+2. **Stopped during the 50-user ramp.** Angie returned HTTP 429 at the per-IP limit. All 194 orders across all stages were reconciled, including one diagnostic order and three commits during cancellation. Webyne is disarmed. No 50-user or higher result is qualified.
+3. **Next.** Verify the Cloudflare test zone and Gcore account, provider policies, restricted routing, cache isolation and one checkout per CDN. Recheck scheduled cron health before further load. Preserve the per-IP limit and measure intermediate direct steps before reconsidering the ramp toward 1,000 users.
 
 **QA-03 execution and acceptance.** The [remote run](docs/implementation/evidence/QA-03.md#remote-qualification-on-17-december-2026) supersedes the earlier deferral.
 

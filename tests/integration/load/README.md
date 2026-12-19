@@ -1,6 +1,6 @@
 # External WooCommerce load tests
 
-The external generator is ready for rehearsal. Keep store traffic off until both QA-03 windows finish and the evidence is safe. This separate experiment does not count toward release qualification.
+The [Webyne measurements](../../../docs/implementation/evidence/Webyne.md) use the frozen LeanStack runtime after QA-03 and Gate 7. Record the driver hash separately. This experiment does not change release qualification.
 
 ## Verified on 18 December 2026
 
@@ -16,7 +16,7 @@ Repeat the isolated checks on the generator as root. The fixture supplies its ow
 ```sh
 cd /opt/leanstack-load
 systemd-run --wait --pipe --collect -p DynamicUser=yes -p PrivateNetwork=yes \
-  -p PrivateTmp=yes -p ProtectHome=yes -p NoNewPrivileges=yes -p RuntimeMaxSec=110 \
+  -p PrivateTmp=yes -p ProtectHome=yes -p NoNewPrivileges=yes -p RuntimeMaxSec=175 \
   /usr/bin/python3 "$PWD/check_store.py" "$PWD/stores.js"
 systemctl start ls-load-browser@offline.service
 ```
@@ -26,7 +26,7 @@ systemctl start ls-load-browser@offline.service
 1. Use disposable, equivalent shops with trusted HTTPS, matching products and distinct databases. Keep production data, real payment methods, outbound mail and webhooks disabled. Use a virtual product, classic checkout and offline bank transfer (BACS). Record the starting order IDs.
 2. Check the private inventory at `/opt/leanstack-load/targets.json`. Each value is a hostname without a scheme or path. The proposed order is `origin` (cached), `uncached` (page cache off), `cloudflare` and `gcore`. All four names initially resolved to the origin IP. Configure and verify provider routing separately. Confirm provider load policies before increasing traffic.
 3. Review competing workloads. An older guest occupied roughly 4 GiB on the generator during setup. Isolate it before large runs. Collect origin CPU, memory, PHP pool, database and cache observations independently. Keep protection enabled. The default PHP limit is 20 requests per second per IP with a burst of 40. A 429 stops the run. Record it as a limit, separate from server saturation.
-4. Check each route with one visitor. The warm home request must show a hit on cached routes. Direct traffic uses `X-Microcache`, Cloudflare uses `CF-Cache-Status` and Gcore assumes `X-Cache`. Confirm these against real responses, especially Gcore. Expect origin `BYPASS` on private responses and `BYPASS` or `DYNAMIC` at the CDN. Investigate any missing proof before proceeding.
+4. Check each route with one visitor. The warm home request must show a hit on cached routes. Direct traffic uses `X-Microcache`, Cloudflare uses `CF-Cache-Status` and Gcore assumes `X-Cache`. Confirm these against real responses, especially Gcore. Require origin `BYPASS` for private GETs. Angie can omit the upstream cache status on checkout POSTs. In that case require both `private` and `no-store` in `Cache-Control`. Reject positive age and require `BYPASS` or `DYNAMIC` on private CDN responses.
 5. Check the homepage, shop and cart at both viewport sizes using `ls-load-browser@<role>.service`. Then submit one synthetic order per route. Verify the correct tenant, product, totals and one durable order. Confirm neighboring carts stay empty.
 
 ## Manual runs after clearance
@@ -37,5 +37,6 @@ Use one route per run. Supply a root-owned mode 0600 file at `/run/leanstack-loa
 - Both order modes require `TEST_ORDERS=synthetic-bacs` and a positive `PRODUCT_ID`. Set `PRODUCT_PATH` and `CHECKOUT_PATH` if the default paths `/shop/` and `/checkout/` differ. Redirects are disabled. Use canonical local permalinks.
 - Run 1, 10, 50, 100, 250, 500, 750 and 1,000 virtual users in separate steps. One visitor performs one iteration. Larger steps ramp for two minutes, hold for five and ramp down for one. Stop on errors, generator saturation, unsafe caching or order discrepancies. Review each step before advancing.
 - Compare throughput, p95 latency, errors, cache hits, accepted orders and both hosts' resource usage. Reconcile numeric IDs and counts from `/var/log/ls-load-k6/` against the database after every step, including aborted runs. Never replay an uncertain POST. Keep receipts private.
+- Match each tenant's new order IDs to the acknowledgements for that route. Check product, quantity, currency, total, payment method and status. Order IDs can repeat across tenants. A response can fail a cache check after the database commits the order. Preserve the failed run and account for that order separately before starting a new cart.
 
 Open Grafana through SSH local forwarding to `127.0.0.1:13000` at `/d/leanstack-load`. The root-only credential file is `/etc/leanstack-load/grafana.netrc`. Prometheus retains data for up to 14 days or 4 GB. Recheck the remote-write output before upgrading k6 to v3.

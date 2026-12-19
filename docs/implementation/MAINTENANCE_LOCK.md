@@ -180,6 +180,19 @@ filters log output without rewriting the log. Doctor's optional timer repair
 uses a separate nonblocking transaction and reports a skipped repair when busy.
 Per-site cron execution still takes no global maintenance lock.
 
+The upgrader holds the maintenance lease first and waits at most one
+150-second cron batch to acquire the exclusive cron lock. Only acquisition
+is retried. Planning and publication run once under both locks. Ordinary
+cron dispatch and status probes remain nonblocking. The queue returns 75
+for contention. The scheduled service records this as a clean skip and
+the next timer tick can run normally. Errors still fail the unit.
+
+Ubuntu needrestart PHP hooks acquire their own nonblocking maintenance
+lease. They never wait on a LeanStack process holding the lease while APT
+is active. A busy hook exits 75. The nightly core stage drains PHP under
+its existing lease. Check the journal and pending library list after
+external updates as described in the [operations manual](../OPERATIONS_MANUAL.md#73-scheduled-patches-and-live-checkout).
+
 Bash callers use a reviewed list of literal command aliases for the external
 wrapper. Executable/path probes must use `type -P`, because `command -v` would
 mistake an alias for an installed tool. Python remains unaliased: Bash parses

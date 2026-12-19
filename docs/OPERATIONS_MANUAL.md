@@ -600,6 +600,25 @@ sudo cpctl update --force
 8. **Verification.** Check the reload result and `sudo lsctl watcher:status`. Verify tenant access and orders. On failure, preserve the operation details, inspect the recovery result and resolve any required review before retrying.
 9. **Version Record:** Updates `/etc/leanstack/version.json`.
 
+### 7.3 Scheduled patches and live checkout
+
+The nightly `ls-autoupdate.service` uses the installed checkout. It checks capacity and PHP extensions while retaining the admitted hardware settings. A manual full upgrade or explicit tuning still evaluates new settings and can refuse growth. If cron is running, deployment waits up to one batch (150 seconds) for the cron lock before publishing tenant files. Inspect a failed operation and its backup before retrying. Never replay a checkout to verify recovery.
+
+Ubuntu's `needrestart` calls exact service hooks in `/etc/needrestart/restart.d/` for supported package and shared PHP-FPM masters. The hooks test syntax, drain workers, keep listeners open and check the service after re-execution. A busy lease or shared pool defers the drain. A failed drain never falls back to a hard restart. Review any existing custom hook or `/etc/needrestart/conf.d/leanstack.conf` conflict before installing.
+
+**Plan a restart window for MariaDB and Valkey.** Ubuntu still installs security packages. The LeanStack policy defers automatic library restarts of `mariadb.service` and `valkey-server.service`. The running processes can still use old libraries until restarted. Check after each update, especially for urgent security fixes.
+
+```bash
+sudo journalctl -u ls-autoupdate.service -u apt-daily-upgrade.service --since today
+sudo journalctl --since today --grep='LeanStack PHP drain'
+sudo needrestart -b -r l
+sudo dpkg --audit
+```
+
+PHP drain exit 75 means busy. Check that the next update cleared it or run the exact installed service hook under maintenance supervision. Investigate other nonzero results before retrying. For pending stateful services, verify backups, stop new traffic and background writes, let orders finish, then restart affected services in the approved window. Recheck service health, the pending list and a synthetic checkout before resuming traffic.
+
+This protection covers library refreshes through Ubuntu's standard `needrestart` and the LeanStack PHP reload path. Direct package maintainer restarts, custom service layouts and host reboots require separate planning. See the [installed maintenance evidence](implementation/evidence/Scheduled-maintenance.md).
+
 ---
 
 ## 8. Backups, Disaster Recovery & Restores

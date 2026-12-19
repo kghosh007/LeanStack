@@ -67,8 +67,21 @@ const server = http.createServer(async (req, res) => {
     const screenshot = async name => {
       if (process.env.SHOTS) await page.screenshot({ path: process.env.SHOTS + "/" + name + ".png", fullPage: true });
     };
-    await page.goto("http://127.0.0.1:" + server.address().port);
+    const origin = "http://127.0.0.1:" + server.address().port;
+    await page.route(origin + "/seed", route => route.fulfill({
+      contentType: "text/html", body: '<link rel="icon" href="data:,">',
+    }));
+    await page.goto(origin + "/seed");
+    await page.evaluate(async () => {
+      await caches.open("leanstack-fleet-1");
+      await caches.open("unrelated");
+    });
+    await page.goto(origin);
     await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    assert.deepEqual(await page.evaluate(async () => (await caches.keys()).sort()),
+      ["leanstack-fleet-2", "unrelated"]);
+    await page.evaluate(() => caches.delete("unrelated"));
     await screenshot("login");
     await login();
     const cards = page.locator("article");

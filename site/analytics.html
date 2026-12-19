@@ -320,7 +320,7 @@
       <!-- Settings & Security: Clean Card -->
       <section aria-label="Passcode Settings" class="p-4 sm:p-5 rounded-xl bg-[#1E1B19] border border-[#332F2C] space-y-3">
         <h2 class="text-xs sm:text-sm font-semibold text-[#F7F3F2]">Passcode Management</h2>
-        <p class="text-xs text-[#9E9A98] leading-relaxed">Update your private access passcode at any time. Changes are securely hashed and stored in your browser session.</p>
+        <p class="text-xs text-[#9E9A98] leading-relaxed">Change the offline passcode for this browser. The server credential stays unchanged.</p>
         <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
           <label for="new-passcode" class="sr-only">New Passcode</label>
           <input type="password" id="new-passcode" aria-label="New Passcode" placeholder="Enter new passcode..." class="px-3 py-2 rounded-lg bg-[#161413] border border-[#332F2C] text-xs text-[#F7F3F2] font-mono outline-none focus:border-[#F72B00] max-w-sm">
@@ -351,9 +351,31 @@
     (function () {
       'use strict';
 
-      // Master SHA-256 hash (never exposes plaintext password in source)
+      /**
+       * @typedef {{timestamp: string, eventType: string, name?: string, category?: string, data?: unknown,
+       *   page?: {pathname?: string, path?: string}, dwellTimeSeconds?: number, scrollDepthMax?: number}} Activity
+       * @typedef {{ok: true, summary: Record<string, number>, events: Activity[],
+       *   distribution: Record<string, Record<string, number>>}} Report
+       * @typedef {{os: string, browser: string, deviceType: string, screenWidth: number, screenHeight: number,
+       *   pixelRatio: number, timezone: string, language: string, cpuCores: number|null, deviceMemoryGB: number|null}} Environment
+       * @typedef {{referrerDomain: string, isOrganicSearch: boolean, isSocial: boolean, isDevCommunity: boolean,
+       *   utm: {source: string|null, campaign: string|null}, landingPage?: string, referrerRaw: string}} Acquisition
+       * @typedef {{fetchServerData: (key: string) => Promise<Report>, clearServerData: (key: string) => Promise<unknown>,
+       *   getLogs: () => Activity[], getEnvironment: () => Environment, getAcquisition: () => Acquisition,
+       *   exportLogs: () => void}} Analytics
+       */
+      /** @type {Window & {LeanStackAnalytics?: Analytics}} */
+      const host = window;
+      const analytics = host.LeanStackAnalytics;
+
+      // The offline passcode permits local display only. The API verifies every server request.
       const MASTER_HASH = '417c3b891e4bb281568796c61f52de724c2f31145c062efe0593e54dcb7e0be9';
 
+      /**
+       * Compute the local passcode digest.
+       * @param {string} message Trimmed passcode.
+       * @returns {Promise<string>} Lowercase hexadecimal digest or an empty string for empty input.
+       */
       async function sha256(message) {
         if (!message) return '';
         const msgBuffer = new TextEncoder().encode(message);
@@ -362,6 +384,11 @@
         return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
       }
 
+      /**
+       * Escape text for the stream's HTML cells and quoted attributes.
+       * @param {string} str Untrusted label or metadata.
+       * @returns {string} Encoded text.
+       */
       function escapeHtml(str) {
         if (!str) return '';
         return String(str)
@@ -372,10 +399,18 @@
           .replace(/'/g, '&#039;');
       }
 
+      /**
+       * Read the credential for this tab only.
+       * @returns {string} Server credential or an empty string for local display.
+       */
       function getActivePass() {
-        return sessionStorage.getItem('ls_active_pass') || localStorage.getItem('ls_analytics_pass') || '';
+        return sessionStorage.getItem('ls_active_pass') || '';
       }
 
+      /**
+       * Check whether this tab opened the dashboard.
+       * @returns {boolean} Local display state. Server access still requires authorization.
+       */
       function isAuthed() {
         return sessionStorage.getItem('ls_authed') === 'true';
       }
@@ -388,8 +423,30 @@
       const errorMsg = document.getElementById('auth-error-msg');
       const toggleVisBtn = document.getElementById('toggle-pass-visibility');
 
+      const btnUnlock = document.getElementById('btn-unlock');
+      const logout = document.getElementById('btn-logout');
+      if (!gateScreen || !dashView || !authActions || !authForm || !errorMsg || !logout ||
+          !(passInput instanceof HTMLInputElement) || !(btnUnlock instanceof HTMLButtonElement)) return;
+
+      const autoRefresh = document.getElementById('auto-refresh-toggle');
+      const newPasscode = document.getElementById('new-passcode');
+      /** @type {number|undefined} */
+      let refreshTimer;
+      let revision = 0;
+
+      /**
+       * Update an optional metric without interpreting its value as markup.
+       * @param {string} id Dashboard element ID.
+       * @param {string} text Display value.
+       * @returns {void} Skips missing cards.
+       */
+      function setText(id, text) {
+        const element = document.getElementById(id);
+        if (element) element.textContent = text;
+      }
+
       // Toggle pass visibility
-      if (toggleVisBtn && passInput) {
+      if (toggleVisBtn) {
         toggleVisBtn.addEventListener('click', () => {
           if (passInput.type === 'password') {
             passInput.type = 'text';
@@ -401,23 +458,46 @@
         });
       }
 
+      /**
+       * Open the dashboard after a successful login or a tab reload.
+       * @param {Report|null} [preloadedData] Verified report or null for a local login.
+       * @returns {void} Fetches only when restoring a tab.
+       */
       function showDashboard(preloadedData) {
-        gateScreen.classList.add('hidden');
-        dashView.classList.remove('hidden');
-        authActions.classList.remove('hidden');
-        authActions.classList.add('flex');
-        if (preloadedData) {
+        gateScreen?.classList.add('hidden');
+        dashView?.classList.remove('hidden');
+        authActions?.classList.remove('hidden');
+        authActions?.classList.add('flex');
+        if (preloadedData !== undefined) {
           renderDashboard(preloadedData);
         } else {
           fetchAndRenderData();
         }
       }
 
+      /**
+       * Lock the dashboard and discard outstanding refresh results.
+       * @returns {void} Stops polling and clears rendered activity and credentials.
+       */
       function showGate() {
-        dashView.classList.add('hidden');
-        authActions.classList.add('hidden');
-        authActions.classList.remove('flex');
-        gateScreen.classList.remove('hidden');
+        sessionStorage.removeItem('ls_authed');
+        sessionStorage.removeItem('ls_active_pass');
+        revision++;
+        clearInterval(refreshTimer);
+        refreshTimer = undefined;
+        if (autoRefresh instanceof HTMLInputElement) autoRefresh.checked = false;
+        if (passInput instanceof HTMLInputElement) {
+          passInput.value = '';
+          passInput.type = 'password';
+        }
+        if (toggleVisBtn) toggleVisBtn.textContent = 'Show';
+        if (newPasscode instanceof HTMLInputElement) newPasscode.value = '';
+        dashView?.querySelectorAll('[id^="metric-"], [id^="env-"], [id^="acq-"], #mobile-event-cards, #event-table-body')
+          .forEach(element => element.replaceChildren());
+        dashView?.classList.add('hidden');
+        authActions?.classList.add('hidden');
+        authActions?.classList.remove('flex');
+        gateScreen?.classList.remove('hidden');
       }
 
       if (isAuthed()) {
@@ -432,45 +512,22 @@
         const entered = passInput.value.trim();
         if (!entered) return;
 
-        const btnUnlock = document.getElementById('btn-unlock');
         const origText = btnUnlock.textContent;
         btnUnlock.textContent = 'Verifying...';
         btnUnlock.disabled = true;
 
         try {
-          let verified = false;
           let serverData = null;
-
-          // 1. Authenticate with server API
-          if (window.LeanStackAnalytics && typeof window.LeanStackAnalytics.fetchServerData === 'function') {
-            try {
-              serverData = await window.LeanStackAnalytics.fetchServerData(entered);
-              if (serverData && serverData.ok) {
-                verified = true;
-              }
-            } catch (err) {
-              if (err.message === 'Unauthorized') {
-                verified = false;
-              } else {
-                // Network/API offline fallback: check SHA-256 hash
-                const customHash = localStorage.getItem('ls_pass_hash');
-                const enteredHash = await sha256(entered);
-                if (customHash ? (enteredHash === customHash) : (enteredHash === MASTER_HASH)) {
-                  verified = true;
-                }
-              }
-            }
-          } else {
-            const customHash = localStorage.getItem('ls_pass_hash');
-            const enteredHash = await sha256(entered);
-            if (customHash ? (enteredHash === customHash) : (enteredHash === MASTER_HASH)) {
-              verified = true;
-            }
+          try {
+            if (analytics) serverData = await analytics.fetchServerData(entered);
+          } catch (error) {
+            if (error instanceof Error && error.message === 'Unauthorized') throw error;
           }
-
-          if (verified) {
+          if (serverData || await sha256(entered) === (localStorage.getItem('ls_pass_hash') || MASTER_HASH)) {
             sessionStorage.setItem('ls_authed', 'true');
-            sessionStorage.setItem('ls_active_pass', entered);
+            if (serverData) sessionStorage.setItem('ls_active_pass', entered);
+            else sessionStorage.removeItem('ls_active_pass');
+            passInput.value = '';
             errorMsg.classList.add('hidden');
             showDashboard(serverData);
           } else {
@@ -485,149 +542,156 @@
         }
       });
 
-      document.getElementById('btn-logout').addEventListener('click', () => {
-        sessionStorage.removeItem('ls_authed');
-        sessionStorage.removeItem('ls_active_pass');
-        passInput.value = '';
-        showGate();
-      });
+      logout.addEventListener('click', showGate);
 
       // Update Passcode
-      document.getElementById('btn-update-pass').addEventListener('click', async () => {
-        const newPass = document.getElementById('new-passcode').value.trim();
+      document.getElementById('btn-update-pass')?.addEventListener('click', async () => {
+        if (!(newPasscode instanceof HTMLInputElement)) return;
+        const newPass = newPasscode.value.trim();
         const status = document.getElementById('pass-update-status');
         if (newPass.length >= 4) {
           const hash = await sha256(newPass);
           localStorage.setItem('ls_pass_hash', hash);
-          sessionStorage.setItem('ls_active_pass', newPass);
+          newPasscode.value = '';
+          if (!status) return;
           status.textContent = '✔ Passcode successfully updated!';
           status.classList.remove('hidden');
           setTimeout(() => status.classList.add('hidden'), 3500);
-          document.getElementById('new-passcode').value = '';
         } else {
           alert('Passcode must be at least 4 characters long.');
         }
       });
 
-      // Global Server Telemetry Fetcher
+      /**
+       * Refresh only the current session and ignore superseded reads.
+       * @returns {Promise<void>} Falls back locally on outages and locks on denied access.
+       */
       async function fetchAndRenderData() {
+        if (!isAuthed()) return;
         const pass = getActivePass();
+        const request = ++revision;
         let serverData = null;
-
-        if (window.LeanStackAnalytics && typeof window.LeanStackAnalytics.fetchServerData === 'function') {
+        if (analytics && pass) {
           try {
-            serverData = await window.LeanStackAnalytics.fetchServerData(pass);
-          } catch (err) {
-            console.warn('Server telemetry API fallback notice:', err.message);
+            serverData = await analytics.fetchServerData(pass);
+          } catch (error) {
+            if (request !== revision) return;
+            if (error instanceof Error && error.message === 'Unauthorized') {
+              showGate();
+              return;
+            }
           }
         }
-
-        renderDashboard(serverData);
+        if (request === revision) renderDashboard(serverData);
       }
 
-      // Render Dashboard Content
+      /**
+       * Render live totals or a clearly labelled local view.
+       * @param {Report|null} serverData Validated report or null when disconnected.
+       * @returns {void} Updates the available metric cards and stream.
+       */
       function renderDashboard(serverData) {
         const sourceBadge = document.getElementById('data-source-badge');
 
         if (serverData && serverData.ok) {
           // Render Live Server Data from ALL visitors
-          sourceBadge.textContent = 'Live Global Telemetry (All Visitors)';
-          sourceBadge.className = 'badge-pill badge-emerald text-[10px] py-0.5 px-2';
+          if (sourceBadge) sourceBadge.textContent = 'Live Global Telemetry (All Visitors)';
+          if (sourceBadge) sourceBadge.className = 'badge-pill badge-emerald text-[10px] py-0.5 px-2';
 
-          const s = serverData.summary || {};
-          document.getElementById('metric-visitor-count').textContent = (s.totalVisitors || 1).toLocaleString();
-          document.getElementById('metric-session-count').textContent = `${(s.totalSessions || 1).toLocaleString()} sessions`;
-          document.getElementById('metric-returning-count').textContent = `${(s.totalEvents || 0).toLocaleString()} events recorded`;
+          const s = serverData.summary;
+          setText('metric-visitor-count', (s.totalVisitors || 0).toLocaleString());
+          setText('metric-session-count', `${(s.totalSessions || 0).toLocaleString()} sessions`);
+          setText('metric-returning-count', `${(s.totalEvents || 0).toLocaleString()} events recorded`);
 
-          document.getElementById('metric-dwell').textContent = `${s.activeDwellSeconds || 0}s`;
-          document.getElementById('metric-scroll').textContent = `Max scroll: ${s.maxScrollDepth || 0}%`;
+          setText('metric-dwell', `${s.activeDwellSeconds || 0}s`);
+          setText('metric-scroll', `Max scroll: ${s.maxScrollDepth || 0}%`);
 
-          document.getElementById('metric-copies').textContent = (s.cliCopies || 0).toString();
-          document.getElementById('metric-sims').textContent = `${s.benchmarkSims || 0} Benchmark runs`;
+          setText('metric-copies', (s.cliCopies || 0).toString());
+          setText('metric-sims', `${s.benchmarkSims || 0} Benchmark runs`);
 
           // Distributions
-          const dist = serverData.distribution || {};
+          const dist = serverData.distribution;
           const osKeys = Object.keys(dist.os || {});
           const browserKeys = Object.keys(dist.browsers || {});
           const deviceKeys = Object.keys(dist.devices || {});
           const refKeys = Object.keys(dist.referrers || {});
 
-          document.getElementById('env-os').textContent = osKeys.length ? osKeys.join(', ') : 'Linux, Ubuntu, macOS';
-          document.getElementById('env-browser').textContent = browserKeys.length ? browserKeys.join(', ') : 'Chrome, Firefox, Safari';
-          document.getElementById('env-device').textContent = deviceKeys.length ? deviceKeys.join(', ') : 'Desktop, Mobile';
-          document.getElementById('acq-referrer').textContent = refKeys.length ? refKeys.join(', ') : 'Direct';
+          setText('env-os', osKeys.length ? osKeys.join(', ') : 'Linux, Ubuntu, macOS');
+          setText('env-browser', browserKeys.length ? browserKeys.join(', ') : 'Chrome, Firefox, Safari');
+          setText('env-device', deviceKeys.length ? deviceKeys.join(', ') : 'Desktop, Mobile');
+          setText('acq-referrer', refKeys.length ? refKeys.join(', ') : 'Direct');
 
-          const events = serverData.events || [];
-          renderActivityStream(events);
+          renderActivityStream(serverData.events);
 
         } else {
           // Fallback to local session buffer
-          sourceBadge.textContent = 'Local Session Buffer';
-          sourceBadge.className = 'badge-pill badge-amber text-[10px] py-0.5 px-2';
+          if (sourceBadge) sourceBadge.textContent = 'Local Session Buffer';
+          if (sourceBadge) sourceBadge.className = 'badge-pill badge-amber text-[10px] py-0.5 px-2';
 
-          if (!window.LeanStackAnalytics) return;
-          const env = window.LeanStackAnalytics.getEnvironment();
-          const acq = window.LeanStackAnalytics.getAcquisition();
-          const history = window.LeanStackAnalytics.getLogs() || [];
+          if (!analytics) return;
+          const env = analytics.getEnvironment();
+          const acq = analytics.getAcquisition();
+          const history = analytics.getLogs() || [];
 
           const visitCount = localStorage.getItem('ls_visit_count') || '1';
           const isReturning = parseInt(visitCount, 10) > 1;
-          document.getElementById('metric-visitor-count').textContent = '1';
-          document.getElementById('metric-session-count').textContent = `${visitCount} visits`;
-          document.getElementById('metric-returning-count').textContent = isReturning ? 'Returning Visitor' : 'First Visit';
+          setText('metric-visitor-count', '1');
+          setText('metric-session-count', `${visitCount} visits`);
+          setText('metric-returning-count', isReturning ? 'Returning Visitor' : 'First Visit');
 
           const lastEvent = history[history.length - 1];
           const dwell = lastEvent?.dwellTimeSeconds || 0;
           const maxScroll = lastEvent?.scrollDepthMax || 0;
-          document.getElementById('metric-dwell').textContent = `${dwell}s`;
-          document.getElementById('metric-scroll').textContent = `Max scroll: ${maxScroll}%`;
+          setText('metric-dwell', `${dwell}s`);
+          setText('metric-scroll', `Max scroll: ${maxScroll}%`);
 
           const copies = history.filter(e => e.name === 'copy_install_command').length;
           const sims = history.filter(e => e.name && e.name.startsWith('simulate_')).length;
-          document.getElementById('metric-copies').textContent = copies.toString();
-          document.getElementById('metric-sims').textContent = `${sims} Benchmark runs`;
+          setText('metric-copies', copies.toString());
+          setText('metric-sims', `${sims} Benchmark runs`);
 
           if (env) {
-            document.getElementById('env-os').textContent = env.os || 'Unknown';
-            document.getElementById('env-browser').textContent = env.browser || 'Unknown';
-            document.getElementById('env-device').textContent = env.deviceType || 'Desktop';
-            document.getElementById('env-screen').textContent = `${env.screenWidth}×${env.screenHeight} (${env.pixelRatio}x)`;
-            document.getElementById('env-timezone').textContent = `${env.timezone} (${env.language})`;
-            document.getElementById('env-hardware').textContent = `${env.cpuCores || '?'} Cores / ${env.deviceMemoryGB ? env.deviceMemoryGB + 'GB' : 'N/A'}`;
+            setText('env-os', env.os || 'Unknown');
+            setText('env-browser', env.browser || 'Unknown');
+            setText('env-device', env.deviceType || 'Desktop');
+            setText('env-screen', `${env.screenWidth}×${env.screenHeight} (${env.pixelRatio}x)`);
+            setText('env-timezone', `${env.timezone} (${env.language})`);
+            setText('env-hardware', `${env.cpuCores || '?'} Cores / ${env.deviceMemoryGB ? env.deviceMemoryGB + 'GB' : 'N/A'}`);
           }
 
           if (acq) {
-            document.getElementById('acq-referrer').textContent = acq.referrerDomain || 'Direct';
-            document.getElementById('acq-channel').textContent = acq.isOrganicSearch ? 'Search Engine' : acq.isSocial ? 'Social Media' : acq.isDevCommunity ? 'Developer Hub' : 'Direct / Bookmark';
-            document.getElementById('acq-utm-source').textContent = acq.utm?.source || 'None';
-            document.getElementById('acq-utm-campaign').textContent = acq.utm?.campaign || 'None';
-            document.getElementById('acq-landing').textContent = acq.landingPage || '/';
-            document.getElementById('acq-raw').textContent = acq.referrerRaw || 'None';
+            setText('acq-referrer', acq.referrerDomain || 'Direct');
+            setText('acq-channel', acq.isOrganicSearch ? 'Search Engine' : acq.isSocial ? 'Social Media' : acq.isDevCommunity ? 'Developer Hub' : 'Direct / Bookmark');
+            setText('acq-utm-source', acq.utm?.source || 'None');
+            setText('acq-utm-campaign', acq.utm?.campaign || 'None');
+            setText('acq-landing', acq.landingPage || '/');
+            setText('acq-raw', acq.referrerRaw || 'None');
           }
 
-          renderActivityStream(history);
+          renderActivityStream(history.slice().reverse());
         }
 
         // Performance from navigation API
         if (window.performance && window.performance.getEntriesByType) {
           const nav = window.performance.getEntriesByType('navigation')[0];
-          if (nav) {
-            document.getElementById('metric-ttfb').textContent = `${Math.round(nav.responseStart - nav.requestStart)} ms`;
-            document.getElementById('metric-proto').textContent = nav.nextHopProtocol ? nav.nextHopProtocol.toUpperCase() : 'HTTP/3';
+          if (typeof PerformanceNavigationTiming !== 'undefined' && nav instanceof PerformanceNavigationTiming) {
+            setText('metric-ttfb', `${Math.round(nav.responseStart - nav.requestStart)} ms`);
+            setText('metric-proto', nav.nextHopProtocol ? nav.nextHopProtocol.toUpperCase() : 'HTTP/3');
           }
         }
       }
 
-      // Render Both Desktop Table and Mobile Card Stream
+      /**
+       * Render the selected category on desktop and mobile.
+       * @param {Activity[]} history Recent events in newest-first order.
+       * @returns {void} Replaces stream rows without mutating the input.
+       */
       function renderActivityStream(history) {
         const tbody = document.getElementById('event-table-body');
         const mobileContainer = document.getElementById('mobile-event-cards');
-        const filter = document.getElementById('event-filter').value;
-
-        let filtered = history.slice();
-        if (filter !== 'all') {
-          filtered = filtered.filter(e => e.category === filter);
-        }
+        const selector = document.getElementById('event-filter');
+        const filter = selector instanceof HTMLSelectElement ? selector.value : 'all';
+        const filtered = filter === 'all' ? history : history.filter(e => e.category === filter);
 
         if (filtered.length === 0) {
           const emptyMsg = `No events recorded for "${escapeHtml(filter)}". Interact with the site to generate telemetry.`;
@@ -636,11 +700,9 @@
           return;
         }
 
-        const eventsList = filtered.reverse();
-
         // 1. Render Desktop Table Rows
         if (tbody) {
-          tbody.innerHTML = eventsList.map(ev => {
+          tbody.innerHTML = filtered.map(ev => {
             const timeStr = new Date(ev.timestamp).toLocaleTimeString();
             const badgeClass = 
               ev.category === 'conversion' ? 'bg-[#F72B00]/20 text-[#FF5A36] border-[#F72B00]/40' :
@@ -649,7 +711,7 @@
               'bg-[#282422] text-[#9E9A98] border-[#332F2C]';
 
             const metadataSummary = ev.data ? JSON.stringify(ev.data).slice(0, 65) : (ev.eventType || '');
-            const pagePath = ev.page?.pathname || '/';
+            const pagePath = ev.page?.pathname || ev.page?.path || '/';
 
             return `
               <tr class="hover:bg-[#282422]/50 transition">
@@ -667,7 +729,7 @@
 
         // 2. Render Mobile Responsive Cards View
         if (mobileContainer) {
-          mobileContainer.innerHTML = eventsList.map(ev => {
+          mobileContainer.innerHTML = filtered.map(ev => {
             const timeStr = new Date(ev.timestamp).toLocaleTimeString();
             const badgeClass = 
               ev.category === 'conversion' ? 'bg-[#F72B00]/20 text-[#FF5A36] border-[#F72B00]/40' :
@@ -676,7 +738,7 @@
               'bg-[#282422] text-[#9E9A98] border-[#332F2C]';
 
             const metadataSummary = ev.data ? JSON.stringify(ev.data) : '';
-            const pagePath = ev.page?.pathname || '/';
+            const pagePath = ev.page?.pathname || ev.page?.path || '/';
 
             return `
               <div class="p-3 rounded-xl bg-[#1E1B19] border border-[#332F2C] space-y-1.5 font-sans">
@@ -693,36 +755,29 @@
         }
       }
 
-      // Event Listeners
-      document.getElementById('btn-refresh').addEventListener('click', fetchAndRenderData);
-      document.getElementById('event-filter').addEventListener('change', fetchAndRenderData);
-      document.getElementById('btn-export-json').addEventListener('click', () => {
-        if (window.LeanStackAnalytics) window.LeanStackAnalytics.exportLogs();
-      });
+      document.getElementById('btn-refresh')?.addEventListener('click', fetchAndRenderData);
+      document.getElementById('event-filter')?.addEventListener('change', fetchAndRenderData);
+      document.getElementById('btn-export-json')?.addEventListener('click', () => analytics?.exportLogs());
 
-      document.getElementById('btn-clear-logs').addEventListener('click', async () => {
-        if (confirm('Are you sure you want to clear telemetry records?')) {
+      document.getElementById('btn-clear-logs')?.addEventListener('click', async () => {
+        if (!isAuthed() || !confirm('Are you sure you want to clear telemetry records?')) return;
+        const pass = getActivePass();
+        try {
+          if (analytics && pass) await analytics.clearServerData(pass);
           localStorage.removeItem('ls_telemetry_history');
-          const pass = getActivePass();
-          if (window.LeanStackAnalytics && typeof window.LeanStackAnalytics.clearServerData === 'function') {
-            try {
-              await window.LeanStackAnalytics.clearServerData(pass);
-            } catch (e) {}
-          }
-          fetchAndRenderData();
+          await fetchAndRenderData();
+        } catch (error) {
+          if (error instanceof Error && error.message === 'Unauthorized') showGate();
+          else alert('Could not confirm deletion. Refresh to check the records.');
         }
       });
 
-      // Auto Refresh Interval
-      let refreshTimer = null;
-      document.getElementById('auto-refresh-toggle').addEventListener('change', (e) => {
-        if (e.target.checked) {
-          refreshTimer = setInterval(fetchAndRenderData, 5000);
-        } else if (refreshTimer) {
+      if (autoRefresh instanceof HTMLInputElement) {
+        autoRefresh.addEventListener('change', () => {
           clearInterval(refreshTimer);
-          refreshTimer = null;
-        }
-      });
+          refreshTimer = autoRefresh.checked ? window.setInterval(fetchAndRenderData, 5000) : undefined;
+        });
+      }
 
     })();
   </script>

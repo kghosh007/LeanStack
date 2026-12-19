@@ -821,6 +821,10 @@ function initCacheArchitectureSimulator() {
 
   if (!globalFlushBtn || !surgicalPurgeBtn || !logEl) return;
 
+  /**
+   * Restore the warm state and latency label on each simulated cache card.
+   * @returns {void} Updates the cards in place.
+   */
   function resetAllCards() {
     pageCards.forEach(card => {
       card.className = 'cache-page-card warm p-4 rounded-xl';
@@ -1265,6 +1269,7 @@ function initDynamicNginxInspector() {
 
 /**
  * 16. Interactive Multi-Tenant Shared Infrastructure Isolation Inspector
+ * @returns {void} Binds the purge simulation when both site indicators exist.
  */
 function initSharedInfraIsolationInspector() {
   const purgeBtn = document.getElementById('isolation-test-purge-btn');

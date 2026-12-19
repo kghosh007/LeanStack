@@ -6,15 +6,40 @@
  * and high-intent conversion actions (CLI copy, simulators, ROI calculator).
  * 
  * Accessible via `window.LeanStackAnalytics` with interactive console reporting,
- * exportable JSON logs, and a built-in telemetry viewer (`Alt + A`).
+ * exportable JSON logs and a separate dashboard at /analytics.html.
  */
 
 (function (window, document) {
   'use strict';
 
+  /**
+   * @typedef {{source: string|null, medium: string|null, campaign: string|null, term: string|null, content: string|null}} Campaign
+   * @typedef {{referrerRaw: string, referrerDomain: string, isOrganicSearch: boolean,
+   *   isSocial: boolean, isDevCommunity: boolean, utm: Campaign}} Acquisition
+   * @typedef {{effectiveType: string, downlink: number|null, rtt: number|null, saveData: boolean}} ConnectionInfo
+   * @typedef {{os: string, browser: string, deviceType: string, isTouch: boolean, cpuCores: number|null,
+   *   deviceMemoryGB: number|null, screenWidth: number, screenHeight: number, viewportWidth: number,
+   *   viewportHeight: number, pixelRatio: number, colorDepth: number, prefersDark: boolean,
+   *   reducedMotion: boolean, language: string, timezone: string, timezoneOffsetMinutes: number,
+   *   connection: ConnectionInfo|null}} Environment
+   * @typedef {{dnsTimeMs: number, tcpHandshakeMs: number, ttfbMs: number, responseTransferMs: number,
+   *   domContentLoadedMs: number, completeLoadMs: number, protocol: string}} Timings
+   * @typedef {{timestamp: string, eventType: string, name?: string, category?: string,
+   *   page?: {pathname?: string, path?: string}, data?: unknown, dwellTimeSeconds?: number,
+   *   scrollDepthMax?: number}} Activity
+   * @typedef {Activity & {visitorId: string|null, sessionId: string|null, data?: Record<string, unknown>,
+   *   label?: string, value?: number, totalDwellSeconds?: number, finalScrollDepth?: number}} Payload
+   * @typedef {{ok: true, summary: Record<string, number>, events: Activity[],
+   *   distribution: Record<string, Record<string, number>>}} Report
+   */
+  /** @type {Window & {LEANSTACK_ANALYTICS_ENDPOINT?: string,
+   *   gtag?: (action: string, event: string, fields: Record<string, unknown>) => void,
+   *   plausible?: (event: string, options: {props?: Record<string, unknown>}) => void}} */
+  const integrations = window;
+
   // Configuration
   const CONFIG = {
-    endpoint: window.LEANSTACK_ANALYTICS_ENDPOINT || (typeof window !== 'undefined' && window.location && window.location.origin ? window.location.origin + '/api/telemetry' : 'https://leanstack.kuntalghosh.dev/api/telemetry'),
+    endpoint: integrations.LEANSTACK_ANALYTICS_ENDPOINT || (typeof window !== 'undefined' && window.location && window.location.origin ? window.location.origin + '/api/telemetry' : 'https://leanstack.kuntalghosh.dev/api/telemetry'),
     storageKeyVid: 'ls_vid_v1',
     storageKeySid: 'ls_sid_v1',
     storageKeyHistory: 'ls_telemetry_history',
@@ -24,7 +49,9 @@
   };
 
   // State
+  /** @type {string|null} */
   let visitorId = null;
+  /** @type {string|null} */
   let sessionId = null;
   let isReturning = false;
   let visitCount = 1;
@@ -37,7 +64,8 @@
   const eventQueue = [];
 
   /**
-   * Generates a high-entropy cryptographically random UUID v4
+   * Generate an anonymous tracking identifier with a fallback for older browsers.
+   * @returns {string} UUID-shaped value for tracking only.
    */
   function generateUUID() {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -52,6 +80,7 @@
 
   /**
    * Initializes or recovers persistent anonymous visitor ID and session ID
+   * @returns {void} Uses memory-only identifiers if browser storage is unavailable.
    */
   function initIdentity() {
     try {
@@ -98,6 +127,7 @@
 
   /**
    * Extracts clean acquisition channels and UTM parameters
+   * @returns {Acquisition} Referral flags and nullable campaign fields for this page.
    */
   function getAcquisitionContext() {
     const referrer = document.referrer || '';
@@ -135,8 +165,12 @@
 
   /**
    * Extracts detailed hardware, platform, and browser telemetry
+   * @returns {Environment} Browser capabilities with nulls for unavailable hardware and network data.
    */
   function getEnvironmentContext() {
+    /** @type {Navigator & {brave?: unknown, userAgentData?: {brands?: {brand: string}[]},
+     *   connection?: Partial<ConnectionInfo>, deviceMemory?: number}} */
+    const browserInfo = navigator;
     const ua = navigator.userAgent || '';
     
     // Operating System detection
@@ -150,7 +184,7 @@
 
     // Browser detection
     let browser = 'Unknown';
-    if (/Brave/i.test(navigator.brave ? 'Brave' : '') || (navigator.userAgentData && navigator.userAgentData.brands && navigator.userAgentData.brands.some(b => b.brand === 'Brave'))) {
+    if (browserInfo.brave || browserInfo.userAgentData?.brands?.some(b => b.brand === 'Brave')) {
       browser = 'Brave';
     } else if (/Edg\//i.test(ua)) {
       browser = 'Edge';
@@ -176,12 +210,12 @@
 
     // Network connection telemetry (if supported)
     let connectionInfo = null;
-    if (navigator.connection) {
+    if (browserInfo.connection) {
       connectionInfo = {
-        effectiveType: navigator.connection.effectiveType || 'unknown',
-        downlink: navigator.connection.downlink || null,
-        rtt: navigator.connection.rtt || null,
-        saveData: !!navigator.connection.saveData
+        effectiveType: browserInfo.connection.effectiveType || 'unknown',
+        downlink: browserInfo.connection.downlink || null,
+        rtt: browserInfo.connection.rtt || null,
+        saveData: !!browserInfo.connection.saveData
       };
     }
 
@@ -197,7 +231,7 @@
       deviceType: deviceType,
       isTouch: isTouch,
       cpuCores: navigator.hardwareConcurrency || null,
-      deviceMemoryGB: navigator.deviceMemory || null,
+      deviceMemoryGB: browserInfo.deviceMemory || null,
       screenWidth: window.screen.width,
       screenHeight: window.screen.height,
       viewportWidth: window.innerWidth,
@@ -215,13 +249,14 @@
 
   /**
    * Calculates performance navigation timings
+   * @returns {Timings|null} Navigation times in milliseconds, or null without a navigation entry.
    */
   function getPerformanceMetrics() {
     const perf = window.performance;
     if (!perf || !perf.getEntriesByType) return null;
 
     const nav = perf.getEntriesByType('navigation')[0];
-    if (!nav) return null;
+    if (typeof PerformanceNavigationTiming === 'undefined' || !(nav instanceof PerformanceNavigationTiming)) return null;
 
     return {
       dnsTimeMs: Math.round(nav.domainLookupEnd - nav.domainLookupStart),
@@ -236,13 +271,12 @@
 
   /**
    * Persists an event in the local storage circular buffer for console viewing
+   * @param {Payload} payload Page view, interaction or heartbeat.
+   * @returns {void} Retains at most 80 events when storage is writable.
    */
   function recordLocalEvent(payload) {
     try {
-      const historyStr = localStorage.getItem(CONFIG.storageKeyHistory);
-      let history = historyStr ? JSON.parse(historyStr) : [];
-      if (!Array.isArray(history)) history = [];
-      
+      let history = getLogs();
       history.push(payload);
       if (history.length > CONFIG.maxStoredEvents) {
         history = history.slice(history.length - CONFIG.maxStoredEvents);
@@ -255,14 +289,16 @@
 
   /**
    * Dispatches telemetry data via Beacon or Keepalive Fetch
+   * @param {Payload} payload Page view, interaction or heartbeat.
+   * @returns {void} Starts best-effort delivery without delaying navigation.
    */
   function dispatchPayload(payload) {
     recordLocalEvent(payload);
 
     // Optional third-party forwarders
-    if (typeof window.gtag === 'function') {
+    if (typeof integrations.gtag === 'function') {
       try {
-        window.gtag('event', payload.eventType, {
+        integrations.gtag('event', payload.eventType, {
           event_category: payload.category || 'LeanStack',
           event_label: payload.label || payload.name,
           value: payload.value || 1,
@@ -271,9 +307,9 @@
       } catch (e) {}
     }
 
-    if (typeof window.plausible === 'function') {
+    if (typeof integrations.plausible === 'function') {
       try {
-        window.plausible(payload.name || payload.eventType, { props: payload.data });
+        integrations.plausible(payload.name || payload.eventType, { props: payload.data });
       } catch (e) {}
     }
 
@@ -315,6 +351,10 @@
 
   /**
    * Core telemetry emitter
+   * @param {string} name Interaction identifier.
+   * @param {Record<string, unknown>} [data] JSON-compatible event details.
+   * @param {string} [category] Dashboard filter category.
+   * @returns {void} Records and sends a custom event.
    */
   function trackEvent(name, data = {}, category = 'engagement') {
     const payload = {
@@ -342,6 +382,7 @@
 
   /**
    * Track Initial Pageview
+   * @returns {void} Schedules a page view after navigation timings settle.
    */
   function trackPageview() {
     setTimeout(() => {
@@ -389,6 +430,7 @@
 
   /**
    * Tracks active dwell time and tab focus transitions
+   * @returns {void} Updates active seconds and sends a final heartbeat on unload.
    */
   function setupDwellTimeTracker() {
     document.addEventListener('visibilitychange', () => {
@@ -443,11 +485,17 @@
 
   /**
    * Tracks scroll depth milestones (25%, 50%, 75%, 100%)
+   * @returns {void} Schedules one measurement per animation frame.
    */
   function setupScrollTracking() {
     let ticking = false;
 
+    /**
+     * Measure the viewport and emit newly crossed depth milestones.
+     * @returns {void} Releases the frame even when the page cannot scroll.
+     */
     function checkScroll() {
+      ticking = false;
       const docHeight = Math.max(
         document.body.scrollHeight,
         document.documentElement.scrollHeight
@@ -472,8 +520,6 @@
           }, 'engagement');
         }
       });
-
-      ticking = false;
     }
 
     window.addEventListener('scroll', () => {
@@ -486,6 +532,7 @@
 
   /**
    * Section Visibility Tracking via IntersectionObserver
+   * @returns {void} Records each viewed section once on supported browsers.
    */
   function setupSectionObserver() {
     if (!('IntersectionObserver' in window)) return;
@@ -513,9 +560,11 @@
 
   /**
    * Global Delegated Event Listeners for High-Intent User Actions
+   * @returns {void} Registers one click listener for current and future controls.
    */
   function setupEventDelegation() {
     document.addEventListener('click', (e) => {
+      if (!(e.target instanceof Element)) return;
       // 1. Copy Buttons (Install / Update / CLI Commands)
       const copyBtn = e.target.closest('[data-copy]');
       if (copyBtn) {
@@ -560,6 +609,7 @@
   /**
    * In-Browser Telemetry Dashboard Modal (HUD)
    * Toggle with Alt+A or LeanStackAnalytics.showDashboard()
+   * @returns {void} Creates or toggles the local panel.
    */
   function toggleDashboard() {
     let hud = document.getElementById('ls-analytics-hud');
@@ -610,8 +660,8 @@
 
     document.body.appendChild(hud);
 
-    hud.querySelector('#ls-hud-close').addEventListener('click', () => hud.classList.add('hidden'));
-    hud.querySelector('#ls-hud-export').addEventListener('click', () => exportLogs());
+    hud.querySelector('#ls-hud-close')?.addEventListener('click', () => hud.classList.add('hidden'));
+    hud.querySelector('#ls-hud-export')?.addEventListener('click', () => exportLogs());
     hud.addEventListener('click', (e) => {
       if (e.target === hud) hud.classList.add('hidden');
     });
@@ -619,6 +669,10 @@
     renderHudContent();
   }
 
+  /**
+   * Populate the local panel with recent activity if the panel exists.
+   * @returns {void} Replaces the panel markup.
+   */
   function renderHudContent() {
     const body = document.getElementById('ls-hud-body');
     if (!body) return;
@@ -626,7 +680,7 @@
     const env = getEnvironmentContext();
     const acq = getAcquisitionContext();
     const perf = getPerformanceMetrics();
-    const history = JSON.parse(localStorage.getItem(CONFIG.storageKeyHistory) || '[]');
+    const history = getLogs();
 
     const totalEvents = history.length;
     const copies = history.filter(e => e.name === 'copy_install_command').length;
@@ -728,11 +782,12 @@
 
   /**
    * Console report generator
+   * @returns {void} Prints the local summary and activity stream.
    */
   function printConsoleReport() {
     const env = getEnvironmentContext();
     const acq = getAcquisitionContext();
-    const history = JSON.parse(localStorage.getItem(CONFIG.storageKeyHistory) || '[]');
+    const history = getLogs();
 
     console.group('%c📊 LeanStack Visitor & Telemetry Audit Report', 'color: #F72B00; font-weight: bold; font-size: 14px;');
     console.table({
@@ -755,9 +810,10 @@
 
   /**
    * Export JSON log file
+   * @returns {void} Downloads a local JSON snapshot and revokes its object URL.
    */
   function exportLogs() {
-    const history = JSON.parse(localStorage.getItem(CONFIG.storageKeyHistory) || '[]');
+    const history = getLogs();
     const exportData = {
       exportTimestamp: new Date().toISOString(),
       visitorId: visitorId,
@@ -781,7 +837,10 @@
   // Dashboard shortcut listener removed per owner request.
   // Telemetry is now viewed securely at /analytics.html (password protected).
 
-  // Self Initialization
+  /**
+   * Initialize identity before attaching document listeners and recording the first view.
+   * @returns {void} Starts tracking for this document.
+   */
   function init() {
     initIdentity();
     setupDwellTimeTracker();
@@ -797,87 +856,134 @@
     init();
   }
 
+  /**
+   * Check fields used by the dashboard before rendering persisted or remote JSON.
+   * @param {unknown} event One candidate activity.
+   * @returns {event is Activity} Whether the activity can be displayed.
+   */
+  function isActivity(event) {
+    if (!event || typeof event !== 'object') return false;
+    if (!('timestamp' in event) || typeof event.timestamp !== 'string' ||
+        !('eventType' in event) || typeof event.eventType !== 'string') return false;
+    if ('page' in event) {
+      const page = event.page;
+      if (!page || typeof page !== 'object' ||
+          ('path' in page && typeof page.path !== 'string') ||
+          ('pathname' in page && typeof page.pathname !== 'string')) return false;
+    }
+    return (!('name' in event) || typeof event.name === 'string') &&
+      (!('category' in event) || typeof event.category === 'string') &&
+      (!('dwellTimeSeconds' in event) || Number.isFinite(event.dwellTimeSeconds)) &&
+      (!('scrollDepthMax' in event) || Number.isFinite(event.scrollDepthMax));
+  }
+
+  /**
+   * Read the same bounded history for recording, export and display.
+   * @returns {Activity[]} Recent valid events, oldest first, or none if storage is unavailable.
+   */
+  function getLogs() {
+    try {
+      /** @type {unknown} */
+      const value = JSON.parse(localStorage.getItem(CONFIG.storageKeyHistory) || '[]');
+      return Array.isArray(value) ? value.slice(-CONFIG.maxStoredEvents).filter(isActivity) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Try the published routes without putting credentials into URLs or following redirects.
+   * @param {string} authKey Owner bearer credential.
+   * @param {'GET'|'DELETE'} method Read the report or clear its storage.
+   * @returns {Promise<unknown>} JSON for the caller to validate. Denials stop route discovery.
+   */
+  async function requestTelemetry(authKey, method) {
+    const base = window.location.origin + '/api/telemetry';
+    const endpoints = new Set([CONFIG.endpoint, base, base + '/', base + '/index.php', base + '.php']);
+    for (const endpoint of endpoints) {
+      let response;
+      try {
+        response = await fetch(endpoint, {
+          method, headers: { Accept: 'application/json', Authorization: 'Bearer ' + authKey },
+          cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000)
+        });
+      } catch (error) {
+        // A lost acknowledgement may follow a committed deletion.
+        if (method === 'DELETE') throw error;
+        continue;
+      }
+      if (response.status === 401 || response.status === 403) throw new Error('Unauthorized');
+      if (response.status === 404 || response.status === 405) continue;
+      if (!response.ok) throw new Error('Telemetry unavailable');
+      /** @type {unknown} */
+      const result = await response.json();
+      if (!result || typeof result !== 'object' || !('ok' in result) || result.ok !== true) {
+        throw new Error('Invalid telemetry response');
+      }
+      CONFIG.endpoint = endpoint;
+      return result;
+    }
+    throw new Error('Endpoint unreachable');
+  }
+
+  /**
+   * Check both PHP storage formats, including empty distribution buckets encoded as arrays.
+   * @param {unknown} report Decoded JSON from the telemetry route.
+   * @returns {report is Report} Whether all dashboard fields can be read safely.
+   */
+  function isReport(report) {
+    if (!report || typeof report !== 'object' || !('ok' in report) || report.ok !== true ||
+        !('summary' in report) || !report.summary || typeof report.summary !== 'object' ||
+        !('distribution' in report) || !report.distribution || typeof report.distribution !== 'object' ||
+        !('events' in report) || !Array.isArray(report.events) || report.events.length > 100 ||
+        !report.events.every(isActivity)) return false;
+    const { summary, distribution } = report;
+    const counts = ['totalVisitors', 'totalSessions', 'totalEvents', 'cliCopies',
+      'benchmarkSims', 'activeDwellSeconds', 'maxScrollDepth'];
+    return counts.every(key => Object.hasOwn(summary, key)) &&
+      Object.values(summary).every(n => Number.isSafeInteger(n) && n >= 0) &&
+      ['os', 'devices', 'browsers', 'referrers'].every(key => Object.hasOwn(distribution, key)) &&
+      Object.values(distribution).every(bucket => bucket && typeof bucket === 'object' &&
+        Object.values(bucket).every(n => Number.isSafeInteger(n) && n >= 0));
+  }
+
+  /**
+   * Reject partial reports before considering the owner authenticated.
+   * @param {string} authKey Owner bearer credential.
+   * @returns {Promise<Report>} Checked report with at most 100 recent events.
+   */
+  async function fetchServerData(authKey) {
+    const report = await requestTelemetry(authKey, 'GET');
+    if (!isReport(report)) throw new Error('Invalid telemetry response');
+    return report;
+  }
+
   // Public API exposed on window.LeanStackAnalytics
-  window.LeanStackAnalytics = {
+  const analytics = {
     track: trackEvent,
+    /** Read the anonymous visitor ID.
+     * @returns {string|null} Identifier, or null before initialization.
+     */
     getVisitorId: () => visitorId,
+    /** Read the current tab identity.
+     * @returns {string|null} Identifier, or null before initialization.
+     */
     getSessionId: () => sessionId,
     getEnvironment: getEnvironmentContext,
     getAcquisition: getAcquisitionContext,
     getReport: printConsoleReport,
-    getLogs: () => JSON.parse(localStorage.getItem(CONFIG.storageKeyHistory) || '[]'),
-    exportLogs: exportLogs,
+    getLogs,
+    exportLogs,
+    /** Read the active telemetry route.
+     * @returns {string} Configured or last working endpoint.
+     */
     getEndpoint: () => CONFIG.endpoint,
-    fetchServerData: async (authKey) => {
-      const origin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : 'https://leanstack.kuntalghosh.dev';
-      const endpointsToTry = [
-        CONFIG.endpoint,
-        `${origin}/api/telemetry`,
-        `${origin}/api/telemetry/`,
-        `${origin}/api/telemetry/index.php`,
-        `${origin}/api/telemetry.php`
-      ];
-      const uniqueEndpoints = Array.from(new Set(endpointsToTry));
-      let lastErr = null;
-
-      for (const ep of uniqueEndpoints) {
-        try {
-          const sep = ep.includes('?') ? '&' : '?';
-          const url = `${ep}${sep}auth=${encodeURIComponent(authKey || '')}`;
-          const res = await fetch(url, {
-            headers: { 'Accept': 'application/json' },
-            cache: 'no-store'
-          });
-          if (res.status === 401) {
-            throw new Error('Unauthorized');
-          }
-          if (res.ok) {
-            CONFIG.endpoint = ep;
-            return await res.json();
-          }
-          lastErr = new Error(`HTTP ${res.status}`);
-        } catch (err) {
-          if (err.message === 'Unauthorized') throw err;
-          lastErr = err;
-        }
-      }
-      throw lastErr || new Error('Endpoint unreachable');
-    },
-    clearServerData: async (authKey) => {
-      const origin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : 'https://leanstack.kuntalghosh.dev';
-      const endpointsToTry = [
-        CONFIG.endpoint,
-        `${origin}/api/telemetry`,
-        `${origin}/api/telemetry/`,
-        `${origin}/api/telemetry/index.php`,
-        `${origin}/api/telemetry.php`
-      ];
-      const uniqueEndpoints = Array.from(new Set(endpointsToTry));
-      let lastErr = null;
-
-      for (const ep of uniqueEndpoints) {
-        try {
-          const sep = ep.includes('?') ? '&' : '?';
-          const url = `${ep}${sep}auth=${encodeURIComponent(authKey || '')}`;
-          const res = await fetch(url, {
-            method: 'DELETE',
-            headers: { 'Accept': 'application/json' }
-          });
-          if (res.status === 401) {
-            throw new Error('Unauthorized');
-          }
-          if (res.ok) {
-            CONFIG.endpoint = ep;
-            return await res.json();
-          }
-          lastErr = new Error(`HTTP ${res.status}`);
-        } catch (err) {
-          if (err.message === 'Unauthorized') throw err;
-          lastErr = err;
-        }
-      }
-      throw lastErr || new Error('Endpoint unreachable');
-    }
+    fetchServerData,
+    /** Clear server records after explicit confirmation.
+     * @param {string} authKey Owner bearer credential.
+     * @returns {Promise<unknown>} Server acknowledgement, or rejection on failure.
+     */
+    clearServerData: async (authKey) => requestTelemetry(authKey, 'DELETE')
   };
-
+  Object.assign(window, { LeanStackAnalytics: analytics });
 })(window, document);

@@ -1733,6 +1733,9 @@ resolve_db_file
 case "$COMMAND" in
     fleet)
         shift
+        case "${1:-}" in
+            bind|receive|agent|ssh) exec python3 -I "${LIB_DIR}/fleet_transport.py" "$@" ;;
+        esac
         exec python3 -I "${LIB_DIR}/fleet.py" "$@"
         ;;
     tui)

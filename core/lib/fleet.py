@@ -157,7 +157,8 @@ def administer() -> None:
     How: Create credentials exclusively in private files or update the owner's controller transaction.
     Returns: None. Prints a public pin or a redacted receipt. Invalid requests fail closed.
     """
-    parser = argparse.ArgumentParser(prog="lsctl fleet", description="Local fleet owner. Set LEANSTACK_FLEET_DIR to a private directory.")
+    parser = argparse.ArgumentParser(prog="lsctl fleet", description="Local fleet owner. Set LEANSTACK_FLEET_DIR to a private directory.",
+                                     epilog="Transport commands: bind, receive, ssh, agent. Use lsctl fleet COMMAND --help.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="Create the controller database once")
     commands.add_parser("key", help="Write a new private token and print its public pin").add_argument("file", type=Path)
@@ -292,18 +293,40 @@ def receipt(row: sqlite3.Row) -> dict[str, object]:
     return result
 
 
+def validate_result(item: sqlite3.Row | dict[str, object], state: object, observed: object) -> None:
+    """Check the typed outcome against the original request.
+    Why: Both transports and the API must enforce the same result contract.
+    Args: item is the request. state and observed are the proposed terminal fields.
+    How: Compare successful reports with the action and require null on failure.
+    Returns: None or raises Refusal before publication.
+    """
+    require(state in ("succeeded", "busy", "conflict", "failed", "review"))
+    if state != "succeeded":
+        require(observed is None)
+    elif item["action"] == "site:pool":
+        require(count(observed, 999999999) == item["workers"], 409, "mismatch")
+    else:
+        require(observed in ("ready", "degraded", "unknown"))
+
+
 def deliver(db: sqlite3.Connection, host: sqlite3.Row, method: str,
             data: dict[str, object], now: int) -> dict[str, object]:
     """Claim a queued request or record a typed host acknowledgement.
     Why: A dropped connection must not silently reissue an uncertain change.
     Args: db owns the transaction, host is authenticated, method selects claim or report, data is the request and now is Unix time.
-    How: Claim the oldest authorized pending item once. Accept one matching terminal observation from its host.
+    How: Claim pending work or retrieve the exact authorized operation for explicit recovery. Accept one matching host result.
     Returns: The scoped receipt or an empty queue. Conflicting results are refused.
     """
     name = host["name"]
     if method == "claim":
-        require(data.keys() == {"host"})
+        require(data.keys() in ({"host"}, {"host", "operation"}))
         require(fresh(host, now), 409, "stale")
+        if "operation" in data:
+            item = db.execute("""SELECT o.* FROM operations o JOIN grants g USING(actor,host,site,action)
+                WHERE o.operation=? AND o.host=?""", (text(data["operation"], OP), name)).fetchone()
+            require(item, 403, "denied")
+            require(item["state"] != "pending", 409, "not_claimed")
+            return receipt(item)
         item = db.execute("""SELECT o.* FROM operations o JOIN grants g USING(actor,host,site,action)
             WHERE host=? AND version=? AND state='pending' ORDER BY updated,o.rowid LIMIT 1""",
                           (name, host["version"])).fetchone()
@@ -316,13 +339,7 @@ def deliver(db: sqlite3.Connection, host: sqlite3.Row, method: str,
     item = db.execute("SELECT * FROM operations WHERE operation=? AND host=?", (op, name)).fetchone()
     require(item, 403, "denied")
     state, observed = data["state"], data["observed"]
-    require(state in ("succeeded", "busy", "conflict", "failed", "review"))
-    if state != "succeeded":
-        require(observed is None)
-    elif item["action"] == "site:pool":
-        require(count(observed, 999999999) == item["workers"], 409, "mismatch")
-    else:
-        require(observed in ("ready", "degraded", "unknown"))
+    validate_result(item, state, observed)
     if item["state"] != "running":
         require(item["state"] == state and item["observed"] == observed, 409, "conflict")
         return receipt(item)

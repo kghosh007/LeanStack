@@ -1,8 +1,8 @@
 # Webyne WooCommerce benchmark
 
-The [PHP worker comparison](Webyne-PHP.md) repeats the direct runs and
-reports separate private shop and checkout read tests. The mixed
-three-worker checkout comparison remains open.
+The [PHP worker comparison](Webyne-PHP.md) covers both direct routes
+with two and three workers. A [five-minute hold](Webyne-PHP.md#five-minute-hold-at-30-uncached-users)
+verified 30 uncached users and two neighboring checkouts.
 
 ## Setup on 19 December 2026
 

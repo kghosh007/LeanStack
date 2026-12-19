@@ -33,13 +33,24 @@ class MockStore(http.server.BaseHTTPRequestHandler):
                 self.send_header("Age", "1")
         elif not public and role == "get-missing":
             self.send_header("Cache-Control", "no-store, private")
-        else:
+        elif not (self.command == "POST" and role.startswith("gcore")):
             self.send_header(
                 "X-Microcache", "HIT" if public and role != "uncached" else "BYPASS"
             )
-        if role in ("gcore", "cold"):
-            edge = "HIT" if public else "BYPASS"
-            self.send_header("X-Cache", "MISS" if role == "cold" else edge)
+        if role.startswith("gcore"):
+            if role != "gcore-no-id" or self.command != "POST":
+                self.send_header("X-ID", "fixture-edge")
+            if public:
+                self.send_header("Cache", "MISS" if role == "gcore-cold" else "HIT")
+            else:
+                if self.command == "GET" and role != "gcore-missing":
+                    self.send_header("Cache", "HIT" if role == "gcore-hit" else "MISS")
+                if role != "gcore-storable":
+                    self.send_header("Cache-Control", "private, no-store")
+                probe = self.headers.get("X-LeanStack-Probe", "")
+                self.send_header("X-LeanStack-Proof", "stale" if role == "gcore-stale" else probe)
+                if role == "gcore-conflict":
+                    self.send_header("X-Cache", "HIT")
         if role in ("cloudflare", "unsafe") or (role == "missing" and public):
             edge = "HIT" if public or role == "unsafe" else "DYNAMIC"
             self.send_header("CF-Cache-Status", edge)
@@ -119,22 +130,29 @@ def run():
         env = dict(PATH=os.environ["PATH"], SSL_CERT_FILE=os.path.abspath("cert.pem"))
         Path("config.json").write_text(json.dumps({"hosts": {"store.example.test:443": "127.0.0.1:14443"}}))
         refused = "Private response cache safety check failed in submit-order"
+        cart_refused = "Private response cache safety check failed in empty-cart"
         cases = [
+            ("gcore-cold", "gcore", "verify", "Expected a warm public cache"),
+            ("gcore-missing", "gcore", "verify", cart_refused),
+            ("gcore-hit", "gcore", "verify", cart_refused),
+            ("gcore-storable", "gcore", "verify", cart_refused),
+            ("gcore-stale", "gcore", "verify", cart_refused),
+            ("gcore-conflict", "gcore", "verify", cart_refused),
+            ("gcore-no-id", "gcore", "checkout", refused),
+            ("gcore", "gcore", "checkout", None),
             ("post-private", "origin", "checkout", None),
             ("post-storable", "origin", "checkout", refused),
             ("post-shared", "origin", "checkout", refused),
             ("post-aged", "origin", "checkout", refused),
             ("post-hit", "origin", "checkout", refused),
-            ("get-missing", "origin", "verify", "Private response cache safety check failed in empty-cart"),
+            ("get-missing", "origin", "verify", cart_refused),
             ("unarmed", "origin", "verify", "Run is inactive"),
             ("limited", "origin", "verify", "HTTP failure in home-preflight (429)"),
             ("unsafe", "cloudflare", "verify", "Private response cache safety check failed"),
             ("missing", "cloudflare", "verify", "Private response cache safety check failed"),
-            ("cold", "gcore", "verify", "Expected a warm public cache"),
             ("origin", "origin", "checkout", None),
             ("uncached", "uncached", "verify", None),
             ("cloudflare", "cloudflare", "verify", None),
-            ("gcore", "gcore", "verify", None),
         ]
         for role, store, mode, failure in cases:
             server.role = role
@@ -165,7 +183,7 @@ def run():
             else:
                 assert not trial.returncode, trial.stderr[:500]
             print(role, mode, "ok", flush=True)
-        assert server.count == 6
+        assert server.count == 8
         server.shutdown()
         server.server_close()
 

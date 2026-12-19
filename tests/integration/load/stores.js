@@ -55,14 +55,17 @@ export const options = {
 
 function request(name, path, isPublic, body = null) {
     const params = { tags: { name }, timeout: '20s', responseType: isPublic ? 'none' : 'text' };
+    const gcore = target === 'gcore';
+    const probe = gcore && !isPublic ? crypto.randomUUID() : '';
+    if (probe) params.headers = { 'X-LeanStack-Probe': probe };
     const r = body ? http.post(base + path, body, params) : http.get(base + path, params);
     if (r.status === 429) limited.add(1);
     if (!check(r, { 'HTTP 200': response => response.status === 200 })) {
         exec.test.abort('HTTP failure in ' + name + ' (' + r.status + ')');
     }
     const origin = r.headers['X-Microcache'] || '';
-    const edge = target === 'cloudflare' ? r.headers['Cf-Cache-Status'] : r.headers['X-Cache'];
-    const cdn = target === 'cloudflare' || target === 'gcore';
+    const edge = gcore ? r.headers.Cache : r.headers['Cf-Cache-Status'];
+    const cdn = target === 'cloudflare' || gcore;
     const hit = /^HIT\b/i;
     if (isPublic) {
         const status = cdn ? edge : origin;
@@ -73,10 +76,15 @@ function request(name, path, isPublic, body = null) {
     } else {
         // Angie omits upstream cache status for POST outside its cacheable methods.
         const policy = (r.headers['Cache-Control'] || '').toLowerCase().split(',').map(s => s.trim());
-        const privatePost = name === 'submit-order' && body !== null && !origin &&
-            policy.includes('no-store') && policy.includes('private') && !policy.includes('public');
-        if ((origin !== 'BYPASS' && !privatePost) ||
-            ((cdn || edge) && !/^(BYPASS|DYNAMIC)$/i.test(edge || '')) || Number(r.headers.Age || 0) !== 0) {
+        const noStore = policy.includes('no-store') && policy.includes('private') && !policy.includes('public');
+        const submit = name === 'submit-order' && body !== null;
+        const privatePost = submit && !origin && noStore;
+        // Gcore reports MISS on private reads and omits Cache on POST. Prove a fresh origin round trip.
+        const safeEdge = gcore ? noStore && r.headers['X-Id'] && r.headers['X-Leanstack-Proof'] === probe &&
+            (edge === 'MISS' || edge === 'BYPASS' || (submit && edge === undefined)) :
+            (!cdn && !edge) || /^(BYPASS|DYNAMIC)$/i.test(edge || '');
+        if ((origin !== 'BYPASS' && !privatePost) || !safeEdge || Number(r.headers.Age || 0) !== 0 ||
+            (r.headers['X-Cache'] && !/^(BYPASS|DYNAMIC)$/i.test(r.headers['X-Cache']))) {
             exec.test.abort('Private response cache safety check failed in ' + name);
         }
     }

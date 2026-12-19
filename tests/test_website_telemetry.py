@@ -57,6 +57,30 @@ class TelemetryTests(unittest.TestCase):
             with error:
                 return error.code, json.load(error)["ok"]
 
+    def test_bearer_readback_and_clear(self) -> None:
+        (self.data / "passcode.hash").write_text("fixture-only")
+        for source in ("json_fallback", "sqlite"):
+            with self.subTest(source=source):
+                if source == "sqlite" and subprocess.run(["php", "-r", 'exit(class_exists("SQLite3") ? 0 : 1);']).returncode:
+                    self.skipTest("PHP SQLite3 extension unavailable")
+                url = self.endpoint(source == "json_fallback")
+                self.assertEqual(self.post(url, 12), (200, True))
+                for method in ("GET", "DELETE"):
+                    for auth in ("Bearer invalid", "Other Bearer fixture-only"):
+                        with self.assertRaises(HTTPError) as failure:
+                            urlopen(Request(url, method=method, headers={"Authorization": auth}), timeout=5)
+                        failure.exception.close()
+                        self.assertEqual(failure.exception.code, 401)
+                headers = {"Authorization": "Bearer fixture-only"}
+                with urlopen(Request(url, headers=headers), timeout=5) as response:
+                    report = json.load(response)
+                self.assertEqual(report["source"], source)
+                self.assertEqual([(e["name"], e["ipMasked"]) for e in report["events"]], [("12", "127.0.0.xxx")])
+                with urlopen(Request(url, method="DELETE", headers=headers), timeout=5) as response:
+                    self.assertTrue(json.load(response)["ok"])
+                with urlopen(Request(url, headers=headers), timeout=5) as response:
+                    self.assertEqual(json.load(response)["summary"]["totalEvents"], 0)
+
     def test_json_writers_preserve_acknowledged_events_and_reject_damaged_store(self) -> None:
         """Independent PHP workers retain all accepted events and preserve unreadable history."""
         workers = [self.endpoint(True) for _ in range(4)]

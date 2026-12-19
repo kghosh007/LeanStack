@@ -48,8 +48,8 @@ $dbPath = $storageDir . '/telemetry.sqlite';
 $jsonFallbackPath = $storageDir . '/events.json';
 $passPath = $storageDir . '/passcode.hash';
 
-// Master Passcode Verification (LS-16: No plaintext default, Bearer header only, timing-safe)
-function verifyAuth($passPath) {
+/** Check a bearer credential against the private file or environment. Deny access if neither is set. */
+function verifyAuth(string $passPath): bool {
     // 1. Resolve stored secret / hash
     $storedHash = '';
     if (file_exists($passPath)) {
@@ -71,7 +71,7 @@ function verifyAuth($passPath) {
         $headers = getallheaders();
         $authHeader = $headers['Authorization'] ?? $headers['authorization'] ?? '';
     }
-    if (!preg_match('/Bearer\s+(\S+)$/i', trim($authHeader), $matches)) {
+    if (!preg_match('/^Bearer\s+(\S+)$/i', trim($authHeader), $matches)) {
         return false;
     }
     $provided = $matches[1];
@@ -84,8 +84,8 @@ function verifyAuth($passPath) {
     return hash_equals(hash('sha256', $storedHash), hash('sha256', $provided));
 }
 
-// SQLite Database Connection
-function getDb($dbPath) {
+/** Open the event database with a three-second busy timeout. Null selects JSON when SQLite is unavailable. */
+function getDb(string $dbPath): ?SQLite3 {
     if (!class_exists('SQLite3')) {
         return null;
     }
@@ -189,8 +189,8 @@ function telemetryStorageFailure(): void {
     exit;
 }
 
-// Client IP Anonymization for GDPR/Privacy
-function getAnonymizedIp() {
+/** Mask the first forwarded or remote address for storage. Invalid addresses become anonymous. */
+function getAnonymizedIp(): string {
     $ip = $_SERVER['HTTP_CF_CONNECTING_IP'] 
         ?? $_SERVER['HTTP_X_FORWARDED_FOR'] 
         ?? $_SERVER['REMOTE_ADDR'] 

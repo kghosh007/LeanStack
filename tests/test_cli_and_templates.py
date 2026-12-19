@@ -1279,6 +1279,19 @@ exit 0
             pulled = upgrader.git_pull_latest()
             self.assertTrue(pulled)
 
+    @unittest.skipUnless(shutil.which("php"), "PHP CLI required")
+    def test_tenant_php_hooks(self):
+        with tempfile.TemporaryDirectory() as home:
+            fixture = os.path.join(BASE_DIR, "tests/integration/tenant-php.php")
+            for enabled, cli, case in (("1", "0", "defaults"), ("0", "1", "disabled"), ("1", "1", "enabled")):
+                with self.subTest(enabled=enabled, cli=cli):
+                    command = ["php", "-d", "apc.enabled=" + enabled, "-d", "apc.enable_cli=" + cli, fixture, home, case]
+                    result = subprocess.run(command,
+                                            capture_output=True, text=True, timeout=10,
+                                            env={k: v for k, v in os.environ.items() if not k.startswith("SMTP_")})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "OK")
+
     def test_transactional_email_and_zero_daemon_smtp(self):
         """Verify zero-daemon transactional email architecture across pool, mu-plugins, bridge, and CLI."""
         pool_tpl = os.path.join(BASE_DIR, "core", "templates", "pool.conf.tpl")
@@ -1298,7 +1311,7 @@ exit 0
         self.assertIn(".leanstack-smtp.json", smtp_c)
         self.assertIn("leanstack_smtp_settings", smtp_c)
         self.assertIn("sync_msmtprc", smtp_c)
-        self.assertIn("chmod( $msmtprc, 0600 )", smtp_c)
+        self.assertIn("chmod( $stage, 0600 )", smtp_c)
 
         lsctl_path = os.path.join(BASE_DIR, "core", "bin", "lsctl")
         with open(lsctl_path, "r") as f:

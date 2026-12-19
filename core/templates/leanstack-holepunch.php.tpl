@@ -6,6 +6,8 @@
  * Author: LeanStack
  */
 
+declare(strict_types=1);
+
 defined( 'LEANSTACK_HOLEPUNCH_REVISION' ) || define( 'LEANSTACK_HOLEPUNCH_REVISION', 'ls-v2:' );
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -39,13 +41,15 @@ class LeanStackHolePunch {
     private $fragments = array();
     private $buffering = false;
 
-    public static function get_instance() {
+    /** Return the request owner of the output buffer and shortcode markers. */
+    public static function get_instance(): self {
         if ( null === self::$instance ) {
             self::$instance = new self();
         }
         return self::$instance;
     }
 
+    /** Register the shortcode on every request and buffer only frontend GET responses. */
     private function __construct() {
         // Only run buffer on frontend GET requests
         if ( ! is_admin() && ! wp_doing_ajax() && ! wp_doing_cron() && 'GET' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
@@ -56,7 +60,8 @@ class LeanStackHolePunch {
         add_shortcode( 'leanstack_ssi', array( $this, 'render_ssi_shortcode' ) );
     }
 
-    private function is_editor_active() {
+    /** Bypass markup rewriting in builder previews, the Customizer and the dashboard. */
+    private function is_editor_active(): bool {
         // Visual builder canvas protection (Bricks, Elementor, Divi)
         if ( isset( $_GET['bricks'] ) || isset( $_GET['elementor-preview'] ) || isset( $_GET['et_fb'] ) || isset( $_GET['fl_builder'] ) ) {
             return true;
@@ -67,14 +72,16 @@ class LeanStackHolePunch {
         return false;
     }
 
-    public function start_buffer() {
+    /** Start fragment processing outside editors and remember whether PHP opened the buffer. */
+    public function start_buffer(): void {
         if ( $this->is_editor_active() ) {
             return;
         }
         $this->buffering = ob_start( array( $this, 'filter_output_for_ssi' ) );
     }
 
-    public function filter_output_for_ssi( $html, $phase = 0 ) {
+    /** Escape raw SSI before restoring explicit fragments. Preserve form markup and stop buffering on the final chunk. */
+    public function filter_output_for_ssi( string $html, int $phase = 0 ): string {
         if ( $phase & PHP_OUTPUT_HANDLER_FINAL ) {
             $this->buffering = false;
         }
@@ -103,9 +110,15 @@ class LeanStackHolePunch {
         return strtr( $html, $this->fragments );
     }
 
-    public function render_ssi_shortcode( $atts, $content = '' ) {
+    /**
+     * Return a request-local marker during buffering or expand the enclosed fallback outside it.
+     *
+     * @param array<string,mixed>|string $atts WordPress shortcode attributes or the legacy empty string.
+     * @param string|null $content Enclosed text or null for a self-closing tag.
+     */
+    public function render_ssi_shortcode( mixed $atts, mixed $content = '' ): string {
         if ( ! $this->buffering || $this->is_editor_active() ) {
-            return do_shortcode( $content );
+            return do_shortcode( $content ?? '' );
         }
 
         $a = shortcode_atts( array(
@@ -124,11 +137,8 @@ class LeanStackHolePunch {
 add_action( 'plugins_loaded', array( 'LeanStackHolePunch', 'get_instance' ), 2 );
 
 
-/**
- * Handles incoming Angie SSI subrequests (/leanstack-esi/?...)
- * Executes in high-speed micro-mode (< 2ms).
- */
-function leanstack_handle_esi_subrequest() {
+/** Emit a private fragment for an internal Angie request. The retired nonce action returns HTTP 410. */
+function leanstack_handle_esi_subrequest(): void {
     // Send private cache header so Cloudflare Edge NEVER caches this fragment
     header( 'Cache-Control: private, no-store, no-cache, must-revalidate' );
     header( 'Content-Type: text/html; charset=UTF-8' );

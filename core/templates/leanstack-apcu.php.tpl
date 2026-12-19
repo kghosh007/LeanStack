@@ -6,6 +6,8 @@
  * Author: LeanStack
  */
 
+declare(strict_types=1);
+
 if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
@@ -18,16 +20,17 @@ class LeanStackAPCu {
     private $cron_checked = false;
     private $loaded_from_apcu = false;
 
-    public static function get_instance() {
+    /** Register one accelerator per request, including requests that load MU plugins early. */
+    public static function get_instance(): self {
         if ( null === self::$instance ) {
             self::$instance = new self();
         }
         return self::$instance;
     }
 
+    /** Bind cache keys to the tenant salt and database. Leave hooks unregistered when APCu is disabled. */
     private function __construct() {
-        $this->enabled = ( function_exists( 'apcu_enabled' ) && apcu_enabled() )
-            || ( extension_loaded( 'apcu' ) && ( 'cli' !== PHP_SAPI || ini_get( 'apc.enable_cli' ) ) );
+        $this->enabled = function_exists( 'apcu_enabled' ) && apcu_enabled();
         if ( ! $this->enabled ) {
             return;
         }
@@ -55,20 +58,28 @@ class LeanStackAPCu {
         add_action( 'update_option_alloptions', array( $this, 'invalidate_alloptions' ) );
     }
 
-    public function is_enabled() {
+    /** Report whether this request can use APCu. */
+    public function is_enabled(): bool {
         return $this->enabled;
     }
 
-    public function get_prefix() {
+    /** Return the tenant key prefix or an empty string when caching is disabled. */
+    public function get_prefix(): string {
         return $this->prefix;
     }
 
-    private function key( $group, $key ) {
+    /** Namespace a group and caller-supplied identifier within this tenant. */
+    private function key( string $group, mixed $key ): string {
         return $this->prefix . $group . ':' . $key;
     }
 
     // --- Dynamic Transients Interception & Indexing ---
-    private function get_indexed_transients() {
+    /**
+     * Read the tenant index or return empty groups on a miss.
+     *
+     * @return array{tr:array<array-key,int>,site_tr:array<array-key,int>} Expiry times in Unix seconds.
+     */
+    private function get_indexed_transients(): array {
         if ( ! $this->enabled ) {
             return array( 'tr' => array(), 'site_tr' => array() );
         }
@@ -77,7 +88,8 @@ class LeanStackAPCu {
         return ( $success && is_array( $keys ) ) ? $keys : array( 'tr' => array(), 'site_tr' => array() );
     }
 
-    private function add_indexed_transient( $type, $transient, $ttl ) {
+    /** Remember at most 200 names per group for later requests. TTL is in seconds. */
+    private function add_indexed_transient( string $type, mixed $transient, int $ttl ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -90,7 +102,8 @@ class LeanStackAPCu {
         apcu_store( $this->key( 'meta', 'transient_index' ), $keys, 86400 );
     }
 
-    private function remove_indexed_transient( $type, $transient ) {
+    /** Forget a deleted or expired transient without changing the other group. */
+    private function remove_indexed_transient( string $type, mixed $transient ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -101,7 +114,8 @@ class LeanStackAPCu {
         }
     }
 
-    private function register_cached_transient_hooks() {
+    /** Register read filters only for names already indexed for this tenant. */
+    private function register_cached_transient_hooks(): void {
         $keys = $this->get_indexed_transients();
         if ( ! empty( $keys['tr'] ) && is_array( $keys['tr'] ) ) {
             foreach ( array_keys( $keys['tr'] ) as $tr ) {
@@ -115,7 +129,8 @@ class LeanStackAPCu {
         }
     }
 
-    public function handle_pre_transient( $pre, $transient = '' ) {
+    /** Preserve an earlier filter result. On a miss, drop the stale index entry and let WordPress read the value. */
+    public function handle_pre_transient( mixed $pre, mixed $transient = '' ): mixed {
         if ( false !== $pre || ! $this->enabled ) {
             return $pre;
         }
@@ -137,7 +152,8 @@ class LeanStackAPCu {
         return $pre;
     }
 
-    public function handle_pre_site_transient( $pre, $transient = '' ) {
+    /** Use the network group only when earlier filters returned false. Keep the WordPress miss sentinel. */
+    public function handle_pre_site_transient( mixed $pre, mixed $transient = '' ): mixed {
         if ( false !== $pre || ! $this->enabled ) {
             return $pre;
         }
@@ -159,11 +175,13 @@ class LeanStackAPCu {
         return $pre;
     }
 
-    public function get_transient( $pre, $transient = '' ) {
+    /** Forward legacy read calls to the ordinary transient filter. */
+    public function get_transient( mixed $pre, mixed $transient = '' ): mixed {
         return $this->handle_pre_transient( $pre, $transient );
     }
 
-    public function set_transient( $transient, $value, $expiration ) {
+    /** Cache an ordinary transient and register its filter. Nonpositive lifetimes use 86,400 seconds. */
+    public function set_transient( mixed $transient, mixed $value, mixed $expiration ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -173,7 +191,8 @@ class LeanStackAPCu {
         add_filter( 'pre_transient_' . $transient, array( $this, 'handle_pre_transient' ), 10, 2 );
     }
 
-    public function set_site_transient( $transient, $value, $expiration ) {
+    /** Cache a network transient separately, using 86,400 seconds for nonpositive lifetimes. */
+    public function set_site_transient( mixed $transient, mixed $value, mixed $expiration ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -183,7 +202,8 @@ class LeanStackAPCu {
         add_filter( 'pre_site_transient_' . $transient, array( $this, 'handle_pre_site_transient' ), 10, 2 );
     }
 
-    public function delete_transient( $transient ) {
+    /** Remove the ordinary transient and its index entry after WordPress deletes it. */
+    public function delete_transient( mixed $transient ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -191,7 +211,8 @@ class LeanStackAPCu {
         $this->remove_indexed_transient( 'tr', $transient );
     }
 
-    public function delete_site_transient( $transient ) {
+    /** Remove the network transient and its index entry after WordPress deletes it. */
+    public function delete_site_transient( mixed $transient ): void {
         if ( ! $this->enabled ) {
             return;
         }
@@ -200,7 +221,8 @@ class LeanStackAPCu {
     }
 
     // --- Alloptions Interception ---
-    public function check_cron_status_invalidation() {
+    /** Check status file mtime once per request and evict options after a newer cron run. */
+    public function check_cron_status_invalidation(): void {
         if ( ! $this->enabled || $this->cron_checked ) {
             return;
         }
@@ -232,7 +254,8 @@ class LeanStackAPCu {
         }
     }
 
-    public function get_alloptions( $pre = null, $force_cache = false ) {
+    /** Return cached options on a hit. Pass through the filter input on forced refresh, miss or disabled cache. */
+    public function get_alloptions( mixed $pre = null, mixed $force_cache = false ): mixed {
         if ( ! $this->enabled || $force_cache ) {
             return $pre;
         }
@@ -247,7 +270,8 @@ class LeanStackAPCu {
         return $pre;
     }
 
-    public function cache_alloptions( $alloptions ) {
+    /** Cache a copy without cron for one hour on first load. Return the original filter value unchanged. */
+    public function cache_alloptions( mixed $alloptions ): mixed {
         if ( ! $this->enabled || ! is_array( $alloptions ) || empty( $alloptions ) ) {
             return $alloptions;
         }
@@ -264,7 +288,8 @@ class LeanStackAPCu {
         return $alloptions;
     }
 
-    public function invalidate_alloptions() {
+    /** Forget the tenant options and allow this request to refill the cache. */
+    public function invalidate_alloptions(): void {
         $this->loaded_from_apcu = false;
         if ( ! $this->enabled ) {
             return;
@@ -273,7 +298,8 @@ class LeanStackAPCu {
     }
 
     // --- Public API for Fragments & Query Loops ---
-    public function get_fragment( $id ) {
+    /** Return the tenant fragment or false on a miss or disabled cache. */
+    public function get_fragment( mixed $id ): mixed {
         if ( ! $this->enabled ) {
             return false;
         }
@@ -282,14 +308,16 @@ class LeanStackAPCu {
         return $success ? $val : false;
     }
 
-    public function set_fragment( $id, $content, $ttl = 60 ) {
+    /** Store a tenant fragment for the given seconds. Zero means no expiry. Return false when unavailable. */
+    public function set_fragment( mixed $id, mixed $content, mixed $ttl = 60 ): bool {
         if ( ! $this->enabled ) {
             return false;
         }
         return apcu_store( $this->key( 'frag', $id ), $content, (int) $ttl );
     }
 
-    public function flush_tenant_cache() {
+    /** Delete only entries with this tenant prefix. Return the number successfully removed. */
+    public function flush_tenant_cache(): int {
         if ( ! $this->enabled ) {
             return 0;
         }
@@ -336,7 +364,12 @@ class LeanStackAPCu {
         return $count;
     }
 
-    public function get_stats() {
+    /**
+     * Report shared APCu counters and memory in bytes, or just the disabled flag.
+     *
+     * @return array{enabled:bool,num_slots?:int,num_hits?:int|float,num_misses?:int|float,mem_used?:int,mem_avail?:int}
+     */
+    public function get_stats(): array {
         if ( ! $this->enabled ) {
             return array( 'enabled' => false );
         }
@@ -358,10 +391,12 @@ LeanStackAPCu::get_instance();
 add_action( 'plugins_loaded', array( 'LeanStackAPCu', 'get_instance' ), 1 );
 
 // Global helper functions
-function leanstack_apcu_get( $id ) {
+/** Read a tenant fragment. False also represents a miss or disabled cache. */
+function leanstack_apcu_get( mixed $id ): mixed {
     return LeanStackAPCu::get_instance()->get_fragment( $id );
 }
 
-function leanstack_apcu_set( $id, $content, $ttl = 60 ) {
+/** Store a tenant fragment for the given seconds and report whether APCu accepted it. */
+function leanstack_apcu_set( mixed $id, mixed $content, mixed $ttl = 60 ): bool {
     return LeanStackAPCu::get_instance()->set_fragment( $id, $content, $ttl );
 }

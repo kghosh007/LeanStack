@@ -6,6 +6,8 @@
  * Author: LeanStack
  */
 
+declare(strict_types=1);
+
 if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
@@ -48,7 +50,8 @@ if ( (int) @ini_get( 'max_execution_time' ) < 300 ) {
 
 // Intercept and enforce Secure, HttpOnly, and SameSite attributes on all Set-Cookie response headers
 if ( ! function_exists( 'leanstack_enforce_cookie_security_flags' ) ) {
-    function leanstack_enforce_cookie_security_flags() {
+    /** Add missing cookie protections before sending headers, preserving explicit attributes and unrelated headers. */
+    function leanstack_enforce_cookie_security_flags(): void {
         if ( headers_sent() ) {
             return;
         }
@@ -178,7 +181,8 @@ add_filter( 'mime_types', function( $mimes ) {
 // 6. Suppress PHP 8.5+ Non-Canonical Cast Deprecation Notices
 // Prevents log bloat from third-party plugins/themes
 if ( ! function_exists( 'leanstack_suppress_non_canonical_cast_notices' ) ) {
-    function leanstack_suppress_non_canonical_cast_notices() {
+    /** Install the cast deprecation filter once and delegate other notices to the previous handler. */
+    function leanstack_suppress_non_canonical_cast_notices(): void {
         static $registered = false;
         if ( $registered ) {
             return;

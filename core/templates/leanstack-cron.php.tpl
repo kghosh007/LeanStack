@@ -4,6 +4,8 @@
  * Description: Coordinates managed WordPress cron execution and review.
  */
 
+declare(strict_types=1);
+
 if ( ! defined( 'ABSPATH' ) ) {
     return;
 }
@@ -60,6 +62,7 @@ final class LeanStack_Cron_State {
         return true;
     }
 
+    /** Open the persistent lease under the private umask. Return its path for inode checks or throw on failure. */
     private function open_lock(): string {
         if ( ! is_dir( $this->directory ) ) {
             @mkdir( $this->directory, 0700 );
@@ -87,6 +90,7 @@ final class LeanStack_Cron_State {
         }
     }
 
+    /** Reject a missing, linked or non-private state directory with a RuntimeException. */
     private function check_directory(): void {
         clearstatcache( true, $this->directory );
         $stat = @lstat( $this->directory );
@@ -95,6 +99,11 @@ final class LeanStack_Cron_State {
         }
     }
 
+    /**
+     * Reject unsafe ownership, mode, link count or a replaced inode before using a journal or lease.
+     *
+     * @param resource|null $stream Open handle to compare with the path, if already acquired.
+     */
     private function check_file( string $path, $stream = null ): void {
         clearstatcache( true, $path );
         $stat = @lstat( $path );
@@ -135,7 +144,8 @@ final class LeanStack_Cron_State {
         $this->data = $state;
     }
 
-    private static function valid_event( $id, $event ): bool {
+    /** Validate the journal key, attempt, schedule and replay metadata before recovery. */
+    private static function valid_event( mixed $id, mixed $event ): bool {
         return is_string( $id ) && preg_match( '/^[0-9a-f]{64}$/D', $id ) && is_array( $event )
             && is_int( $event['timestamp'] ?? null ) && is_string( $event['hook'] ?? null )
             && is_string( $event['key'] ?? null ) && preg_match( '/^[0-9a-f]{32}$/D', $event['key'] )
@@ -149,16 +159,23 @@ final class LeanStack_Cron_State {
             && self::valid_times( $event['future_before'] ?? null ) && self::valid_times( $event['future_after'] ?? null );
     }
 
-    private static function valid_times( $times ): bool {
+    /** Accept at most 16 integer timestamps per recurrence snapshot. */
+    private static function valid_times( mixed $times ): bool {
         return is_array( $times ) && count( $times ) <= 16 && count( $times ) === count( array_filter( $times, 'is_int' ) );
     }
 
-    private static function valid_run( $run ): bool {
+    /** Require the source, timestamp and integer counters needed to recover an interrupted run. */
+    private static function valid_run( mixed $run ): bool {
         return is_array( $run ) && is_string( $run['timestamp'] ?? null ) && is_string( $run['ran_via'] ?? null )
             && is_int( $run['attempted'] ?? null ) && is_int( $run['succeeded'] ?? null )
             && is_int( $run['failed'] ?? null ) && is_int( $run['uncertain'] ?? null );
     }
 
+    /**
+     * Read at most 64 KiB of legacy status. Return an empty summary when neither location is usable.
+     *
+     * @return array<string,mixed>
+     */
     private function legacy(): array {
         $root = rtrim( ABSPATH, '/\\' );
         foreach ( array( dirname( $root ) . '/nginx/.cron_status.json', WP_CONTENT_DIR . '/nginx-custom/.cron_status.json' ) as $path ) {
@@ -173,6 +190,11 @@ final class LeanStack_Cron_State {
         return array();
     }
 
+    /**
+     * Project nonnegative totals and at most 20 history entries without retaining event arguments.
+     *
+     * @return array<string,mixed>
+     */
     private static function summary_fields( array $stored ): array {
         $out = self::summary_row( $stored );
         $out['last_run'] = $out['timestamp'];
@@ -186,7 +208,12 @@ final class LeanStack_Cron_State {
         return $out;
     }
 
-    private static function blocked_rows( $rows ): array {
+    /**
+     * Keep at most ten safe hook labels with their due times and known rejection reasons.
+     *
+     * @return list<array{hook:string,scheduled_at:int,reason:string}>
+     */
+    private static function blocked_rows( mixed $rows ): array {
         $reported = array();
         foreach ( is_array( $rows ) ? array_slice( $rows, 0, self::MAX_BLOCKED_LABELS ) : array() as $row ) {
             if ( ! is_array( $row ) || ! is_string( $row['hook'] ?? null ) || ! is_int( $row['scheduled_at'] ?? null )
@@ -199,6 +226,11 @@ final class LeanStack_Cron_State {
         return $reported;
     }
 
+    /**
+     * Normalize a single public history entry and discard private or unknown fields.
+     *
+     * @return array<string,mixed>
+     */
     private static function summary_row( array $row ): array {
         $status = $row['status'] ?? 'active';
         $source = $row['ran_via'] ?? 'systemd_timer';
@@ -218,11 +250,16 @@ final class LeanStack_Cron_State {
         return $out;
     }
 
-    private static function public_id( $id, int $length ): ?string {
+    /** Return the exact lowercase hexadecimal identifier or null for a malformed value. */
+    private static function public_id( mixed $id, int $length ): ?string {
         return is_string( $id ) && strlen( $id ) === $length && ! preg_match( '/[^0-9a-f]/', $id ) ? $id : null;
     }
 
-    /** Check count and total retained payload before taking ownership of another event. */
+    /**
+     * Check count and total retained payload before taking ownership of another event.
+     *
+     * @param array<string,mixed> $event Candidate claim including the encoded payload.
+     */
     public function can_claim( array $event ): bool {
         $bytes = strlen( $event['args'] );
         foreach ( $this->data['pending'] as $held ) {
@@ -268,6 +305,7 @@ final class LeanStack_Cron_State {
         }
     }
 
+    /** Sync journal directory changes or throw before the next side effect. */
     private static function sync_directory( string $path ): void {
         $directory = @fopen( $path, 'r' );
         if ( ! $directory ) {
@@ -301,7 +339,11 @@ final class LeanStack_Cron_State {
             array( 'duration_ms' => 0, 'cpu_ms' => 0, 'memory_mb' => 0 ) );
     }
 
-    /** Record the start before reading or acting on the due queue. */
+    /**
+     * Record the start before reading or acting on the due queue.
+     *
+     * @param array<string,string> $review Optional review action and occurrence and attempt IDs.
+     */
     public function begin( string $source, array $review = array() ): void {
         $this->data['run'] = array( 'timestamp' => gmdate( 'Y-m-d\TH:i:s\Z' ), 'ran_via' => $source,
             'attempted' => 0, 'succeeded' => 0, 'failed' => 0, 'uncertain' => 0, 'oldest_due_at' => null ) + $review;
@@ -319,7 +361,12 @@ final class LeanStack_Cron_State {
         return true;  // The next independent occurrence can still be claimed.
     }
 
-    /** Keep legacy aggregate fields while counting only callbacks that returned. */
+    /**
+     * Keep legacy aggregate fields while counting only callbacks that returned.
+     *
+     * @param array{duration_ms:float,cpu_ms:float,memory_mb:float} $metrics Resource use for this run.
+     * @return array<string,mixed> Latest run with unresolved count.
+     */
     public function finish( string $status, array $metrics ): array {
         $summary = self::summary_fields( $this->data['summary'] );
         $latest = $this->data['run'] + $metrics + array( 'status' => $status );
@@ -339,7 +386,11 @@ final class LeanStack_Cron_State {
         return $latest + array( 'unresolved' => count( $this->data['pending'] ) );
     }
 
-    /** Export a sanitized snapshot without exposing retained payloads, paths, or exception text. */
+    /**
+     * Export a sanitized snapshot without exposing retained payloads, paths, or exception text.
+     *
+     * @return array<string,mixed> Public history, counters and pending review labels.
+     */
     public function status(): array {
         $main = self::summary_fields( $this->data['summary'] );
         $pending = array();
@@ -379,7 +430,11 @@ final class LeanStack_Cron_Runner {
         return preg_match( '/^[A-Za-z0-9_.:-]{1,96}$/D', $hook ) ? $hook : 'hook-' . substr( $id, 0, 12 );
     }
 
-    /** Acquire once, recover prior ownership and dispatch either due work or a deliberate action. */
+    /**
+     * Acquire once, recover prior ownership and dispatch either due work or a deliberate action.
+     *
+     * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+     */
     public function run( string $source, ?string $action = null, string $attempt_id = '' ): array {
         try {
             if ( ! $this->state->acquire() ) {
@@ -405,6 +460,7 @@ final class LeanStack_Cron_Runner {
         }
     }
 
+    /** Retry eligible claims, then scan due jobs. Stop on claim limits and throw if WordPress cannot supply the queue. */
     private function dispatch(): bool {
         foreach ( $this->state->data['pending'] as $id => $event ) {
             if ( $this->auto_eligible( $event ) ) {
@@ -431,7 +487,8 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
-    private function claim( int $timestamp, string $hook, string $key, $data ): bool {
+    /** Check the WordPress occurrence and save its claim before dispatch. False stops further claims for this run. */
+    private function claim( int $timestamp, string $hook, string $key, mixed $data ): bool {
         $run =& $this->state->data['run'];
         $run['oldest_due_at'] = min( $run['oldest_due_at'] ?? $timestamp, $timestamp );
         $id = hash( 'sha256', $timestamp . "\0" . $hook . "\0" . $key );
@@ -473,7 +530,8 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
-    private static function safe_args( $value, int $depth = 0 ): bool {
+    /** Allow only null, scalars and arrays nested at most 32 levels for replay. */
+    private static function safe_args( mixed $value, int $depth = 0 ): bool {
         if ( $depth > 32 ) {
             return false;
         }
@@ -491,6 +549,11 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /**
+     * Verify the original serialized bytes without loading classes. Return null when replay would change them.
+     *
+     * @return array<array-key,mixed>|null
+     */
     private static function args( array $event ): ?array {
         if ( empty( $event['replayable'] ) ) {
             return null;
@@ -503,6 +566,7 @@ final class LeanStack_Cron_Runner {
         return is_array( $args ) && self::safe_args( $args ) && serialize( $args ) === $serialized ? $args : null;
     }
 
+    /** Check that the original job still exists. Throw if its time or schedule changed. */
     private static function original_present( array $event, array $args ): bool {
         $original = wp_get_scheduled_event( $event['hook'], $args, $event['timestamp'] );
         if ( false === $original ) {
@@ -515,6 +579,11 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /**
+     * Collect matching successor times in order. Null means more than 16 candidates.
+     *
+     * @return list<int>|null
+     */
     private static function future( array $event ): ?array {
         $times = array();
         foreach ( _get_cron_array() as $timestamp => $hooks ) {
@@ -530,6 +599,7 @@ final class LeanStack_Cron_Runner {
         return $times;
     }
 
+    /** Check whether a recorded successor still has the expected schedule in WordPress. */
     private static function recurrence_exists( array $event, array $args ): bool {
         foreach ( $event['future_after'] as $time ) {
             $scheduled = wp_get_scheduled_event( $event['hook'], $args, $time );
@@ -540,6 +610,7 @@ final class LeanStack_Cron_Runner {
         return false;
     }
 
+    /** Persist scheduling intent and reconcile a lost acknowledgement. Refuse ambiguous successors. */
     private function reschedule( array &$event, array $args ): bool {
         if ( 'rescheduled' === $event['schedule_state'] || 'removing' === $event['schedule_state'] ) {
             return self::recurrence_exists( $event, $args );
@@ -570,6 +641,7 @@ final class LeanStack_Cron_Runner {
         return $this->record_successor( $event );
     }
 
+    /** Record one new occurrence or retain existing future times. Return false for missing or conflicting evidence. */
     private function record_successor( array &$event ): bool {
         $new_occurrences = array_values( array_diff( $event['future_after'], $event['future_before'] ) );
         if ( count( $new_occurrences ) > 1 ) {
@@ -586,6 +658,7 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /** Verify recurrence and removal before callback entry. Leave an unconfirmed transition for review. */
     private function prepare( array &$event, array $args ): bool {
         if ( 'removed' === $event['schedule_state'] ) {
             return ! self::original_present( $event, $args );
@@ -608,6 +681,7 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /** Journal callback entry, then release the claim only after a normal return. False leaves a pending attempt. */
     private function perform( string $id, array $args ): bool {
         $event =& $this->state->data['pending'][ $id ];
         if ( ! $this->prepare( $event, $args ) ) {
@@ -626,6 +700,7 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /** Persist failure before entry or uncertainty after entry. Schedule only opted-in retries and return false. */
     private function failure( array &$event, bool $callback_entered ): bool {
         $event['state'] = $callback_entered ? 'uncertain' : 'failed';
         $field = $event['state'];
@@ -638,16 +713,19 @@ final class LeanStack_Cron_Runner {
         return false;
     }
 
+    /** Require explicit filter approval before retrying a hook automatically. */
     private static function idempotent( string $hook ): bool {
         return true === apply_filters( 'leanstack_cron_idempotent_hook', false, $hook );
     }
 
+    /** Require a due retry, a removed original and remaining attempts for an opted-in hook. */
     private function auto_eligible( array $event ): bool {
         return 'uncertain' === $event['state'] && 'removed' === $event['schedule_state']
             && is_int( $event['next_retry_at'] ?? null ) && $event['next_retry_at'] <= time()
             && isset( self::RETRY_DELAYS[ $event['attempts'] ] ) && self::idempotent( $event['hook'] );
     }
 
+    /** Issue a fresh attempt ID before retrying a safe payload. Return false if replay cannot complete. */
     private function replay( string $id, array $event ): bool {
         $args = self::args( $event );
         if ( null === $args ) {
@@ -665,6 +743,11 @@ final class LeanStack_Cron_Runner {
         return $this->perform( $id, $args );
     }
 
+    /**
+     * Apply a review action to the current attempt only. Return stale for a superseded token.
+     *
+     * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+     */
     private function review( string $source, string $action, string $token ): array {
         foreach ( $this->state->data['pending'] as $id => $event ) {
             if ( ! hash_equals( $event['attempt_id'], $token ) ) {
@@ -679,6 +762,7 @@ final class LeanStack_Cron_Runner {
         return self::result( array( 'status' => 'stale' ) );
     }
 
+    /** Release a reviewed claim without invoking the callback. Refuse an unconfirmed queue transition. */
     private function acknowledge( string $id, array $event ): bool {
         $args = self::args( $event );
         $original = _get_cron_array()[ $event['timestamp'] ][ $event['hook'] ][ $event['key'] ] ?? null;
@@ -691,6 +775,11 @@ final class LeanStack_Cron_Runner {
         return true;
     }
 
+    /**
+     * Persist elapsed and CPU milliseconds and peak memory in MiB, then return the public report.
+     *
+     * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+     */
     private function finish( string $status ): array {
         $elapsed = max( 0, hrtime( true ) - $this->started );
         $used = function_exists( 'getrusage' ) ? ( getrusage() ?: array() ) : array();
@@ -704,7 +793,12 @@ final class LeanStack_Cron_Runner {
         return self::result( $this->state->finish( $status, $metrics ) );
     }
 
-    /** Project the fixed public result, including equivalent metric and clock fields for host callers. */
+    /**
+     * Project the fixed public result, including equivalent metric and clock fields for host callers.
+     *
+     * @param array<string,mixed> $result Partial run outcome.
+     * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+     */
     public static function result( array $result ): array {
         $result += array( 'attempted' => 0, 'succeeded' => 0, 'failed' => 0, 'uncertain' => 0, 'unresolved' => 0,
             'oldest_due_at' => null, 'duration_ms' => 0, 'cpu_ms' => 0, 'memory_mb' => 0 );
@@ -714,13 +808,21 @@ final class LeanStack_Cron_Runner {
     }
 }
 
-/** Run the authenticated dashboard or host request through the same site owner. */
+/**
+ * Run the authenticated dashboard or host request through the same site owner.
+ *
+ * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+ */
 function leanstack_run_due_cron( string $source ): array {
     $source = in_array( $source, array( 'host', 'ls-cron-queue' ), true ) ? 'ls-cron-queue' : 'wp_dashboard';
     return leanstack_cron_execute( $source );
 }
 
-/** Read private state and legacy history without acquiring a lease or modifying files. */
+/**
+ * Read private state and legacy history without acquiring a lease or modifying files.
+ *
+ * @return array<string,mixed> Sanitized state or a failure status.
+ */
 function leanstack_cron_status(): array {
     try {
         $state = new LeanStack_Cron_State();
@@ -731,17 +833,29 @@ function leanstack_cron_status(): array {
     }
 }
 
-/** Start an explicit replay after the bridge has authenticated and validated the operator request. */
+/**
+ * Start an explicit replay after the bridge has authenticated and validated the operator request.
+ *
+ * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+ */
 function leanstack_cron_retry( string $attempt_id ): array {
     return leanstack_cron_execute( 'wp_dashboard', 'retry', $attempt_id );
 }
 
-/** Release a reconciled occurrence after the bridge has authenticated the operator request. */
+/**
+ * Release a reconciled occurrence after the bridge has authenticated the operator request.
+ *
+ * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+ */
 function leanstack_cron_acknowledge( string $attempt_id ): array {
     return leanstack_cron_execute( 'wp_dashboard', 'acknowledge', $attempt_id );
 }
 
-/** Suppress plugin output and exception details across every managed execution path. */
+/**
+ * Suppress plugin output and exception details across every managed execution path.
+ *
+ * @return array<string,mixed> Public outcome with counts, timing and oldest due time.
+ */
 function leanstack_cron_execute( string $source, ?string $action = null, string $attempt_id = '' ): array {
     $buffer = ob_get_level();
     ob_start( static function () { return ''; }, 4096 );

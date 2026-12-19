@@ -18,7 +18,8 @@ from typing import Literal, TypedDict
 
 from backup import sync_directory
 import cron
-from deployment import CRON_LEGACY_TEMPLATES, LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS, PRIVATE_ORDER_CACHE_TEMPLATE, prior_template_digests
+from deployment import (CRON_LEGACY_TEMPLATES, LEGACY_BRIDGE as BRIDGE, LEGACY_BRIDGE_DIGESTS,
+                        PHP_LEGACY_TEMPLATES, PRIVATE_ORDER_CACHE_TEMPLATE, prior_template_digests)
 from maintenance import BUSY_EXIT, MaintenanceBusy, MaintenanceLock
 from recovery import write_operation
 from tenant_config import (GateError, Site, _open_directory, _trusted, read_candidate,
@@ -30,11 +31,11 @@ LIMIT = 1024 * 1024
 SIBLINGS = {
     "leanstack-settings.php": "61e522be983fdb4b84d637453e627452b3265568eddf3397f6e85e5fb2e9fb81",
     "leanstack-page-cache.php": "24a1bf47f1d28db9e2ddffe7fba1eb0b49970df86bcb774a40d5fc0ce70453f0",
-    "leanstack-cron.php": "f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e",
-    "leanstack-holepunch.php": "978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78",
-    "leanstack-shield.php": "39a64f3ea22abbdd171ffe9ca1588d5a26a8aee1a67b3604cb9d20b1aecceb97",
-    "leanstack-apcu.php": "7559c070fcd9b60ec170092ffbc7936409eb49cfe92946c875e8a5f9252b8c2c",
-    "leanstack-smtp.php": "7a7f9c1562173801f918d7635663ace3d0bad1d5534788be36c74994a251b5a1",
+    "leanstack-cron.php": "238f2f1197580d68068ae7c5cbc494e9e8f97e517d8e1d4da7abcc9e6d0e4533",
+    "leanstack-holepunch.php": "811faf8b256a1dcbbbdf46468beae682fd5345a91cab84b5ddd0c8156bca08de",
+    "leanstack-shield.php": "e4d490e71333dd78d40f72d0d402da309a6fa3bb0b4bb046b9bf6efa9b1abdb5",
+    "leanstack-apcu.php": "ec51dc25d56133c89270cec8822e1a2a55814ab585fa48fa83cb7f41012b2c45",
+    "leanstack-smtp.php": "6a3bb6452c4a343faca87462d39260a45cef6f1521ed0c5655f1bc1eee7cd641",
 }
 State = Literal["managed", "absent", "modified", "unresolved"]
 
@@ -224,6 +225,8 @@ def inspect_site(root: Path, site: Site, known: frozenset[str]) -> Location:
                         raise ValueError("additional MU loader needs review")
                     sibling = read_candidate(root, path, limit=LIMIT)
                     accepted = {SIBLINGS[entry.name]}
+                    if entry.name + ".tpl" in PHP_LEGACY_TEMPLATES:
+                        accepted.add(PHP_LEGACY_TEMPLATES[entry.name + ".tpl"])
                     if entry.name in {"leanstack-page-cache.php", "leanstack-settings.php"}:
                         accepted.update(prior_template_digests(entry.name + ".tpl"))
                     if sibling is None or hashlib.sha256(sibling).hexdigest() not in accepted:

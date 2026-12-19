@@ -73,6 +73,14 @@ SETTINGS_LEGACY_TEMPLATES = {
     'vhost.conf.tpl': 'b97b2d55f33405068bfd2afb8d829221e8752585c7bed8e61e92a0f54981671e',
     'pool.conf.tpl': 'fc6b7b85279e67690614bfb41710212033a9d0d14a6cf59fcef3337a734bcdcd',
 }
+# Exact MU templates at 8ba66bc, before the PHP contract repairs.
+PHP_LEGACY_TEMPLATES = {
+    'leanstack-apcu.php.tpl': '7559c070fcd9b60ec170092ffbc7936409eb49cfe92946c875e8a5f9252b8c2c',
+    'leanstack-cron.php.tpl': 'f0a394e85b6670c81d68e5c9b7bce1ad37a82c8f365ef04c09df4ac0dcb0cf2e',
+    'leanstack-holepunch.php.tpl': '978ba0ddd21679f78f80132d4f584d9acffb4bee3ca49a26b8259d0af6680c78',
+    'leanstack-shield.php.tpl': '39a64f3ea22abbdd171ffe9ca1588d5a26a8aee1a67b3604cb9d20b1aecceb97',
+    'leanstack-smtp.php.tpl': '7a7f9c1562173801f918d7635663ace3d0bad1d5534788be36c74994a251b5a1',
+}
 # The privacy-aware page-cache generation predates the receipt-group identity fallback.
 PRIVATE_ORDER_CACHE_TEMPLATE = '7aadc42d167ba5cd9536506b15ec16225f48bbdbf0c1b13a0d92ccf9d70f10e3'
 # These shipped generations may be recognized even when the prior host has no receipt.
@@ -91,7 +99,8 @@ def prior_template_digests(name: str) -> set[str]:
     How: Collect only the known release hashes for this basename.
     Returns: A new set of SHA-256 strings, empty for templates without a reviewed predecessor.
     """
-    digests = {generation[name] for generation in (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES) if name in generation}
+    generations = (CRON_LEGACY_TEMPLATES, SETTINGS_LEGACY_TEMPLATES, PHP_LEGACY_TEMPLATES)
+    digests = {generation[name] for generation in generations if name in generation}
     if name == 'leanstack-page-cache.php.tpl':
         digests.add(PRIVATE_ORDER_CACHE_TEMPLATE)
     if name == 'pool.conf.tpl':

@@ -6,6 +6,8 @@
  * Author: LeanStack
  */
 
+declare(strict_types=1);
+
 if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
@@ -15,132 +17,142 @@ class LeanStackSMTP {
     private static $instance = null;
     private $config = null;
 
-    public static function get_instance() {
+    /** Register one mail handler per request. */
+    public static function get_instance(): self {
         if ( null === self::$instance ) {
             self::$instance = new self();
         }
         return self::$instance;
     }
 
+    /** Stop invalid SMTP submissions before WordPress initializes a transport. */
     private function __construct() {
+        add_filter( 'pre_wp_mail', function ( $result ) {
+            return null === $result && ! empty( $this->get_config()['invalid'] ) ? false : $result;
+        } );
         add_action( 'phpmailer_init', array( $this, 'configure_phpmailer' ), 999 );
         add_action( 'wp_mail_failed', array( $this, 'log_mail_failure' ) );
         add_action( 'wp_mail_succeeded', array( $this, 'log_mail_success' ) );
     }
 
     /**
-     * Resolves SMTP configuration across Environment Variables, wp-config constants,
-     * protected tenant JSON config, and WordPress options.
+     * Select the first configured source without combining credentials across sources.
      *
-     * @return array
+     * @return array<string,mixed> Raw settings with their source and enablement.
      */
-    public function get_config() {
-        if ( null !== $this->config ) {
-            return $this->config;
+    private function settings(): array {
+        $host = getenv( 'SMTP_HOST' );
+        if ( false !== $host && '' !== $host ) {
+            $port = (string) getenv( 'SMTP_PORT' );
+            $secure = (string) getenv( 'SMTP_SECURE' );
+            return array(
+                'source' => 'environment', 'enabled' => true, 'host' => $host,
+                'port' => '' === $port ? 587 : $port,
+                'encryption' => '' === $secure ? 'tls' : $secure,
+                'user' => (string) getenv( 'SMTP_USER' ), 'pass' => (string) getenv( 'SMTP_PASS' ),
+                'from_email' => (string) getenv( 'SMTP_FROM' ), 'from_name' => (string) getenv( 'SMTP_NAME' ),
+            );
         }
-
-        $cfg = array(
-            'enabled'    => false,
-            'source'     => 'none',
-            'host'       => '',
-            'port'       => 587,
-            'encryption' => 'tls',
-            'auth'       => true,
-            'user'       => '',
-            'pass'       => '',
-            'from_email' => '',
-            'from_name'  => '',
-        );
-
-        // 1. Environment Variables Override
-        $env_host = getenv( 'SMTP_HOST' );
-        if ( ! empty( $env_host ) ) {
-            $cfg['enabled']    = true;
-            $cfg['source']     = 'environment';
-            $cfg['host']       = sanitize_text_field( $env_host );
-            $cfg['port']       = getenv( 'SMTP_PORT' ) ? (int) getenv( 'SMTP_PORT' ) : 587;
-            $cfg['encryption'] = getenv( 'SMTP_SECURE' ) ? sanitize_key( getenv( 'SMTP_SECURE' ) ) : 'tls';
-            $cfg['user']       = getenv( 'SMTP_USER' ) ? sanitize_text_field( getenv( 'SMTP_USER' ) ) : '';
-            $cfg['pass']       = getenv( 'SMTP_PASS' ) ? (string) getenv( 'SMTP_PASS' ) : '';
-            $cfg['auth']       = ( '' !== $cfg['user'] );
-            $cfg['from_email'] = getenv( 'SMTP_FROM' ) ? sanitize_email( getenv( 'SMTP_FROM' ) ) : '';
-            $cfg['from_name']  = getenv( 'SMTP_NAME' ) ? sanitize_text_field( getenv( 'SMTP_NAME' ) ) : '';
-            $this->config = $cfg;
-            return $cfg;
-        }
-
-        // 2. wp-config.php Constants Override
         if ( defined( 'LEANSTACK_SMTP_HOST' ) && '' !== LEANSTACK_SMTP_HOST ) {
-            $cfg['enabled']    = ! defined( 'LEANSTACK_SMTP_ENABLED' ) || LEANSTACK_SMTP_ENABLED;
-            $cfg['source']     = 'constant';
-            $cfg['host']       = sanitize_text_field( LEANSTACK_SMTP_HOST );
-            $cfg['port']       = defined( 'LEANSTACK_SMTP_PORT' ) ? (int) LEANSTACK_SMTP_PORT : 587;
-            $cfg['encryption'] = defined( 'LEANSTACK_SMTP_SECURE' ) ? sanitize_key( LEANSTACK_SMTP_SECURE ) : 'tls';
-            $cfg['user']       = defined( 'LEANSTACK_SMTP_USER' ) ? sanitize_text_field( LEANSTACK_SMTP_USER ) : '';
-            $cfg['pass']       = defined( 'LEANSTACK_SMTP_PASS' ) ? (string) LEANSTACK_SMTP_PASS : '';
-            $cfg['auth']       = defined( 'LEANSTACK_SMTP_AUTH' ) ? (bool) LEANSTACK_SMTP_AUTH : ( '' !== $cfg['user'] );
-            $cfg['from_email'] = defined( 'LEANSTACK_SMTP_FROM' ) ? sanitize_email( LEANSTACK_SMTP_FROM ) : '';
-            $cfg['from_name']  = defined( 'LEANSTACK_SMTP_NAME' ) ? sanitize_text_field( LEANSTACK_SMTP_NAME ) : '';
-            $this->config = $cfg;
-            return $cfg;
+            return array(
+                'source' => 'constant', 'host' => LEANSTACK_SMTP_HOST,
+                'enabled' => ! defined( 'LEANSTACK_SMTP_ENABLED' ) || LEANSTACK_SMTP_ENABLED,
+                'port' => defined( 'LEANSTACK_SMTP_PORT' ) ? LEANSTACK_SMTP_PORT : 587,
+                'encryption' => defined( 'LEANSTACK_SMTP_SECURE' ) ? LEANSTACK_SMTP_SECURE : 'tls',
+                'auth' => defined( 'LEANSTACK_SMTP_AUTH' ) ? LEANSTACK_SMTP_AUTH : null,
+                'user' => defined( 'LEANSTACK_SMTP_USER' ) ? LEANSTACK_SMTP_USER : '',
+                'pass' => defined( 'LEANSTACK_SMTP_PASS' ) ? LEANSTACK_SMTP_PASS : '',
+                'from_email' => defined( 'LEANSTACK_SMTP_FROM' ) ? LEANSTACK_SMTP_FROM : '',
+                'from_name' => defined( 'LEANSTACK_SMTP_NAME' ) ? LEANSTACK_SMTP_NAME : '',
+            );
         }
 
-        // 3. Local JSON Config (/home/{user}/.leanstack-smtp.json or config/smtp.json)
-        $home_dir = dirname( ABSPATH );
-        $json_candidates = array(
-            $home_dir . '/.leanstack-smtp.json',
-            $home_dir . '/config/smtp.json',
-            WP_CONTENT_DIR . '/smtp.json',
-        );
+        $home = dirname( ABSPATH );
+        foreach ( array( $home . '/.leanstack-smtp.json', $home . '/config/smtp.json', WP_CONTENT_DIR . '/smtp.json' ) as $file ) {
+            if ( ! @is_file( $file ) ) {
+                continue;
+            }
+            $raw = @file_get_contents( $file, false, null, 0, 65537 );
+            $data = is_string( $raw ) && strlen( $raw ) <= 65536 ? json_decode( $raw, true ) : null;
+            if ( ! is_array( $data ) ) {
+                return array( 'source' => 'json', 'enabled' => true, 'host' => '' );
+            }
+            return array( 'source' => 'json', 'enabled' => $data['enabled'] ?? true ) + $data;
+        }
+        $option = get_option( 'leanstack_smtp_settings' );
+        if ( is_array( $option ) && ( ! empty( $option['host'] ) || ! empty( $option['enabled'] ) ) ) {
+            return array( 'source' => 'option', 'enabled' => $option['enabled'] ?? false ) + $option;
+        }
+        return array( 'source' => 'none', 'enabled' => false );
+    }
 
-        foreach ( $json_candidates as $jfile ) {
-            if ( @file_exists( $jfile ) && @is_readable( $jfile ) ) {
-                $raw = @file_get_contents( $jfile );
-                $data = json_decode( $raw, true );
-                if ( is_array( $data ) && ! empty( $data['host'] ) ) {
-                    $cfg['enabled']    = isset( $data['enabled'] ) ? (bool) $data['enabled'] : true;
-                    $cfg['source']     = 'json';
-                    $cfg['host']       = sanitize_text_field( $data['host'] );
-                    $cfg['port']       = isset( $data['port'] ) ? (int) $data['port'] : 587;
-                    $cfg['encryption'] = isset( $data['encryption'] ) ? sanitize_key( $data['encryption'] ) : 'tls';
-                    $cfg['user']       = isset( $data['user'] ) ? sanitize_text_field( $data['user'] ) : '';
-                    $cfg['pass']       = isset( $data['pass'] ) ? (string) $data['pass'] : '';
-                    $cfg['auth']       = isset( $data['auth'] ) ? (bool) $data['auth'] : ( '' !== $cfg['user'] );
-                    $cfg['from_email'] = isset( $data['from_email'] ) ? sanitize_email( $data['from_email'] ) : '';
-                    $cfg['from_name']  = isset( $data['from_name'] ) ? sanitize_text_field( $data['from_name'] ) : '';
-                    $this->config = $cfg;
-                    return $cfg;
-                }
+    /** Reject invalid destinations, ambiguous transport settings and multiline relay directives before use. */
+    private static function valid( #[\SensitiveParameter] array $cfg ): bool {
+        foreach ( array( 'enabled', 'auth' ) as $flag ) {
+            if ( ! in_array( $cfg[ $flag ] ?? false, array( false, true, 0, 1, '0', '1', '' ), true ) ) {
+                return false;
             }
         }
-
-        // 4. WordPress Database Option
-        $opt = get_option( 'leanstack_smtp_settings' );
-        if ( is_array( $opt ) && ! empty( $opt['host'] ) ) {
-            $cfg['enabled']    = ! empty( $opt['enabled'] );
-            $cfg['source']     = 'option';
-            $cfg['host']       = sanitize_text_field( $opt['host'] );
-            $cfg['port']       = isset( $opt['port'] ) ? (int) $opt['port'] : 587;
-            $cfg['encryption'] = isset( $opt['encryption'] ) ? sanitize_key( $opt['encryption'] ) : 'tls';
-            $cfg['user']       = isset( $opt['user'] ) ? sanitize_text_field( $opt['user'] ) : '';
-            $cfg['pass']       = isset( $opt['pass'] ) ? (string) $opt['pass'] : '';
-            $cfg['auth']       = isset( $opt['auth'] ) ? (bool) $opt['auth'] : ( '' !== $cfg['user'] );
-            $cfg['from_email'] = isset( $opt['from_email'] ) ? sanitize_email( $opt['from_email'] ) : '';
-            $cfg['from_name']  = isset( $opt['from_name'] ) ? sanitize_text_field( $opt['from_name'] ) : '';
-            $this->config = $cfg;
-            return $cfg;
+        foreach ( array( 'host', 'encryption', 'user', 'pass', 'from_email', 'from_name' ) as $field ) {
+            if ( array_key_exists( $field, $cfg ) && ( ! is_string( $cfg[ $field ] ) || preg_match( '/[\r\n\x00]/', $cfg[ $field ] ) ) ) {
+                return false;
+            }
         }
-
-        $this->config = $cfg;
-        return $cfg;
+        if ( ! empty( $cfg['from_email'] ) && ! is_email( $cfg['from_email'] ) ) {
+            return false;
+        }
+        if ( empty( $cfg['enabled'] ) ) {
+            return true;
+        }
+        $port = $cfg['port'] ?? null;
+        return ! empty( $cfg['host'] )
+            && ( filter_var( $cfg['host'], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME ) || filter_var( $cfg['host'], FILTER_VALIDATE_IP ) )
+            && ( is_int( $port ) || ( is_string( $port ) && preg_match( '/^[0-9]{1,5}$/D', $port ) ) )
+            && (int) $port >= 1 && (int) $port <= 65535
+            && in_array( $cfg['encryption'] ?? null, array( 'ssl', 'tls', 'none', '' ), true )
+            && ( empty( $cfg['auth'] ) || ( '' !== ( $cfg['user'] ?? '' ) && '' !== ( $cfg['pass'] ?? '' ) ) );
     }
 
     /**
-     * In-process socket configuration for PHPMailer.
-     * Zero daemon overhead, zero fork/exec.
+     * Cache the selected transport for this request. Invalid settings block mail instead of changing transports.
+     *
+     * @return array<string,mixed> Source, transport, credentials and sender. Never log this result.
      */
-    public function configure_phpmailer( $phpmailer ) {
+    public function get_config(): array {
+        if ( null !== $this->config ) {
+            return $this->config;
+        }
+        $settings = $this->settings();
+        $defaults = array(
+            'enabled' => false, 'source' => $settings['source'], 'host' => '', 'port' => 587,
+            'encryption' => 'tls', 'auth' => true, 'user' => '', 'pass' => '', 'from_email' => '', 'from_name' => '',
+        );
+        $cfg = array_intersect_key( $settings, $defaults ) + $defaults;
+        $cfg['auth'] = $settings['auth'] ?? ( '' !== $cfg['user'] );
+        if ( is_string( $cfg['encryption'] ) ) {
+            $cfg['encryption'] = strtolower( $cfg['encryption'] );
+        }
+        if ( ! self::valid( $cfg ) ) {
+            return $this->config = $defaults + array( 'invalid' => true );
+        }
+        $cfg['enabled'] = (bool) $cfg['enabled'];
+        $cfg['auth'] = (bool) $cfg['auth'];
+        $cfg['port'] = (int) $cfg['port'];
+        $cfg['user'] = sanitize_text_field( $cfg['user'] );
+        $cfg['from_name'] = sanitize_text_field( $cfg['from_name'] );
+        return $this->config = $cfg;
+    }
+
+    /**
+     * Configure the current WordPress mailer without sending or opening a socket.
+     *
+     * @param \PHPMailer\PHPMailer\PHPMailer $phpmailer WordPress mailer, updated in place.
+     */
+    public function configure_phpmailer( object $phpmailer ): void {
         $cfg = $this->get_config();
+        if ( ! empty( $cfg['invalid'] ) ) {
+            return;
+        }
         if ( empty( $cfg['enabled'] ) || empty( $cfg['host'] ) ) {
             // Native PHP mail fallback (zero external SMTP dependency)
             $phpmailer->isMail();
@@ -179,9 +191,11 @@ class LeanStackSMTP {
     }
 
     /**
-     * Traps and logs delivery failures with actionable details.
+     * Retain delivery failures for an hour and append to the tenant log if available.
+     *
+     * @param mixed $wp_error Ignore hook values other than WP_Error.
      */
-    public function log_mail_failure( $wp_error ) {
+    public function log_mail_failure( mixed $wp_error ): void {
         if ( is_wp_error( $wp_error ) ) {
             $msg = $wp_error->get_error_message();
             if ( false !== strpos( $msg, 'Connection refused' ) || false !== strpos( $msg, 'connect() failed' ) ) {
@@ -200,8 +214,10 @@ class LeanStackSMTP {
 
     /**
      * Logs successful email dispatches to logs/mail.log.
+     *
+     * @param array{to?:string|string[],subject?:string} $mail_data WordPress delivery details.
      */
-    public function log_mail_success( $mail_data ) {
+    public function log_mail_success( mixed $mail_data ): void {
         $home_dir = dirname( ABSPATH );
         $mail_log = $home_dir . '/logs/mail.log';
         if ( is_dir( $home_dir . '/logs' ) ) {
@@ -215,31 +231,33 @@ class LeanStackSMTP {
     }
 
     /**
-     * Synchronizes tenant credentials with OS msmtp relay configuration (/home/{user}/.msmtprc)
-     * Enforces strict 0600 permissions as required by msmtp security policy.
+     * Publish a complete private relay file, keeping the existing file on failure.
      *
-     * @param array|null $cfg
-     * @return bool
+     * @param array<string,mixed>|null $cfg Explicit relay settings or null for the current source.
      */
-    public function sync_msmtprc( $cfg = null ) {
+    public function sync_msmtprc( #[\SensitiveParameter] ?array $cfg = null ): bool {
         if ( null === $cfg ) {
             $cfg = $this->get_config();
+        }
+        if ( ! empty( $cfg['invalid'] ) || ! self::valid( $cfg ) ) {
+            return false;
         }
 
         $home_dir = dirname( ABSPATH );
         $msmtprc = $home_dir . '/.msmtprc';
         $log_dir = $home_dir . '/logs';
 
-        if ( ! is_dir( $home_dir ) || ( ! is_writable( $home_dir ) && ! file_exists( $msmtprc ) ) ) {
+        if ( ! is_writable( $home_dir ) || is_link( $msmtprc ) || ( file_exists( $msmtprc ) && ! is_file( $msmtprc ) ) ) {
             return false;
         }
 
         $is_custom_smtp = ( ! empty( $cfg['enabled'] ) && ! empty( $cfg['host'] ) );
         $host     = $is_custom_smtp ? $cfg['host'] : '127.0.0.1';
         $port     = $is_custom_smtp ? (int) $cfg['port'] : 25;
-        $user     = $is_custom_smtp ? ( ! empty( $cfg['user'] ) ? $cfg['user'] : 'none' ) : 'none';
-        $pass     = $is_custom_smtp ? ( ! empty( $cfg['pass'] ) ? $cfg['pass'] : 'none' ) : 'none';
         $from     = ! empty( $cfg['from_email'] ) ? $cfg['from_email'] : get_option( 'admin_email' );
+        if ( ! is_string( $from ) || ! is_email( $from ) || preg_match( '/[\r\n\x00]/', $from ) ) {
+            return false;
+        }
         $auth     = $is_custom_smtp ? ( ! empty( $cfg['auth'] ) ? 'on' : 'off' ) : 'off';
         $tls_mode = $is_custom_smtp ? ( ( 'ssl' === $cfg['encryption'] || 'tls' === $cfg['encryption'] ) ? 'on' : 'off' ) : 'off';
         $tls_starttls = $is_custom_smtp ? ( ( 'tls' === $cfg['encryption'] ) ? 'on' : 'off' ) : 'off';
@@ -262,15 +280,20 @@ class LeanStackSMTP {
         $msmtp_content .= "port           " . $port . "\n";
         $msmtp_content .= "from           " . $from . "\n";
         if ( 'on' === $auth ) {
-            $msmtp_content .= "user           " . $user . "\n";
-            $msmtp_content .= "password       " . $pass . "\n";
+            $msmtp_content .= "user           " . $cfg['user'] . "\n";
+            $msmtp_content .= "password       " . $cfg['pass'] . "\n";
         }
 
-        $res = @file_put_contents( $msmtprc, $msmtp_content );
-        if ( false !== $res ) {
-            @chmod( $msmtprc, 0600 );
+        $stage = @tempnam( $home_dir, '.msmtprc-' );
+        if ( false === $stage ) {
+            return false;
+        }
+        if ( dirname( $stage ) === $home_dir && @chmod( $stage, 0600 )
+            && strlen( $msmtp_content ) === @file_put_contents( $stage, $msmtp_content )
+            && @rename( $stage, $msmtprc ) ) {
             return true;
         }
+        @unlink( $stage );
         return false;
     }
 }
@@ -278,13 +301,23 @@ class LeanStackSMTP {
 add_action( 'plugins_loaded', array( 'LeanStackSMTP', 'get_instance' ), 1 );
 
 if ( ! function_exists( 'leanstack_get_smtp_config' ) ) {
-    function leanstack_get_smtp_config() {
+    /**
+     * Read the selected mail settings for this request.
+     *
+     * @return array<string,mixed> Private configuration, including credentials.
+     */
+    function leanstack_get_smtp_config(): array {
         return LeanStackSMTP::get_instance()->get_config();
     }
 }
 
 if ( ! function_exists( 'leanstack_sync_msmtprc' ) ) {
-    function leanstack_sync_msmtprc( $cfg = null ) {
+    /**
+     * Return whether the tenant relay was safely published.
+     *
+     * @param array<string,mixed>|null $cfg Explicit settings or null for the selected configuration.
+     */
+    function leanstack_sync_msmtprc( #[\SensitiveParameter] ?array $cfg = null ): bool {
         return LeanStackSMTP::get_instance()->sync_msmtprc( $cfg );
     }
 }

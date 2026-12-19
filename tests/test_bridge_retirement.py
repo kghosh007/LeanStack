@@ -97,7 +97,10 @@ class BridgeInventoryTests(unittest.TestCase):
                 return {row["site"]: row["state"] for row in report["locations"] if row["site"]}
 
             settings = bridge.with_name("leanstack-settings.php")
-            shutil.copyfile(REPO / "core/templates/leanstack-settings.php.tpl", settings)
+            for name, digest in retirement.SIBLINGS.items():
+                source = REPO / "core/templates" / (name + ".tpl")
+                self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), digest, name)
+                shutil.copyfile(source, bridge.with_name(name))
             self.assertEqual(inspect(0), {"alpha.test": "managed", "bravo.test": "absent"})
             settings.write_bytes(settings.read_bytes() + b"\n// operator change")
             self.assertEqual(inspect(1)["alpha.test"], "unresolved")

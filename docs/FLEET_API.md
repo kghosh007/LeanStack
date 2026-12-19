@@ -8,6 +8,8 @@ do not consult the controller.
 The API authorizes requests and stores results. A separate SSH command or
 outbound HTTPS agent delivers the work. Both use the same installed worker
 for `watcher:status` and `site:pool`. No API field accepts a shell command.
+Operators can use the [private management PWA](#private-management-pwa)
+to submit requests and read their results.
 
 ## Start a private controller
 
@@ -174,6 +176,52 @@ HTTP 400, 404, 405, 413 and 415 indicate invalid input or routing. HTTP 401
 requires valid credentials. HTTP 403 denies access. HTTP 409 requires checking
 state, build and scope. HTTP 503 means the private store is unavailable or
 busy. Check status with the original ID before resubmitting.
+
+## Private management PWA
+
+Deploy the contents of [core/pwa](../core/pwa/) as static files at the
+root of a dedicated private HTTPS origin. No build or extra production
+package is required. The host installer does not publish these files.
+Keep the public website, tenant content and third-party scripts on other
+origins. Any code on this origin can act as the operator.
+
+1. Use a trusted certificate and limit access to the management network.
+   Serve `index.html` at `/`, JavaScript with its correct MIME type and
+   `app.webmanifest` as `application/manifest+json`. Send
+   `Content-Security-Policy: frame-ancestors 'none'` and
+   `X-Content-Type-Options: nosniff`. Allow revalidation of `sw.js`.
+   The worker fetches static files without cookies. Use network access
+   controls that permit these requests.
+2. Forward only POST requests to `/v1/capabilities`, `/v1/submit` and
+   `/v1/status` to the controller socket on this origin. Preserve the
+   bearer header, body length and no-store responses. Disable caching,
+   retries, redirects and request logging of headers or bodies. Keep host
+   enrollment, delivery and administrator access separate. Configure
+   [delivery](#deliver-one-operation) for each managed host.
+3. Open the origin in a secure browser and use its install command where
+   supported. Enter one to eight enrolled host names, separated by commas.
+   Select your private **operator** key file on a trusted device. Each
+   tab keeps its own key in memory. Sign out or close the tab when done.
+   Signing out does not revoke a key. Use the owner commands below if a
+   key or device is lost.
+4. Check the host name, build and numeric registration before confirming
+   a health check or absolute PHP worker cap. A site ID belongs to one
+   host. Grants, build and capacity are checked again during processing.
+   A pending request waits for SSH or an agent. Refresh shows current
+   permissions. Stale hosts cannot take new work.
+5. Save the operation ID. The tab shows up to 20 receipts. While offline,
+   results are last known values. New writes stop. On reconnect the tab
+   checks the original ID without repeating the submission. The offline
+   cache holds only the shell. After a reload, connect again and enter
+   the original host and ID under **Audit receipts**. The controller
+   returns only your own receipts under a current grant.
+
+An unconfirmed submission may have reached the controller. If lookup
+fails, ask the controller owner to check the ID before taking any further
+action. For `review`, follow [reconciliation](#recover-lost-reply).
+Preserve pending IDs before deploying a new shell. Change the cache name
+in `sw.js` with every asset update, deploy the files together, then close
+all old tabs and reopen the client.
 
 ## Deliver one operation
 

@@ -6,9 +6,9 @@
 
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 19 December 2026.** 51 of 53 tasks are complete within their recorded scope. The management PWA and the native mobile client remain. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
+**Progress on 19 December 2026.** 52 of 53 tasks are complete within their recorded scope. Only the native mobile client remains. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. The [fleet controller](evidence/FL-01.md) passed six of six contract tests. The [fleet transports](evidence/FL-02.md) passed all four installed checks. UI-02 is ready. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. The [fleet controller](evidence/FL-01.md) passed six of six contract tests. The [fleet transports](evidence/FL-02.md) passed all four installed checks. The [private management PWA](evidence/UI-02.md) passed four of four checks. UI-03 is ready. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
 **Gate 7 passed on 19 December 2026.** [All eight installed stages and the release review](evidence/Gate-7.md#release-candidate-ced73a9) passed at `ced73a9` on Ubuntu 24.04 amd64. The local tag `benchmark/webyne-ced73a9` freezes this candidate. Webyne remains unarmed. Public release is pending. Overall delivery was **48/53** at Gate 7.
 
@@ -229,8 +229,8 @@ Recovery and release evidence belongs to the specific candidate and environment.
 | UI-01 | Done on Ubuntu 24.04 amd64 | Management TUI | HO-06, WP-03, QA-04 | At `f4126a6`, both aliases matched CLI reads, worker changes, contention and interrupted recovery. The installer dry run passed. [Installed evidence](evidence/UI-01.md) |
 | FL-01 | Done on Ubuntu 24.04 amd64 | Fleet API | UI-01 | At `c12a308`, two simulated host identities passed enrollment, capability and scope checks, rotation, revocation, stale status and redacted operation readback. Both installed CLI names worked offline. [Evidence](evidence/FL-01.md) |
 | FL-02 | Done on Ubuntu 24.04 amd64 | Fleet transport | FL-01 | At `7a0e5e2`, pinned SSH and the outbound HTTPS agent passed identity, compatibility and recovery checks on one isolated guest. Each worker change published once across lost replies and concurrent retries. [Evidence](evidence/FL-02.md) |
-| UI-02 | Ready | PWA | FL-02 | Manage two hosts through the versioned fleet API. Verify site-scoped permissions, pending status on disconnect, reconnect and audit readback. |
-| UI-03 | Later | Native mobile | FL-02 | Ship each selected mobile platform against the same API. Verify device revocation, scoped status, retry, audit readback and protection of local credentials. |
+| UI-02 | Done in Chromium on Ubuntu 24.04 amd64 | PWA | FL-02 | At `a70bd76`, two installed hosts enforced site grants. Pending operations survived disconnection and reconnected by ID. All eight receipts matched after controller restart and fresh sign-in. [Evidence](evidence/UI-02.md) |
+| UI-03 | Ready | Native mobile | FL-02 | Ship each selected mobile platform against the same API. Verify device revocation, scoped status, retry, audit readback and protection of local credentials. |
 
 ## Delivery review
 

@@ -2,7 +2,7 @@
 
 ## Remaining implementation plan
 
-The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records **20/20 local CLI outcomes, 7/7 alignment gates and 51/53 overall**. Two outcomes remain. UI-02, the management PWA, comes next. [Gate 7](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on Ubuntu 24.04 amd64. The [Webyne benchmark](docs/implementation/evidence/Webyne.md) passed both direct 10-user runs and stopped at the next step. Public release remains pending.
+The [delivery tracker](docs/implementation/DELIVERY-TRACKER.md) records **20/20 local CLI outcomes, 7/7 alignment gates and 52/53 overall**. UI-03, the native mobile client, is the last feature outcome. [Gate 7](docs/implementation/evidence/Gate-7.md#release-candidate-ced73a9) passed on Ubuntu 24.04 amd64. The [Webyne benchmark](docs/implementation/evidence/Webyne.md) passed both direct 10-user runs and stopped at the next step. Public release remains pending.
 
 **Update on 6 December 2026.** Delivery is 29/53. Three of the 20 local CLI outcomes are complete. MariaDB grant verification, retry and a two-tenant patch transition passed on Ubuntu 24.04 amd64. [Database qualification](docs/implementation/evidence/HO-05.md) Both installed CLI names passed offline status, contention, conflict, partial retirement and missing-dependency checks. [Offline CLI qualification](docs/implementation/evidence/HO-06.md) Two shops qualified origin caching and SSI during a cache policy change. [Cache qualification](docs/implementation/evidence/WP-05.md)
 
@@ -152,7 +152,14 @@ The verified EX-01 plan reused OP-02 and left capture schedules and binary loggi
 4. **Concurrent comparisons completed on 19 December 2026.** [Per-step measurements](docs/implementation/evidence/Webyne.md#concurrent-comparisons-on-19-december-2026) used driver `47e18e1`. All four routes held 20 users. Both direct routes also held 30 and 40. All 10,273 requests and 397 new synthetic orders passed. The hold was 90 seconds per run. The relay is closed and Webyne is disarmed.
 5. **PHP concurrency comparison completed on 19 December 2026.** The [worker comparison](docs/implementation/evidence/Webyne-PHP.md) verified 17,914 requests and 691 new orders across the 12 short runs. Three workers held 30 uncached users for five minutes at 81.2% CPU with 854 ms order POST p95. All 199 external orders and both neighboring checkouts matched. Forty uncached users exceeded the CPU margin. Keep two workers by default and use three selectively after admission. All four caps were restored. The reference remains frozen.
 6. **Scheduled maintenance verified on 19 December 2026.** [Installed evidence](docs/implementation/evidence/Scheduled-maintenance.md) covers #0529 and #0531 at `c03fb2c`. The updater waited through cron contention, recovered from an interrupted publication and retained admitted tuning. All 116 Ubuntu security upgrades ran under private checkout traffic. The successful security and nightly windows verified 3,370 HTTPS requests and 674 new orders. Two orders took about eight seconds. MariaDB and Valkey require planned restart windows after library updates. The benchmark remains frozen.
-7. **Next.** UI-02 covers the management PWA. Verify permissions, disconnect, reconnect and audit readback across two hosts. Keep release qualification and higher-load claims separate. No 50-user or larger result is qualified.
+7. **Next.** UI-03 covers native mobile management. Select target platforms and verify device credentials, revocation, scoped operations, retries and audit readback. Keep release qualification and higher-load claims separate. No 50-user or larger result is qualified.
+
+**UI-02 passed on 19 December 2026.** The [private fleet PWA](docs/FLEET_API.md#private-management-pwa) at `a70bd76` raised delivery to **52/53**. [Installed evidence and limits](docs/implementation/evidence/UI-02.md)
+
+1. Two installed hosts enforced different grants. A second operator could not read the first operator's receipt even under a shared grant.
+2. Both pending IDs stayed visible offline. Writes stopped. Reconnection and lost-response recovery used the original IDs.
+3. The controller preserved eight receipts across restart and sign-in. Two capacity reviews remained visible after separately authorized restores.
+4. Both guests restored their original PHP caps, routes and 593 orders per copy. All test access closed. No public deployment took place.
 
 **FL-02 passed on 19 December 2026.** [SSH and outbound agent delivery](docs/FLEET_API.md#deliver-one-operation) at `7a0e5e2` raised delivery to **51/53**. [Installed evidence and limits](docs/implementation/evidence/FL-02.md)
 
@@ -311,7 +318,7 @@ SC-03 closes #0199 for direct origins on the qualified Ubuntu package path. SC-0
 | QA-03 | `9290dfc` and `1424041` with driver `22a76f5`. | [Two matched 24-hour windows](docs/implementation/evidence/QA-03.md#final-review-on-18-december-2026) with 1,440 durable orders per build and a 2.11% p95 increase within the 10% limit. |
 | QA-04 | `4a97f06` on Ubuntu 24.04 amd64. | [Release guides, installed help, website and telemetry](docs/implementation/evidence/QA-04.md#release-candidate-4a97f06) passed all five checks. Public deployment and release remain pending. |
 
-### 7. Deliver later extensions · 2 remaining · target 53/53
+### 7. Deliver later extensions · 1 remaining · target 53/53
 
 Both optional recovery outcomes passed within their documented scope. The management clients follow the qualified local CLI. Each row below has its own release scope.
 
@@ -322,8 +329,8 @@ Both optional recovery outcomes passed within their documented scope. The manage
 | UI-01 | Completed at `f4126a6` on Ubuntu 24.04 amd64 | [Installed terminal parity](docs/implementation/evidence/UI-01.md) passed all four checks. The installer remains separate. |
 | FL-01 | Completed at `c12a308` on Ubuntu 24.04 amd64 | [Fleet API verification](docs/implementation/evidence/FL-01.md) covers enrollment, scopes, revocation, capabilities, operation status, stale contact and offline operation. |
 | FL-02 | Completed `7a0e5e2` on Ubuntu 24.04 amd64 | [Transport verification](docs/implementation/evidence/FL-02.md) covers SSH and HTTPS identity, mixed versions, lost acknowledgements and single application on retry. |
-| UI-02 | `feat(pwa): manage two hosts through the fleet API` | Verify site-scoped changes, disconnect, reconnect and audit readback. Start after FL-02. |
-| UI-03 | `feat(mobile): manage hosts with a revocable device identity` | On each selected platform, verify credential storage, revocation, retry and matching audit results. Can proceed alongside the PWA after FL-02. |
+| UI-02 | Completed at `a70bd76` in Chromium on two Ubuntu 24.04 amd64 guests | [Management PWA verification](docs/implementation/evidence/UI-02.md) covers site permissions, offline pending work, reconnection and eight durable receipts. |
+| UI-03 | `feat(mobile): manage hosts with a revocable device identity` | On each selected platform, verify credential storage, revocation, retry and matching audit results. This is the last feature outcome before the full checkout audit. |
 
 ### Commit and progress checks
 

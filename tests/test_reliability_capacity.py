@@ -332,6 +332,80 @@ class SiteAdmissionTests(unittest.TestCase):
     def create(self, domain, *args):
         return self.invoke("site:create", f"--domain={domain}", "--admin-email=ops@example.net", *args)
 
+    def terminal(self, *keys, alias="lsctl"):
+        return subprocess.run(["script", "-eq", "-E", "never", "-c", f'{alias} tui', "/dev/null"],
+                              env={**self.env, "PATH": str(self.cli.parent) + ":" + self.env["PATH"]},
+                              input="\n".join([*keys, "q", ""]), text=True, capture_output=True, timeout=30)
+
+    def test_terminal_cli_parity_and_redaction(self):
+        self.assertEqual(self.invoke("tui").returncode, 2)
+        self.assertEqual(self.invoke("tui", "--show-credentials").returncode, 2)
+        self.assertIn("Registered sites (0)", self.terminal().stdout)
+        self.assertFalse(self.registry.exists())
+        self.success(self.create("one.example", "--max-children=2"))
+        self.success(self.create("two.example", "--max-children=2"))
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            db.execute("UPDATE sites SET admin_pass=?,db_pass=?,profile_used=? WHERE id=1",
+                       ("private-admin", "private-db", "\x1b[2Junsafe"))
+        cancelled = self.terminal("1", "h", "w", "1", "", "p", alias="cpctl")
+        self.success(cancelled)
+        for expected in ("#1   one.example", "two.example", "Health", "Profile unknown",
+                         "Cancelled. No change.", "PHP workers 2"):
+            self.assertIn(expected, cancelled.stdout)
+        for forbidden in ("private-admin", "private-db", "unsafe", "\x1b"):
+            self.assertNotIn(forbidden, cancelled.stdout)
+        self.assertEqual(self.terminal("1", "w", "0").returncode, 2)
+        self.assertEqual(self.terminal("1", "w", "1", "apply 2").returncode, 0)
+        self.assertEqual(json.loads(self.invoke("site:placement", "one.example").stdout)["pool_workers"], 2)
+        changed = self.terminal("1", "w", "1", "apply 1", "p")
+        self.success(changed)
+        self.assertIn("Worker cap applied.", changed.stdout)
+        self.assertIn("PHP workers 1", changed.stdout)
+        for domain, count in (("one.example", 1), ("two.example", 2)):
+            self.assertEqual(json.loads(self.invoke("site:placement", domain).stdout)["pool_workers"], count)
+
+    def test_terminal_busy_stale_and_pending(self):
+        from maintenance import MaintenanceLock
+        self.success(self.create("one.example", "--max-children=2"))
+        args = ("site:pool", "one.example", "--expected-site-id=1")
+        with MaintenanceLock(test_root=self.root):
+            busy = self.terminal("1", "w")
+            self.assertIn("#1   one.example", busy.stdout)
+            self.assertIn("[75] Busy", busy.stdout)
+            self.assertEqual(busy.returncode, 75)
+            self.assertEqual(self.invoke(*args, "--max-children=1").returncode, 75)
+        self.assertEqual(self.invoke(*args, "--recover-only", "--max-children=1").returncode, 2)
+        self.assertEqual(self.invoke(*args, "--expected-site-id=1").returncode, 2)
+        self.assertEqual(self.invoke(*args[:2], "--recover-only").returncode, 2)
+        self.assertEqual(self.invoke(*args[:2], "--expected-site-id=2", "--max-children=1").returncode, 1)
+        self.assertEqual(json.loads(self.invoke("site:placement", "one.example").stdout)["pool_workers"], 2)
+        with closing(sqlite3.connect(self.registry)) as db, db:
+            db.execute("CREATE TABLE pending_site_deletions(site_id,domain,dump_name)")
+            db.execute("INSERT INTO pending_site_deletions VALUES (1,'one.example','private-dump')")
+        pending = self.terminal("1", "w")
+        self.assertIn("Retirement pending", pending.stdout)
+        self.assertNotIn("private-dump", pending.stdout)
+        self.assertEqual(pending.returncode, 2)
+        self.assertIn("retirement pending", self.invoke(*args, "--max-children=1").stderr)
+
+    def test_terminal_recovery_never_starts_a_resize(self):
+        self.success(self.create("one.example", "--max-children=1"))
+        pool, = (self.root / "etc/php/8.5/fpm/pool.d").glob("*.conf")
+        original = pool.stat().st_ino
+        absent = self.terminal("1", "r", "recover 1")
+        self.assertEqual(absent.returncode, 1)
+        self.assertIn("No pending resize", absent.stdout)
+        self.assertEqual(pool.stat().st_ino, original)
+        self.interrupt_resize('command python3 "${LIB_DIR}/php_pool.py" finish-new', mode="ondemand")
+        journal = pool.with_suffix(".conf.bak")
+        self.assertEqual(self.invoke("site:pool", "one.example", "--expected-site-id=1", "--max-children=1").returncode, 1)
+        self.assertTrue(journal.is_dir())
+        recovered = self.terminal("1", "r", "recover 1", alias="cpctl")
+        self.success(recovered)
+        self.assertIn("Resize recovered.", recovered.stdout)
+        self.assertFalse(journal.exists())
+        self.assertIn("pm.max_children = 2", pool.read_text())
+
     def test_accepted_ram_policy_survives_refusal_and_lease_contention(self):
         from maintenance import MaintenanceLock
 

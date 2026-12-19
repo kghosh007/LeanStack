@@ -1598,6 +1598,7 @@ Tested runtimes: PHP 8.1-8.5 and MariaDB 10.11. Use an installed PHP version.
 Check site:capacity before provisioning. Review watcher:status after changes.
 
 Commands:
+  tui             Open the local management terminal (sites, health and PHP workers)
   wp:create       Provision a site using an agency profile (or site:create)
   site:php        Switch a site to an installed PHP version (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
@@ -1664,6 +1665,8 @@ Options for site:placement:
 
 Options for site:pool:
   sudo lsctl site:pool example.com [--mode=ondemand|dynamic|static] [--max-children=N]
+  Add --expected-site-id=ID to bind a change to a reviewed registration.
+  Use --expected-site-id=ID --recover-only to finish a pending resize without starting one.
 ==============================================================================
 EOF
     exit 0
@@ -1727,6 +1730,15 @@ fi
 resolve_db_file
 
 case "$COMMAND" in
+    tui)
+        if [[ $# == 2 && ( $2 == --help || $2 == -h ) ]]; then
+            echo "Usage: sudo lsctl tui   Inspect sites and health, change PHP worker caps or recover a pending resize."
+            exit 0
+        fi
+        [[ $# == 1 ]] || { echo "Usage: sudo lsctl tui" >&2; exit 2; }
+        [[ -n "${LEANSTACK_ROOT:-}" ]] || require_root tui
+        exec python3 -I "${LIB_DIR}/management.py" "${SCRIPT_DIR}/lsctl"
+        ;;
     crowdsec)
         shift
         exec python3 -I "${LIB_DIR}/crowdsec.py" "$@"
@@ -2609,11 +2621,17 @@ else:
         DOMAIN=""
         NEW_MODE=""
         NEW_MAX=""
+        EXPECTED_SITE_ID=""
+        RESIZE_ACTION=auto
         shift
         while [ $# -gt 0 ]; do
             case "$1" in
                 --force) ;;
                 --mode=*) NEW_MODE="${1#--mode=}" ;;
+                --expected-site-id=*)
+                    [[ -z "$EXPECTED_SITE_ID" && "${1#*=}" =~ ^[1-9][0-9]{0,18}$ ]] || { echo "ERROR: Supply one positive registration ID." >&2; exit 2; }
+                    EXPECTED_SITE_ID="${1#*=}" ;;
+                --recover-only) RESIZE_ACTION=recover ;;
                 --max-children=*) NEW_MAX="${1#--max-children=}"; [[ "$NEW_MAX" =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'ERROR: --max-children requires a positive integer.' >&2; exit 1; } ;;
                 -*) echo "ERROR: unknown option '$1'." >&2; exit 1 ;;
                 *)
@@ -2634,10 +2652,27 @@ else:
                 *) echo "ERROR: invalid pool mode '$NEW_MODE'." >&2; exit 1 ;;
             esac
         fi
-        init_db
+        if [[ "$RESIZE_ACTION" == recover && ( -z "$EXPECTED_SITE_ID" || -n "$NEW_MAX$NEW_MODE" ) ]]; then
+            echo "ERROR: --recover-only requires --expected-site-id and no new settings." >&2
+            exit 2
+        fi
+        if [[ -n "$EXPECTED_SITE_ID" ]]; then
+            [[ -f "$DB_FILE" ]] || { echo "ERROR: No registered sites database." >&2; exit 1; }
+            [[ "$RESIZE_ACTION" == recover ]] || RESIZE_ACTION=apply
+        else
+            init_db
+        fi
         SITE_ROW=$(db_query "SELECT user, php_version, pool_mode, memory_limit, id, pool_type FROM sites WHERE domain='$DOMAIN';")
         [ -z "$SITE_ROW" ] && { echo "ERROR: Site '$DOMAIN' not found." >&2; exit 1; }
         IFS='|' read -r USER_NAME PHP_VER OLD_MODE MEMORY_LIMIT SITE_ID POOL_TYPE <<< "$SITE_ROW"
+        if [[ -n "$EXPECTED_SITE_ID" ]]; then
+            [[ "$SITE_ID" == "$EXPECTED_SITE_ID" ]] || { echo "ERROR: Selected site registration changed." >&2; exit 1; }
+            pending=$(db_query "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_site_deletions'")
+            if [[ -n "$pending" ]]; then
+                retiring=$(db_query 'SELECT 1 FROM pending_site_deletions WHERE site_id=? OR domain=?' "$SITE_ID" "$DOMAIN")
+                [[ -z "$retiring" ]] || { echo "ERROR: Site retirement pending." >&2; exit 1; }
+            fi
+        fi
         [[ "$SITE_ID" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid registration ID for $DOMAIN." >&2; exit 1; }
         if [[ -e "$DB_DIR/placement-$SITE_ID" || -L "$DB_DIR/placement-$SITE_ID" ]]; then
             echo "ERROR: Resume the pending placement before changing this tenant." >&2
@@ -2653,7 +2688,7 @@ else:
         }
         if [[ "$POOL_TYPE" == tenant-master ]]; then
             [[ -z "${LEANSTACK_ROOT:-}" ]] || { echo "ERROR: Private PHP resize requires the installed runtime." >&2; exit 1; }
-            exec python3 -I "${LIB_DIR}/tenant_resize.py" "$DB_FILE" "$DOMAIN" "$NEW_MODE" "$NEW_MAX"
+            exec python3 -I "${LIB_DIR}/tenant_resize.py" "$DB_FILE" "$DOMAIN" "$NEW_MODE" "$NEW_MAX" "$RESIZE_ACTION"
         fi
         POOL_MODE=${NEW_MODE:-$OLD_MODE}
         site_resource_paths
@@ -2678,8 +2713,16 @@ else:
         fi
         RECOVERED_RESIZE=0
         if [[ -e "$BACKUP" || -L "$BACKUP" ]]; then
+            [[ "$RESIZE_ACTION" != apply ]] || { echo "ERROR: Recover the pending resize first." >&2; exit 1; }
             recover_pool_resize recover "$OLD_MODE" reload
+            if [[ "$RESIZE_ACTION" == recover ]]; then
+                echo "Recovered PHP pool for $DOMAIN."
+                exit 0
+            fi
             RECOVERED_RESIZE=1
+        elif [[ "$RESIZE_ACTION" == recover ]]; then
+            echo "ERROR: No pending resize." >&2
+            exit 1
         fi
         SITE_MAX_CHILDREN=$(admit_site_capacity pool "$PHP_VER" "$NEW_MAX" "$POOL_FILE" "$SOCKET_PATH") || exit 1
         if [[ "$POOL_TYPE" == shared-master && "$RECOVERED_RESIZE" == 1 && -z "$NEW_MAX" && -z "$NEW_MODE" ]]; then

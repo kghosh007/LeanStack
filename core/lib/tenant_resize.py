@@ -91,10 +91,10 @@ def prepare(h: Handoff, journal: Path, mode: str, count: str, lock: MaintenanceL
         sync_directory(journal.parent)
 
 
-def resize(registry: Path, domain: str, mode: str, count: str, lock: MaintenanceLock) -> None:
+def resize(registry: Path, domain: str, mode: str, count: str, lock: MaintenanceLock, action: str = "auto") -> None:
     """Apply or resume one admitted resize without changing the site's listening socket.
     Why: Restarts, journal replay and competing create requests must preserve the tenant's memory boundary.
-    Args: registry and domain select the site, mode and count specify new settings or empty values on retry, and lock owns the maintenance lease.
+    Args: registry and domain select the site, mode and count are settings or empty on retry, lock owns maintenance and action limits apply or recovery.
     How: Mask cold starts with a temporary systemd condition, drain only this service, publish checked files and verify the effective limits and PHP response before committing.
     Returns: None after the selected generation serves. Drift or activation failure retains the journal for a same-settings retry.
     """
@@ -104,10 +104,16 @@ def resize(registry: Path, domain: str, mode: str, count: str, lock: Maintenance
         raise ValueError("Invalid private PHP resize identity or worker cap")
     h = paths(site, domain, registry)
     journal = h.pool.with_suffix(".conf.bak")
+    if action not in {"apply", "recover", "auto"}:
+        raise ValueError("Unknown resize action")
     if not os.path.lexists(journal):
+        if action == "recover":
+            raise ValueError("No pending resize.")
         prepare(h, journal, mode, count, lock)
         if not journal.exists():
             return
+    elif action == "apply":
+        raise ValueError("Recover the pending resize first.")
     if journal.is_symlink() or not journal.is_dir() or journal.stat().st_uid or journal.stat().st_mode & 0o077:
         raise ValueError(f"Unsafe private PHP resize journal: {journal}")
     record = json.loads(read_private_file(journal / "resize.json", 32768))
@@ -168,8 +174,8 @@ def resize(registry: Path, domain: str, mode: str, count: str, lock: Maintenance
 
 if __name__ == "__main__":
     try:
-        database, domain, mode, count = sys.argv[1:]
+        database, domain, mode, count, action = [*sys.argv[1:], "auto"] if len(sys.argv) == 5 else sys.argv[1:]
         with MaintenanceLock() as lease:
-            resize(Path(database), domain, mode, count, lease)
+            resize(Path(database), domain, mode, count, lease, action)
     except (KeyError, ValueError, RuntimeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f"Private PHP resize: {error}")

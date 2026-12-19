@@ -1599,6 +1599,7 @@ Check site:capacity before provisioning. Review watcher:status after changes.
 
 Commands:
   tui             Open the local management terminal (sites, health and PHP workers)
+  fleet           Manage the optional fleet controller, enrollment and permissions (see fleet --help)
   wp:create       Provision a site using an agency profile (or site:create)
   site:php        Switch a site to an installed PHP version (8.1 - 8.5)
   site:pool       Change one site PHP pool mode or worker cap
@@ -1730,6 +1731,10 @@ fi
 resolve_db_file
 
 case "$COMMAND" in
+    fleet)
+        shift
+        exec python3 -I "${LIB_DIR}/fleet.py" "$@"
+        ;;
     tui)
         if [[ $# == 2 && ( $2 == --help || $2 == -h ) ]]; then
             echo "Usage: sudo lsctl tui   Inspect sites and health, change PHP worker caps or recover a pending resize."

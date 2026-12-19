@@ -118,10 +118,10 @@ def reload_package(version: str, lease: MaintenanceLock) -> None:
     """Run the drain in a bounded transient unit with independent cleanup.
     Why: Even SIGKILL to the calling CLI or drain worker must release the original cgroup limit.
     Args: version is the package PHP series and lease owns host maintenance.
-    How: Pass the lease as standard input to systemd. ExecStopPost restores the limit if the worker cannot.
-    Returns: None after systemd confirms success. A rejected or incomplete drain raises.
+    How: Pass the lease through systemd, then wait up to 12 seconds for the same master to restore its title.
+    Returns: None after the unit succeeds and the master verifies. A changed or incomplete drain raises.
     """
-    master(version)
+    pid, _ = master(version)
     if lease.fd is None:
         raise ValueError("Expected a held maintenance lease")
     name = f"ls-placement-drain-{version}"
@@ -132,6 +132,20 @@ def reload_package(version: str, lease: MaintenanceLock) -> None:
                     "-p", f"ExecStopPost=/usr/bin/python3 -I {helper} restore {version}",
                     "--", "/usr/bin/python3", "-I", str(helper), "perform", version], stdin=lease.fd,
                    check=True, timeout=55)
+    # The old mappings disappear before FPM has initialized its new process title.
+    # Keep the lease, but let the transient unit restore fork credit before waiting.
+    deadline = time.monotonic() + 12
+    while True:
+        try:
+            current, _ = master(version)
+        except ValueError as error:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("PHP package master did not verify after reload") from error
+            time.sleep(0.05)
+            continue
+        if current != pid:
+            raise RuntimeError("PHP package master changed during reload")
+        return
 
 
 def needrestart(unit: str) -> int:

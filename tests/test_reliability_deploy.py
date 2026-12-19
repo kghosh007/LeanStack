@@ -259,6 +259,25 @@ class DeploymentTests(unittest.TestCase):
             deployment.restart_payload(directory, ROOT / "core/lib")
         self.assertEqual(custom.read_text(), "operator policy")
 
+    def test_package_drain_waits_for_same_master_after_reexec(self):
+        from maintenance import MaintenanceLock
+        from package_drain import reload_package
+
+        original = (71, self.root)
+        with MaintenanceLock() as lease, mock.patch("package_drain.master") as master, \
+                mock.patch("package_drain.subprocess.run") as run, mock.patch("package_drain.time.sleep") as sleep:
+            master.side_effect = [original, ValueError("re-executing"), original]
+            reload_package("8.5", lease)
+            sleep.assert_called_once()
+            run.assert_called_once()
+            master.side_effect = [original, (72, self.root)]
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                reload_package("8.5", lease)
+            master.side_effect = [original, ValueError("not ready")]
+            with mock.patch("package_drain.time.monotonic", side_effect=[0, 13]), self.assertRaises(TimeoutError):
+                reload_package("8.5", lease)
+            self.assertEqual(run.call_count, 3)
+
     def test_needrestart_only_drains_the_requested_master(self):
         from maintenance import MaintenanceLock
         from package_drain import needrestart

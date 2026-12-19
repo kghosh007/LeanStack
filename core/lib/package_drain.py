@@ -9,7 +9,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from maintenance import MaintenanceLock
+from maintenance import MaintenanceBusy, MaintenanceLock
 from recovery import read_private_file, write_operation
 
 
@@ -134,8 +134,53 @@ def reload_package(version: str, lease: MaintenanceLock) -> None:
                    check=True, timeout=55)
 
 
+def needrestart(unit: str) -> int:
+    """Refresh one stale PHP master without stopping its listener.
+    Why: Ubuntu library upgrades otherwise restart PHP during accepted checkout requests.
+    Args: unit is the exact basename selected by needrestart.
+    How: Validate the unit and configuration, drain under the host lease and check systemd after re-exec.
+    Returns: Zero on success, 75 on contention or one on failure. Never fall back to a stop or restart.
+    """
+    from deployment import php_restart_units
+    from php_pool import reload_shared_master
+    from shared_php import SharedPoolBusy
+
+    if unit not in php_restart_units():
+        raise ValueError("Unsupported PHP restart unit")
+    shared = unit.startswith("ls-shared-fpm@")
+    version = (unit.removeprefix("ls-shared-fpm@").removesuffix(".service") if shared
+               else unit.removeprefix("php").removesuffix("-fpm.service"))
+    master_dir = Path("/etc/php") / version / "fpm"
+    if shared:
+        master_dir /= "leanstack-shared"
+    try:
+        with MaintenanceLock() as lease:
+            subprocess.run([f"/usr/sbin/php-fpm{version}", "-t", "-y", str(master_dir / "php-fpm.conf")],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
+            if shared:
+                reload_shared_master(master_dir)
+            else:
+                reload_package(version, lease)
+            subprocess.run(["systemctl", "is-active", "--quiet", unit], check=True, timeout=10)
+    except (MaintenanceBusy, SharedPoolBusy):
+        print(f"Deferred {unit}: busy. Verify the next LeanStack update or retry the drain.", file=sys.stderr)
+        return 75
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"Drain failed for {unit} ({type(error).__name__}). Review PHP before retry.", file=sys.stderr)
+        return 1
+    print(f"Drained and reloaded {unit}")
+    return 0
+
+
 if __name__ == "__main__":
     action, series = sys.argv[1:]
+    if action == "needrestart":
+        import syslog
+        status = needrestart(series)
+        # Ubuntu needrestart can suppress hook output, including deferrals.
+        syslog.syslog(syslog.LOG_WARNING if status else syslog.LOG_INFO,
+                      f"LeanStack PHP drain {series} exit={status}")
+        sys.exit(status)
     if action == "restore":
         restore(series)
     elif action == "perform":

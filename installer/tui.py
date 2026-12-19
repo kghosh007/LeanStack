@@ -34,7 +34,7 @@ import mariadb_runtime
 from php_extensions import PHP_SERIES
 from maintenance import MaintenanceBusy, MaintenanceLock
 from deployment import (BACKGROUND_UNITS, background_activation_units, install_file, install_helpers, install_units, activate_units,
-                        verify_payload, preflight_cron_install, preflight_install_templates, source_revision)
+                        verify_payload, restart_payload, preflight_cron_install, preflight_install_templates, source_revision)
 from install_recovery import JOIN_ENV, InstallReceipt, installation, unit_details as query_unit
 
 
@@ -478,7 +478,13 @@ class LeanStackInstaller:
             return
         existing_cron = preflight_cron_install(Path(self.base_dir) / 'core', Path('/'))
         # Helpers must be complete before installing commands that import them.
-        install_helpers(os.path.join(self.base_dir, "core", "lib"), "/etc/lsctl/lib")
+        library = Path(self.base_dir) / "core/lib"
+        policies = restart_payload(Path("/etc/needrestart"), library)
+        install_helpers(library, "/etc/lsctl/lib")
+        for source, destination, mode in policies:
+            if not destination.exists():
+                install_file(source, destination, mode=mode)
+
         # Install all control plane binaries into /usr/local/bin
         legacy_names = {
             "cpctl", "cp-upgrade", "cp-gatekeeper", "cp-nginx-linter",

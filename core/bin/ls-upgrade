@@ -23,7 +23,7 @@ import time
 import argparse
 import json
 import importlib.util
-from contextlib import closing, nullcontext, contextmanager, suppress
+from contextlib import ExitStack, closing, nullcontext, contextmanager, suppress
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
 from pathlib import Path
@@ -673,6 +673,7 @@ class LeanStackUpgrader:
                  for target in helper_targets for name in deployment.HELPERS]
         items += [(entry, binary_target / entry.name, 0o755) for entry in sorted(Path(self.bin_dir).iterdir())
                   if entry.is_file() and not entry.is_symlink() and not entry.name.startswith(('.', 'cp-')) and entry.name != 'cpctl']
+        items.extend(deployment.restart_payload(rooted('/etc/needrestart'), Path(self.core_dir) / 'lib'))
         contents, sources, changes, before_files = {}, {}, {}, {}
         for source, destination, mode in items:
             if source.is_symlink() or not source.is_file() or destination.is_symlink():
@@ -1797,12 +1798,12 @@ innodb_flush_neighbors         = {flush_neighbors}
     def _verify_php_service(self, version: str, active: bool) -> bool:
         if not active:
             return True
-        service = f'php{version}-fpm'
-        for command in (['systemctl', '--no-ask-password', 'reload', service],
-                        ['systemctl', 'is-active', '--quiet', service]):
-            if subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode:
-                return False
-        return True
+        from package_drain import reload_package
+        try:
+            reload_package(version, self._held_lease())
+            return self._php_service_active(version)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
 
     # Publish versioned PHP configuration.
     # Why: Shared ini targets can conflict across SAPIs.
@@ -1908,6 +1909,8 @@ opcache.jit_hot_loop = 1
                         require_extensions(p_ver)
                         reloaded = True
 
+                if self.recovery_operation and self.recovery_operation.record.get("nightly_parent"):
+                    continue  # Patch extensions above, retain the admitted INI settings.
                 for target_sub in ["fpm", "cli"]:
                     conf_d = os.path.join(php_dir, target_sub, "conf.d")
                     if os.path.isdir(conf_d) and not self.dry_run:
@@ -2692,8 +2695,7 @@ www-data hard nofile 65535
             active = subprocess.run(['systemctl', '--no-ask-password', 'is-active', '--quiet', service], timeout=15)
             if active.returncode == 3:
                 continue
-            if active.returncode or subprocess.run(
-                    ['systemctl', '--no-ask-password', 'reload', service], timeout=30).returncode:
+            if active.returncode or not self._verify_php_service(version, True):
                 raise RuntimeError(f'Failed to refresh {service} for managed cron rollout')
 
     # Check the affected FPM configurations.
@@ -2844,7 +2846,7 @@ www-data hard nofile 65535
         """Deploy the shared WordPress runner before switching the host and dashboard callers."""
         from pathlib import Path
         deployment_helper()
-        from cron import QueueBusy, host_lock
+        from cron import BATCH_SECONDS, QueueBusy, host_lock
         root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
         sites = []
         if not self.dry_run and os.path.isfile(self.db_file):
@@ -2861,15 +2863,24 @@ www-data hard nofile 65535
             return deployed
         domains = ', '.join(site[0] for site in sites)
         try:
-            with host_lock(root):
+            # Cron has its own lock. Wait for one batch, never replay a partial rollout.
+            with ExitStack() as locks:
+                deadline = time.monotonic() + BATCH_SECONDS
+                while True:
+                    try:
+                        locks.enter_context(host_lock(root))
+                        break
+                    except QueueBusy:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError("Managed cron batch still active at deployment deadline") from None
+                        time.sleep(min(0.25, remaining))
                 files, vhosts, settings = self._plan_tenant_cron(root, sites)
                 if live_logs:
                     log_rules = self._plan_log_rotation(root, sites, vhosts, settings)
                     self._activate_cron_rollout(root, files, vhosts, settings, log_rules=log_rules)
                 else:
                     self._activate_cron_rollout(root, files, vhosts, settings)
-        except QueueBusy:
-            raise RuntimeError('Managed cron batch is active; wait for it to finish and retry rollout') from None
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f'ERROR: Managed cron rollout incomplete for {domains}. {error}', file=sys.stderr)
             raise
@@ -3611,7 +3622,8 @@ from           noreply@{domain}
                 for v_str in PHP_SERIES:
                     svc = f"php{v_str}-fpm"
                     if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                        subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                        if not self._verify_php_service(v_str, True):
+                            raise RuntimeError(f"Required PHP-FPM drain failed: {svc}")
                 self.log("PHP-FPM reloaded with updated socket permissions.", Colors.GREEN, prefix="  ✔")
             self.activate_background_units()
 
@@ -3992,7 +4004,7 @@ from           noreply@{domain}
             for v_str in PHP_SERIES:
                 svc = f"php{v_str}-fpm"
                 if subprocess.run(["systemctl", "--no-ask-password", "is-active", "--quiet", svc], check=False).returncode == 0:
-                    if subprocess.run(["systemctl", "--no-ask-password", "reload", svc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
+                    if not self._verify_php_service(v_str, True):
                         self.log(f"Required PHP-FPM reload failed: {svc}", Colors.RED, prefix="❌")
                         return False
             if self.recovery_operation is not None:
@@ -4507,15 +4519,22 @@ from           noreply@{domain}
         if not self.reconcile_angie_tls():
             return False
 
-        # 7. Hardware-Aware Auto-Tuning Reconciliation (MariaDB, Valkey, Angie, PHP OPcache, Kernel)
-        for stage, reconcile in (("MariaDB tuning", self.reconcile_mariadb_tuning),
-                                 ("Valkey tuning", self.reconcile_valkey_tuning),
-                                 ("Angie tuning", self.reconcile_angie_tuning),
-                                 ("PHP tuning", self.reconcile_php_opcache),
-                                 ("kernel tuning", self.reconcile_kernel_tuning)):
-            self.upgrade_stage = stage
-            if not reconcile():
+        # Nightly patches must not resize host services against existing tenant reservations.
+        if self.recovery_operation and self.recovery_operation.record.get("nightly_parent"):
+            from capacity import guard_tuning
+            self.record_recovery_stage("capacity verification")
+            guard_tuning(Path(os.environ.get("LEANSTACK_ROOT") or "/"), Path(self.db_file))
+            if not self.reconcile_php_opcache():
                 return False
+        else:
+            for stage, reconcile in (("MariaDB tuning", self.reconcile_mariadb_tuning),
+                                     ("Valkey tuning", self.reconcile_valkey_tuning),
+                                     ("Angie tuning", self.reconcile_angie_tuning),
+                                     ("PHP tuning", self.reconcile_php_opcache),
+                                     ("kernel tuning", self.reconcile_kernel_tuning)):
+                self.upgrade_stage = stage
+                if not reconcile():
+                    return False
 
         # 8. Tenant reconciliation
         self.upgrade_stage = "tenant reconciliation"

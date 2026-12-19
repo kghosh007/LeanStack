@@ -228,6 +228,61 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(deployment.source_revision(payload / "core"), "unknown")
         target = self.root / "host/etc/lsctl/lib"
         self.assertEqual({p.name for p in target.iterdir()}, set(HELPERS))
+        self.assert_restart_hooks()
+
+    def assert_restart_hooks(self):
+        from php_extensions import PHP_SERIES
+        directory = self.root / "host/etc/needrestart/restart.d"
+        policy = directory.parent / "conf.d/leanstack.conf"
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(policy.read_bytes(), (ROOT / "core/lib/needrestart.conf").read_bytes())
+        self.assertIn(r"qr(^(?:mariadb|valkey-server)\.service$)", policy.read_text())
+        names = {unit for version in PHP_SERIES for unit in
+                 (f"ls-shared-fpm@{version}.service", f"php{version}-fpm.service")}
+        self.assertEqual({p.name for p in directory.iterdir()}, names)
+        for path in directory.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(path.read_bytes(), (ROOT / "core/lib/needrestart.sh").read_bytes())
+
+    def test_restart_policy_rejects_linked_directories_and_operator_edits(self):
+        directory = self.root / "needrestart"
+        directory.mkdir(mode=0o755)
+        policy = directory / "conf.d"
+        policy.symlink_to(self.root)
+        with self.assertRaisesRegex(ValueError, "needrestart"):
+            deployment.restart_payload(directory, ROOT / "core/lib")
+        policy.unlink()
+        policy.mkdir(mode=0o755)
+        custom = policy / "leanstack.conf"
+        custom.write_text("operator policy")
+        with self.assertRaisesRegex(ValueError, "needrestart"):
+            deployment.restart_payload(directory, ROOT / "core/lib")
+        self.assertEqual(custom.read_text(), "operator policy")
+
+    def test_needrestart_only_drains_the_requested_master(self):
+        from maintenance import MaintenanceLock
+        from package_drain import needrestart
+        from shared_php import SharedPoolBusy
+        shared = "ls-shared-fpm@8.5.service"
+        with mock.patch("package_drain.subprocess.run") as run, \
+                mock.patch("php_pool.reload_shared_master") as drain, \
+                mock.patch("package_drain.reload_package") as package:
+            with self.assertRaises(ValueError):
+                needrestart("../" + shared)
+            with MaintenanceLock():
+                self.assertEqual(needrestart(shared), 75)
+            run.assert_not_called()
+            self.assertEqual(needrestart(shared), 0)
+            drain.assert_called_once_with(Path("/etc/php/8.5/fpm/leanstack-shared"))
+            package.assert_not_called()
+            drain.side_effect = SharedPoolBusy()
+            self.assertEqual(needrestart(shared), 75)
+            self.assertEqual(needrestart("php8.3-fpm.service"), 0)
+            package.assert_called_once_with("8.3", mock.ANY)
+            run.side_effect = subprocess.CalledProcessError(1, "php-fpm")
+            self.assertEqual(needrestart(shared), 1)
+            self.assertEqual(drain.call_count, 2)
+            self.assertFalse(any("restart" in call.args[0] for call in run.call_args_list))
 
     def test_real_upgrade_sync_installs_matching_helpers_and_binaries(self):
         payload = self.payload()
@@ -238,6 +293,12 @@ class DeploymentTests(unittest.TestCase):
         with MaintenanceLock() as lease:
             upgrader.maintenance_lock = lease
             self.assertTrue(upgrader.sync_binaries())
+            self.assert_restart_hooks()
+            hook = self.root / "host/etc/needrestart/restart.d/ls-shared-fpm@8.5.service"
+            hook.write_text("operator")
+            with self.assertRaisesRegex(ValueError, "needrestart"):
+                upgrader.sync_binaries()
+            self.assertEqual(hook.read_text(), "operator")
         for name in HELPERS:
             self.assertEqual((self.root / "host/etc/lsctl/lib" / name).read_bytes(),
                              (payload / "core/lib" / name).read_bytes())

@@ -80,6 +80,12 @@ class SystemdFileTests(unittest.TestCase):
         old = candidate.split(b'# Allow the candidate', 1)[0] + b'TimeoutSec=60\n'
         self.check_shipped_unit(name, candidate, old)
 
+    def test_cron_contention_is_a_clean_skip_for_the_shipped_service_only(self):
+        candidate = self.source.read_bytes()
+        self.assertEqual([line for line in candidate.splitlines() if line.startswith(b'SuccessExitStatus=')],
+                         [b'SuccessExitStatus=75'])
+        self.check_shipped_unit('cp-cron.service', candidate, candidate.replace(b'SuccessExitStatus=75\n', b''))
+
     def test_shipped_cron_timer_without_receipt(self):
         candidate = (self.source.parent / 'cp-cron.timer').read_bytes()
         self.check_shipped_unit('cp-cron.timer', candidate, candidate.replace(b'OnActiveSec=', b'OnBootSec='))
@@ -409,7 +415,8 @@ class SystemdActivationScopeTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
 
     def test_reload_without_publication_excludes_background_and_reports_guard_failure(self):
-        with mock.patch.object(self.upgrader, 'sanitize_cron_logs'), \
+        with mock.patch('package_drain.reload_package'), \
+             mock.patch.object(self.upgrader, 'sanitize_cron_logs'), \
              mock.patch.object(self.upgrader, 'reconcile_valkey_socket'), \
              mock.patch('os.geteuid', return_value=0), \
              mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:

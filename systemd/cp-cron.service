@@ -4,6 +4,7 @@ After=network.target mariadb.service valkey.service
 
 [Service]
 Type=oneshot
+SuccessExitStatus=75
 ExecStart=/usr/local/bin/ls-cron-queue
 WorkingDirectory=/tmp
 TimeoutSec=180

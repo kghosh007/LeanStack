@@ -218,7 +218,10 @@ update_leanstack_core() {
         "Read the failed stage in the upgrade log and operation record before retrying."
 }
 
-# 9. Post-Upgrade Verification
+# Verify the web services after the core stage has drained PHP.
+# Args: none.
+# Stdout: health, reload and recovery messages.
+# Returns: zero on success or the first failed check's status.
 post_upgrade_verification() {
     log "[VERIFY] Running post-upgrade configuration syntax test..."
     if type -P angie &>/dev/null; then
@@ -235,11 +238,12 @@ post_upgrade_verification() {
         local services svc
         services=$(systemctl list-units --type=service --state=running 'php*-fpm*' --no-legend --plain | awk '{print $1}') ||
             recovery_required "$?" "PHP-FPM service discovery" "Check the systemd service list before retrying." || return $?
+        # The core stage already drained the masters. A second raw reload can reset accepted work.
         for svc in $services; do
-            systemctl reload "$svc" || recovery_required "$?" "$svc reload" \
-                "Inspect journalctl -u $svc -n 50 for the reload failure." || return $?
+            systemctl is-active --quiet "$svc" || recovery_required "$?" "$svc health" \
+                "Inspect journalctl -u $svc -n 50 before retrying." || return $?
         done
-        log "[RELOAD] Active PHP-FPM pools reloaded."
+        log "[VERIFY] Active PHP-FPM services checked."
     fi
 
 }

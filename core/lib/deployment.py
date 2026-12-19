@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from recovery import ConfigurationRecord, ConfigTransaction, FileSignature, LinkSignature, OtherEntry, ManagerObservation, NativeBase, NativeInputs, NativeNode
 
 
-HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "deployment.py", "backup.py", "storage.py", "pitr_worker.py", "pitr_chain.py",
+HELPERS = ("db.py", "profiles.py", "maintenance.py", "maintenance.sh", "needrestart.sh", "needrestart.conf", "deployment.py", "backup.py", "storage.py", "pitr_worker.py", "pitr_chain.py",
            "recovery.py", "valkey.py", "capacity.py", "db_policy.py", "mariadb_runtime.py", "cron.py", "tenant_config.py", "log_rotation.py", "crowdsec.py", "health.py",
            "bridge_retirement.py", "tenant_file.py", "angie_tls.py", "tenant_grants.py", "php_extensions.py", "php_pool.py",
            "tenant_permissions.py", "shared_php.py", "tenant_fpm.py", "tenant_retirement.py", "tenant_resize.py", "tenant_switch.py", "tenant_promotion.py", "php_switch.py", "package_drain.py", "placement_migration.py")
@@ -29,6 +29,7 @@ REQUIRED_UNITS = (*BACKGROUND_UNITS, "cp-cron.service", "cp-cf-sync.service",
 SHARED_MASTER_UNIT = "ls-shared-fpm@.service"
 # Shipped units on hosts without a provenance receipt (efca226 and bb4e9b4).
 LEGACY_UNIT_DIGESTS = {
+    "cp-cron.service": "d93d7d2b3fb85b813c0a439cda361696dcca4bcf7d46e3b4d4be55da8882bd58",
     "cp-cron.timer": "a2e271725eed489e56a92b712de3b3222117db870afd6387949f5eadf8c163bb",
     "ls-watcher.timer": "92d93884f23a282a9a465e1978043386b4d0cbfd651b5d14604593532772882d",
     "ls-watcher.service": "ac9c54839070b171d651aa9c26dc6c5bc7566bd7cea22226211e37701fb043c2",
@@ -671,6 +672,51 @@ def install_angie_snippets(source: Path, destination: Path) -> None:
         install_file(snippet, target, 0o644)
 
 
+def php_restart_units() -> tuple[str, ...]:
+    """List the PHP services with a supported graceful drain.
+    Why: Ubuntu needrestart invokes hooks only by exact service name.
+    Args: None.
+    How: Expand both supported master layouts for each packaged PHP series.
+    Returns: A bounded tuple of systemd service names.
+    """
+    from php_extensions import PHP_SERIES
+    return tuple(unit for version in PHP_SERIES for unit in
+                 (f"ls-shared-fpm@{version}.service", f"php{version}-fpm.service"))
+
+
+def restart_files() -> dict[str, tuple[str, int]]:
+    """Inventory Ubuntu restart policies for installation, upgrade and recovery.
+    Why: Only PHP can drain and re-exec in place on a single host.
+    Args: None.
+    How: Map exact PHP service names and the stateful service policy to packaged files and modes.
+    Returns: Relative needrestart paths with source basenames and permissions.
+    """
+    return {"conf.d/leanstack.conf": ("needrestart.conf", 0o644),
+            **{f"restart.d/{unit}": ("needrestart.sh", 0o755) for unit in php_restart_units()}}
+
+
+def restart_payload(directory: Path, library: Path) -> list[tuple[Path, Path, int]]:
+    """Check ownership before publishing any root-executed restart policies.
+    Why: An operator's restart policy must never be overwritten or made executable.
+    Args: directory is the needrestart root and library contains the packaged policies.
+    How: Reject linked or writable directories and require exact, single-link installed copies.
+    Returns: Source, destination and mode tuples. Conflicts raise ValueError.
+    """
+    files = [(library / name, directory / relative, mode) for relative, (name, mode) in restart_files().items()]
+    for parent in {directory, *(target.parent for _, target, _ in files)}:
+        if (parent.resolve() != parent or (parent.exists() and
+                (not parent.is_dir() or parent.stat().st_uid != os.geteuid() or parent.stat().st_mode & 0o022))):
+            raise ValueError("Unsafe needrestart directory")
+    for source, path, mode in files:
+        if os.path.lexists(path):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != mode or info.st_size != source.stat().st_size
+                    or path.read_bytes() != source.read_bytes()):
+                raise ValueError(f"Review existing needrestart policy for {path.name}")
+    return files
+
+
 def install_helpers(source: Path | str, destination: Path | str) -> None:
     """Deploy the complete host helper set.
     Why: Missing dependencies must be discovered before overwriting helpers.
@@ -779,6 +825,7 @@ def control_payload_paths(source: Path | str, root: Path | str = "/") -> list[Pa
     commands = set(COMMANDS)
     commands.update(path.name for path in (source / "core/bin").iterdir() if path.is_file())
     paths.update(root / "usr/local/bin" / name for name in commands)
+    paths.update(root / "etc/needrestart" / name for name in restart_files())
     for directory in ("etc/lsctl/lib", "opt/leanstack/core/lib"):
         paths.update(root / directory / name for name in HELPERS)
     return sorted(paths)

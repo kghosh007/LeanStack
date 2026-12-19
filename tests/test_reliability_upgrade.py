@@ -369,6 +369,22 @@ class CoreUpgradeTests(unittest.TestCase):
         self.assertEqual(self.events[:4], ['preflight_check', 'create_upgrade_backup', 'begin_recovery', 'git_pull_latest'])
         self.assertEqual(self.events[-1], 'record_version')
 
+    def test_nightly_preserves_admitted_tuning_and_checks_capacity(self):
+        self.upgrader.recovery_operation = mock.Mock(record={"nightly_parent": 42})
+        with mock.patch("capacity.guard_tuning", return_value=True) as guard:
+            self.assertTrue(self.upgrader.run_upgrade())
+            guard.assert_called_once()
+            self.assertIn("reconcile_php_opcache", self.events)
+            self.assertNotIn("reconcile_mariadb_tuning", self.events)
+            self.assertNotIn("reconcile_valkey_tuning", self.events)
+            self.assertNotIn("reconcile_kernel_tuning", self.events)
+            self.assertNotIn("reconcile_angie_tuning", self.events)
+            self.assertIn("reload_services", self.events)
+            self.events.clear()
+            guard.side_effect = ValueError("unsafe")
+            self.assertFalse(self.upgrader.run_upgrade())
+            self.assertNotIn("record_version", self.events)
+
     def test_required_false_or_exception_stops_and_reports_stage(self):
         for method in ('preflight_check', 'reconcile_recommended_packages', 'configure_sury_php_repo',
                        'reconcile_angie_tls', 'reconcile_mariadb_tuning', 'reconcile_valkey_tuning',

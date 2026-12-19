@@ -957,13 +957,17 @@ class PHPConfigurationTests(unittest.TestCase):
                 recovery.validate_php_candidates(self.php, '8.5', {}, self.root)
 
     def test_inactive_fpm_is_not_started_and_active_reload_is_checked(self):
-        with mock.patch.object(self.module.subprocess, 'run') as run:
-            self.assertTrue(self.module.LeanStackUpgrader._verify_php_service(self.upgrader, '8.5', False))
-        run.assert_not_called()
-        for values in ([1], [0, 1], [0, 0]):
-            with mock.patch.object(self.module.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], value) for value in values]) as run:
-                self.assertEqual(self.module.LeanStackUpgrader._verify_php_service(self.upgrader, '8.5', True), values == [0, 0])
-                self.assertEqual(run.call_args.kwargs['timeout'], 30)
+        verify = self.module.LeanStackUpgrader._verify_php_service
+        with mock.patch("package_drain.reload_package") as drain:
+            self.assertTrue(verify(self.upgrader, '8.5', False))
+            drain.assert_not_called()
+            self.assertTrue(verify(self.upgrader, '8.5', True))
+            drain.assert_called_once_with('8.5', self.lock)
+            self._php_service_active.return_value = False
+            self.assertFalse(verify(self.upgrader, '8.5', True))
+            self._php_service_active.return_value = True
+            drain.side_effect = TimeoutError()
+            self.assertFalse(verify(self.upgrader, '8.5', True))
 
 
 class AngieCandidateViewTests(unittest.TestCase):

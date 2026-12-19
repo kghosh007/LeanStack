@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from deployment import COMMANDS, HELPERS, UNIT_ALIASES, unit_payload
+from deployment import COMMANDS, HELPERS, UNIT_ALIASES, restart_files, unit_payload
 from install_recovery import STATE, state_directory
 from maintenance import MaintenanceLock
 from recovery import read_private_file, write_operation
@@ -190,6 +190,7 @@ def control_paths(repo: Path) -> set[str]:
     templates = {f'etc/lsctl/templates/{path.name}' for path in (sources / 'templates').iterdir()}
     return templates | {f'usr/local/bin/{name}' for name in binaries | set(COMMANDS) | set(LEGACY_COMMANDS)} | {
         *(f'etc/lsctl/lib/{name}' for name in HELPERS),
+        *(f'etc/needrestart/{name}' for name in restart_files()),
         'etc/lsctl/profiles.yaml', 'etc/leanstack/version.json', 'etc/logrotate.d/leanstack',
         'var/log/lsctl', 'var/lib/lsctl', 'etc/cpctl', 'var/lib/cpctl', 'var/log/cpctl',
     }

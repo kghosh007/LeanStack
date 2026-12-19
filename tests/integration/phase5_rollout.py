@@ -114,6 +114,29 @@ server {{
         self.assertFalse((self.host_cache / 'cache-ttl.conf').exists())
         self.assertEqual(self.pool.read_text(), self.original_pool)
 
+    def test_upgrade_waits_only_before_publication(self):
+        lock = cron.host_lock(self.root)
+        lock.__enter__()
+        self.addCleanup(lock.__exit__, None, None, None)
+
+        def release(_seconds):
+            self.assert_unpublished()
+            lock.__exit__(None, None, None)
+
+        with mock.patch("time.sleep", side_effect=release) as wait, \
+                mock.patch.object(self.upgrader, "_sync_control_payload", return_value=True) as publish:
+            self.assertTrue(self.upgrader.sync_binaries())
+        wait.assert_called_once()
+        publish.assert_called_once()
+
+    def test_busy_cron_deadline_keeps_payload_untouched(self):
+        with cron.host_lock(self.root), mock.patch("time.monotonic", side_effect=[0, cron.BATCH_SECONDS]), \
+                mock.patch.object(self.upgrader, "_sync_control_payload") as publish, \
+                self.assertRaisesRegex(RuntimeError, "cron batch"):
+            self.upgrader.sync_binaries()
+        publish.assert_not_called()
+        self.assert_unpublished()
+
     def test_install_keeps_host_lock_and_leaves_absent_bridge_retired(self) -> None:
         """Require the complete independent MU payload before switching callers."""
         calls, writer = [], deployment.publish_cron_tenant_file

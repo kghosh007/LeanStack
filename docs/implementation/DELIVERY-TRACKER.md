@@ -6,9 +6,9 @@
 
 **HO-03 passed on Ubuntu 24.04 amd64.** All nine PHP lifecycle checks passed, including the combined installed create, resize, refusal, rollback and version switch. [Combined result](evidence/HO-03.md#combined-installed-php-lifecycle) · [Gate 5 checklist](#shared-placement-acceptance-checklist)
 
-**Progress on 19 December 2026.** 49 of 53 tasks are complete within their recorded scope. The fleet API, fleet transport, management PWA and native mobile client remain. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
+**Progress on 19 December 2026.** 50 of 53 tasks are complete within their recorded scope. Fleet transport, the management PWA and the native mobile client remain. Count each task once. Report the numerator and denominator with each milestone, along with the completed and remaining checks for the active outcome. Retain any qualification limits in the evidence row.
 
-The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. FL-01 is ready. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
+The original local CLI batch is **20/20** and alignment is **7/7**. The [root plan](../../plan.md#alignment-work-in-execution-order) records each gate and its acceptance evidence. The [installed terminal](evidence/UI-01.md) passed four of four comparisons. The [fleet controller](evidence/FL-01.md) passed six of six contract tests. FL-02 is ready. [Source audit](../audits/2026-12-06/PRODUCT-ALIGNMENT.md)
 
 **Gate 7 passed on 19 December 2026.** [All eight installed stages and the release review](evidence/Gate-7.md#release-candidate-ced73a9) passed at `ced73a9` on Ubuntu 24.04 amd64. The local tag `benchmark/webyne-ced73a9` freezes this candidate. Webyne remains unarmed. Public release is pending. Overall delivery was **48/53** at Gate 7.
 
@@ -227,8 +227,8 @@ Recovery and release evidence belongs to the specific candidate and environment.
 | ID | State | Owner | Requires | Delivery and evidence to close |
 | --- | --- | --- | --- | --- |
 | UI-01 | Done on Ubuntu 24.04 amd64 | Management TUI | HO-06, WP-03, QA-04 | At `f4126a6`, both aliases matched CLI reads, worker changes, contention and interrupted recovery. The installer dry run passed. [Installed evidence](evidence/UI-01.md) |
-| FL-01 | Ready | Fleet API | UI-01 | Deliver versioned host/site/action scopes, host enrollment, identity, revocation, capability discovery and redacted operation status. Verify multi-tenant agency/enterprise delegation, stale host status and offline local CLI access. |
-| FL-02 | Later | Fleet transport | FL-01 | Add SSH and agent transports for the same typed actions. Exercise host identity checks, mixed versions, lost acknowledgements and retry by operation ID with exactly one applied change. |
+| FL-01 | Done on Ubuntu 24.04 amd64 | Fleet API | UI-01 | At `c12a308`, two simulated host identities passed enrollment, capability and scope checks, rotation, revocation, stale status and redacted operation readback. Both installed CLI names worked offline. [Evidence](evidence/FL-01.md) |
+| FL-02 | Ready | Fleet transport | FL-01 | Add SSH and agent transports for the same typed actions. Exercise host identity checks, mixed versions, lost acknowledgements and retry by operation ID with exactly one applied change. |
 | UI-02 | Later | PWA | FL-02 | Manage two hosts through the versioned fleet API. Verify site-scoped permissions, pending status on disconnect, reconnect and audit readback. |
 | UI-03 | Later | Native mobile | FL-02 | Ship each selected mobile platform against the same API. Verify device revocation, scoped status, retry, audit readback and protection of local credentials. |
 

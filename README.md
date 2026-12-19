@@ -181,6 +181,8 @@ The tuning engine (`installer/probe.py` and `lsctl sys:tune`) probes host hardwa
 
 Run `sudo lsctl tui` in a local or SSH terminal. Select a site by registration ID to check health, inspect PHP placement, set a worker cap or recover an interrupted resize. [Terminal controls and recovery](docs/OPERATIONS_MANUAL.md#local-management-terminal)
 
+The optional [fleet API](docs/FLEET_API.md) supports pinned host enrollment, scoped delegation, revocation and operation status. Use `lsctl fleet --help` for controller administration. Installation leaves the controller disabled. Remote execution is a separate milestone.
+
 ### 1. Provision a New WordPress Site
 ```bash
 sudo lsctl wp:create \

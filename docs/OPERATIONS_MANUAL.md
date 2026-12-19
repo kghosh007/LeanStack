@@ -166,6 +166,10 @@ Dry-run needs an existing local payload and Python, with no package installation
 
 Use `lsctl` for new scripts. The compatibility wrapper `cpctl` accepts the same commands. Run `lsctl --help` for the command list.
 
+### Optional fleet controller
+
+The [fleet API guide](FLEET_API.md) covers private startup, host and operator credentials, site grants, delegation, rotation and revocation. Use `lsctl fleet status OPERATION_ID` under the controller account for incident review. A claim records delivery to an authenticated identity. Verify the actual host state before repeating an uncertain change. The local commands and terminal remain available when the controller is offline.
+
 ### Local management terminal
 
 Open `sudo lsctl tui` or `sudo cpctl tui` in a terminal on the host. For SSH, allocate a terminal with `ssh -t`. The menu uses the installed CLI and requires administrative privileges. It has no background service or network listener. For unattended work, call the underlying commands directly.

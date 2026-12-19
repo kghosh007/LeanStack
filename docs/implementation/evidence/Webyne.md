@@ -194,12 +194,165 @@ Webyne was disarmed after checkout. The restricted relay was scheduled
 to expire at 03:43 UTC on 19 December. DNS and provider rules persist
 after expiry. Revalidate the relay before any new run.
 
-## Next checks
+## Concurrent comparisons on 19 December 2026
 
-No concurrent CDN workload ran. Verify each provider's testing conditions
-and available quotas before increasing traffic. Review the
-[Gcore service terms](https://gcore.com/legal) and
-[billing limits](https://docs.gcore.com/cdn/how-the-cdn-service-and-its-additional-options-are-billed).
-Keep the per-IP limit active. For the direct comparison, add intermediate
-steps between 10 and 50 users to the driver and verify each step against
-healthy cron, gateway logs and fresh order counts before advancing.
+All 10,273 HTTP requests succeeded in 8 completed runs. All 397 new
+acknowledgements matched distinct durable orders within their own tenants.
+[Per-request results](Webyne-requests.csv) include counts, hit counts,
+minimum, mean, median, p90, p95, p99 and maximum. No order IDs or
+customer fields are included.
+
+### Page and order latency
+
+All times below are **p95 in milliseconds** across the complete run.
+Home and shop include both hits and misses. Cart and checkout always
+remained private. Turning off the page cache left the object cache on.
+Checkout GET loads the form. Order POST submits the synthetic purchase.
+These HTTP timings exclude DNS, connection setup, assets, rendering and
+think time. The two checkout percentiles cannot be added to derive a
+journey percentile.
+
+| Route | Users | Home | Shop | Add to cart | Cart API | Checkout page | Order POST |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct cached | 20 | 10.4 | 13.0 | 292.1 | 174.9 | 365.5 | 615.9 |
+| Direct uncached | 20 | 852.3 | 825.1 | 768.4 | 662.5 | 711.1 | 1,110.4 |
+| Cloudflare | 20 | 19.1 | 18.5 | 1,791.7 | 1,819.5 | 1,783.3 | 1,859.7 |
+| Gcore | 20 | 462.3 | 332.2 | 3,981.0 | 1,984.3 | 2,254.1 | 2,069.5 |
+| Direct cached | 30 | 11.2 | 13.3 | 363.3 | 284.2 | 383.9 | 702.2 |
+| Direct uncached | 30 | 1,701.0 | 1,751.2 | 1,612.6 | 1,606.4 | 1,740.5 | 1,870.7 |
+| Direct cached | 40 | 10.4 | 13.2 | 458.5 | 417.3 | 490.8 | 747.7 |
+| Direct uncached | 40 | 2,693.4 | 2,758.5 | 2,665.4 | 2,628.3 | 2,632.7 | 2,933.5 |
+
+### Throughput and caching
+
+The hit columns show hits over eligible requests for that page. Aggregate
+HTTP counts include the initial cart check and one or two home probes.
+Named page metrics exclude setup. Each iteration visited both public pages.
+
+| Route | Users | Iterations | HTTP | HTTP/s | Home hits | Shop hits | Orders | Origin HTTP |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct cached | 20 | 424 | 1109 | 7.61 | 424/424 | 424/424 | 43 | 1109 |
+| Direct uncached | 20 | 366 | 956 | 6.66 | 0/366 | 0/366 | 37 | 956 |
+| Cloudflare | 20 | 392 | 1027 | 6.80 | 390/392 | 389/392 | 40 | 247 |
+| Gcore | 20 | 344 | 901 | 5.83 | 338/344 | 340/344 | 35 | 222 |
+| Direct cached | 30 | 649 | 1691 | 12.00 | 649/649 | 649/649 | 65 | 1691 |
+| Direct uncached | 30 | 437 | 1140 | 8.11 | 0/437 | 0/437 | 44 | 1140 |
+| Direct cached | 40 | 863 | 2251 | 15.47 | 863/863 | 863/863 | 87 | 2251 |
+| Direct uncached | 40 | 460 | 1198 | 8.40 | 0/460 | 0/460 | 46 | 1198 |
+
+The restricted gateway logged 6 public fetches, 201 private GETs and 40
+POSTs for Cloudflare. Gcore had 11 public fetches, 176 private GETs and 35
+POSTs. Every private GET had origin BYPASS. The POSTs matched both the
+tenant access logs and the database. The public fetch counts include
+setup probes. Cache status came from the relevant edge on CDN routes.
+
+### Resource pressure
+
+Guest figures use seconds 40 to 115 of each run, within the 90-second hold.
+CPU is the non-idle share across three virtual CPUs. PHP memory is peak
+sampled proportional set size across PHP-FPM processes. Queue counts are
+one-second samples with a non-empty tenant socket queue over samples taken.
+The first two runs predated queue sampling. Generator CPU is the largest
+30-second average sampled every ten seconds across the whole run.
+
+| Route | Users | Guest CPU | PHP MiB | Queued samples | Peak waiting | Generator CPU | k6 peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct cached | 20 | 20.9% | 176.3 | n/a | n/a | 14.2% | 29.6 |
+| Direct uncached | 20 | 61.5% | 175.5 | n/a | n/a | 9.8% | 28.3 |
+| Cloudflare | 20 | 56.4% | 222.1 | 37/75 | 5 | 14.1% | 29.2 |
+| Gcore | 20 | 53.0% | 220.7 | 17/74 | 3 | 14.6% | 28.5 |
+| Direct cached | 30 | 30.3% | 176.6 | 6/74 | 3 | 15.0% | 35.9 |
+| Direct uncached | 30 | 70.2% | 175.4 | 74/74 | 15 | 15.0% | 33.8 |
+| Direct cached | 40 | 37.9% | 176.5 | 12/74 | 3 | 17.8% | 43.0 |
+| Direct uncached | 40 | 70.4% | 175.5 | 74/74 | 24 | 14.4% | 41.3 |
+
+PHP-FPM logged the two-child limit on each tested tenant. Across the
+measurement intervals the guest retained at least 10,637 MiB available
+and Webyne retained at least 6,592 MiB. There were no OOM kills or new slow
+SQL reports. All 23 observed scheduled cron batches visited four tenants
+without failures, deferrals, busy skips or timeouts.
+
+### Method and limits
+
+- The installed runtime stayed at `ced73a9`. The comparison driver at
+  `47e18e1` had SHA-256
+  `20c921bc676983b04cbf04e2b6ce2b92238a95f698779faafce0ea8be022c566`.
+  All 21 isolated k6 HTTPS cases passed. Inspection accepted 20, 30 and
+  40 users and rejected 41. The [short profile](../../../tests/integration/load/README.md#short-concurrent-comparisons)
+  ran once per row in table order. These are separate closed-loop trials.
+  Eight of ten iterations browsed only, one abandoned a cart and one
+  checked out. The pauses between actions were randomized from two to
+  six seconds. Slower responses reduce completed iterations at a fixed
+  number of active users.
+- Each run ramped from one user for 30 seconds, held for 90 and ramped
+  down for 15. In-flight sessions could finish. Prometheus confirmed
+  the target during the hold. The 10-user five-minute holds above use
+  a different window. Small checkout samples make p99 sensitive to a
+  single slow request. There was no simultaneous checkout burst.
+- The temporary HAProxy listener admitted Webyne for the two direct
+  hostnames and the matching CDN ranges for the other two. Both
+  published IPv4 lists matched after CIDR aggregation. Outside Webyne,
+  direct origin TLS failed for all four names and both edges returned
+  403. HTTPS validation, existing rate limits and cache safety checks
+  stayed on. No public DNS, provider or runtime settings were changed.
+- [Cloudflare terms, section 2.2.2](https://www.cloudflare.com/terms/)
+  cover benchmarking. [Gcore terms](https://gcore.com/legal) restrict
+  excessive loads. Gcore Free showed 0% of included traffic and requests
+  used before this check. See [pricing](https://gcore.com/pricing/edge-network)
+  and [billing limits](https://docs.gcore.com/cdn/how-the-cdn-service-and-its-additional-options-are-billed).
+  Only the two customer-owned storefronts received the bounded 20-user
+  CDN comparison. No provider infrastructure or protection service was
+  targeted. Check conditions again before any larger workload.
+- The Cloudflare launcher reported a local shell error after the remote
+  check. The cached 30-user monitoring connection ended before receipt
+  collection. Both remote services exited successfully. The original
+  invocation IDs, summaries, holds and logs were independently checked.
+  No checkout was replayed. Tenant access logs were read again after the
+  one-minute buffer flush. Each step validated all orders using the
+  product, quantity, price and status checks above. Only the target
+  tenant gained rows.
+
+- The 30-user uncached run had one trailing unset systemd memory
+  reading after k6 exited. The peak uses 69 numeric samples. Every
+  run had 16 or 17 active-user samples inside the hold, all at the
+  requested level. No HTTP 429 occurred in these eight runs.
+
+### Findings and next measurement
+
+At 40 users, the cached home p95 stayed near 10 ms. The uncached home
+p95 rose to 2.69 seconds. Moving from 30 to 40 users increased uncached
+throughput by only 3.5% while the PHP queue stayed non-empty throughout
+both sampled holds. The uncached order POST p95 increased by 57%.
+The queue and worker warnings make the two-worker pool the first
+constraint to investigate. Spare host memory alone does not establish
+that another worker fits the admission budget.
+
+The two CDNs reduced the number of requests reaching the origin by
+about 75% at 20 users. Both had slower private requests than the direct
+cached route from Webyne. The CDN paths also crossed a separate SSH
+tunnel and a TLS gateway in the guest. The direct paths used the guest
+port forward. The results measure those combined paths from one location.
+They cannot isolate provider overhead or predict other regions.
+
+Keep the candidate frozen. On a separate copy, check capacity first and
+compare the same mix at two and three PHP workers if admitted. Record the
+PHP queue and gateway upstream times. Run a direct control through the
+same gateway to separate relay cost from the CDN path. Retain the per-IP
+limiter. The earlier 50-user ramp remains a stop. These short runs do
+not establish 1,000-user capacity or the maximum safe concurrency.
+
+### Evidence and cleanup
+
+Final order counts were 320, 196, 41 and 36. All 593 rows passed
+validation, including the 196 pre-existing fixtures. The original
+snapshots and the new private manifests passed readback.
+
+- Guest, 127 files, SHA-256
+  `137b9b1bb467dbf74cdd944170be5a497abfdee6ffde454233a1509fc8e24334`
+- Webyne, 80 files, SHA-256
+  `53c460945a4d005a0cd705b46b6f86b56c205fcef0157136733241c297bb0881`
+
+At 02:15 UTC Webyne was inactive with no approval file. The temporary
+listener, tunnel and gateway were stopped. The origin had no listeners
+on ports 80 or 443. Both CDNs still returned 403 outside Webyne. DNS
+and edge restrictions remain in place. The isolated guest stayed up.

@@ -168,7 +168,9 @@ Use `lsctl` for new scripts. The compatibility wrapper `cpctl` accepts the same 
 
 ### Optional fleet controller
 
-The [fleet API guide](FLEET_API.md) covers private startup, host and operator credentials, site grants, delegation, rotation and revocation. Use `lsctl fleet status OPERATION_ID` under the controller account for incident review. A claim records delivery to an authenticated identity. Verify the actual host state before repeating an uncertain change. The local commands and terminal remain available when the controller is offline.
+The [fleet API guide](FLEET_API.md) covers private startup, credentials, site grants and revocation. [Configure SSH or the HTTPS agent](FLEET_API.md#deliver-one-operation) to run one authorized operation per invocation. The local commands and terminal remain available when the controller is offline.
+
+After a disconnect, run `lsctl fleet status OPERATION_ID` under the controller account. For a running operation, repeat the transport command with `--operation OPERATION_ID`. If the result is `review`, inspect placement and any pending resize on the host before authorizing another change. [Recovery procedure](FLEET_API.md#recover-a-lost-reply)
 
 ### Local management terminal
 

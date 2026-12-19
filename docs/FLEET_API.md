@@ -9,7 +9,9 @@ The API authorizes requests and stores results. A separate SSH command or
 outbound HTTPS agent delivers the work. Both use the same installed worker
 for `watcher:status` and `site:pool`. No API field accepts a shell command.
 Operators can use the [private management PWA](#private-management-pwa)
-to submit requests and read their results.
+or the [native Android client](../mobile/android/README.md) to submit
+requests and read their results. Enroll each phone separately so that
+revoking one device leaves other operators and hosts connected.
 
 ## Start a private controller
 

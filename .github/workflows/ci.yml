@@ -41,6 +41,11 @@ jobs:
           fi
           bash devtools/check-changes.sh "$BASE"
           git diff --check "$BASE"
+      - name: Compile the unsigned Android client
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash mobile/android/build.sh "$RUNNER_TEMP/leanstack-android"
 
   discovery:
     name: Full Python discovery

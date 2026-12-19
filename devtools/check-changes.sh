@@ -9,7 +9,7 @@ export MYPYPATH="$PWD/core/lib"
 export MYPY_CACHE_DIR="$scratch/mypy"
 
 # Keep NUL delimiters through selection. A renamed source is checked as a new file.
-scope=(core installer scripts tests site devtools install.sh update.sh ':(top,glob)*.py')
+scope=(core installer mobile scripts tests site devtools install.sh update.sh ':(top,glob)*.py')
 git diff --no-renames --diff-filter=ACMT --name-only -z "$base" -- "${scope[@]}" >"$scratch/paths"
 git ls-files -z --others --exclude-standard -- "${scope[@]}" >>"$scratch/paths"
 python_files=()

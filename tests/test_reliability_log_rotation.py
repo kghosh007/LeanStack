@@ -1,6 +1,7 @@
 """Logrotate policy publication and managed-path regressions."""
 
 import gzip
+import io
 import os
 from pathlib import Path
 import pwd
@@ -72,6 +73,64 @@ class LogrotatePolicyTests(unittest.TestCase):
                 logs.publish(self.root, changes)
         self.assertEqual(list(self.rules.iterdir()), [])
 
+    def test_skipped_host_rule_is_not_covered_by_site_rule(self):
+        self.config.write_text(f'taboopat + leanstack\ninclude {self.rules}\n')
+        changes = {logs.HOST_RULE: logs.host_rule(self.root),
+                   'leanstack-site-test': logs.HEADER + logs.block([self.host_logs / 'app.log'], '')}
+        with self.assertRaisesRegex(ValueError, r'logrotate skipped leanstack\.'):
+            logs.publish(self.root, changes)
+        self.assertEqual(list(self.rules.iterdir()), [])
+
+    def test_operator_byte_edits_are_preserved(self):
+        logs.install_host(self.root)
+        path = self.rules / logs.HOST_RULE
+        original = path.read_bytes()
+        for edited in (original.replace(b'\n', b'\r\n'), original + b'\xff'):
+            with self.subTest(suffix=edited[-3:]):
+                path.write_bytes(edited)
+                with self.assertRaises(ValueError):
+                    logs.publish(self.root, {logs.HOST_RULE: None})
+                self.assertEqual(path.read_bytes(), edited)
+
+    def test_rollback_restores_replaced_and_removed_rules_before_retry(self):
+        host = logs.host_rule(self.root) + '# café\n'
+        site = logs.HEADER + logs.block([self.host_logs / 'app.log'], '')
+        old, new = 'leanstack-site-before', 'leanstack-site-after'
+        logs.publish(self.root, {logs.HOST_RULE: host, old: site})
+        before = {p.name: p.read_bytes() for p in self.rules.iterdir()}
+        changes = {logs.HOST_RULE: host.replace('16M', '20M'), old: None, new: site}
+        logs.publish(self.root, changes, check=True)
+        self.assertEqual({p.name: p.read_bytes() for p in self.rules.iterdir()}, before)
+        install = logs.install_file
+
+        def fail_after_rename(source, target, **kwargs):
+            install(source, target, **kwargs)
+            if target.name == new:
+                raise OSError('post-install verification failed')
+
+        with mock.patch.object(logs, 'install_file', side_effect=fail_after_rename):
+            with self.assertRaisesRegex(OSError, 'post-install'):
+                logs.publish(self.root, changes)
+        self.assertEqual({p.name: p.read_bytes() for p in self.rules.iterdir()}, before)
+        logs.publish(self.root, changes)
+        self.assertFalse((self.rules / old).exists())
+        self.assertEqual((self.rules / new).read_bytes(), before[old])
+        self.assertIn(b'maxsize 20M', (self.rules / logs.HOST_RULE).read_bytes())
+
+    def test_recovery_does_not_overwrite_intervening_policy(self):
+        path = self.rules / logs.HOST_RULE
+        replacement = logs._seal(logs.host_rule(self.root).replace('16M', '20M'))
+
+        def fail_with_intervening_change(source, target, **kwargs):
+            target.write_text(replacement)
+            raise OSError('verification failed')
+
+        with mock.patch.object(logs, 'install_file', side_effect=fail_with_intervening_change):
+            with self.assertRaisesRegex(ValueError, 'changed during recovery') as failure:
+                logs.install_host(self.root)
+        self.assertIsInstance(failure.exception.__cause__, OSError)
+        self.assertEqual(path.read_text(), replacement)
+
     def test_size_count_and_future_writes(self):
         writer = self.host_logs / 'watcher.log'
         other = writer.with_name('operator.log')
@@ -117,6 +176,26 @@ class LogrotatePolicyTests(unittest.TestCase):
         self.assertNotIn('*', rule)
         for name in logs.APP_FILES:
             self.assertIn(str(self.root / 'home' / user / 'logs' / name), rule)
+
+
+class LogWriterTests(unittest.TestCase):
+    def test_scheduler_warning_handles_text_bytes_and_missing_output(self):
+        for output, status in (('inactive\n', 'inactive'), (b'failed\n', 'failed'), (None, 'unknown')):
+            error = subprocess.CalledProcessError(3, 'systemctl', output=output)
+            with self.subTest(output=output), mock.patch.object(logs, '_systemctl', side_effect=error):
+                with mock.patch.object(sys, 'stderr', new_callable=io.StringIO) as stderr:
+                    logs.report_schedule()
+                self.assertIn(f'logrotate.timer is {status}.', stderr.getvalue())
+
+    def test_exited_worker_is_tolerated_but_missing_master_stops_reopen(self):
+        tree = Path('/var/log/lsctl/sites')
+        archive = tree / 'shop/access.log.1'
+        with mock.patch.object(Path, 'read_text', return_value='42 43'):
+            with mock.patch.object(logs, '_process_logs', side_effect=[iter(()), FileNotFoundError(), iter([archive])]):
+                self.assertEqual(list(logs._writer_fds(41, tree)), [archive])
+            with mock.patch.object(logs, '_process_logs', side_effect=FileNotFoundError):
+                with self.assertRaises(FileNotFoundError):
+                    logs._has_archive(41, tree)
 
 
 class LogPathMigrationTests(unittest.TestCase):

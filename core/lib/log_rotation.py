@@ -1,6 +1,8 @@
 """Publish LeanStack logrotate rules and verify Angie has released rotated logs."""
 
 import argparse
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import suppress
 import grp
 import hashlib
 import os
@@ -40,13 +42,25 @@ POLICY = """    weekly
 """
 
 
-def block(paths, settings):
-    """Render one native logrotate stanza."""
+def block(paths: Iterable[Path], settings: str) -> str:
+    """Render one native logrotate stanza.
+
+    Why: Each writer needs the same retention and rename policy.
+    Args: paths supplies managed log names and settings adds trusted directives.
+    How: Join paths in input order and append the shared policy and writer settings.
+    Returns: One unsealed stanza, including its final newline.
+    """
     return ' '.join(map(str, paths)) + ' {\n' + POLICY + settings + '}\n'
 
 
-def host_rule(root, *, valkey=False):
-    """Cover host writers and root-owned daemon log paths."""
+def host_rule(root: Path, *, valkey: bool = False) -> str:
+    """Cover host writers and root-owned daemon log paths.
+
+    Why: Angie must release old descriptors before archives can be compressed.
+    Args: root anchors host paths and valkey includes the unclaimed cache log when true.
+    How: Group writers by identity and attach preflight and reopen hooks to Angie.
+    Returns: The complete host rule body without its ownership seal.
+    """
     log_dir = root / LOG_ROOT.relative_to('/')
     sites = log_dir / 'sites/*'
     helper = root / 'etc/lsctl/lib/log_rotation.py'
@@ -66,8 +80,14 @@ def host_rule(root, *, valkey=False):
     return HEADER + controls + fpm + angie + cache
 
 
-def account_identity(user):
-    """Resolve a registered site account and its private group."""
+def account_identity(user: str) -> pwd.struct_passwd:
+    """Resolve a registered site account and its private group.
+
+    Why: A shared group could expose another site's logs.
+    Args: user is the registered local login, at most 31 characters.
+    How: Check login syntax, UID, home and membership of the matching primary group.
+    Returns: The account record. Missing or unsuitable identities raise KeyError or ValueError.
+    """
     if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', user):
         raise ValueError(f'Invalid site account: {user!r}')
     account = pwd.getpwnam(user)
@@ -78,13 +98,26 @@ def account_identity(user):
     return account
 
 
-def site_rule(root, user):
-    """Run rotation of application logs under the site's own identity."""
+def site_rule(root: Path, user: str) -> str:
+    """Run rotation of application logs under the site's own identity.
+
+    Why: Rotation in a tenant home must run under that tenant's identity.
+    Args: root anchors host paths and user names the verified private account and group.
+    How: List only managed filenames and set rotation and creation identities.
+    Returns: The site rule body without its ownership seal.
+    """
     home = root / 'home' / user / 'logs'
     return HEADER + block((home / name for name in APP_FILES), f'    su {user} {user}\n    create 0640 {user} {user}\n')
 
 
-def _debug(config):
+def _debug(config: Path) -> tuple[int, str]:
+    """Parse a configuration with native logrotate.
+
+    Why: Validation must not rotate logs or advance scheduler state.
+    Args: config points to the complete live or staged configuration.
+    How: Run in debug mode with a null state file and a 30 second timeout.
+    Returns: The exit status and diagnostic text. Missing tools or launch failures propagate.
+    """
     if not shutil.which('logrotate'):
         raise ValueError('Install the Ubuntu logrotate package and retry')
     run = subprocess.run(['logrotate', '--debug', '--state', '/dev/null', str(config)],
@@ -92,7 +125,14 @@ def _debug(config):
     return run.returncode, run.stderr
 
 
-def _validate(root, changes, temporary):
+def _validate(root: Path, changes: Mapping[str, str | None], temporary: Path) -> None:
+    """Validate the combined configuration before any rule changes.
+
+    Why: Operator rules may overlap a managed log or exclude a managed file.
+    Args: root anchors the host, changes maps names to sealed text or None for removal, and temporary is private staging.
+    How: Substitute one shadow include and require the parser to acknowledge each staged rule.
+    Returns: None. Invalid includes, rejected policies and skipped files raise ValueError.
+    """
     config = root / CONFIG
     # Keep operator includes and ordering. Replace only the standard include in the parser view.
     canonical = root / RULES
@@ -100,7 +140,7 @@ def _validate(root, changes, temporary):
     include = r'(?m)^([ \t]*include[ \t]+)' + re.escape(str(canonical)) + r'([ \t]*(?:#.*)?$)'
     shadow = temporary / 'rules'
     shadow.mkdir()
-    altered, count = re.subn(include, lambda match: match[1] + str(shadow) + match[2], text)
+    altered, count = re.compile(include).subn(lambda match: f'{match[1]}{shadow}{match[2]}', text)
     if count != 1:
         raise ValueError(f'Expected one include for {canonical} in {config}')
     for path in canonical.iterdir():
@@ -108,36 +148,59 @@ def _validate(root, changes, temporary):
             (shadow / path.name).symlink_to(path)
     for name, content in changes.items():
         if content is not None:
-            (shadow / name).write_text(content)
+            (shadow / name).write_text(content, encoding='utf-8')
     candidate = temporary / 'logrotate.conf'
     candidate.write_text(altered)
     code, detail = _debug(candidate)
     if code:
         errors = '\n'.join(line for line in detail.splitlines() if 'error:' in line.lower())
         raise ValueError(f'logrotate rejected the policy alongside {config}: {errors or detail[-500:]}')
+    accepted = {line for line in detail.splitlines() if line.startswith('reading config file ')}
     for name, content in changes.items():
-        if content is not None and f'reading config file {name}' not in detail:
+        if content is not None and f'reading config file {name}' not in accepted:
             raise ValueError(f'logrotate skipped {name}. Check include rules in {config}')
 
 
-def _owned_rule(path):
+def _owned_rule(path: Path) -> str:
+    """Read an unchanged managed rule.
+
+    Why: Replacement and recovery must preserve operator edits, including line endings.
+    Args: path identifies an existing rule in the host policy directory.
+    How: Check type, ownership and permissions, then verify the seal without newline translation.
+    Returns: Exact sealed UTF-8 text. Unsafe or changed rules raise ValueError.
+    """
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
             or info.st_mode & 0o022):
         raise ValueError(f'Preserve operator rule {path}. Review the overlapping log policy')
-    content = path.read_text()
+    content = path.read_bytes().decode('utf-8')
     body, separator, _ = content.rpartition(SEAL)
     if not separator or not body.startswith(HEADER) or _seal(body) != content:
         raise ValueError(f'Preserve edited rule {path}. Review the overlapping log policy')
     return content
 
 
-def _seal(body):
+def _seal(body: str) -> str:
+    """Append the managed policy checksum.
+
+    Why: Later installations must distinguish managed bytes from operator changes.
+    Args: body is the complete unsealed policy text including the header.
+    How: Hash its UTF-8 bytes and append the existing SHA-256 comment.
+    Returns: Sealed rule text with a trailing newline.
+    """
     return body + SEAL + hashlib.sha256(body.encode()).hexdigest() + '\n'
 
 
-def _replace_rules(directory, pending, before, temporary):
-    applied = []
+def _replace_rules(directory: Path, pending: Mapping[str, str | None],
+                   before: Mapping[str, str | None], temporary: Path) -> None:
+    """Publish validated rules and reverse attempted changes on failure.
+
+    Why: An install can fail verification after its rename.
+    Args: directory holds rules, pending and before give new and old text or None for absence, and temporary holds staged files.
+    How: Check each original, record attempts before mutation and undo in reverse unless another writer intervened.
+    Returns: None. Publication errors propagate after rollback and conflicting recovery raises ValueError.
+    """
+    applied: list[str] = []
     try:
         for name, content in pending.items():
             path = directory / name
@@ -149,30 +212,38 @@ def _replace_rules(directory, pending, before, temporary):
                 path.unlink()
             else:
                 install_file(temporary / 'rules' / name, path, mode=0o644)
-    except Exception:
+    except Exception as error:
         for name in reversed(applied):
             path = directory / name
             current = _owned_rule(path) if os.path.lexists(path) else None
             if current == before[name]:
                 continue
             if current != pending[name]:
-                raise ValueError(f'Logrotate policy changed during recovery: {path}')
-            if before[name] is None:
+                raise ValueError(f'Logrotate policy changed during recovery: {path}') from error
+            previous = before[name]
+            if previous is None:
                 path.unlink()
             else:
                 original = temporary / 'original'
-                original.write_text(before[name])
+                original.write_text(previous, encoding='utf-8')
                 install_file(original, path, mode=0o644)
         raise
 
 
-def publish(root, changes, *, check=False):
-    """Validate the effective parser view, then install only owned policy files."""
+def publish(root: Path, changes: Mapping[str, str | None], *, check: bool = False) -> None:
+    """Validate the effective parser view, then install only owned policy files.
+
+    Why: Installation and upgrade must respect existing operator policies under the host lease.
+    Args: root anchors the host, changes maps names to bodies or None for removal, and check selects validation only.
+    How: Verify ownership, seal the proposed rules and stage the effective configuration before applying differences.
+    Returns: None. Invalid policy, conflicting edits and filesystem errors propagate.
+    """
     directory = root / RULES
     if directory.resolve() != directory:
         raise ValueError(f'Redirected logrotate policy directory: {directory}')
     changes = {name: _seal(content) if content is not None else None for name, content in changes.items()}
-    pending, before = {}, {}
+    pending: dict[str, str | None] = {}
+    before: dict[str, str | None] = {}
     for name, content in changes.items():
         path = directory / name
         current = _owned_rule(path) if os.path.lexists(path) else None
@@ -187,7 +258,14 @@ def publish(root, changes, *, check=False):
             _replace_rules(directory, pending, before, temporary)
 
 
-def _directory(path, mode, group=None):
+def _directory(path: Path, mode: int, group: int | None = None) -> None:
+    """Prepare a trusted daemon log directory.
+
+    Why: Writers need predictable access without allowing tenants to redirect daemon output.
+    Args: path is the direct directory, mode sets permission bits and group optionally selects the site GID.
+    How: Create if absent, check owner, group and write permissions, then set group and mode.
+    Returns: None. Unsafe metadata raises ValueError and filesystem errors propagate.
+    """
     path.mkdir(mode=mode, exist_ok=True)
     info = path.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
@@ -198,7 +276,14 @@ def _directory(path, mode, group=None):
     path.chmod(mode)
 
 
-def _site_marker(path, domain, uid, create):
+def _site_marker(path: Path, domain: str, uid: int, create: bool) -> None:
+    """Bind a daemon log directory to one registration.
+
+    Why: A reused login must not adopt an earlier tenant's logs.
+    Args: path is the directory, domain and uid identify its owner and create permits initial registration.
+    How: Create the private marker exclusively if requested, then check its metadata and contents.
+    Returns: None. An owner mismatch raises ValueError and filesystem errors propagate.
+    """
     marker = path / '.leanstack-owner'
     content = f'{uid} {domain}\n'
     if create and not os.path.lexists(marker):
@@ -211,8 +296,14 @@ def _site_marker(path, domain, uid, create):
         raise ValueError(f'Unrecognized site log owner for {domain}: {path}')
 
 
-def prepare_site(root, domain, account):
-    """Create a site-bound directory safe for root daemon reopen and private reads."""
+def prepare_site(root: Path, domain: str, account: pwd.struct_passwd) -> Path:
+    """Create a site-bound directory safe for root daemon reopen and private reads.
+
+    Why: Angie and PHP need stable paths outside the tenant's writable home.
+    Args: root anchors host paths, domain identifies the site and account is its verified login record.
+    How: Check ownership, set group access and the web ACL, then create or verify individual files.
+    Returns: The site log directory. Setup failures after creation remove the new site tree and propagate.
+    """
     base = root / LOG_ROOT.relative_to('/')
     site = base / 'sites' / account.pw_name
     if base.parent.resolve() != base.parent:
@@ -242,8 +333,14 @@ def prepare_site(root, domain, account):
     return site
 
 
-def migrate_site_logs(vhost, pool, user):
-    """Replace exact managed daemon directives and retain neighboring settings."""
+def migrate_site_logs(vhost: str, pool: str, user: str) -> tuple[str, str]:
+    """Replace exact managed daemon directives and retain neighboring settings.
+
+    Why: Upgrades must preserve custom logging and support repeated migration.
+    Args: vhost and pool are configuration text and user is the registered login.
+    How: Recognize old and current paths, rewrite managed directives and extend PHP access once.
+    Returns: The updated vhost and pool text. Unrecognized settings raise ValueError for operator review.
+    """
     old = f'/home/{user}/logs'
     new = str(LOG_ROOT / 'sites' / user)
     access = re.compile(r'(?m)^(\s*access_log\s+)(\S+)( combined buffer=32k flush=1m;)$')
@@ -254,8 +351,8 @@ def migrate_site_logs(vhost, pool, user):
         matches = list(pattern.finditer(source))
         if len(matches) != 1 or matches[0][2] not in (f'{old}/{name}', f'{new}/{name}'):
             raise ValueError(f'Custom {name} directive requires operator review')
-    for pattern, name in ((access, 'access.log'), (error, 'error.log')):
-        vhost = pattern.sub(lambda match: f'{match[1]}{new}/{name}{match[3]}', vhost)
+    vhost = access.sub(lambda match: f'{match[1]}{new}/access.log{match[3]}', vhost)
+    vhost = error.sub(lambda match: f'{match[1]}{new}/error.log{match[3]}', vhost)
     pool = slow.sub(lambda match: f'{match[1]}{new}/php-slow.log', pool)
     basedir = re.compile(r'(?m)^(php_admin_value\[open_basedir\][ \t]*=[ \t]*)([^\n]+)$')
     match = basedir.search(pool)
@@ -272,8 +369,14 @@ def migrate_site_logs(vhost, pool, user):
     return vhost, pool
 
 
-def retire_site(root, domain, account):
-    """Remove the owned site's application rule and daemon logs after teardown."""
+def retire_site(root: Path, domain: str, account: pwd.struct_passwd) -> None:
+    """Remove the owned site's application rule and daemon logs after teardown.
+
+    Why: Deletion must not discard another site's logs or remove files still held by Angie.
+    Args: root anchors the host, domain identifies the site and account is its verified login record.
+    How: Check the owner, wait up to ten seconds for live writers, remove the rule and delete the site tree.
+    Returns: None. Ownership conflicts, busy writers and publication failures stop deletion.
+    """
     directory = root / LOG_ROOT.relative_to('/') / 'sites' / account.pw_name
     if os.path.lexists(directory):
         if directory.resolve() != directory or directory.stat().st_uid != os.geteuid():
@@ -290,8 +393,14 @@ def retire_site(root, domain, account):
         shutil.rmtree(directory)
 
 
-def publish_site(root, domain, user):
-    """Create one site's log directory and add its named policy under the host lease."""
+def publish_site(root: Path, domain: str, user: str) -> None:
+    """Create one site's log directory and add its named policy under the host lease.
+
+    Why: Provisioning must not claim stale logs when a login is reused.
+    Args: root anchors the host, domain identifies the site and user names its local account.
+    How: Require a fresh directory, prepare access and publish host and site rules together.
+    Returns: None. Publication failure removes the newly prepared directory and propagates.
+    """
     account = account_identity(user)
     site = root / LOG_ROOT.relative_to('/') / 'sites' / user
     if os.path.lexists(site):
@@ -304,11 +413,25 @@ def publish_site(root, domain, user):
         raise
 
 
-def _systemctl(*args):
+def _systemctl(*args: str) -> str:
+    """Read or signal a native service without prompting.
+
+    Why: Rotation hooks cannot wait for interactive authorization.
+    Args: args supplies systemctl arguments as separate strings.
+    How: Capture text output with a ten second timeout and require successful completion.
+    Returns: Trimmed output. Launch, exit and timeout errors propagate.
+    """
     return subprocess.check_output(['systemctl', '--no-ask-password', *args], text=True, timeout=10).strip()
 
 
-def _angie_master():
+def _angie_master() -> int:
+    """Identify the Angie master reported by systemd.
+
+    Why: Only a confirmed inactive service may skip the descriptor check.
+    Args: None.
+    How: Read ActiveState and MainPID together and reject inconsistent service state.
+    Returns: The active master PID above one or zero for inactivity. Uncertain state raises ValueError.
+    """
     properties = dict(line.split('=', 1) for line in
                       _systemctl('show', '-p', 'ActiveState', '-p', 'MainPID', 'angie.service').splitlines())
     state, pid = properties.get('ActiveState'), int(properties.get('MainPID', -1))
@@ -319,31 +442,58 @@ def _angie_master():
     return pid
 
 
-def _writer_fds(master, directory):
+def _process_logs(pid: str, directory: Path) -> Iterator[Path]:
+    """Inspect one process's open Angie logs.
+
+    Why: An individual descriptor may close between enumeration and inspection.
+    Args: pid names a process in procfs and directory limits matches to the managed log tree.
+    How: Read descriptor links and ignore only those that disappear during the scan.
+    Returns: An iterator of access and error log paths. A missing process directory raises FileNotFoundError.
+    """
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        with suppress(FileNotFoundError):
+            target = Path(os.readlink(fd))
+            if target.is_relative_to(directory) and target.name.startswith(('access.log', 'error.log')):
+                yield target
+
+
+def _writer_fds(master: int, directory: Path) -> Iterator[Path]:
+    """Enumerate open Angie logs under a managed directory.
+
+    Why: Workers can retain archives after the master reopens its own files.
+    Args: master is the active PID or zero and directory limits the log tree.
+    How: Walk the master's and children's descriptors, tolerating closed descriptors and exited workers.
+    Returns: An iterator of matching paths, empty when inactive. A missing master propagates an error.
+    """
     if not master:
         return
     children = Path(f'/proc/{master}/task/{master}/children').read_text().split()
-    for pid in (str(master), *children):
-        try:
-            for fd in Path(f'/proc/{pid}/fd').iterdir():
-                try:
-                    target = Path(os.readlink(fd))
-                    if target.is_relative_to(directory) and target.name.startswith(('access.log', 'error.log')):
-                        yield target
-                except FileNotFoundError:
-                    continue
-        except FileNotFoundError:
-            if pid == str(master):
-                raise
+    yield from _process_logs(str(master), directory)
+    for pid in children:
+        with suppress(FileNotFoundError):
+            yield from _process_logs(pid, directory)
 
 
-def _has_archive(master, directory):
+def _has_archive(master: int, directory: Path) -> bool:
+    """Detect a writer still holding a retired log.
+
+    Why: Compression or removal would strand later writes.
+    Args: master is the active PID or zero and directory limits the log tree.
+    How: Stop at the first rotated or deleted access or error log descriptor.
+    Returns: True if any writer still holds an archive. Inspection errors propagate.
+    """
     return any(path.name.startswith(('access.log.', 'error.log.')) or path.name.endswith(' (deleted)')
                for path in _writer_fds(master, directory))
 
 
-def angie_reopen(directory, *, only_if_needed=False):
-    """Reopen once and wait for the running master and workers to release archived logs."""
+def angie_reopen(directory: Path, *, only_if_needed: bool = False) -> None:
+    """Reopen once and wait for the running master and workers to release archived logs.
+
+    Why: A failed reopen must block another rotation of the writable archive.
+    Args: directory limits the log tree and only_if_needed skips signaling when no archive is open.
+    How: Send USR1 to the active master and poll its writers for up to ten seconds.
+    Returns: None. Service errors propagate and persistent archive writers raise RuntimeError.
+    """
     master = _angie_master()
     if not master or (only_if_needed and not _has_archive(master, directory)):
         return
@@ -356,8 +506,14 @@ def angie_reopen(directory, *, only_if_needed=False):
     raise RuntimeError(f'Angie still writes to a rotated log under {directory}. Check Angie and retry the reopen')
 
 
-def effective_host_rule(root):
-    """Cover the exact Valkey path when LeanStack configured it and no other rule owns it."""
+def effective_host_rule(root: Path) -> str:
+    """Cover the exact Valkey path when LeanStack configured it and no other rule owns it.
+
+    Why: Valkey packages may already supply their own rotation rule.
+    Args: root anchors the host configuration and logs.
+    How: Check the exact logfile directive, previous coverage and native parser inventory.
+    Returns: Unsealed host policy with optional cache coverage. File and parser launch errors propagate.
+    """
     path = root / 'var/log/valkey/valkey.log'
     config = root / 'etc/valkey/valkey.conf'
     if not path.is_file() or not config.is_file():
@@ -372,8 +528,14 @@ def effective_host_rule(root):
     return host_rule(root, valkey=f'considering log {path}' not in details)
 
 
-def install_host(root):
-    """Install the host rule and report a deliberately inactive native scheduler."""
+def install_host(root: Path) -> None:
+    """Install the host rule and report a deliberately inactive native scheduler.
+
+    Why: Installation must respect the operator's scheduler and existing rules.
+    Args: root is the resolved host root under the caller's maintenance lease.
+    How: Check the log directory, publish the effective rule and inspect scheduling on the live host.
+    Returns: None. Unsafe paths and policy failures propagate.
+    """
     log_dir = root / LOG_ROOT.relative_to('/')
     if log_dir.parent.resolve() != log_dir.parent:
         raise ValueError(f'Redirected log directory: {log_dir.parent}')
@@ -383,19 +545,35 @@ def install_host(root):
         report_schedule()
 
 
-def report_schedule():
-    """Report missing or disabled native scheduling without changing operator policy."""
+def report_schedule() -> None:
+    """Report missing or disabled native scheduling without changing operator policy.
+
+    Why: An installed policy alone does not ensure scheduled rotation.
+    Args: None.
+    How: Query the native timer and treat unavailable status as unknown.
+    Returns: None. Inactive or unknown status writes a warning to standard error.
+    """
     try:
         state = _systemctl('is-active', 'logrotate.timer')
     except subprocess.CalledProcessError as error:
-        state = error.output.strip() or 'unknown'
+        output = error.output
+        if isinstance(output, bytes):
+            output = output.decode(errors='replace')
+        state = (output.strip() if isinstance(output, str) else '') or 'unknown'
     except (OSError, subprocess.SubprocessError):
         state = 'unknown'
     if state != 'active':
         print(f'WARNING: logrotate.timer is {state}. Check the effective rotation schedule.', file=sys.stderr)
 
 
-def main():
+def main() -> None:
+    """Dispatch installer, tenant and native logrotate actions.
+
+    Why: All entry points must use the same ownership and reopen checks.
+    Args: None.
+    How: Parse the process arguments, resolve the selected root and enforce action arity.
+    Returns: None on success. Usage errors exit with status two and operational failures exit with status one.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('install', 'create', 'retire', 'angie-before', 'angie-reopen'))
     parser.add_argument('values', nargs='*')

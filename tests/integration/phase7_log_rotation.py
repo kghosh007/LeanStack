@@ -1,16 +1,17 @@
 """Run native Angie, PHP-FPM and logrotate against two disposable HTTP sites."""
 
 import contextlib
+import gzip
 import http.client
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -165,30 +166,41 @@ def check_accounts(root, sites):
 
 
 def traffic(root, sites, command, env):
-    failures = []
+    def send_pages(index):
+        for site in sites:
+            assert request(root, site, f'/page?request={site}-{index}') == (200, site.encode())
 
-    def send_pages():
+    # Flush one marker on each side of the rename. Keep all four generations in retention.
+    for start in range(0, 256, 64):
+        send_pages(start)
+        time.sleep(1.2)
+        rotation = subprocess.Popen([*command, '--force'], env=env, stderr=subprocess.PIPE)
         try:
-            for index in range(64):
-                for site in sites:
-                    assert request(root, site, f'/page?request={site}-{index}') == (200, site.encode())
+            for index in range(start + 1, start + 63):
+                send_pages(index)
+                if index == start + 1:
+                    assert rotation.poll() is None, 'no HTTP requests overlapped logrotate'
                 time.sleep(0.01)
-        except Exception as error:
-            failures.append(error)
+            _, errors = rotation.communicate(timeout=25)
+            assert rotation.returncode == 0, errors.decode(errors='replace')
+        finally:
+            stop(rotation)
+        send_pages(start + 63)
+        time.sleep(1.2)
+        for site in sites:
+            directory = root / 'var/log/lsctl/sites' / site
+            assert f'request={site}-{start} HTTP' in (directory / 'access.log.1').read_text()
+            assert f'request={site}-{start + 63} HTTP' in (directory / 'access.log').read_text()
 
-    worker = threading.Thread(target=send_pages)
-    worker.start()
-    time.sleep(0.2)
-    result = subprocess.run([*command, '--force'], env=env, capture_output=True, timeout=25)
-    assert result.returncode == 0, result.stderr.decode(errors='replace')
-    worker.join(timeout=15)
-    assert not worker.is_alive() and not failures, failures
-    time.sleep(1.2)
     for site in sites:
         directory = root / 'var/log/lsctl/sites' / site
-        access = directory / 'access.log'
-        combined = access.read_text() + access.with_suffix('.log.1').read_text()
-        assert all(combined.count(f'request={site}-{index} HTTP') == 1 for index in range(64))
+        seen = []
+        for suffix in ('', '.1', '.2.gz', '.3.gz', '.4.gz'):
+            path = directory / f'access.log{suffix}'
+            reader = gzip.open if path.suffix == '.gz' else open
+            with reader(path, 'rt') as stream:
+                seen.extend(re.findall(r'GET /page\?request=(\S+) HTTP/', stream.read()))
+        assert sorted(seen) == sorted(f'{site}-{index}' for index in range(256)), (site, seen)
         assert request(root, site, '/missing-after-rotation')[0] == 404
         assert 'missing-after-rotation' in (directory / 'error.log').read_text()
         assert request(root, site, '/slow') == (200, f'{site} slow'.encode())
@@ -217,7 +229,10 @@ def check_failed_reopen(root, directory, command, env):
                     str(directory.parent)], env=env, capture_output=True, check=True, timeout=15)
     assert request(root, 'shop-a', '/page?after-retry') == (200, b'shop-a')
     time.sleep(1.2)
-    assert 'after-retry' in (directory / 'access.log').read_text()
+    archived, live = archive.read_text(), (directory / 'access.log').read_text()
+    for marker in ('before-failure', 'while-stale', 'after-retry'):
+        assert (archived + live).count(f'/page?{marker} HTTP') == 1, marker
+    assert 'after-retry' in live
 
 
 def main():
@@ -244,7 +259,7 @@ def main():
         if os.geteuid() == 0:
             stack.close()
             check_accounts(root, sites)
-        print('Two live Angie/FPM sites retained all 128 numbered requests through rotation.')
+        print('Two live Angie/FPM sites retained all 512 numbered requests through four rotations.')
         print('New error and PHP slow logs appeared. Failed reopen kept the writable archive inode until retry.')
 
 

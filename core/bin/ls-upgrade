@@ -2768,15 +2768,15 @@ www-data hard nofile 65535
         """Fold managed log paths into the checked tenant configuration rollout."""
         from dataclasses import replace
         import log_rotation as logs
-        changes = {logs.HOST_RULE: logs.effective_host_rule(root)}  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+        changes = {logs.HOST_RULE: logs.effective_host_rule(root)}
         prepared = []
         for index, ((domain, user, _, _), vhost) in enumerate(zip(sites, vhosts, strict=True)):
-            account = logs.account_identity(user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
-            changes[logs.SITE_PREFIX + user] = logs.site_rule(root, user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+            account = logs.account_identity(user)
+            changes[logs.SITE_PREFIX + user] = logs.site_rule(root, user)
             before, candidate = vhosts[vhost]
             pool_before, pool_after = settings[index].pool_text
             try:
-                candidate, pool_after = logs.migrate_site_logs(candidate, pool_after, user)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+                candidate, pool_after = logs.migrate_site_logs(candidate, pool_after, user)
             except ValueError as error:
                 self.log(f'{domain}: {error}. Existing daemon log paths retained.', Colors.YELLOW)
                 continue
@@ -2787,9 +2787,9 @@ www-data hard nofile 65535
             settings[index] = replace(settings[index], pool_text=(pool_before, pool_after))
             if before != candidate and f'/home/{user}/logs/' in before:
                 self.log(f'{domain}: historical daemon logs remain in /home/{user}/logs.', Colors.CYAN)
-        logs.publish(root, changes, check=True)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+        logs.publish(root, changes, check=True)
         for domain, account in prepared:
-            logs.prepare_site(root, domain, account)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+            logs.prepare_site(root, domain, account)
         return changes
 
     # Activate a verified tenant rollout.
@@ -2833,8 +2833,8 @@ www-data hard nofile 65535
                 raise RuntimeError('Could not publish managed host cron queue')
             if log_rules is not None:
                 import log_rotation
-                log_rotation.publish(root, log_rules)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
-                log_rotation.report_schedule()  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+                log_rotation.publish(root, log_rules)
+                log_rotation.report_schedule()
         except Exception:
             self._restore_settings_rollout(root, updated, versions, completed[0] if completed else None, pool_change)
             raise
@@ -2861,7 +2861,7 @@ www-data hard nofile 65535
             deployed = self._sync_control_payload()
             if deployed is not False and live_logs:
                 import log_rotation
-                log_rotation.install_host(root)  # type: ignore[no-untyped-call]  # Legacy log rotation API.
+                log_rotation.install_host(root)
             return deployed
         domains = ', '.join(site[0] for site in sites)
         try:

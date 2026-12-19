@@ -406,6 +406,25 @@ class SiteAdmissionTests(unittest.TestCase):
         self.assertFalse(journal.exists())
         self.assertIn("pm.max_children = 2", pool.read_text())
 
+    def test_private_resize_separates_recovery_from_new_changes(self):
+        from core.lib import tenant_resize
+        domain = "one.example"
+        site = SimpleNamespace(tenant_master=True)
+        paths = SimpleNamespace(pool=self.root / "one.conf")
+        lease = mock.Mock()
+        with mock.patch.object(tenant_resize, "_registered_sites", return_value={domain: site}), \
+             mock.patch.object(tenant_resize, "paths", return_value=paths), \
+             mock.patch.object(tenant_resize, "prepare") as prepare:
+            with self.assertRaisesRegex(ValueError, "No pending resize"):
+                tenant_resize.resize(self.registry, domain, "", "", lease, "recover")
+            journal = paths.pool.with_suffix(".conf.bak")
+            journal.mkdir()
+            with self.assertRaisesRegex(ValueError, "Recover the pending resize"):
+                tenant_resize.resize(self.registry, domain, "", "2", lease, "apply")
+            self.assertTrue(journal.is_dir())
+            prepare.assert_not_called()
+            self.assertEqual(lease.require_held.call_count, 2)
+
     def test_accepted_ram_policy_survives_refusal_and_lease_contention(self):
         from maintenance import MaintenanceLock
 

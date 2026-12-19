@@ -179,6 +179,8 @@ The tuning engine (`installer/probe.py` and `lsctl sys:tune`) probes host hardwa
 
 > **Note:** `cpctl` is maintained as a full backward-compatible symlink/alias to `lsctl`.
 
+Run `sudo lsctl tui` in a local or SSH terminal. Select a site by registration ID to check health, inspect PHP placement, set a worker cap or recover an interrupted resize. [Terminal controls and recovery](docs/OPERATIONS_MANUAL.md#local-management-terminal)
+
 ### 1. Provision a New WordPress Site
 ```bash
 sudo lsctl wp:create \

@@ -166,6 +166,24 @@ Dry-run needs an existing local payload and Python, with no package installation
 
 Use `lsctl` for new scripts. The compatibility wrapper `cpctl` accepts the same commands. Run `lsctl --help` for the command list.
 
+### Local management terminal
+
+Open `sudo lsctl tui` or `sudo cpctl tui` in a terminal on the host. For SSH, allocate a terminal with `ssh -t`. The menu uses the installed CLI and requires administrative privileges. It has no background service or network listener. For unattended work, call the underlying commands directly.
+
+| Key | Action |
+| --- | --- |
+| `l` | Refresh the site list and clear the selection. Use `n` and `b` to page through long lists. |
+| Site ID | Enter the number beside a domain to inspect its PHP version, mode, memory limit and profile. Sites pending retirement cannot be selected for changes. |
+| `h` | Check the host and, when selected, the site's HTTPS and PHP probes. A successful read can show failed or unknown checks. |
+| `p` | Inspect the selected site's worker cap, reserved workers and placement. |
+| `w` | Review the current cap and enter a new absolute cap. Confirm with `apply ID`, using the displayed number. Enter at the prompt cancels. |
+| `r` | Finish a pending PHP resize. Type `recover ID` only after reviewing the domain and the interrupted operation. No new resize starts. |
+| `q` | Quit with the last menu action's exit status. |
+
+For example, to set registration 2 to one worker, enter `2`, `w`, `1`, then `apply 2`. PHP can pause during activation. Use `p` to check the cap and `h` to check service health. The CLI checks the registration under its maintenance lock and enforces capacity. The menu holds no lock while you decide.
+
+If the command returns 75, wait for a quiet window and review the site again. If the terminal disconnects during activation, check the site before retrying. The menu never repeats an operation automatically. To recover the same registration from the CLI, use `sudo lsctl site:pool example.com --expected-site-id=2 --recover-only`. A missing journal or changed registration stops the request. Preserve the journal on failure.
+
 ### 3.1 Agency Operational Profiles
 
 Each profile lists its plugins and selects one active theme. Add plugin slugs to `required_plugins` to require activation before registration. Set `require_theme: true` to require the selected theme. Unmarked components are optional. The stock shop requires WooCommerce. A failed required activation triggers site-create rollback. Correct the reported cause and repeat the same creation command.

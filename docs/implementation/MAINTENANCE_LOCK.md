@@ -178,7 +178,11 @@ Supported list/info/status and engine dry-run paths do not acquire a new global
 lock. Site list/info no longer initialize or migrate SQLite on reads. Cron status
 filters log output without rewriting the log. Doctor's optional timer repair
 uses a separate nonblocking transaction and reports a skipped repair when busy.
-Per-site cron execution still takes no global maintenance lock.
+Scheduled dispatch, manual dispatch and `cron:review` take the host cron lock without
+the maintenance lease. The `cron:acknowledge` and `cron:retry` commands acquire
+maintenance first, then the host cron lock, then resolve the exact registration.
+The tenant runner acquires its site lock and rechecks the attempt. The staged
+queue helper uses the same order. No maintenance descriptor reaches tenant PHP.
 
 The upgrader holds the maintenance lease first and waits at most one
 150-second cron batch to acquire the exclusive cron lock. Only acquisition

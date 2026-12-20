@@ -561,11 +561,50 @@ The host reserves 60 seconds per site plus five seconds for termination. Batches
 
 ### Reviewing a failed or interrupted hook
 
-If a shipping hook bought a label and then exited, check the carrier before repeating it. On installations retaining the legacy cron dashboard, inspect the hook, scheduled time and attempt state. **Acknowledge occurrence** after reconciling the external effect. Use **Retry occurrence** only when replay is safe. Confirm the external check and submit once. An old form cannot replay a newer attempt. A future recurrence keeps its own identity.
+Use either `lsctl` or `cpctl` as root. Start with the affected registration.
+
+```bash
+sudo lsctl cron:status --json
+sudo lsctl cron:review --domain=shop.example --json
+```
+
+A successful inspection can report `review_required`. Read `site_id`, the hook, `scheduled_at` (Unix seconds), `occurrence_id`, `attempt_id`, state, attempts and `next_retry_at`. Inspection does not dispatch work or advance the host cursor. An interrupted worker can leave a `running` or `prepared` entry. A later dispatch can mark it `uncertain`. PHP exit 0 alone cannot establish completion.
+
+Check the original effect before acting. For a shipping label, check the carrier. For WooCommerce, check the matching background batch, remaining schedule, affected orders or generated files, and Action Scheduler records where applicable. The image and privacy workers can exit PHP directly. An empty queue alone is insufficient. If the effect is unclear, keep the attempt pending.
+
+Copy the registration and attempt IDs from the same review. Choose **one** action.
+
+- If the effect is accounted for, acknowledge the occurrence without invoking the callback again.
+
+  ```bash
+  sudo lsctl cron:acknowledge --domain=shop.example --expected-site-id="$site_id" --attempt-id="$attempt_id" --confirm
+  ```
+
+- Retry only after proving the effect did not occur or replay is safe. `can_retry` describes whether the payload can be reconstructed. It cannot establish that a second payment, shipment or email is safe.
+
+  ```bash
+  sudo cpctl cron:retry --domain=shop.example --expected-site-id="$site_id" --attempt-id="$attempt_id" --confirm
+  ```
+
+Both actions accept `--json`. Check the returned `history` for the original attempt, action, `ran_via=ls-cron-queue` and status. Check remaining `pending` and `blocked_count` separately. A future recurrence keeps its own identity. A stale ID cannot act on a replacement attempt. Exit 75 means busy. On timeout, lost reply, refusal or contention, inspect again before deciding. Never loop a retry command. Verify two new scheduled batches with every affected site reporting `ok` before retrying an upgrade. A busy skip does not count.
+
+#### When a failed cron service blocks the update
+
+Use a separate root-owned checkout of a reviewed revision containing the recovery commands. Verify the expected commit and clean working tree, including untracked files. Keep the installed checkout and site plugin in place. The example uses a trusted checkout at `/root/leanstack-review` and an independently verified full commit ID.
+
+```bash
+cd /root/leanstack-review || exit 1
+test "$(git rev-parse HEAD)" = "${reviewed_commit:?}" || exit 1
+changes=$(git status --porcelain --untracked-files=all) || exit 1
+test -z "$changes" || exit 1
+python3 -I -B core/bin/ls-cron-queue review --domain=shop.example --json
+```
+
+After reconciliation, use the same helper with `acknowledge` or `retry` in place of `review`, adding the three required action flags above. The helper uses the installed tenant runner. If its review API is missing or the journal is unreadable, stop and preserve the evidence. Do not edit the journal, reset the failed service or skip deployment checks. After healthy timer runs, use the normal `lsctl update` and repeat inspection with the installed CLI. The legacy dashboard remains available on installations that retain it.
 
 A callback counts as successful when it returns. A scheduling failure or an uncertain callback stays visible across later runs. The tenant-private journal retains up to 20 run summaries and 64 unresolved occurrences within a 1 MiB snapshot. A full journal stops new claims until an administrator resolves entries. Keep its directory and lock in place. Deleting them discards evidence and can break exclusion with a running process.
 
-An individual event with more than 64 KiB of serialized arguments stays in WordPress. Other eligible events can still run. The legacy dashboard counts blocked occurrences and shows up to ten hook names, due times and reasons. Inspect the owning plugin. For a large job, store its input with the plugin and schedule a small identifier.
+An individual event with more than 64 KiB of serialized arguments stays in WordPress. Other eligible events can still run. The CLI and legacy dashboard count blocked occurrences and show up to ten hook names, due times and reasons. Inspect the owning plugin. For a large job, store its input with the plugin and schedule a small identifier.
 
 Ordinary hooks get zero automatic retries. A plugin that owns an idempotent operation can opt in by exact hook name. For example, a catalog index rebuild that overwrites the same derived index can declare:
 

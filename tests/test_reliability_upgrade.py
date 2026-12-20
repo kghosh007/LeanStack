@@ -409,6 +409,51 @@ class CoreUpgradeTests(unittest.TestCase):
         self.assertEqual(self.events, ['preflight_check'])
         self.assertEqual(self.upgrader.failed_stage, 'upgrade backup')
 
+    def test_bootstrap_stops_before_migrations_unless_exact_revision_installed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'source'
+            installed = Path(directory) / 'installed'
+            source.mkdir()
+
+            def git(repo, *args):
+                return subprocess.run(['git', '-C', repo, '-c', 'user.name=Test', '-c',
+                                       'user.email=fixture@example.test', *args],
+                                      capture_output=True, check=True, text=True).stdout.strip()
+
+            git(source, 'init')
+            script = source / 'core/bin/ls-upgrade'
+            script.parent.mkdir(parents=True)
+            script.write_text('old')
+            git(source, 'add', '.')
+            git(source, 'commit', '-m', 'old')
+            old = git(source, 'rev-parse', 'HEAD')
+            git(source, 'clone', str(source), str(installed))
+            script.write_text('repair')
+            git(source, 'commit', '-am', 'repair')
+            repair = git(source, 'rev-parse', 'HEAD')
+            self.upgrader.base_dir = str(installed)
+            self.upgrader.bootstrap_revision = repair
+            with mock.patch.object(UPGRADE, '__file__', str(script)), redirect_stderr(io.StringIO()):
+                for reason in ('offline', 'wrong pin', 'local edit'):
+                    with self.subTest(reason=reason):
+                        git(installed, 'remote', 'set-url', 'origin',
+                            str(source if reason != 'offline' else source / 'missing'))
+                        self.upgrader.bootstrap_revision = old if reason == 'wrong pin' else repair
+                        if reason == 'local edit':
+                            (installed / 'core/bin/ls-upgrade').write_text('operator')
+                        self.assertFalse(self.upgrader.run_upgrade())
+                        self.assertEqual(git(installed, 'rev-parse', 'HEAD'), old)
+                        self.upgrader.run_migrations.assert_not_called()
+                self.assertEqual((installed / 'core/bin/ls-upgrade').read_text(), 'operator')
+                (installed / 'core/bin/ls-upgrade').write_text('old')
+                with mock.patch.object(self.upgrader, 'run_migrations', side_effect=InterruptedError):
+                    self.assertFalse(self.upgrader.run_upgrade())
+                self.assertEqual(git(installed, 'rev-parse', 'HEAD'), repair)
+                self.upgrader.sync_binaries.assert_not_called()
+                self.assertTrue(self.upgrader.run_upgrade())
+                self.upgrader.run_migrations.assert_called_once()
+                self.upgrader.git_pull_latest.assert_not_called()
+
     def test_reexecution_passes_original_record_without_replacing_baseline(self):
         operation = mock.Mock()
         operation.directory = Path('/disposable/original-operation')

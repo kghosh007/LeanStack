@@ -102,6 +102,7 @@ class LeanStackUpgrader:
         self.force = force
         self.quiet = quiet
         self.no_git_pull = no_git_pull
+        self.bootstrap_revision: str | None = None
 
         # Auto-detect repository / base directory
         if repo_dir:
@@ -452,6 +453,34 @@ class LeanStackUpgrader:
             self.log(f"[Dry-Run] Would back up {self.db_file} to {backup_path}", Colors.YELLOW, prefix="  [DRY-RUN]")
 
         return backup_path
+
+    def bootstrap_checkout(self, revision: str) -> None:
+        """Advance a blocked installation from a separately reviewed upgrader.
+        Why: The old updater can refuse its backup before it fetches the repair.
+        Args: revision is the full Git commit of the trusted checkout running this process.
+        How: Require clean checkouts, fetch only the pin, fast-forward and verify the resulting HEAD.
+        Returns: None at the pin. Git errors or identity mismatches stop before migration.
+        """
+        source = Path(__file__).resolve().parents[2]
+        target = Path(self.base_dir).resolve()
+        if source == target or not re.fullmatch(r'[0-9a-f]{40}', revision):
+            raise ValueError('Expected a separate bootstrap checkout and full revision')
+        for path in (source, target):
+            if path.stat().st_uid != os.geteuid() or not (path / '.git').is_dir():
+                raise RuntimeError('Review bootstrap checkout ownership')
+            git = ['git', '-C', str(path)]
+            status = [*git, 'status', '--porcelain', '--untracked-files=normal']
+            if self.run_upgrade_command('bootstrap status', status).stdout:
+                raise RuntimeError('Review local changes before bootstrap')
+            head = self.run_upgrade_command('bootstrap revision', [*git, 'rev-parse', 'HEAD']).stdout.strip()
+            if path == target and head != revision:
+                self.run_upgrade_command('bootstrap fetch', [*git, 'fetch', '--no-tags', 'origin', revision])
+                self.run_upgrade_command('bootstrap fast-forward', [*git, 'merge', '--ff-only', revision])
+                if self.run_upgrade_command('bootstrap status', status).stdout:
+                    raise RuntimeError('Review changes after bootstrap')
+                head = self.run_upgrade_command('bootstrap revision', [*git, 'rev-parse', 'HEAD']).stdout.strip()
+            if head != revision:
+                raise RuntimeError('Bootstrap revision mismatch')
 
     # Refresh the selected checkout.
     # Why: Reexecution is needed only when source changes.
@@ -4451,7 +4480,10 @@ from           noreply@{domain}
 
         # 2. Git pull
         pulled = False
-        if not self.no_git_pull and "--post-pull" not in sys.argv:
+        if self.bootstrap_revision is not None:
+            # The reviewed upgrader is already running at the target revision under this lease.
+            self.bootstrap_checkout(self.bootstrap_revision)
+        elif not self.no_git_pull and "--post-pull" not in sys.argv:
             self.upgrade_stage = "repository update"
             self.record_recovery_stage(self.upgrade_stage)
             pulled = self.git_pull_latest()
@@ -4603,6 +4635,7 @@ def main() -> int | None:
     parser.add_argument("--nightly-backup", help=argparse.SUPPRESS)
     parser.add_argument("--delegated", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--repo-dir", help="Path to LeanStack repository directory")
+    parser.add_argument("--bootstrap-revision", help="Require this full commit during a delegated repair")
     parser.add_argument("--db-file", help="Path to SQLite sites.db file")
     parser.add_argument("--migrate-only", action="store_true", help="Execute database schema migrations only")
     parser.add_argument("--sync-tenants-only", action="store_true", help="Reconcile tenant MU-plugins & configs only")
@@ -4615,6 +4648,12 @@ def main() -> int | None:
     parser.add_argument("--no-git-pull", action="store_true", help="Skip remote git fetch and pull")
 
     args = parser.parse_args()
+    if args.bootstrap_revision is not None and (
+            not args.delegated or not args.repo_dir or args.no_git_pull or args.post_pull or
+            args.recovery_operation or args.nightly_stage or args.nightly_backup or args.force or
+            args.migrate_only or args.sync_tenants_only or args.reconcile_tuning or
+            args.stack_upgrade is not None or args.component or not re.fullmatch(r'[0-9a-f]{40}', args.bootstrap_revision)):
+        parser.error("--bootstrap-revision requires a full commit, --delegated and --repo-dir for a full upgrade")
 
     lock = None
     if not args.dry_run:
@@ -4649,6 +4688,7 @@ def main() -> int | None:
             allow_cache_eviction=args.allow_cache_eviction
         )
         upgrader.maintenance_lock = lock
+        upgrader.bootstrap_revision = args.bootstrap_revision
         if args.nightly_stage or args.nightly_backup:
             try:
                 if not args.nightly_stage:

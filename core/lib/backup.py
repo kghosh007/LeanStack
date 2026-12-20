@@ -231,6 +231,19 @@ def verify_sql(path: Path | str, databases: Sequence[str]) -> None:
             raise RuntimeError('SQL dump database identity is missing')
 
 
+def _registrations(snapshot: Path) -> list[tuple[object, object]]:
+    """Read the site identities from a control snapshot.
+    Why: Only a real sites table can establish that a registry is empty.
+    Args: snapshot is the verified SQLite copy inside the backup directory.
+    How: Open it read-only, verify the table and select the required columns.
+    Returns: All registration pairs. Missing or invalid schemas abort the backup.
+    """
+    with closing(sqlite3.connect(snapshot.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sites' COLLATE NOCASE").fetchone():
+            raise RuntimeError('Missing sites table in control snapshot')
+        return connection.execute('SELECT domain, db_name FROM sites').fetchall()
+
+
 def verify_backup(folder: Path | str) -> BackupManifest:
     """Verify one published or staged backup against its v1 manifest.
     Why: Recovery and retention depend on a complete, correctly mapped set of artifacts.
@@ -260,15 +273,16 @@ def verify_backup(folder: Path | str) -> BackupManifest:
         if not sql_record or sql_record['type'] != 'tenant_sql':
             raise RuntimeError('Missing tenant SQL artifact')
         verify_sql(directory / sql_record['path'], [tenant['database']])
-    if manifest['mariadb_required'] and not seen:
+    # Zero tenants is meaningful only for a full capture of known, empty registries.
+    if manifest['mariadb_required'] and not seen and (
+            not manifest['full_server_logical'] or not manifest.get('control_databases')):
         raise RuntimeError('Required tenant database inventory is empty')
     # The flag requires a capture. Every supplied tenant dump still needs its registry binding.
-    if seen or 'selected_tenant' in manifest:
+    if manifest['mariadb_required'] or seen or 'selected_tenant' in manifest:
         expected = set()
         for record in artifacts.values():
             if record['type'] == 'control_sqlite':
-                with closing(sqlite3.connect((directory / record['path']).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
-                    expected.update(connection.execute('SELECT domain, db_name FROM sites').fetchall())
+                expected.update(_registrations(directory / record['path']))
         if 'selected_tenant' in manifest:
             domain = manifest['selected_tenant']
             if not isinstance(domain, str) or not domain:
@@ -458,9 +472,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
                 if identity in seen_controls:
                     continue
                 seen_controls.add(identity)
-                with closing(sqlite3.connect((folder / name).as_uri() + '?mode=ro', uri=True)) as connection:
-                    rows = connection.execute('SELECT domain, db_name FROM sites').fetchall()
-                for domain, database in rows:
+                for domain, database in _registrations(folder / name):
                     if (not isinstance(domain, str) or not domain or not isinstance(database, str) or not database
                             or database.startswith('-') or domain in seen_domains or database in seen_databases):
                         raise RuntimeError('Empty or duplicate tenant database inventory')
@@ -483,7 +495,7 @@ def create_backup(destination: Path | str, control_databases: Mapping[str, Path 
                     if local:
                         selected_bytes = int(query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) '
                                                    'FROM information_schema.TABLES WHERE TABLE_SCHEMA=' + expression))
-            if not tenants:
+            if not tenants and not (full_server and controls):
                 raise RuntimeError('Required tenant database inventory is empty')
             size = selected_bytes if local else query('SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES')
             estimated += 4 * int(size)

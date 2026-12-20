@@ -300,16 +300,97 @@ find() { :; }
                 self.create()
         self.assertFalse((self.root / 'set/manifest.json').exists())
 
-    def test_empty_or_duplicate_database_inventory_fails(self):
-        for duplicate in (False, True):
+    def test_empty_registry_requires_mapped_snapshots_and_one_full_dump(self):
+        with closing(sqlite3.connect(self.control)) as connection, connection:
+            connection.execute('DELETE FROM sites')
+        folder = Path(self.create())
+        manifest = backup.verify_backup(folder)
+        self.assertEqual(manifest['tenants'], [])
+        self.assertTrue(manifest['mariadb_required'] and manifest['full_server_logical'])
+        calls = (self.root / 'calls').read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        self.assertIn('--all-databases', calls[0])
+        self.assertIn('--lock-all-tables', calls[0])
+        path = folder / 'manifest.json'
+        for change in ({'control_databases': {}}, {'full_server_logical': False},
+                       {'selected_tenant': 'unknown.example'},
+                       {'artifacts': [r for r in manifest['artifacts'] if r['type'] != 'full_server_sql']}):
+            path.write_text(json.dumps({**manifest, **change}))
+            with self.assertRaises(RuntimeError):
+                backup.verify_backup(folder)
+        del manifest['control_databases']
+        path.write_text(json.dumps(manifest))
+        with self.assertRaises(RuntimeError):
+            backup.verify_backup(folder)
+
+    def test_empty_view_is_not_a_registry(self):
+        with closing(sqlite3.connect(self.control)) as connection, connection:
+            connection.execute('ALTER TABLE sites RENAME TO registrations')
+            connection.execute('CREATE VIEW sites AS SELECT * FROM registrations WHERE 0')
+        with self.assertRaises(RuntimeError):
+            self.create()
+        self.assert_incomplete()
+
+    def test_empty_nightly_registry_legacy_and_alias(self):
+        (self.root / 'etc/mysql').mkdir(parents=True)
+        legacy = self.root / 'var/lib/cpctl/sites.db'
+        legacy.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(legacy)) as connection, connection:
+            connection.execute('CREATE TABLE sites(domain TEXT, db_name TEXT)')
+        for name, count in (('legacy', 1), ('aliases', 2)):
+            if count == 2:
+                (self.root / 'var/lib/lsctl').symlink_to(legacy.parent)
+            folder = self.root / name
+            subprocess.run([sys.executable, str(ROOT / 'core/lib/backup.py'), str(folder),
+                            '--root', str(self.root)], capture_output=True, timeout=15, check=True,
+                           env=dict(os.environ, LEANSTACK_ROOT=str(self.root), LEANSTACK_DB=''))
+            manifest = backup.verify_backup(folder)
+            self.assertEqual(len(manifest['control_databases']), count)
+            self.assertTrue(manifest['full_server_logical'])
+            self.assertFalse(manifest['tenants'])
+
+    def test_required_dump_cannot_hide_populated_control_snapshot(self):
+        folder = Path(self.create())
+        manifest = backup.verify_backup(folder)
+        manifest['tenants'] = []
+        manifest['artifacts'] = [r for r in manifest['artifacts'] if r['type'] != 'tenant_sql']
+        (folder / 'manifest.json').write_text(json.dumps(manifest))
+        with self.assertRaises(RuntimeError):
+            backup.verify_backup(folder)
+
+    def test_empty_full_dump_failure_preserves_prior_backup(self):
+        prior = self.create()
+        with closing(sqlite3.connect(self.control)) as connection, connection:
+            connection.execute('DELETE FROM sites')
+        for fault, message in [('TEST_DUMP_EXIT', 'dump failed'), ('TEST_TRUNCATE', 'footer')]:
+            with mock.patch.dict(os.environ, {fault: '1'}), self.assertRaisesRegex(RuntimeError, message):
+                self.create(fault)
+            self.assert_incomplete(fault)
+            self.assertEqual(len(backup.verify_backup(prior)['tenants']), 2)
+
+    def test_empty_tenant_or_missing_and_invalid_control_inventory_fails(self):
+        with closing(sqlite3.connect(self.control)) as connection, connection:
+            connection.execute('DELETE FROM sites')
+        controls = {'sites.db': self.control}
+        for name, sources, options in [('missing', {}, {'full_server': True}),
+                                       ('tenant', controls, {'selected_tenant': 'absent.example'}),
+                                       ('partial', controls, {})]:
+            with self.assertRaises(RuntimeError):
+                backup.create_backup(self.root / name, sources, {}, ROOT, require_mariadb=True, **options)
+            self.assert_incomplete(name)
+        for name, sql in [('duplicate', "INSERT INTO sites VALUES ('a','shared',''), ('b','shared','')"),
+                          ('invalid', "INSERT INTO sites VALUES ('a','','')"),
+                          ('schema', 'ALTER TABLE sites DROP COLUMN db_name')]:
             with closing(sqlite3.connect(self.control)) as connection, connection:
                 connection.execute('DELETE FROM sites')
-                if duplicate:
-                    connection.executemany('INSERT INTO sites VALUES (?, ?, ?)',
-                                           [('a', 'shared', ''), ('b', 'shared', '')])
-            with self.assertRaises(RuntimeError):
-                self.create('duplicate' if duplicate else 'empty')
-            self.assert_incomplete('duplicate' if duplicate else 'empty')
+                connection.execute(sql)
+            with self.assertRaises((RuntimeError, sqlite3.DatabaseError)):
+                self.create(name)
+            self.assert_incomplete(name)
+        self.control.write_bytes(b'not a registry')
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.create('corrupt')
+        self.assert_incomplete('corrupt')
 
     def test_nontransactional_tables_require_explicit_global_lock(self):
         with mock.patch.dict(os.environ, TEST_ENGINE='MyISAM'):

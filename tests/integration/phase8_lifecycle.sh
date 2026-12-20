@@ -704,7 +704,11 @@ soak_checkout() {
     local shops=("${P8_CACHE_SHOP_A:-$A}" "${P8_CACHE_SHOP_B:-$B}") labels=(a b)
     local samples=1440 boot oom started deadline now elapsed i index label domain id status seconds workload
     local -a pools=()
-    local clock_field=
+    local clock_field= cache_field= cache_sample= first warm
+    if [[ -v P8_SOAK_CACHE ]]; then
+        [[ $P8_SOAK_CACHE == [AB] ]] || fail 'select cache profile A or B'
+        cache_field=',"cache":"'"$P8_SOAK_CACHE"'"'
+    fi
     [[ "$action" != soak-smoke ]] || samples=2
     [[ "${shops[0]}" != "${shops[1]}" && "${shops[0]}" == *.test && "${shops[1]}" == *.test ]] ||
         fail 'select two different synthetic .test shops'
@@ -741,6 +745,7 @@ soak_checkout() {
             sha256sum "$run/orders-${labels[index]}.before" | cut -d' ' -f1
             http "$domain" / -o /dev/null
         done
+        if [[ -n $cache_field ]]; then printf 'cache=%s\n' "$P8_SOAK_CACHE"; fi
     } > "$run/workload"
     if [[ ${P8_SOAK_HEALTH:-0} == 1 ]]; then
         sha256sum "$driver"/{shop_density,cache_density,tenant_isolation}.py | cut -d' ' -f1 >> "$run/workload"
@@ -750,7 +755,7 @@ soak_checkout() {
     fi
     workload=$(sha256sum "$run/workload" | cut -d' ' -f1)
     printf '{"revision":"%s","boot":"%s","oom_kill":%s,"workload":"%s","samples":%s%s}\n' \
-        "$candidate" "$boot" "$oom" "$workload" "$samples" "$clock_field" > "$run/soak.json"
+        "$candidate" "$boot" "$oom" "$workload" "$samples" "$clock_field$cache_field" > "$run/soak.json"
     check soak-resources "${pools[@]}" > "$run/resources.jsonl"
     read -r started _ < /proc/uptime
     started=${started%.*}
@@ -759,12 +764,22 @@ soak_checkout() {
         read -r now _ < /proc/uptime
         elapsed=$((${now%.*}-started))
         (( elapsed >= 60*i && elapsed < 60*(i+1) )) || fail 'checkout missed its assigned minute'
-        http "${shops[1-index]}" / -o /dev/null
+        if [[ -n $cache_field ]]; then
+            first=$(http "${shops[1-index]}" / -o /dev/null -w '%{http_code}:%header{x-microcache}')
+            warm=$(http "${shops[1-index]}" / -o /dev/null -w '%{http_code}:%header{x-microcache}')
+            case "$P8_SOAK_CACHE:$first:$warm" in
+                A:200:BYPASS:200:BYPASS|B:200:HIT:200:HIT|B:200:MISS:200:HIT|B:200:EXPIRED:200:HIT) ;;
+                *) fail 'unexpected neighbor cache response' ;;
+            esac
+            cache_sample=$'\t'"${first#*:}"$'\t'"${warm#*:}"
+        else
+            http "${shops[1-index]}" / -o /dev/null
+        fi
         http "${shops[1-index]}" '/?rest_route=/wc/store/v1/cart' | python3 -c 'import json,sys; assert "totals" in json.load(sys.stdin)'
         checkout
         id=$(< "$run/checkout-id")
         IFS=$'\t' read -r status seconds < "$run/checkout-timing.tsv"
-        printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$elapsed" "$status" "$seconds" "$id" >> "$run/samples.tsv"
+        printf '%s\t%s\t%s\t%s\t%s%s\n' "$label" "$elapsed" "$status" "$seconds" "$id" "$cache_sample" >> "$run/samples.tsv"
         check soak-resources "${pools[@]}" >> "$run/resources.jsonl"
         read -r now _ < /proc/uptime
         deadline=$((started+60*(i+1)-${now%.*}))

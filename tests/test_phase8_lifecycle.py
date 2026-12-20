@@ -455,6 +455,22 @@ function wp_schedule_single_event($due, $name, $params) {
                     (directory / f'orders-{shop}.before').write_text('1\n')
                     (directory / f'orders-{shop}.after').write_text('\n'.join(['1', *ids])+'\n')
             phase8.compare_soaks(base, candidate)
+            samples = candidate / 'samples.tsv'
+            original = samples.read_text()
+            for profile, columns in [('A', 'BYPASS\tBYPASS'), ('B', 'MISS\tHIT')]:
+                (candidate / 'soak.json').write_text(json.dumps(dict(manifest, cache=profile)))
+                with self.assertRaisesRegex(ValueError, 'unexpected checkout sample'):
+                    phase8.soak_window(candidate, 1440)
+                measured = original.replace('\n', f'\t{columns}\n')
+                samples.write_text(measured)
+                phase8.soak_window(candidate, 1440)
+                with self.assertRaisesRegex(ValueError, 'same workload'):
+                    phase8.compare_soaks(base, candidate)
+                samples.write_text(measured.replace(columns, 'HIT\tBYPASS', 1))
+                with self.assertRaisesRegex(ValueError, 'cache profile mismatch'):
+                    phase8.soak_window(candidate, 1440)
+                samples.write_text(original)
+            (candidate / 'soak.json').write_text(json.dumps(manifest))
             resources = candidate / 'resources.jsonl'
             complete = resources.read_text()
             command = ['python3', str(INTEGRATION / 'phase8_lifecycle.py'), 'soak-window', str(candidate)]

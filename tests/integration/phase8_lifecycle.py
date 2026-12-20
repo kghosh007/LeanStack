@@ -282,6 +282,8 @@ def soak_window(directory, count):
             "invalid workload manifest")
     if "cron_start" in manifest:
         require(type(manifest["cron_start"]) is int and manifest["cron_start"] > 0, "invalid cron start")
+    cache = manifest.get("cache")
+    require("cache" not in manifest or cache in ("A", "B"), "invalid cache profile")
     end = load(root / "soak-end.json")
     require(isinstance(end, dict) and type(end.get("elapsed")) is int and end["elapsed"] >= count * 60
             and end.get("boot") == manifest.get("boot") and isinstance(end.get("boot"), str)
@@ -293,8 +295,12 @@ def soak_window(directory, count):
     with (root / "samples.tsv").open() as stream:
         for index, line in enumerate(stream):
             parts = line.rstrip("\n").split("\t")
-            require(index < count and len(parts) == 5, "unexpected checkout sample")
-            shop, started, http_status, seconds, order = parts
+            require(index < count and len(parts) == (7 if cache else 5), "unexpected checkout sample")
+            shop, started, http_status, seconds, order = parts[:5]
+            if cache:
+                first, warm = parts[5:]
+                require(first == warm == "BYPASS" if cache == "A" else
+                        first in ("HIT", "MISS", "EXPIRED") and warm == "HIT", "cache profile mismatch")
             require(shop == ("a", "b")[index % 2] and started.isdecimal()
                     and index * 60 <= int(started) < (index + 1) * 60 and http_status == "200"
                     and re.fullmatch(r"[0-9]+\.[0-9]{6}", seconds) and re.fullmatch(r"[1-9][0-9]*", order),
@@ -321,6 +327,7 @@ def compare_soaks(baseline_dir, candidate_dir):
     baseline, before = soak_window(baseline_dir, 1440)
     candidate, after = soak_window(candidate_dir, 1440)
     require(baseline["workload"] == candidate["workload"] and baseline["revision"] != candidate["revision"]
+            and baseline.get("cache") == candidate.get("cache")
             and ("cron_start" in baseline) == ("cron_start" in candidate),
             "expected the same workload on distinct builds")
     for shop in "ab":

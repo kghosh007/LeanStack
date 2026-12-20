@@ -1,5 +1,70 @@
 # External WooCommerce load tests
 
+## Four matched configurations
+
+Keep the pinned application and the test driver separate. Run the same fixture and traffic seed through these configurations on fresh, guarded children. The old route named `uncached` still has persistent objects enabled.
+
+| Configuration | FastCGI | WordPress object cache | Route |
+| --- | --- | --- | --- |
+| A | Off | Off | Direct |
+| B | On | Off | Direct |
+| C | On | Redis Object Cache with tenant Valkey ACLs | Direct |
+| D | On | Same as C | Cloudflare Free |
+
+Keep OPcache, SQL durability and operating system buffers constant. Disable the APCu accelerator. Use no other caching plugins. Check the origin, guest and generator separately. Include provider, region, storage class, network path, software versions, plan limits and any undisclosed details with the measured hardware. Zero extra software and CDN charges do not cover the VPS, DNS registration or bandwidth.
+
+### Private inventory
+
+Keep `targets.json` outside Git in a fresh run directory with a private copy of the scripts. Keep `../guard.sh` on the origin. Supply the two independent machine IDs required by the [disposable host guard](../guard.sh). Keep `report.py` next to `capture.py` and `check_store.py` on their respective machines. The following is a synthetic configuration C example. Replace the sample paths and markers with reviewed, canonical pages and unique tenant text present on every public response.
+
+```json
+{
+  "configuration": "C",
+  "sites": [
+    {"id":"shop","host":"shop.example.test","marker":"Shop fixture #1","product":7,"total":"10.00","currency":"USD","paths":["/shop/","/product/fixture/"],"objectCache":true,"weight":4},
+    {"id":"blog","host":"blog.example.test","marker":"Publisher fixture #2","paths":["/article/"],"objectCache":true}
+  ]
+}
+```
+
+Use one to 51 unique hosts. Use anonymous site IDs safe for public display. Ensure no marker contains another marker. Omit product fields for publishing sites. Set objectCache false in A and B. Disable all outbound effects and require the mail sink, a virtual fixed-price product, no tax, no shipping and only offline BACS. Keep default rate protections. Configure the endpoint and customer journey before recording a run. No run command in this guide changes public DNS, CDN rules or payment configuration.
+
+### Run order
+
+1. Use an approved disposable guest. The helper `bash prepare.sh A --disposable-qa03-child` only targets an isolated copy of the original three-tenant PHP 8.3 QA fixture. Select B for the cached pair. C selects the first shop and publishing site only. Both have the free connector. The second shop has no connector and cannot participate in C on this fixture. The script stops on a mismatched inventory. Discard the child to roll back. Never run it against a live host.
+2. On the guarded origin, run `python3 capture.py targets.json > before.json`. It checks the registration, FPM and Angie configuration, plugin inventory, separate process cache reads and existing orders. Use a new measurement directory. Keep logs and snapshots private. Stop on failures. On origin and generator capture `python3 report.py` to origin.json and generator.json respectively.
+3. Start `python3 report.py --sample > resources.jsonl` on the origin immediately before the run. Stop the sampler immediately afterwards. Capture all four profiles with the same sequence and the same observer overhead. The whole-run figures include setup and ramp overhead in elapsed and CPU time. The step counts exclude setup. Keep short probes separate from performance holds.
+4. Run k6 manually on the approved generator with the matching profile and count. Use a clean private directory per invocation. Archive the original exit status even on failure.
+
+```sh
+umask 077
+status=0
+k6 run --no-usage-report --summary-export=summary.json --out json=points.jsonl \
+  --console-output acks.log -e RUN_APPROVED=yes -e CONFIGURATION=C -e SITE_COUNT=2 \
+  -e JOURNEY=verify -e SHOPPERS=1 stores.js || status=$?
+printf '%s\n' "$status" > exit
+```
+
+5. Start with a non-writing probe. Select checkout and `TEST_ORDERS=synthetic-bacs` only after validating the fixture. Run the same inventory through browse and mixed journeys. One visitor probes each tenant once. At higher counts weights control the distribution. The default path rotation is uniform. `DISTRIBUTION=popular` sends four out of five visits to the first fifth of at least five paths. Set `VISITS_PER_MINUTE` for a five-minute open arrival run with `SHOPPERS` as the hard VU ceiling. Any dropped iteration invalidates it.
+6. Always repeat the origin capture into after.json. Reconcile even interrupted requests before any retry. Place the private receipts and the exact stores.js together. `python3 report.py DIRECTORY > measurements.json` verifies the samples and orders and creates measurements.csv. Confirm a successful exit. Only the reviewed projection may be used for website data. Never publish the private inputs or an aborted summary.
+7. Run `RUN_APPROVED=yes BROWSER_ENGINE=chromium python3 check_browser.py shop` and repeat for each site. The default browser is Firefox. Set BROWSER_BIN to an approved local executable when needed. These are scripted viewport tests. Browser instrumentation returns null for unavailable entries. They cannot establish field Web Vitals.
+
+### Private regression windows
+
+Use independent copies of the same sealed image. Restore the fixture between every run. Use one driver digest for both builds. Run the cache preparation helper with the chosen profile on each fresh child. Preserve the existing QA-03 machine, revision, trusted CA and health guards.
+
+Set `P8_SOAK_CACHE=A` or `P8_SOAK_CACHE=B` and `P8_SOAK_HEALTH=1` when invoking `phase8_lifecycle.sh` for `soak-smoke` and `soak-checkout`. Each checkout minute includes two home requests on the neighboring shop. A requires two bypasses. B requires a hit on the second request. Gatekeeper must reconcile the tenant source before starting. An edit to the published Angie file alone can revert during a run.
+
+Archive the workload, manifests, samples, resources, cron events and both sets of order IDs privately. Require the expected cache label and seven sample columns. Use `phase8_lifecycle.py soak-window DIRECTORY` for each complete capture and `phase8_lifecycle.py soak-compare CONTROL CANDIDATE` for each pair. The five-column format remains readable for historical evidence. A and B need separate comparisons.
+
+### Review
+
+Use JSON for full checkout latency, which includes the simulated shopping pause between opening checkout and submitting payment. CSV contains individual HTTP steps. TTFB measures k6 waiting time. Whole-run bytes include setup traffic. The sampler covers origin CPU and memory. Record the generator's independent resource history and verify clock alignment before using any throughput figures. Keep provider, placement, quotas, costs and control evidence with each run. The JSON alone cannot establish capacity.
+
+For D, validate Full (strict) TLS and restrict access before arming the route. Cache only reviewed, anonymous HTML and assets. Require warm edge hits, origin log correlation, purge readback, fresh price and stock, and private customer responses. Check accounts, query strings, cart cookies, admin and checkout explicitly. Record edge location and request counts. A single proxied shop does not demonstrate a proxied fleet. Provide the settings and reproduction steps with any [published Cloudflare benchmarks](https://www.cloudflare.com/terms/).
+
+Compare the slowest tenant, per-step sample counts, p50/p95/p99 waiting time and duration, origin efficiency and durable orders per minute. A probe or a single successful run does not qualify capacity. Apply the repetition, headroom and security requirements in the [release plan](../../../plan.md#next--freeze-the-repaired-candidate-and-measure-hosting-capacity). Keep all failures visible.
+
 The [Webyne measurements](../../../docs/implementation/evidence/Webyne.md) use the frozen LeanStack runtime after QA-03 and Gate 7. Record the driver hash separately. This experiment does not change release qualification.
 
 ## Verified on 18 December 2026

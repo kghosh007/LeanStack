@@ -611,9 +611,31 @@ sudo cpctl update
 sudo cpctl update --force
 ```
 
+#### First update on a host with no registered sites
+
+Older updaters can stop at **upgrade backup** before fetching the repair. The nightly log may report `Required tenant database inventory is empty`. Confirm that the current and any distinct legacy registry contain a real, empty `sites` table. Investigate a missing registry, unexpected empty result or conflicting registrations before attempting recovery. Never create a dummy registration or disable MariaDB backups.
+
+For an affected installation, arrange a maintenance window and verify an independent backup. Prepare a clean, root-owned checkout of the reviewed repair in a private directory separate from `/opt/leanstack`. Verify its full commit against the approved revision before running it as root. Confirm the installed repository has a trusted origin, a clean worktree and a fast-forward path to that commit. The following example assumes the reviewed checkout is at `/root/leanstack-repair`. Run it in a root shell after setting `PIN` to the approved 40-character commit ID.
+
+```bash
+set -eu
+repair=/root/leanstack-repair
+test "$(git -C "$repair" rev-parse HEAD)" = "${PIN:?set the reviewed commit}"
+test -z "$(git -C "$repair" status --porcelain)"
+/usr/bin/python3 -I -B "$repair/core/bin/ls-upgrade" --delegated \
+    --repo-dir /opt/leanstack --bootstrap-revision "$PIN"
+test "$(git -C /opt/leanstack rev-parse HEAD)" = "$PIN"
+cmp /opt/leanstack/core/lib/backup.py /etc/lsctl/lib/backup.py
+cmp /opt/leanstack/core/bin/ls-upgrade /usr/local/bin/ls-upgrade
+```
+
+The reviewed upgrader holds the maintenance lease while it verifies the old installation's backup, advances the installed checkout and applies the repair. A failed fetch, local edit or revision mismatch stops before migration. Preserve the original backup and operation record under `/var/backups/lsctl`. If interrupted immediately after the fast-forward, confirm the receipt phase, clean pinned checkout and unchanged tenant state before repeating the same command. The retry creates a new backup. If migrations, package changes or deployment started, review those changes and the recovery record before retrying.
+
+Check `/etc/leanstack/version.json`, service readiness and the next scheduled update. Verify the new backup contains the registry snapshots and `full-server.sql.gz`. A host with zero registrations has no tenant SQL files. A full-server dump can still contain unrelated databases. Restore it only on an isolated recovery server.
+
 ### 7.2 Upgrade Pipeline Actions
 1. **Pre-Flight Health Audit:** Runs `angie -t` and tests database connectivity.
-2. **Snapshot Backup:** Creates a verified SQLite snapshot at `/var/backups/lsctl/sites_pre_upgrade_<timestamp>_<unique>.db` before migrations. A required SQLite backup failure aborts the update; this does not establish full package/database rollback.
+2. **Snapshot backup.** Before a full update, verify the control snapshots, configuration and required SQL in `/var/backups/lsctl/core_upgrade_*`. The nightly service uses `pre_upgrade_*`. A required backup failure aborts the update. Migrations also take a separate SQLite snapshot. Package recovery and database restoration require their own checks.
 3. **Git Synchronization:** Performs `git fetch` and `git pull --ff-only` from origin.
 4. **Forward Schema Migrations:** Inspects `core/migrations/` and executes unapplied migrations within transactions, updating the `schema_migrations` tracking table.
 5. **Binary Deployment:** Installs updated executables into `/usr/local/bin/`.

@@ -124,6 +124,9 @@ foreach ( array( 'store_event', 'retry_safe_event', 'object_event', 'action_sche
     add_action( $hook, $callback );
 }
 
+if ( 'load' === $command ) {
+    return;
+}
 $result = match ( $command ) {
     'status' => leanstack_cron_status(),
     'retry' => leanstack_cron_retry( $argv[4] ),

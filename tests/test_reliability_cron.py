@@ -1,5 +1,6 @@
 """Managed WordPress cron execution, recovery and dispatcher regressions."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +50,51 @@ class CronPHPTests(unittest.TestCase):
     def count(self):
         path = self.home / 'callbacks'
         return len(path.read_text().splitlines()) if path.exists() else 0
+
+    def review(self, action='review', attempt='', expected=0, mode='success'):
+        import cron
+        loader = self.home / 'htdocs/wp-load.php'
+        loader.write_text(f"""<?php
+$argv = ['', dirname(__DIR__), 'load', '{mode}'];
+require '{INTEGRATION}/phase5_cron_fixture.php';
+""")
+        request = cron.Review(action, attempt)
+        site = cron.Site(1, 'shop.example', '', '', '')
+        with unittest.mock.patch.object(cron, '_tenant_command', side_effect=lambda _site, _root, fd, adapter: (
+                [*self.command[:-2], '-r', adapter, '--', str(loader.parent), site.domain, str(fd)],
+                loader.parent, os.environ.copy(), {})):
+            child = cron.launch_site(site, self.home, time.monotonic(), request)
+            child.process.wait(timeout=8)
+            result = child.poll(time.monotonic(), False)
+        self.assertEqual(child.process.returncode, expected)
+        self.assertIsNotNone(request.report, result)
+        self.assertNotIn('fixture-private-data', json.dumps(request.report))
+        return request.report
+
+    def test_review_after_exit_and_replay_before_effect(self):
+        self.seed(schedule='fixture_minute')
+        self.assertEqual(self.invoke('run', 'exit').returncode, 0)
+        self.assertEqual(self.result('run')['attempted'], 0)
+        future = self.result('inventory')
+        before = self.journal.read_bytes()
+        held = self.review()['pending'][0]
+        self.assertEqual(held['state'], 'uncertain')
+        self.assertEqual(self.journal.read_bytes(), before)
+        with self.journal.with_name('lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.review('acknowledge', held['attempt_id'], 75)['status'], 'busy')
+        self.assertEqual(self.journal.read_bytes(), before)
+        ack = self.review('acknowledge', held['attempt_id'])
+        self.assertEqual((ack['status'], ack['pending'], self.count()), ('ok', [], 1))
+        self.assertEqual(ack['history'][0]['ran_via'], 'ls-cron-queue')
+        self.assertEqual(self.review('retry', held['attempt_id'], 1)['status'], 'stale')
+        self.seed(hook='action_scheduler_run_queue')
+        self.result('run', 'throw-before')
+        token = self.review()['pending'][0]['attempt_id']
+        self.assertEqual(self.review('retry', token)['status'], 'ok')
+        self.assertEqual(self.review('retry', token, 1)['status'], 'stale')
+        self.assertEqual(self.result('inventory'), future)
+        self.assertEqual(self.count(), 2)
 
     def stop_after_marker(self, mode, marker, signum):
         process = subprocess.Popen([*self.command, 'run', mode], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -250,6 +297,7 @@ class CronPHPTests(unittest.TestCase):
         self.assertEqual(started['uncertain'], 1)
         held = self.result('status')['pending'][0]
         self.assertFalse(held['can_retry'])
+        self.assertEqual(self.review('retry', held['attempt_id'], 1)['status'], 'unavailable')
         self.assertEqual(self.result('retry', 'success', held['attempt_id'])['status'], 'review_required')
         self.assertEqual(self.result('ack', 'success', held['attempt_id'])['status'], 'ok')
         self.assertEqual(self.result('status')['total_events_processed'], 7)

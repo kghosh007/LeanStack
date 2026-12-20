@@ -1684,6 +1684,10 @@ Commands:
   crowdsec        Manage optional WordPress web protection (status|enable|disable)
   cf:sync         Synchronize Cloudflare IP ranges into Angie
   cron:run        Execute anti-thundering background cron queue
+  cron:review     Inspect pending jobs for --domain=SITE [--json]
+  cron:acknowledge  Resolve one verified effect without replay
+  cron:retry      Retry one reviewed, safe occurrence
+                  Both actions require --domain=SITE --expected-site-id=ID --attempt-id=ID --confirm
   cron:status     Display background cron timer & execution status (--json supported)
   watcher:status  Observe health, cron, backups, logs and pressure [domain] [--json]
   watcher:run     Run autonomous health recovery checks immediately
@@ -1755,6 +1759,9 @@ case "$COMMAND" in
         MAINTENANCE_REQUIRED=1 ;;
     crowdsec)
         if [[ "${2:-status}" == enable || "${2:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
+    cron:acknowledge|cron:retry)
+        # The Python queue owns standalone changes and adopts any caller's lease.
+        if [[ -v LEANSTACK_MAINTENANCE_FD ]]; then MAINTENANCE_REQUIRED=1; fi ;;
     qm|site:qm)
         if [[ "${3:-status}" == enable || "${3:-status}" == disable ]]; then MAINTENANCE_REQUIRED=1; fi ;;
     db:restore|db-restore)
@@ -2227,8 +2234,14 @@ PY
         exec /usr/local/bin/cp-cf-sync
         ;;
 
-    cron:run)
+    cron:run|cron:review|cron:acknowledge|cron:retry)
         shift
+        if [[ "$COMMAND" == cron:run && "${1:-}" =~ ^(review|acknowledge|retry)$ ]]; then
+            echo "Use the dedicated cron command." >&2
+            exit 2
+        elif [[ "$COMMAND" != cron:run ]]; then
+            set -- "${COMMAND#cron:}" "$@"
+        fi
         if [ -x "${SCRIPT_DIR}/ls-cron-queue" ]; then
             exec "${SCRIPT_DIR}/ls-cron-queue" "$@"
         fi

@@ -145,6 +145,64 @@ class CronCommandTests(unittest.TestCase):
     def status(self):
         return json.loads(self.invoke(ROOT / "core/bin/lsctl", "cron:status", "--json").stdout)
 
+    def test_review_clis_bound_the_full_journal_and_leave_dispatch_alone(self):
+        self.fake_php('''print('private output')
+pending = [dict(hook="test_event", state="uncertain", scheduled_at=123, next_retry_at=None,
+                occurrence_id=f"{i:064x}", attempt_id=f"{i:032x}", attempts=1,
+                can_retry=True, can_acknowledge=True) for i in range(64)]
+report = dict(status="review_required", pending=pending, blocked_count=0, blocked=[], history=[])
+os.write(int(sys.argv[-3]), (json.dumps(report) + "\\n").encode())
+''')
+        for cli in ("lsctl", "cpctl"):
+            run = self.invoke(ROOT / "core/bin" / cli, "cron:review", "--domain=shop.example", "--json")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertNotIn("private output", run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertEqual((report["site_id"], report["domain"]), (10, "shop.example"))
+            self.assertEqual(len(report["pending"]), 64)
+        self.assertFalse((self.root / "var/lib/lsctl/cron/dispatch.json").exists())
+
+    def test_review_rejects_wrong_target_and_contention_before_launch(self):
+        from maintenance import MaintenanceLock
+        self.site.chmod(0o777)
+        self.fake_php('open("ran", "w").close()\n')
+        cli = ROOT / "core/bin/lsctl"
+        attempt = "--attempt-id=" + "b"*32
+        site = "--expected-site-id=10"
+        domain = "--domain=shop.example"
+        for action in ("cron:acknowledge", "cron:retry"):
+            for flags in [(site, attempt), (attempt, "--confirm"), (site, "--confirm"),
+                          (site, attempt, "--conf"), ("--expected-site-id=11", attempt, "--confirm"),
+                          (site, attempt, "--attempt-id=bad", "--confirm"),
+                          (site, attempt, "--confirm", "--domain=other.example")]:
+                self.assertNotEqual(self.invoke(cli, action, domain, *flags).returncode, 0)
+            with MaintenanceLock(test_root=self.root):
+                self.assertEqual(self.invoke(cli, action, domain, site, attempt, "--confirm").returncode, 75)
+            with cron.host_lock(self.root):
+                self.assertEqual(self.invoke(cli, action, domain, site, attempt, "--confirm").returncode, 75)
+        self.assertFalse((self.site / "ran").exists())
+
+    def test_review_refuses_private_or_missing_reply(self):
+        for value in (b'', b'private' * 10000, b'{"status":"ok","pending":[],"blocked_count":0,"blocked":[],"history":[],"args":"private"}\n'):
+            self.fake_php(f'os.write(int(sys.argv[-3]), {value!r})\n')
+            run = self.invoke(ROOT / "core/bin/lsctl", "cron:review", "--domain=shop.example", "--json")
+            self.assertEqual(run.returncode, 1)
+            self.assertEqual(json.loads(run.stdout)["status"], "failed")
+            self.assertNotIn("private", run.stdout + run.stderr)
+
+    def test_review_requires_matching_action_receipt_and_safe_nested_fields(self):
+        token = "a" * 32
+        row = dict(attempt_id=token, occurrence_id="c" * 64, timestamp="2026-12-20T00:00:00Z",
+                   status="ok", review_action="retry", ran_via="ls-cron-queue")
+        for history in ([], [dict(row, ran_via="wp_dashboard")], [dict(row, review_action="acknowledge")],
+                        [dict(row, args="private")], [dict(row, attempt_id="b" * 32)], [row] * 21, [row]):
+            report = dict(status="ok", pending=[], blocked_count=0, blocked=[], history=history)
+            self.fake_php(f'os.write(int(sys.argv[-3]), (json.dumps({report!r}) + "\\n").encode())\n')
+            run = self.invoke(ROOT / "core/bin/cpctl", "cron:retry", "--domain=shop.example",
+                              "--expected-site-id=10", "--attempt-id=" + token, "--confirm", "--json")
+            self.assertEqual(run.returncode, 0 if history == [row] else 1, run.stdout + run.stderr)
+            self.assertNotIn("private", run.stdout + run.stderr)
+
     def test_cli_status_missing_target_lock_integrity_and_alias(self):
         self.fake_php('os.write(int(sys.argv[-1]), b\'{"status":"ok","attempted":1,"succeeded":1,"failed":0,"uncertain":0}\\n\')\n')
         queue = ROOT / "core/bin/ls-cron-queue"

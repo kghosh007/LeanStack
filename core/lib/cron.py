@@ -9,6 +9,7 @@ import os
 import pwd
 import re
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ from typing import Literal, TypeGuard, TypedDict
 from backup import sync_directory
 from capacity import CRON_CONCURRENCY, cron_job_ceiling, tenant_job_slice
 from db import registered_cron_sites
+from maintenance import MaintenanceBusy, MaintenanceLock
 
 BATCH_SECONDS = 150
 SITE_SECONDS = 60
@@ -43,7 +45,7 @@ SANDBOX_PATHS = ("/run/valkey", "/run/redis", "/var/run/valkey", "/var/run/redis
                  "/var/run/mysqld", "/usr/local/bin", "/usr/bin", "/usr/share/php", "/etc/ssl/certs",
                  "/usr/share/ca-certificates", "/etc/pki")
 
-PHP_ADAPTER = r'''
+PHP_BOOT = r'''
 $_SERVER["HTTP_HOST"] = $_SERVER["SERVER_NAME"] = $argv[2];
 $_SERVER["REQUEST_URI"] = "/wp-cron.php";
 $_SERVER["REQUEST_METHOD"] = "GET";
@@ -53,6 +55,9 @@ if (!defined("DOING_CRON")) { define("DOING_CRON", true); }
 if (!defined("WP_REDIS_GRACEFUL")) { define("WP_REDIS_GRACEFUL", true); }
 $result = fopen("php://fd/" . $argv[3], "wb");
 if (!$result) { exit(1); }
+'''
+
+PHP_ADAPTER = PHP_BOOT + r'''
 $report = ["status" => "failed"];
 try {
     require $argv[1] . "/wp-load.php";
@@ -76,6 +81,50 @@ $frame = json_encode($message) . "\n";
 if (fwrite($result, $frame) !== strlen($frame)) { exit(1); }
 fclose($result);
 exit($status === "ok" ? 0 : ($status === "busy" ? 75 : 1));
+'''
+
+# Keep review separate from dispatch. Loading the existing runner also works
+# when a failed scheduled service prevents installation of the new CLI.
+PHP_REVIEW = PHP_BOOT + r'''
+[$ls_action, $ls_attempt, $ls_stream] = [$argv[4], $argv[5], $result];
+try {
+    require $argv[1] . "/wp-load.php";
+    [$action, $attempt, $result] = [$ls_action, $ls_attempt, $ls_stream];
+    if (!function_exists("leanstack_cron_status") || !function_exists("leanstack_cron_execute")) {
+        exit(1);
+    }
+    $snapshot = leanstack_cron_status();
+    if (!isset($snapshot["history"], $snapshot["pending"], $snapshot["blocked_count"], $snapshot["blocked"])
+        || !in_array($action, ["review", "acknowledge", "retry"], true)) { exit(1); }
+    $outcome = $snapshot["pending"] || $snapshot["blocked_count"] ? "review_required" : "ok";
+    if ($action !== "review") {
+        $matches = array_values(array_filter($snapshot["pending"],
+            static fn($row) => $row["attempt_id"] === $attempt));
+        if (count($matches) !== 1) {
+            $outcome = "stale";
+        } elseif (empty($matches[0]["can_" . $action]) ||
+                  ($action === "retry" && !has_action($matches[0]["hook"]))) {
+            $outcome = "unavailable";
+        } else {
+            $outcome = leanstack_cron_execute("ls-cron-queue", $action, $attempt)["status"];
+            $snapshot = leanstack_cron_status();
+        }
+    }
+    $history = [];
+    foreach ($snapshot["history"] as $row) {
+        if ($row["review_action"] !== null) {
+            $history[] = array_intersect_key($row, array_flip([
+                "review_action", "attempt_id", "occurrence_id", "timestamp", "status", "ran_via"
+            ]));
+        }
+    }
+    $frame = json_encode(["status" => $outcome, "history" => $history, "pending" => $snapshot["pending"],
+                          "blocked_count" => $snapshot["blocked_count"], "blocked" => $snapshot["blocked"]],
+                         JSON_THROW_ON_ERROR) . "\n";
+    if (fwrite($result, $frame) !== strlen($frame)) { exit(1); }
+    fclose($result);
+    exit($outcome === "busy" ? 75 : ($action === "review" || $outcome === "ok" ? 0 : 1));
+} catch (Throwable $ignored) { exit(1); }
 '''
 
 # A scheduler that died before scope creation can no longer authorize PHP. Once this check
@@ -548,14 +597,113 @@ def _become_subreaper() -> None:
         raise OSError(ctypes.get_errno(), "Cannot establish cron process-group supervision")
 
 
+ATTEMPT = re.compile(r"[0-9a-f]{32}")
+REVIEW_BYTES = 65536
+REVIEW_FIELDS = {
+    "pending": (64, {"attempt_id", "occurrence_id", "hook", "scheduled_at", "state", "attempts",
+                     "next_retry_at", "can_retry", "can_acknowledge"}),
+    "blocked": (10, {"hook", "scheduled_at", "reason"}),
+    "history": (20, {"attempt_id", "occurrence_id", "review_action", "timestamp", "ran_via", "status"}),
+}
+REVIEW_LABELS = {
+    "attempt_id": ATTEMPT,
+    "occurrence_id": re.compile(r"[0-9a-f]{64}"),
+    "hook": re.compile(r"[A-Za-z0-9_.:-]{1,96}"),
+    "state": re.compile("prepared|running|failed|uncertain"),
+    "reason": re.compile("event_shape|arguments_limit|argument_identity"),
+    "review_action": re.compile("acknowledge|retry"),
+    "timestamp": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)"),
+    "ran_via": re.compile("ls-cron-queue|wp_dashboard"),
+    "status": re.compile("ok|review_required|failed"),
+}
+
+
+class ReviewReport(TypedDict):
+    """Bounded public fields returned by the journal adapter."""
+
+    status: str
+    pending: list[SiteResult]
+    blocked_count: int
+    blocked: list[SiteResult]
+    history: list[SiteResult]
+
+
+def _valid_review(report: object) -> TypeGuard[ReviewReport]:
+    """Validate the public projection of one tenant journal.
+    Why: Even a successful tenant process can send private or malformed fields.
+    Args: report is the decoded tenant frame.
+    How: Enforce row limits, identifiers, labels and closed field sets.
+    Returns: True only for a bounded public report.
+    """
+    if (not isinstance(report, dict) or set(report) != {"status", "blocked_count", *REVIEW_FIELDS}
+            or report["status"] not in ("ok", "review_required", "stale", "unavailable", "busy", "failed")
+            or type(report["blocked_count"]) is not int or not 0 <= report["blocked_count"] <= 2**31):
+        return False
+    for field, (limit, keys) in REVIEW_FIELDS.items():
+        if not isinstance(report[field], list) or len(report[field]) > limit:
+            return False
+        for row in report[field]:
+            if not isinstance(row, dict) or set(row) != keys:
+                return False
+            for key, value in row.items():
+                if key in REVIEW_LABELS:
+                    if not isinstance(value, str) or not REVIEW_LABELS[key].fullmatch(value):
+                        return False
+                elif key in ("can_retry", "can_acknowledge"):
+                    if not isinstance(value, bool):
+                        return False
+                elif not _valid_due_at(value) or (value is None and key != "next_retry_at"):
+                    return False
+    return len(report["blocked"]) <= report["blocked_count"]
+
+
+@dataclass
+class Review:
+    """A single operator request, kept separate from durable batch state."""
+
+    action: str
+    attempt: str
+    report: ReviewReport | None = None
+
+    def result(self, fd: int, code: int) -> SiteResult:
+        """Require complete evidence before reporting success.
+        Why: A callback can exit cleanly before the runner records its outcome.
+        Args: fd is the dedicated result stream and code is the tenant exit status.
+        How: Validate the bounded frame, exit code and most recent action receipt.
+        Returns: A host outcome. Only checked reports are retained for display.
+        """
+        failure: SiteResult = {"status": "failed", "reason": "review_again"}
+        try:
+            frame = os.read(fd, REVIEW_BYTES + 1)
+            report: object = json.loads(frame) if len(frame) <= REVIEW_BYTES and frame.endswith(b"\n") else None
+        except (OSError, ValueError, RecursionError):
+            return failure
+        if not _valid_review(report):
+            return failure
+        status = report["status"]
+        if self.action == "review":
+            if status != ("review_required" if report["pending"] or report["blocked_count"] else "ok") or code:
+                return failure
+        elif code != {"ok": 0, "busy": BUSY}.get(status, 1):
+            return failure
+        elif status == "ok":
+            receipt: SiteResult = next(iter(report["history"]), {})
+            if (receipt.get("attempt_id") != self.attempt or receipt.get("review_action") != self.action
+                    or receipt.get("ran_via") != "ls-cron-queue" or receipt.get("status") != "ok"
+                    or any(row["attempt_id"] == self.attempt for row in report["pending"])):
+                return failure
+        self.report = report
+        return {"status": status}
+
+
 class Child:
     """A versioned PHP process and the entire process group that it creates."""
 
     def __init__(self, process: subprocess.Popen[bytes], fd: int, start: float, runtime: float = SITE_SECONDS,
-                 grace: float = TERM_GRACE, scope: Path | None = None) -> None:
+                 grace: float = TERM_GRACE, scope: Path | None = None, review: Review | None = None) -> None:
         """Track one tenant process and its deadlines.
         Why: The scheduler owns the result pipe until the job completes or cleanup expires.
-        Args: process is the group leader, fd is the read pipe, start is monotonic seconds, runtime and grace are seconds, and scope optionally names the native cgroup.
+        Args: process leads the group, fd carries results, start, runtime and grace use monotonic seconds, scope names the cgroup and review selects the result format.
         How: Set the deadline and initialize cancellation and result state.
         Returns: None.
         """
@@ -564,6 +712,7 @@ class Child:
         self.expires = start + runtime
         self.grace = grace
         self.scope = scope
+        self.review = review
         self.reason: str | None = None
         self.kill_at: float | None = None
         self.reap_until: float | None = None
@@ -581,7 +730,8 @@ class Child:
         code = self.process.poll()
         pgid = self.process.pid
         if code is not None and not _reap_group(pgid) and not (self.scope and _populated(self.scope)):
-            self.report = {"status": self.reason} if self.reason else _result(self.fd, code)
+            decode = self.review.result if self.review else _result
+            self.report = {"status": self.reason} if self.reason else decode(self.fd, code)
             os.close(self.fd)
             return self.report
         if self.reason is None and (stop or now >= self.expires or code is not None):
@@ -614,16 +764,25 @@ class Child:
         return None
 
 
-def launch_site(site: Site, root: Path, start: float) -> Child:
+def launch_site(site: Site, root: Path, start: float, review: Review | None = None) -> Child:
     """Start the tenant adapter with its own result pipe.
     Why: Native scheduled and targeted runs need the same kernel ceiling and supervision.
-    Args: site identifies the registration, root selects the host and start is the monotonic dispatch time.
+    Args: site identifies the registration, root selects the host, start is monotonic time and review selects one action.
     How: On the live host enter a bounded systemd scope before switching identity. Fixtures launch the same adapter locally.
     Returns: A supervised child owning the read end. Launch failures close both descriptors and propagate.
     """
-    read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    if review:
+        # A full journal exceeds a small pipe. Read only after the tenant exits.
+        reader, writer = socket.socketpair()
+        reader.setblocking(False)
+        writer.setblocking(False)
+        read_fd, write_fd = reader.detach(), writer.detach()
+    else:
+        read_fd, write_fd = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
-        args, directory, env, identity = _tenant_command(site, root, write_fd)
+        args, directory, env, identity = _tenant_command(site, root, write_fd, PHP_REVIEW if review else PHP_ADAPTER)
+        if review:
+            args.extend([review.action, review.attempt])
         scope = None
         if root == Path("/"):
             try:
@@ -645,7 +804,7 @@ def launch_site(site: Site, root: Path, start: float) -> Child:
             directory, env, identity = root, {"PATH": "/usr/bin:/bin", "LANG": "C"}, {"umask": 0o077}
         process = subprocess.Popen(args, cwd=directory, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(write_fd,), **identity)
-        return Child(process, read_fd, start, scope=scope)
+        return Child(process, read_fd, start, scope=scope, review=review)
     except BaseException:
         os.close(read_fd)
         raise
@@ -921,6 +1080,95 @@ def _emit(report: BatchSummary | QueueError, json_mode: bool) -> None:
                 print(f"{result['domain']}: {detail}")
 
 
+@contextmanager
+def _supervise() -> Iterator[Callable[[], bool]]:
+    """Share cleanup ownership between dispatch and operator actions.
+    Why: Both paths must drain the tenant worker before releasing the host lock.
+    Args: None.
+    How: Adopt orphaned children and trap termination until the caller finishes.
+    Returns: A cancellation probe valid inside the context.
+    """
+    interrupted = False
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        """Request an orderly end to the running batch.
+        Why: Signal handlers must leave I/O and reaping to the scheduler loop.
+        Args: _signum is the delivered signal and _frame is the interrupted Python frame.
+        How: Set the enclosing cancellation flag.
+        Returns: None.
+        """
+        nonlocal interrupted
+        interrupted = True
+
+    handlers = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        _become_subreaper()
+        yield lambda: interrupted
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def _review(action: str, argv: Sequence[str]) -> int:
+    """Inspect one registration or act on one confirmed attempt.
+    Why: A failed scheduled batch may prevent installation of the replacement CLI.
+    Args: action selects the operation and argv contains its explicit selectors.
+    How: Lock before resolving the registration, then supervise one tenant without opening dispatch state.
+    Returns: Zero for a successful read or action, 75 for contention and one for refusal or missing evidence.
+    """
+    parser = argparse.ArgumentParser(prog=f"cron:{action}", allow_abbrev=False)
+    parser.add_argument("--domain", required=True)
+    parser.add_argument("--json", action="store_true")
+    change = action != "review"
+    if change:
+        parser.add_argument("--expected-site-id", required=True)
+        parser.add_argument("--attempt-id", required=True)
+        parser.add_argument("--confirm", action="store_true", required=True,
+                            help="Confirm the effect was reconciled and the selected action is safe")
+    args = parser.parse_args(argv)
+    flags = [arg.partition("=")[0] for arg in argv if arg.startswith("--")]
+    if (len(flags) != len(set(flags)) or not DOMAIN.fullmatch(args.domain)
+            or (change and (not ATTEMPT.fullmatch(args.attempt_id)
+                            or not re.fullmatch(r"[1-9][0-9]{0,18}", args.expected_site_id)))):
+        parser.error("Require one exact domain and unique, valid selectors")
+    request = Review(action, args.attempt_id if change else "")
+    try:
+        root = _fixture_root()
+        if root == Path("/") and os.geteuid() != 0:
+            raise ValueError("root_required")
+        with MaintenanceLock() if change else nullcontext(), host_lock(root), _supervise() as stopping:
+            sites = _read_sites(root, args.domain)
+            if (len(sites) != 1 or sites[0].domain != args.domain
+                    or (change and str(sites[0].id) != args.expected_site_id)):
+                _emit({"status": "failed", "reason": "registration_mismatch"}, args.json)
+                return 1
+            if stopping():
+                raise ValueError("interrupted")
+            child = launch_site(sites[0], root, time.monotonic(), request)
+            while child.poll(time.monotonic(), stopping()) is None:
+                time.sleep(0.05)
+    except (QueueBusy, MaintenanceBusy):
+        _emit({"status": "busy", "reason": "lease_busy"}, args.json)
+        return BUSY
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        request.report = None
+    if request.report is None:
+        _emit({"status": "failed", "reason": "No verified reply. Run cron:review before taking further action."}, args.json)
+        return 1
+    report = request.report
+    if args.json:
+        print(json.dumps(dict(report, site_id=sites[0].id, domain=sites[0].domain), indent=2))
+    else:
+        print(f"{sites[0].domain} (site {sites[0].id}) {action} {report['status']}. "
+              f"Pending {len(report['pending'])}, blocked {report['blocked_count']}.")
+        for field, rows in (("pending", report["pending"]), ("blocked", report["blocked"]), ("history", report["history"])):
+            for row in rows:
+                print(field, *(f"{key}={value}" for key, value in row.items()))
+        if report["pending"]:
+            print("Verify effects before acknowledging. Retry only when replay is safe.")
+    return 0 if not change else {"ok": 0, "busy": BUSY}.get(report["status"], 1)
+
+
 def _run_queue(root: Path, domain: str | None = None) -> BatchSummary | QueueError:
     """Dispatch either the host registry or a single selected site.
     Why: The cron lease covers state recovery through final child cleanup.
@@ -937,26 +1185,9 @@ def _run_queue(root: Path, domain: str | None = None) -> BatchSummary | QueueErr
         state, reset = store.load()
         if reset:
             print(f"Invalid cron dispatch state at {store.path}; resetting cursor.", file=sys.stderr)
-        interrupted = False
-
-        def stop(_signum: int, _frame: FrameType | None) -> None:
-            """Request an orderly end to the running batch.
-            Why: Signal handlers must leave I/O and reaping to the scheduler loop.
-            Args: _signum is the delivered signal and _frame is the interrupted Python frame.
-            How: Set the enclosing cancellation flag.
-            Returns: None.
-            """
-            nonlocal interrupted
-            interrupted = True
-
-        handlers = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)}
-        try:
-            _become_subreaper()
+        with _supervise() as stopping:
             return run_batch(sites, state, store.save, lambda site, now: launch_site(site, root, now),
-                             scheduled=not domain, stopping=lambda: interrupted, started=started)
-        finally:
-            for signum, handler in handlers.items():
-                signal.signal(signum, handler)
+                             scheduled=not domain, stopping=stopping, started=started)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -966,6 +1197,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     How: Validate the selection and host, run the operation and render the requested output.
     Returns: Zero for success, 75 for busy or one for failure. Argparse handles usage errors.
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("review", "acknowledge", "retry"):
+        return _review(argv[0], argv[1:])
     parser = argparse.ArgumentParser(description="Dispatch managed WordPress cron jobs")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--domain")

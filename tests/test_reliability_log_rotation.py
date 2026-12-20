@@ -58,6 +58,59 @@ class LogrotatePolicyTests(unittest.TestCase):
         self.assertFalse(config.exists())
         self.assertIn('size 40M', operator.read_text())
 
+    def test_reserved_site_replay_and_legacy_handoff(self):
+        account = pwd.getpwuid(os.geteuid())
+        user = account.pw_name
+        domain = 'shop.example'
+        rule = self.rules / (logs.SITE_PREFIX + user)
+        site = self.host_logs / 'sites' / user
+        with mock.patch.object(logs, 'account_identity', return_value=account):
+            with mock.patch.object(logs.subprocess, 'run'):
+                binding = logs.reserve_site(self.root, domain, user)
+            self.assertFalse(rule.exists())
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                logs.reserve_site(self.root, domain, user)
+            with self.assertRaises(FileNotFoundError):
+                logs.publish_site(self.root, domain, user, 'legacy')
+            with self.assertRaisesRegex(ValueError, 'Changed log reservation'):
+                logs.publish_site(self.root, domain, user, binding + '0')
+            logs.publish_site(self.root, domain, user, binding)
+            original = rule.stat().st_ino
+            for receipt in (binding, 'legacy'):
+                logs.publish_site(self.root, domain, user, receipt)
+                self.assertEqual(rule.stat().st_ino, original)
+            rule.write_text('# local policy\n')
+            for operation in (lambda: logs.publish_site(self.root, domain, user, binding),
+                              lambda: logs.retire_site(self.root, domain, account, binding)):
+                with self.assertRaisesRegex(ValueError, 'Preserve edited'):
+                    operation()
+                self.assertEqual(rule.read_text(), '# local policy\n')
+                self.assertTrue(site.is_dir())
+
+    def test_log_reservation_rejects_replaced_proof_and_redirected_files(self):
+        account = pwd.getpwuid(os.geteuid())
+        user = account.pw_name
+        site = self.host_logs / 'sites' / user
+        with mock.patch.object(logs, 'account_identity', return_value=account):
+            with mock.patch.object(logs.subprocess, 'run'):
+                binding = logs.reserve_site(self.root, 'shop.example', user)
+            access = site / 'access.log'
+            access.unlink()
+            access.symlink_to(self.config)
+            with self.assertRaisesRegex(ValueError, 'Unexpected managed daemon log'):
+                logs.publish_site(self.root, 'shop.example', user, binding)
+            self.assertTrue(access.is_symlink())
+            access.unlink()
+            access.touch()
+            marker = site / '.leanstack-owner'
+            marker.rename(site / 'saved')
+            shutil.copyfile(site / 'saved', marker)
+            marker.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'Changed log reservation'):
+                logs.retire_site(self.root, 'shop.example', account, binding)
+            self.assertTrue(marker.exists())
+            self.assertEqual(list(self.rules.iterdir()), [])
+
     def test_partial_publication_leaves_original_rules(self):
         changes = {logs.HOST_RULE: logs.host_rule(self.root),
                    'leanstack-site-test': logs.HEADER + logs.block([self.host_logs / 'app.log'], '')}
@@ -123,6 +176,7 @@ class LogrotatePolicyTests(unittest.TestCase):
 
         def fail_with_intervening_change(source, target, **kwargs):
             target.write_text(replacement)
+            target.chmod(0o644)
             raise OSError('verification failed')
 
         with mock.patch.object(logs, 'install_file', side_effect=fail_with_intervening_change):

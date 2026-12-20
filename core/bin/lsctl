@@ -1034,7 +1034,7 @@ create_checkpoint() {
     (umask 077
      printf '%s\n' "$1" "$CREATE_BINDING" "$DB_PASS" "$VALKEY_PASS" "$TABLE_PREFIX" "$CACHE_KEY_SALT" \
          "$CREATE_HOSTS" "$WP_VERSION" "$SITE_MAX_CHILDREN" "$PROVISIONING_BYTES" "$HOME_DIGEST" \
-         "$POOL_DIGEST" "$CACHE_DIGEST" "$VHOST_DIGEST" > "$slot/allocation.new")
+         "$POOL_DIGEST" "$CACHE_DIGEST" "$VHOST_DIGEST" "$CREATE_LOG_BINDING" > "$slot/allocation.new")
     mv -T -- "$slot/allocation.new" "$slot/allocation"
     CREATE_PHASE=$1
 }
@@ -1051,7 +1051,8 @@ create_resume() {
        ! -L "$slot/allocation" && -f "$slot/allocation" &&
        $(stat -c '%u:%a:%h' "$slot/allocation") == "$EUID:600:1" ]] || return 1
     mapfile -t record < "$slot/allocation" || return 1
-    [[ ${#record[@]} == 14 && ! -L "$home" && ! -L "$WEB_ROOT" && -d "$WEB_ROOT" ]] || return 1
+    [[ ( ${#record[@]} == 14 || ${#record[@]} == 15 ) && ! -L "$home" && ! -L "$WEB_ROOT" && -d "$WEB_ROOT" ]] || return 1
+    CREATE_LOG_BINDING=${record[14]-legacy}
     CREATE_PHASE=${record[0]} CREATE_BINDING=${record[1]} DB_PASS=${record[2]} VALKEY_PASS=${record[3]}
     TABLE_PREFIX=${record[4]} CACHE_KEY_SALT=${record[5]} CREATE_HOSTS=${record[6]} WP_VERSION=${record[7]}
     SITE_MAX_CHILDREN=${record[8]} PROVISIONING_BYTES=${record[9]} HOME_DIGEST=${record[10]}
@@ -1073,6 +1074,9 @@ create_resume() {
     [[ "$SQL_STATE" == granted && "$ACL_STATE" == owned &&
        ( "$owner" == "${CREATE_ACCOUNT_IDS%:*}" || ( "$CREATE_PHASE" == handoff && "$owner" == "$EUID" ) || -n "${LEANSTACK_ROOT:-}" ) &&
        "$HOME_DIGEST" == "$digest" ]] || return 1
+    if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+        leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" verify "$DOMAIN" "$USER_NAME" "$CREATE_LOG_BINDING" "$CREATE_PHASE" || return 1
+    fi
     if [[ "$CREATE_PHASE" == pool || "$CREATE_PHASE" == cache || "$CREATE_PHASE" == route ]]; then
         [[ -n "$POOL_DIGEST" && "$POOL_DIGEST" == "$(create_file_digest "$pool_destination")" ]] || return 1
     fi
@@ -1138,16 +1142,36 @@ create_cleanup_databases() {
 # Roll back the Unix identity after a verified home has entered file provisioning.
 # Args: none. CREATE_USER records the handoff for the selected account.
 # Stdout: none.
-# Returns: zero after attempting cleanup. A userdel failure is reported without replacing the original error.
+# Returns: nonzero on identity conflict or incomplete cleanup. Keep the receipt for inspection.
 create_cleanup_user() {
     [[ "$CREATE_USER" == 1 ]] || return 0
-    if [[ -n "${CREATE_HOME_SLOT:-}" ]]; then
-        if [[ -n "${CREATE_HOME_WITNESS:-}" ]]; then
-            rm -f -- "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
-        fi
-        create_release_slot || echo "ERROR: Inspect the retained site allocation receipt." >&2
+    local home="${WEB_ROOT%/*}" owner
+    if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+        CREATE_ACCOUNT_PRESENT=0
+        create_check_account && [[ "$CREATE_ACCOUNT_PRESENT" == 1 ]] || return 1
     fi
-    userdel -r "$USER_NAME" || echo "ERROR: Rollback could not remove system account $USER_NAME." >&2
+    [[ -d "$home" && ! -L "$home" && -d "$WEB_ROOT" && ! -L "$WEB_ROOT" &&
+       "$CREATE_BINDING" == "$(stat -c '%d:%i' "$home")-$(stat -c '%d:%i' "$WEB_ROOT")-$CREATE_ACCOUNT_IDS" ]] || return 1
+    owner=$(stat -c %u "$home") || return 1
+    if [[ "$owner" == "$EUID" && -e "$CREATE_HOME_WITNESS" ]]; then
+        # userdel -r refuses a root-owned home. Keep it private until the account is gone.
+        [[ ! -L "$CREATE_HOME_SLOT" && "$(stat -c '%u:%a' "$CREATE_HOME_SLOT")" == "$EUID:700" &&
+           -f "$CREATE_HOME_WITNESS" && ! -L "$CREATE_HOME_WITNESS" && -O "$CREATE_HOME_WITNESS" &&
+           ! -L "$home/.leanstack-create" && "$home/.leanstack-create" -ef "$CREATE_HOME_WITNESS" &&
+           ! -L "$WEB_ROOT/.leanstack-create" && "$WEB_ROOT/.leanstack-create" -ef "$CREATE_HOME_WITNESS" ]] || return 1
+        userdel "$USER_NAME" || return 1
+        if [[ -e "$home" ]]; then
+            [[ ! -L "$home" && -O "$home" && "$home/.leanstack-create" -ef "$CREATE_HOME_WITNESS" &&
+               "$CREATE_BINDING" == "$(stat -c '%d:%i' "$home")-$(stat -c '%d:%i' "$WEB_ROOT")-$CREATE_ACCOUNT_IDS" ]] || return 1
+            rm -rf --one-file-system -- "$home" || return 1
+        fi
+    else
+        [[ "$owner" == "${CREATE_ACCOUNT_IDS%:*}" || -n "${LEANSTACK_ROOT:-}" ]] || return 1
+        userdel -r "$USER_NAME" || return 1
+    fi
+    [[ ! -e "$home" && ! -L "$home" ]] || return 1
+    rm -f -- "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256" || return 1
+    create_release_slot
 }
 
 # Withdraw the failed creation's routes before releasing the account or its data.
@@ -1216,11 +1240,12 @@ create_finish() {
                 leanstack_maintenance_external python3 -I "${LIB_DIR}/angie_tls.py" retire /var/lib/angie/acme \
                     "$DOMAIN" "$USER_NAME" "$CREATE_ACCOUNT_TOKEN" || echo "ERROR: ACME state retained for inspection." >&2
             fi
-            if [[ "${CREATE_LOGS:-0}" == 1 ]]; then
-                leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" retire "$DOMAIN" "$USER_NAME" ||
-                    echo "ERROR: Rollback could not retire log policy for $DOMAIN." >&2
+            if [[ -n "$CREATE_LOG_BINDING" ]] &&
+                ! leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" retire "$DOMAIN" "$USER_NAME" "$CREATE_LOG_BINDING"; then
+                echo "ERROR: Rollback could not retire log policy for $DOMAIN. Account retained." >&2
+            elif ! create_cleanup_user; then
+                echo "ERROR: Rollback could not remove the system account or home for $USER_NAME. Inspect the retained allocation." >&2
             fi
-            create_cleanup_user
         fi
     fi
     leanstack_maintenance_release
@@ -3291,7 +3316,7 @@ EOF
         fi
 
         CREATE_PHASE=new SQL_STATE=absent ACL_STATE=absent
-        HOME_DIGEST="" POOL_DIGEST="" CACHE_DIGEST="" VHOST_DIGEST=""
+        HOME_DIGEST="" POOL_DIGEST="" CACHE_DIGEST="" VHOST_DIGEST="" CREATE_LOG_BINDING=""
         CREATE_HOSTS=0
         DB_NAME="${USER_NAME}_db" DB_USER="${USER_NAME}_u"
         VHOST_FILE="${ANGIE_CONF_DIR}/http.d/${DOMAIN}.conf"
@@ -3486,11 +3511,6 @@ EOF
         if [[ "$WP_DEBUG_LOG" == 1 ]]; then
             (umask 077; set -o noclobber; : > "$LOG_DIR/wp-debug.log")
         fi
-        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
-            CREATE_STAGE="log rotation setup for $DOMAIN"
-            leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME"
-            CREATE_LOGS=1
-        fi
 
         # Cryptographic Salts
         CREATE_STAGE="WordPress credential generation for $DOMAIN"
@@ -3625,6 +3645,10 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
         chmod 750 "$PROD_CUSTOM"
         chmod 644 "${PROD_CUSTOM}"/*.conf 2>/dev/null || true
 
+            if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+                CREATE_STAGE="daemon log reservation for $DOMAIN"
+                CREATE_LOG_BINDING=$(leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" reserve "$DOMAIN" "$USER_NAME")
+            fi
             HOME_DIGEST=$(create_handoff_digest)
             create_checkpoint handoff
         fi
@@ -3643,6 +3667,10 @@ print(render_cache_ttl(parse_cache_config(Path(sys.argv[2]).read_bytes())), end=
             rm -f -- "${WEB_ROOT%/*}/.leanstack-create" "$WEB_ROOT/.leanstack-create" "$CREATE_HOME_WITNESS" "$CREATE_HOME_SLOT/core.sha256"
         chown "${USER_NAME}:www-data" "/home/${USER_NAME}"
         chmod 750 "/home/${USER_NAME}"
+        if [[ -z "${LEANSTACK_ROOT:-}" ]]; then
+            CREATE_STAGE="log rotation setup for $DOMAIN"
+            leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME" "$CREATE_LOG_BINDING"
+        fi
         # WP-CLI Core Installation
         CREATE_STAGE="WordPress installation for $DOMAIN"
         # Some WP-CLI releases echo the completed prompt, including the password.

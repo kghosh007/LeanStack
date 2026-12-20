@@ -323,9 +323,7 @@ def prepare_site(root: Path, domain: str, account: pwd.struct_passwd) -> Path:
             path = site / name
             if not os.path.lexists(path):
                 os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640))
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_gid != account.pw_gid:
-                raise ValueError(f'Unexpected managed daemon log: {path}')
+            _check_daemon_log(path, account.pw_gid)
     except Exception:
         if created:
             shutil.rmtree(site)
@@ -369,15 +367,17 @@ def migrate_site_logs(vhost: str, pool: str, user: str) -> tuple[str, str]:
     return vhost, pool
 
 
-def retire_site(root: Path, domain: str, account: pwd.struct_passwd) -> None:
+def retire_site(root: Path, domain: str, account: pwd.struct_passwd, binding: str | None = None) -> None:
     """Remove the owned site's application rule and daemon logs after teardown.
 
     Why: Deletion must not discard another site's logs or remove files still held by Angie.
-    Args: root anchors the host, domain identifies the site and account is its verified login record.
+    Args: root anchors the host, domain identifies the site, account is its verified login and binding pins a failed creation.
     How: Check the owner, wait up to ten seconds for live writers, remove the rule and delete the site tree.
     Returns: None. Ownership conflicts, busy writers and publication failures stop deletion.
     """
     directory = root / LOG_ROOT.relative_to('/') / 'sites' / account.pw_name
+    if binding is not None:
+        _check_reservation(root, domain, account, binding)
     if os.path.lexists(directory):
         if directory.resolve() != directory or directory.stat().st_uid != os.geteuid():
             raise ValueError(f'Unexpected site log directory: {directory}')
@@ -388,29 +388,91 @@ def retire_site(root: Path, domain: str, account: pwd.struct_passwd) -> None:
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f'Angie still has logs open for {domain}. Check the reload and retry')
                 time.sleep(0.1)
-    publish(root, {SITE_PREFIX + account.pw_name: None})
+    name = SITE_PREFIX + account.pw_name
+    if binding is None or os.path.lexists(root / RULES / name):
+        publish(root, {name: None})
     if directory.exists():
         shutil.rmtree(directory)
 
 
-def publish_site(root: Path, domain: str, user: str) -> None:
-    """Create one site's log directory and add its named policy under the host lease.
+def _check_daemon_log(path: Path, gid: int) -> None:
+    """Check a daemon log before granting a writer access.
+
+    Why: Pending logs may have been replaced after creation.
+    Args: path names one expected log and gid identifies its tenant group.
+    How: Inspect the direct entry without following links.
+    Returns: None. Reject linked, non-regular or foreign logs.
+    """
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_gid != gid:
+        raise ValueError(f'Unexpected managed daemon log: {path}')
+
+
+def _log_binding(site: Path) -> str:
+    """Identify the reserved directory and its private registration marker.
+
+    Why: A reused login and domain cannot prove continuity after interruption.
+    Args: site is the verified daemon log directory.
+    How: Bind both inodes and the marker change time, excluding mutable log contents.
+    Returns: A single receipt field. Missing or linked markers fail verification.
+    """
+    directory = site.lstat()
+    marker = (site / '.leanstack-owner').lstat()
+    if marker.st_nlink != 1:
+        raise ValueError(f'Linked log owner marker: {site}')
+    return f'{directory.st_dev}:{directory.st_ino}:{marker.st_dev}:{marker.st_ino}:{marker.st_ctime_ns}'
+
+
+def reserve_site(root: Path, domain: str, user: str) -> str:
+    """Reserve fresh daemon logs before the home ownership handoff.
 
     Why: Provisioning must not claim stale logs when a login is reused.
     Args: root anchors the host, domain identifies the site and user names its local account.
-    How: Require a fresh directory, prepare access and publish host and site rules together.
-    Returns: None. Publication failure removes the newly prepared directory and propagates.
+    How: Require both names to be free and prepare only the root-controlled directory.
+    Returns: The directory binding for the handoff receipt. Existing resources abort creation.
     """
     account = account_identity(user)
     site = root / LOG_ROOT.relative_to('/') / 'sites' / user
-    if os.path.lexists(site):
-        raise ValueError(f'Unclaimed site log directory already exists: {site}')
-    prepare_site(root, domain, account)
-    try:
-        publish(root, {HOST_RULE: effective_host_rule(root), SITE_PREFIX + user: site_rule(root, user)})
-    except Exception:
-        shutil.rmtree(site)
-        raise
+    if os.path.lexists(site) or os.path.lexists(root / RULES / (SITE_PREFIX + user)):
+        raise ValueError(f'Unclaimed site log directory or policy already exists for {user}')
+    return _log_binding(prepare_site(root, domain, account))
+
+
+def _check_reservation(root: Path, domain: str, account: pwd.struct_passwd, binding: str) -> None:
+    """Verify pending logs without repairing or adopting unrelated files.
+
+    Why: Only older handoffs published their sealed rule before recording the home digest.
+    Args: root anchors the host, domain and account identify the reservation, binding is its receipt or legacy.
+    How: Verify directory metadata, owner marker, recorded identity and any already published rule.
+    Returns: None. Missing proof, changed ownership or policy conflicts raise an error.
+    """
+    user = account.pw_name
+    site = root / LOG_ROOT.relative_to('/') / 'sites' / user
+    info = site.lstat()
+    if (site.resolve() != site or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o2750):
+        raise ValueError(f'Unexpected site log directory: {site}')
+    _site_marker(site, domain, account.pw_uid, False)
+    if _log_binding(site) != binding and binding != 'legacy':
+        raise ValueError(f'Changed log reservation for {domain}')
+    for name in (*ANGIE_FILES, 'php-slow.log'):
+        _check_daemon_log(site / name, account.pw_gid)
+    rule = root / RULES / (SITE_PREFIX + user)
+    if binding == 'legacy' or os.path.lexists(rule):
+        if _owned_rule(rule) != _seal(site_rule(root, user)):
+            raise ValueError(f'Changed log policy for {domain}')
+
+
+def publish_site(root: Path, domain: str, user: str, binding: str) -> None:
+    """Validate application logs as the tenant after the verified home handoff.
+
+    Why: A service without supplementary groups cannot traverse the staging home under su.
+    Args: root anchors the host, domain and user select the site and binding pins the reserved logs.
+    How: Check ownership before publishing the effective host and site rules under the host lease.
+    Returns: None. Failures propagate to the creation command that owns rollback.
+    """
+    _check_reservation(root, domain, account_identity(user), binding)
+    publish(root, {HOST_RULE: effective_host_rule(root), SITE_PREFIX + user: site_rule(root, user)})
 
 
 def _systemctl(*args: str) -> str:
@@ -575,18 +637,25 @@ def main() -> None:
     Returns: None on success. Usage errors exit with status two and operational failures exit with status one.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('install', 'create', 'retire', 'angie-before', 'angie-reopen'))
+    parser.add_argument('action', choices=('install', 'reserve', 'verify', 'create', 'retire', 'angie-before', 'angie-reopen'))
     parser.add_argument('values', nargs='*')
     args = parser.parse_args()
     root = Path(os.environ.get('LEANSTACK_ROOT') or '/').resolve()
     try:
         if args.action == 'install' and not args.values:
             install_host(root)
-        elif args.action == 'create' and len(args.values) == 2:
+        elif args.action == 'reserve' and len(args.values) == 2:
+            print(reserve_site(root, *args.values))
+        elif args.action == 'verify' and len(args.values) == 4:
+            domain, user, binding, phase = args.values
+            _check_reservation(root, domain, account_identity(user), binding)
+            if phase != 'handoff' and not (root / RULES / (SITE_PREFIX + user)).is_file():
+                raise ValueError(f'Missing log policy for {domain}')
+        elif args.action == 'create' and len(args.values) == 3:
             publish_site(root, *args.values)
-        elif args.action == 'retire' and len(args.values) == 2:
-            domain, user = args.values
-            retire_site(root, domain, account_identity(user))
+        elif args.action == 'retire' and len(args.values) in (2, 3):
+            domain, user, *receipt = args.values
+            retire_site(root, domain, account_identity(user), *receipt)
         elif args.action.startswith('angie-') and len(args.values) == 1:
             angie_reopen(Path(args.values[0]), only_if_needed=args.action == 'angie-before')
         else:

@@ -934,7 +934,9 @@ fi''')
         assignments = self.root / 'owners'
         self.fixture.stub('chown', 'echo "$*" >> ' + shlex.quote(str(assignments)))
         self.fixture.stub('inspect-log-access', '[[ "$(stat -c %a "$1")" == 750 ]] && ' +
-                          'grep -Fxq -- "$2:www-data $1" ' + shlex.quote(str(assignments)))
+                          '[[ "$(stat -c %a "${1%/*}")" == 750 ]] && ' +
+                          'grep -Fxq -- "$2:www-data $1" ' + shlex.quote(str(assignments)) + ' && ' +
+                          'grep -Fxq -- "$2:www-data ${1%/*}" ' + shlex.quote(str(assignments)))
         self.fixture.edit('lsctl', 'leanstack_maintenance_external python3 "${LIB_DIR}/log_rotation.py" create "$DOMAIN" "$USER_NAME"',
                           'leanstack_maintenance_external inspect-log-access "$LOG_DIR" "$USER_NAME"')
         self.fixture.stub('php', '''if [[ "$2 $3" == "core download" ]]; then
@@ -1470,6 +1472,34 @@ exit 0""")
         self.assertIn('Processes still run', result.stderr)
         self.assertFalse(self.user_deleted.exists())
         self.assertEqual(self.rows(), [])
+        self.unchanged_other()
+
+    def test_failed_create_refuses_replaced_home_marker(self):
+        self.fixture.edit('lsctl', 'CREATE_USER=1\n', '''CREATE_USER=1
+            rm -- "${WEB_ROOT%/*}/.leanstack-create"
+            echo unrelated > "${WEB_ROOT%/*}/.leanstack-create"
+            exit 28
+''')
+        result = self.fixture.create('changed.example.test')
+        self.assertEqual(result.returncode, 28, result.stderr)
+        self.assertFalse(self.user_deleted.exists())
+        marker, = (self.host / 'home').glob('*/.leanstack-create')
+        self.assertEqual(marker.read_text(), 'unrelated\n')
+        self.fixture.assert_ok(self.fixture.contender())
+        self.unchanged_other()
+
+    def test_failed_create_keeps_witness_until_account_cleanup(self):
+        self.fixture.stub('mariadb', '[[ "$*" != *"CREATE DATABASE"* ]] || exit 29\ncat >/dev/null')
+        self.fixture.stub('userdel', 'exit 12')
+        result = self.fixture.create('failed.example.test')
+        self.assertEqual(result.returncode, 29, result.stderr)
+        slot, = (self.host / 'home').glob('.leanstack-create-*')
+        self.assertTrue((slot / 'allocation').is_file())
+        home, = [p for p in slot.parent.iterdir() if p != slot]
+        witness = slot / f'{home.stat().st_dev}-{home.stat().st_ino}'
+        self.assertTrue(witness.samefile(home / '.leanstack-create'))
+        self.assertIn('Rollback could not remove', result.stderr)
+        self.fixture.assert_ok(self.fixture.contender())
         self.unchanged_other()
 
     def test_required_create_failures_keep_status_and_release_lock(self):

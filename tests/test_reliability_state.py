@@ -295,7 +295,7 @@ print(data, file=sys.stderr)
                          "WHEN NEW.domain='new.example.test' BEGIN SELECT RAISE(ABORT,'injected registration failure'); END")
         cleanup = "".join(self.function(name) for name in (
             "create_require_unused_paths", "site_fpm_listener", "activate_fpm_pool", "withdraw_fpm_pool", "create_withdraw_services",
-            "create_cleanup_paths", "create_cleanup_databases", "create_cleanup_user", "create_finish",
+            "create_cleanup_paths", "create_cleanup_databases", "create_cleanup_user", "create_release_slot", "create_finish",
         )).replace("/etc/hosts", str(host / "etc/hosts"))
         pgrep = self.work / "pgrep"
         pgrep.write_text("#!/bin/sh\nexit 1\n")
@@ -326,6 +326,11 @@ CREATE_FILES=("$FIXTURE_HOST/etc/angie/http.d/$DOMAIN.conf"
               "$FIXTURE_HOST/etc/php/$PHP_VER/fpm/pool.d/$USER_NAME.conf")
 CREATE_DIRS=("$FIXTURE_HOST/var/cache/angie/sites/$DOMAIN" "$FIXTURE_HOST/etc/angie/tenant-custom/$DOMAIN")
 CREATE_HOSTS=1 CREATE_DB=1 CREATE_DB_USER=1 CREATE_USER=1 CREATE_HOME=1
+CREATE_HOME_SLOT="$FIXTURE_HOST/home/.leanstack-create-$CREATE_ACCOUNT_TOKEN"
+mkdir -m 700 "$CREATE_HOME_SLOT" "$WEB_ROOT"
+CREATE_HOME_WITNESS="$CREATE_HOME_SLOT/retired"
+CREATE_ACCOUNT_IDS="" CREATE_LOG_BINDING=""
+CREATE_BINDING="$(stat -c '%d:%i' "${WEB_ROOT%/*}")-$(stat -c '%d:%i' "$WEB_ROOT")-$CREATE_ACCOUNT_IDS"
 VHOST_FILE=${CREATE_FILES[0]} ZONE_FILE=${CREATE_FILES[1]} POOL_FILE=${CREATE_FILES[2]}
 SOCKET_PATH="$FIXTURE_HOST/run/php/php$PHP_VER-$USER_NAME.sock"
 FPM_RELOAD_UNIT="php${PHP_VER}-fpm" CREATE_ANGIE_RELOADED=1

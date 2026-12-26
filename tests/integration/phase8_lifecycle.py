@@ -272,6 +272,24 @@ def resource_totals(directory, count, first_due=None):
                                                for path, before in first.items()}}
 
 
+def valid_cache_probe(profile, trace, warm):
+    """Require an immediate warm hit or a bounded, fully recorded background refresh."""
+    if profile == "A":
+        return trace == warm == "BYPASS"
+    if profile != "B" or warm != "HIT":
+        return False
+    if trace in ("HIT", "MISS", "EXPIRED"):
+        return True
+    states, _, duration = trace.partition("@")
+    sequence = states.split(",")
+    if len(sequence) > 20 or not re.fullmatch(r"[0-9]{1,4}ms", duration) or int(duration[:-2]) > 4000:
+        return False
+    # The entry can expire between the first and second probes.
+    if sequence[0] == "HIT":
+        sequence = sequence[1:]
+    return bool(sequence) and all(s in ("STALE", "UPDATING") for s in sequence)
+
+
 def soak_window(directory, count):
     """Validate a completed two-shop run and return its workload, revision and nearest-rank p95."""
     root = Path(directory)
@@ -298,9 +316,7 @@ def soak_window(directory, count):
             require(index < count and len(parts) == (7 if cache else 5), "unexpected checkout sample")
             shop, started, http_status, seconds, order = parts[:5]
             if cache:
-                first, warm = parts[5:]
-                require(first == warm == "BYPASS" if cache == "A" else
-                        first in ("HIT", "MISS", "EXPIRED") and warm == "HIT", "cache profile mismatch")
+                require(valid_cache_probe(cache, *parts[5:]), "cache profile mismatch")
             require(shop == ("a", "b")[index % 2] and started.isdecimal()
                     and index * 60 <= int(started) < (index + 1) * 60 and http_status == "200"
                     and re.fullmatch(r"[0-9]+\.[0-9]{6}", seconds) and re.fullmatch(r"[1-9][0-9]*", order),

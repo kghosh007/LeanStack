@@ -983,10 +983,10 @@ def _tenant_connection(socket_path: Path | str, user: str,
 
 
 def _sweep_tenant(connection: unix_socket.socket, stream: BinaryIO, prefix: bytes, deadline: float, *,
-                  remove: bool) -> None:
+                  remove: bool, options_only: bool = False) -> None:
     """Sweep or verify one fenced namespace.
     Why: Deletion must reject foreign keys and detect remaining writers.
-    Args: connection and stream carry authenticated commands and replies, prefix scopes keys, deadline is monotonic seconds and remove enables deletion.
+    Args: connection and stream carry replies, prefix scopes keys, deadline bounds work, remove deletes and options_only selects settings.
     How: Bound each scan to 8192 keys and 4 MiB of key data, check every prefix and unlink in groups of 32.
     Returns: None after a complete cursor pass. Invalid replies, timeout or remaining keys abort cleanup.
     """
@@ -1003,16 +1003,23 @@ def _sweep_tenant(connection: unix_socket.socket, stream: BinaryIO, prefix: byte
         count = int(_resp_line(stream, b'*'))
         if not cursor.isdigit() or not 0 <= count <= 8192:
             raise ValueError('Invalid cache scan cursor or batch')
-        if count and not remove:
-            raise AdminUnavailable('Tenant keys remain after the sweep; stop external writers and retry site deletion')
         budget = 4 * 1024 * 1024
         keys = []
         for _ in range(count):
             key = _resp_bulk(stream, min(budget, 1024 * 1024))
             if not key.startswith(prefix):
                 raise ValueError('Cache scan returned a key outside the tenant prefix')
-            keys.append(key)
             budget -= len(key)
+            if options_only:
+                # Redis Object Cache uses salt + table prefix (or blog ID) + :group:key.
+                parts = key[len(prefix):].split(b':', 2)
+                if len(parts) != 3 or parts[1] not in (b'options', b'site-options'):
+                    continue
+                if not remove:
+                    raise AdminUnavailable('WordPress options changed during cache activation. Stop writers and retry')
+            if not remove:
+                raise AdminUnavailable('Tenant keys remain after the sweep; stop external writers and retry site deletion')
+            keys.append(key)
         for start in range(0, len(keys), 32):
             if time.monotonic() >= deadline:
                 raise ValueError('Cache unlink did not complete within the cleanup deadline')
@@ -1022,6 +1029,20 @@ def _sweep_tenant(connection: unix_socket.socket, stream: BinaryIO, prefix: byte
                 raise ValueError('Cache unlink did not acknowledge the batch')
         if cursor == b'0':
             return
+
+
+def clear_cached_options(config: Path, user: str, prefix: str, socket: str) -> None:
+    """Discard WordPress settings from a previous connection before restoring the drop-in.
+    Why: Changes made while disconnected cannot invalidate cached values or cached misses.
+    Args: config is wp-config.php, user and prefix identify the tenant and socket is the managed Unix endpoint.
+    How: Authenticate as the tenant and verify a second scan under the same ten-second deadline.
+    Returns: None on success. Configuration, authentication or sweep failures prevent activation.
+    """
+    password, scope = _tenant_cache_settings(config, user, prefix)
+    deadline = time.monotonic() + 10
+    with _tenant_connection(socket, user, password) as (connection, stream):
+        for remove in (True, False):
+            _sweep_tenant(connection, stream, scope.encode(), deadline, remove=remove, options_only=True)
 
 
 def _registered_cache(registry: Path | str, domain: str, user: str, prefix: str) -> int:

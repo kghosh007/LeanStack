@@ -24,11 +24,11 @@ from maintenance import MaintenanceLock
 import test_reliability_acl_lifecycle as lifecycle
 
 
-def upgrader_type():
+def load_upgrader():
     loader = importlib.machinery.SourceFileLoader('cron_rollout_upgrade', str(ROOT / 'core/bin/ls-upgrade'))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
-    return module.LeanStackUpgrader
+    return module
 
 
 class InstalledCronRollout(unittest.TestCase):
@@ -100,7 +100,8 @@ server {{
         environment = mock.patch.dict(os.environ, {'LEANSTACK_ROOT': str(self.root)})
         environment.start()
         self.addCleanup(environment.stop)
-        self.upgrader = upgrader_type()(repo_dir=str(ROOT), db_file=str(self.database), quiet=True)
+        self.engine = load_upgrader()
+        self.upgrader = self.engine.LeanStackUpgrader(repo_dir=str(ROOT), db_file=str(self.database), quiet=True)
         Path(self.upgrader.backup_dir).mkdir(mode=0o700, parents=True)
         lock = MaintenanceLock(test_root=self.root)
         self.upgrader.maintenance_lock = lock.__enter__()
@@ -123,14 +124,19 @@ server {{
             self.assert_unpublished()
             lock.__exit__(None, None, None)
 
-        with mock.patch("time.sleep", side_effect=release) as wait, \
+        # Only the upgrader's retry may release the lock. Subprocess waits use the real clock.
+        clock = mock.Mock(wraps=self.engine.time)
+        clock.sleep.side_effect = release
+        with mock.patch.object(self.engine, 'time', clock), \
                 mock.patch.object(self.upgrader, "_sync_control_payload", return_value=True) as publish:
             self.assertTrue(self.upgrader.sync_binaries())
-        wait.assert_called_once()
+        clock.sleep.assert_called_once_with(0.25)
         publish.assert_called_once()
 
     def test_busy_cron_deadline_keeps_payload_untouched(self):
-        with cron.host_lock(self.root), mock.patch("time.monotonic", side_effect=[0, cron.BATCH_SECONDS]), \
+        clock = mock.Mock(wraps=self.engine.time)
+        clock.monotonic.side_effect = [0, cron.BATCH_SECONDS]
+        with cron.host_lock(self.root), mock.patch.object(self.engine, 'time', clock), \
                 mock.patch.object(self.upgrader, "_sync_control_payload") as publish, \
                 self.assertRaisesRegex(RuntimeError, "cron batch"):
             self.upgrader.sync_binaries()

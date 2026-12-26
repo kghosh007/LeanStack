@@ -477,24 +477,15 @@ class DatabaseTuningAnalyzer:
         is_rot = hw["is_rotational"]
 
         # Calculate ideal baseline parameters
+        ideal_bp_mb = db_policy.buffer_pool_mib(ram_mb)
         if ram_mb <= 2048:
-            ideal_bp_mb = 512
             ideal_bp_inst = 1
             ideal_sort_buf = "1M"
             ideal_join_buf = "1M"
             ideal_read_rnd = "512K"
             ideal_aria_page = "64M"
             ideal_max_conn = 150
-        elif ram_mb <= 4096:
-            ideal_bp_mb = int(ram_mb * 0.35)
-            ideal_bp_inst = 2
-            ideal_sort_buf = "2M"
-            ideal_join_buf = "2M"
-            ideal_read_rnd = "1M"
-            ideal_aria_page = "128M"
-            ideal_max_conn = 300
         elif ram_mb <= 8192:
-            ideal_bp_mb = 2800 if ram_mb >= 6000 else int(ram_mb * 0.40)
             ideal_bp_inst = 2
             ideal_sort_buf = "2M"
             ideal_join_buf = "2M"
@@ -502,7 +493,6 @@ class DatabaseTuningAnalyzer:
             ideal_aria_page = "128M"
             ideal_max_conn = 300
         else:
-            ideal_bp_mb = int(ram_mb * 0.55)
             ideal_bp_inst = min(cores, max(1, ideal_bp_mb // 1024))
             ideal_sort_buf = "4M"
             ideal_join_buf = "4M"

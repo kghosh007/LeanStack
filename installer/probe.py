@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from typing import TypedDict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "core", "lib"))
-from db_policy import FLUSH, PolicyError, RELAXED_RISK, resolve_policy
+from db_policy import FLUSH, PolicyError, RELAXED_RISK, buffer_pool_mib, resolve_policy
 from capacity import (DEFAULT_APCU_BYTES, GLOBAL_ANGIE_ZONES_MIB, MIB, REFERENCE_MEMORY_LIMIT,
                       FpmInstance, MemoryBudget, MemoryState, calculate_memory, parse_memory_limit,
                       service_reservations)
@@ -524,19 +524,12 @@ class TuningCalculator:
         - Query cache explicitly disabled (query_cache_type = 0, size = 0) to eliminate global mutex serialization.
         - Partitioned table cache eliminates mutex lock contention.
         """
-        # Buffer pool calculation
+        bp_mb = buffer_pool_mib(self.ram_mb)
         if self.ram_mb <= 2048:
-            bp_mb = 512
             instances = 1
-        elif self.ram_mb <= 4096:
-            bp_mb = int(self.ram_mb * 0.35)
-            instances = 2
         elif self.ram_mb <= 8192:
-            # Perfectionist balance for 6GB-8GB: ~2800M leaves optimal headroom for PHP and Valkey
-            bp_mb = 2800 if self.ram_mb >= 6000 else int(self.ram_mb * 0.40)
             instances = 2
         else:
-            bp_mb = int(self.ram_mb * 0.55)
             instances = min(self.cores, max(1, bp_mb // 1024))
 
         # Table cache instances matching vCPUs (up to 16)

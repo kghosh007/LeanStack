@@ -96,6 +96,22 @@ LEGACY_PROFILES = {
 }
 
 
+def buffer_pool_mib(ram_mib: int) -> int:
+    """Size the managed InnoDB pool on a mixed PHP and database host.
+    Why: Switching directly to 55 percent above 8 GiB can consume the first site's worker budget.
+    Args: ram_mib is the host's measured or simulated physical RAM in whole MiB.
+    How: Keep the small tiers. Above 8 GiB allow three quarters of additional RAM, retaining the prior tier until that exceeds it and capping the pool at 55 percent.
+    Returns: The target in whole MiB. Admission still checks actual and pending settings.
+    """
+    if ram_mib <= 2048:
+        return 512
+    if ram_mib <= 4096:
+        return int(ram_mib * 0.35)
+    if ram_mib < 6000:
+        return int(ram_mib * 0.40)
+    return max(2800, min(ram_mib * 55 // 100, (ram_mib - 8192) * 3 // 4))
+
+
 class PolicyError(ValueError):
     """An input or candidate needs an operator decision before publication."""
 
@@ -688,7 +704,7 @@ def live_snapshot(query: Query = default_query, *, required: bool = False) -> tu
     return values, {row[0].lower(): row[1].upper() for row in (origins or []) if len(row) >= 2}
 
 
-def _profile_changes(policy: DatabasePolicy, bodies: Mapping[Path, str]) -> dict[str, str]:
+def profile_changes(policy: DatabasePolicy, bodies: Mapping[Path, str]) -> dict[str, str]:
     """Select changed managed profiles.
     Why: A converged run should avoid publication.
     Args: policy holds ownership and bodies maps target paths to proposed text.
@@ -830,7 +846,7 @@ def apply_policy(policy: DatabasePolicy, bodies: Mapping[Path, str],
     """
     from recovery import validate_mariadb_candidates
 
-    changes = _profile_changes(policy, bodies)
+    changes = profile_changes(policy, bodies)
     options = candidate_options(policy, changes)
     if not changes and start is None and (query is None or not policy.apply_flush
                                          or _reported_flush(policy.live) == policy.flush):

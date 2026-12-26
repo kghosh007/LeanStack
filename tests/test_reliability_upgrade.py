@@ -344,6 +344,10 @@ class RolloutInventoryTests(unittest.TestCase):
 
 
 class CoreUpgradeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        UPGRADE.deployment_helper()
+
     def setUp(self):
         self.upgrader = UPGRADE.LeanStackUpgrader(repo_dir=str(ROOT), quiet=True)
         self.events = []
@@ -368,6 +372,59 @@ class CoreUpgradeTests(unittest.TestCase):
         self.upgrader.sync_tenants.assert_called_once_with(reconcile_host=False)
         self.assertEqual(self.events[:4], ['preflight_check', 'create_upgrade_backup', 'begin_recovery', 'git_pull_latest'])
         self.assertEqual(self.events[-1], 'record_version')
+
+    def test_unchanged_database_profiles_use_effective_capacity(self):
+        import db_policy
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mysql = root / "etc/mysql"
+            body = "[mysqld]\ninnodb_buffer_pool_size = 2822M\n"
+            policy = db_policy.resolve_policy(root)
+            for path in policy.profiles:
+                path.parent.mkdir(parents=True)
+                path.write_text(policy.render(path, body))
+                path.chmod(0o644)
+            override = mysql / "mariadb.conf.d/zz-density.cnf"
+            override.write_text("[mysqld]\ninnodb_buffer_pool_size = 512M\n")
+            apply = self.upgrader._apply_mariadb_configuration
+            with mock.patch.dict(os.environ, LEANSTACK_ROOT=directory), \
+                    mock.patch.object(self.upgrader, "_live_configuration_root", return_value=mysql), \
+                    mock.patch.object(self.upgrader, "_mariadb_service_identity", return_value="mariadb"), \
+                    mock.patch("db_policy.live_snapshot", return_value=({db_policy.FLUSH: "1"}, {})), \
+                    mock.patch("capacity.guard_tuning", return_value=True) as guard:
+                self.assertTrue(apply(str(override.parent), body, True))
+                guard.assert_called_once_with(root, Path(self.upgrader.db_file), database=None)
+                guard.side_effect = ValueError("Capacity migration required")
+                growth = body.replace("2822M", "4096M")
+                with self.assertRaisesRegex(ValueError, "Capacity migration required"):
+                    apply(str(override.parent), growth, True)
+                self.assertEqual(guard.call_args.kwargs["database"], growth)
+
+    def test_allocator_activation_requires_changed_code_and_active_unit(self):
+        import hashlib
+        prior = {"sha256": hashlib.sha256(b"old").hexdigest()}
+        before = {"files": {"/etc/lsctl/lib/shared_php.py": prior}}
+        activate = self.upgrader._activate_shared_allocator
+        active = subprocess.CompletedProcess([], 0, "active\n")
+        inactive = subprocess.CompletedProcess([], 0, "inactive\n")
+        with mock.patch.object(self.upgrader, "_held_lease"), \
+                mock.patch.object(Path, "read_bytes", return_value=b"old") as payload, \
+                mock.patch("subprocess.run") as run:
+            activate(before)
+            run.assert_not_called()
+            payload.return_value = b"new"
+            run.return_value = inactive
+            activate(before)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("show", run.call_args.args[0])
+            run.reset_mock()
+            run.side_effect = [active, active, active]
+            activate(before)
+            self.assertEqual(run.call_args_list[1].args[0][-2:], ["try-restart", "ls-shared-php.service"])
+            self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+            run.side_effect = [active, active, inactive]
+            with self.assertRaisesRegex(RuntimeError, "allocator"):
+                activate(before)
 
     def test_nightly_preserves_admitted_tuning_and_checks_capacity(self):
         self.upgrader.recovery_operation = mock.Mock(record={"nightly_parent": 42})

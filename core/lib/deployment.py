@@ -1537,12 +1537,13 @@ def manager_boot_id() -> str:
     return value
 
 
-def _validate_manager_unit(record: "ConfigurationRecord", name: str, fields: dict[str, str]) -> None:
-    """Validate systemd's observation against the verified file journal. Reject unstable or foreign unit state.
+def _validate_manager_unit(record: "ConfigurationRecord", name: str, fields: dict[str, str], *,
+                           allow_cron_start: bool = False) -> bool:
+    """Validate systemd's observation against the verified file journal.
     Why: Only stable properties bound to the expected fragment can establish ownership.
-    Args: record contains the verified unit scope, name selects one unit and fields contains manager properties.
+    Args: record contains the verified unit scope, name selects one unit, fields contains manager properties and allow_cron_start permits polling a live cron job.
     How: Validate exact property keys, identities, paths, enablement and the relationship between process and active state.
-    Returns: None. Inconsistent properties raise ValueError or RuntimeError.
+    Returns: True only for a verified start that must be discarded and polled, False for stable state. Inconsistent properties raise.
     """
     required = set(MANAGER_PROPERTIES) | ({'MainPID'} if name.endswith('.service') else set())
     if (not isinstance(fields, dict) or set(fields) != required
@@ -1554,12 +1555,16 @@ def _validate_manager_unit(record: "ConfigurationRecord", name: str, fields: dic
     absent = fields['LoadState'] == 'not-found'
     valid_names = {name} if absent else {target, *aliases}
     pid = fields.get('MainPID', '0')
+    starting = (allow_cron_start and target == 'cp-cron.service' and not absent
+                and fields['ActiveState'] == 'activating' and fields['SubState'] == 'start'
+                and bool(re.fullmatch('[1-9][0-9]{0,9}', fields['Job'])) and int(fields['Job']) < 2**32
+                and pid != '0' and bool(fields['InvocationID']))
     if (fields['LoadState'] not in ('loaded', 'not-found')
             or fields['Id'] != (name if absent else target) or name not in names
             or (not absent and target not in names)
             or not set(names).issubset(valid_names) or len(names) != len(set(names))
-            or fields['Job'] or fields['NeedDaemonReload'] not in ('yes', 'no')
-            or fields['ActiveState'] not in ('active', 'inactive')
+            or (not starting and (fields['Job'] or fields['ActiveState'] not in ('active', 'inactive')))
+            or fields['NeedDaemonReload'] not in ('yes', 'no')
             or not re.fullmatch(r'0|[1-9][0-9]{0,9}', pid) or int(pid) > 2**31 - 1
             or (fields['InvocationID'] and not re.fullmatch('[0-9a-f]{32}', fields['InvocationID']))):
         raise RuntimeError(f'Background manager identity or state requires operator review: {name}')
@@ -1578,12 +1583,13 @@ def _validate_manager_unit(record: "ConfigurationRecord", name: str, fields: dic
     enablement = fields['UnitFileState']
     recognized_state = enablement in ('enabled', 'disabled', 'static') or (
         enablement == 'indirect' and not aliases.isdisjoint(names))
-    if (not stable or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
+    if ((not stable and not starting) or len(dropins) != len(set(dropins)) or not set(dropins).issubset(allowed_dropins)
             or (absent and (fields['ActiveState'] != 'inactive' or fields['FragmentPath']
                             or fields['UnitFileState'] or dropins or fields['InvocationID']))
             or (not absent and (fields['FragmentPath'] != str(Path(record['unit_directory']) / target)
                                 or not recognized_state))):
         raise RuntimeError(f'Background manager fragment, drop-ins or state requires operator review: {name}')
+    return starting
 
 
 def _validate_manager_observation(record: "ConfigurationRecord", observation: object, names: Collection[str], boot: str) -> "ManagerObservation":
@@ -1840,25 +1846,58 @@ def _read_background_units(transaction: "ConfigTransaction", *, background_only:
                            retry_cron: bool = False) -> "ManagerObservation":
     """Read bounded current manager facts without writing an operation journal.
     Why: Manager observations must correspond to the validated files and boot.
-    Args: transaction supplies scope and lease, background_only selects activation units and retry_cron allows one fresh snapshot.
-    How: Read bounded systemctl properties and verify identities, files and boot. Discard a snapshot that overlaps a short cron job.
+    Args: transaction supplies scope and lease, background_only selects activation units and retry_cron allows a bounded wait during deployment.
+    How: Poll only a verified cron start, then read the entire inventory again within the same batch deadline.
     Returns: Verified manager observation. A query error or changed scope raises.
     """
     import subprocess
+    import time
     from recovery import require_lock
     require_lock(transaction.lock)
     record = transaction.record
     verify_unit_record(record)
     properties = MANAGER_PROPERTIES
     boot = manager_boot_id()
-    observed = {}
-    for name in (BACKGROUND_UNITS if background_only else (*REQUIRED_UNITS, *UNIT_ALIASES)):
+    deadline: float | None = None
+
+    def fingerprints() -> dict[str, object]:
+        """Bind the files and aliases across a cron wait.
+        Why: A new scan must not silently accept an operator edit during the wait.
+        Args: None.
+        How: Fingerprint the verified transaction's destinations in either publication phase.
+        Returns: Current signatures by path, including absent destinations. Inspection errors propagate.
+        """
+        from recovery import link_signature, signature
+        paths = [entry['path'] for entry in record['files']]
+        paths.extend(record.get('unchanged_files', {}))
+        return {**{path: signature(path) for path in paths},
+                **{link['path']: link_signature(link['path']) for link in record['links']}}
+
+    def remaining() -> float:
+        """Bound each query and sleep during a cron overlap.
+        Why: Restarts of the inventory scan must not renew the wait budget.
+        Args: None.
+        How: Limit the normal ten-second query timeout by the monotonic deadline.
+        Returns: Positive seconds available or RuntimeError when the budget is exhausted.
+        """
+        seconds = 10.0 if deadline is None else min(10.0, deadline - time.monotonic())
+        if seconds <= 0:
+            raise RuntimeError('cp-cron.service overlap exceeded the manager observation deadline')
+        return seconds
+
+    def read(name: str) -> dict[str, str]:
+        """Read one systemd unit under the transaction lease.
+        Why: Polls and full scans need identical property and output bounds.
+        Args: name is the selected canonical unit or alias.
+        How: Query systemctl with the remaining timeout and parse each expected field once.
+        Returns: The unit properties. Invalid output or a failed query raises RuntimeError.
+        """
         require_lock(transaction.lock)
         selected = (*properties, 'MainPID') if name.endswith('.service') else properties
         command = ['systemctl', '--system', '--no-pager', 'show', name, '--property=' + ','.join(selected)]
         try:
             with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=10,
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=remaining(),
                                         env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C', 'SYSTEMD_PAGER':'cat'})
                 if result.returncode or output.tell() > 65536 or errors.tell():
                     raise ValueError('Manager query failed or output exceeded its bound')
@@ -1873,20 +1912,40 @@ def _read_background_units(transaction: "ConfigTransaction", *, background_only:
                     raise ValueError('Incomplete manager properties')
         except (OSError, ValueError, subprocess.SubprocessError):
             raise RuntimeError(f'Background manager query failed for {name}; activation refused') from None
-        if (retry_cron and name in ('cp-cron.service', 'ls-cron.service') and fields['Id'] == 'cp-cron.service'
-                and fields['ActiveState'] == 'activating' and fields['SubState'] == 'start' and fields['Job'].isdigit()):
-            import time
-            time.sleep(1)
-            fresh = _read_background_units(transaction)
-            if fresh['boot_id'] != boot:
+        return fields
+
+    names = BACKGROUND_UNITS if background_only else (*REQUIRED_UNITS, *UNIT_ALIASES)
+    original = None
+    pending = None
+    observed: dict[str, dict[str, str]] = {}
+    while len(observed) < len(names):
+        name = pending or names[len(observed)]
+        fields = read(name)
+        if _validate_manager_unit(record, name, fields, allow_cron_start=retry_cron):
+            if deadline is None:
+                from cron import BATCH_SECONDS
+                deadline = time.monotonic() + BATCH_SECONDS
+                original = fingerprints()
+            pending = name
+            observed.clear()
+            time.sleep(min(1.0, remaining()))
+            if manager_boot_id() != boot:
                 raise RuntimeError('Manager boot changed during observation')
-            return fresh
-        _validate_manager_unit(record, name, fields)
-        observed[name] = fields
+        elif pending:
+            if fields['LoadState'] != 'loaded' or fields['ActiveState'] != 'inactive':
+                raise RuntimeError(f'Expected idle cron service after activation: {name}')
+            # The poll only establishes idleness. Start the full scan from the first unit.
+            pending = None
+            verify_unit_record(record)
+        else:
+            observed[name] = fields
     require_lock(transaction.lock)
     verify_unit_record(record)
     if manager_boot_id() != boot:
         raise RuntimeError('Manager boot changed during observation')
+    if original is not None and original != fingerprints():
+        raise RuntimeError('Systemd files changed during cron wait')
+    remaining()
     return {'schema_version':1, 'scope':'background-manager-observation-only', 'boot_id':boot, 'units':observed}
 
 

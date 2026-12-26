@@ -1,5 +1,6 @@
 """Publish WordPress files with tenant privileges."""
 
+import grp
 import json
 import os
 from pathlib import Path
@@ -57,18 +58,24 @@ def replace_tenant_file(path: Path, before: bytes | None, after: bytes | None) -
         os.close(parent)
 
 
-def install_object_cache(webroot: Path, user: str) -> None:
+def install_object_cache(webroot: Path, user: str, socket: str = "/run/valkey/valkey.sock",
+                         prefix: str = "", config: Path | None = None) -> None:
     """Seed the Redis Object Cache drop-in from the installed tenant plugin.
     Why: An existing drop-in belongs to the site and must survive provisioning and racing installers.
-    Args: webroot is the site's WordPress directory and user is its unprivileged Unix account.
-    How: Drop root privileges in the helper, stage a regular plugin file, then hard-link it into the vacant destination.
+    Args: webroot and user identify the site. socket names Valkey, prefix pins the registry scope and config locates wp-config.php.
+    How: Drop privileges, stage the plugin, clear stale options as the tenant and link into a vacant destination.
     Returns: None on installation, an existing entry or a missing source. Invalid account, file type and I/O failures propagate.
     """
+    # The upgrader may run from a private checkout that the tenant cannot traverse.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from valkey import clear_cached_options
     if os.geteuid() == 0:
         account = pwd.getpwnam(user)
         if account.pw_uid == 0 or account.pw_gid == 0:
             raise ValueError("WordPress object cache requires a tenant account")
-        os.setgroups([])
+        tenants = grp.getgrnam("tenants").gr_gid
+        os.setgroups([tenants] if tenants and tenants in os.getgrouplist(user, account.pw_gid) else [])
+        socket = socket or "/run/valkey/valkey.sock"
         os.setgid(account.pw_gid)
         os.setuid(account.pw_uid)
     content = webroot / "wp-content"
@@ -89,6 +96,8 @@ def install_object_cache(webroot: Path, user: str) -> None:
                 staged.flush()
                 os.fchmod(staged.fileno(), 0o644)
                 os.fsync(staged.fileno())
+                if socket:
+                    clear_cached_options(config or webroot / "wp-config.php", user, prefix, socket)
                 try:
                     os.link(staged.name, target)
                 except FileExistsError:
@@ -97,6 +106,9 @@ def install_object_cache(webroot: Path, user: str) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 7 and sys.argv[1] == "--object-cache":
+        install_object_cache(Path(sys.argv[3]), sys.argv[2], sys.argv[4], sys.argv[5], Path(sys.argv[6]))
+        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--object-cache":
         install_object_cache(Path(sys.argv[3]), sys.argv[2])
         sys.exit(0)

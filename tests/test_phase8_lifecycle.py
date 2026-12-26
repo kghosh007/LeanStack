@@ -428,6 +428,47 @@ function wp_schedule_single_event($due, $name, $params) {
             output = subprocess.check_output(['php', '-n', '-r', code], timeout=5)
             self.assertEqual(json.loads(output), list(range(1000, 1000 + 60 * minutes, 900)))
 
+    def test_neighbor_cache_requires_bounded_refresh_before_checkout(self):
+        driver = (INTEGRATION / "phase8_lifecycle.sh").read_text()
+        probe = "soak_cache() {" + driver.split("\nsoak_cache() {", 1)[1].split("\n}", 1)[0] + "\n}"
+        script = r'''
+set -eu
+P8_SOAK_CACHE=$1
+fail() { echo "$1" >&2; exit 1; }
+http() {
+    [[ $1 == shop.test && $2 == / ]] || exit 1
+    read -r row || exit 1
+    echo "$row"
+}
+sleep() { :; }
+'''
+        for profile, sequence, expected in (
+            ("A", "BYPASS BYPASS", "BYPASS"),
+            ("B", "MISS HIT", "MISS"),
+            ("B", "EXPIRED HIT", "EXPIRED"),
+            ("B", "STALE UPDATING HIT", "STALE,UPDATING"),
+            ("B", "HIT STALE UPDATING HIT", "HIT,STALE,UPDATING"),
+            ("B", "UPDATING HIT", "UPDATING"),
+            ("B", "STALE " + "UPDATING " * 21 + "HIT", None),
+            ("B", "STALE BYPASS HIT", None), ("B", "STALE MISS HIT", None),
+            ("B", "STALE 503:HIT HIT", None), ("B", "MISS MISS HIT", None),
+            ("B", "HIT BYPASS", None), ("A", "STALE HIT", None),
+        ):
+            with self.subTest(sequence=sequence, profile=profile):
+                rows = [x if ":" in x else "200:" + x for x in sequence.split()]
+                result = subprocess.run(["bash", "-c", script + probe + "\nsoak_cache shop.test", "test", profile],
+                                        input="\n".join(rows) + "\n", capture_output=True, text=True, timeout=5)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                trace, warm = result.stdout.strip().split("\t")
+                self.assertEqual(warm, "BYPASS" if profile == "A" else "HIT")
+                if "STALE" in sequence or "UPDATING" in sequence:
+                    self.assertRegex(trace, "^" + expected + r"@[0-9]+ms$")
+                else:
+                    self.assertEqual(trace, expected)
+
     def test_matched_soaks_require_complete_windows_durable_orders_and_relative_p95(self):
         boot = '12345678-1234-1234-1234-123456789abc'
         with tempfile.TemporaryDirectory() as work:
@@ -464,6 +505,16 @@ function wp_schedule_single_event($due, $name, $params) {
                 measured = original.replace('\n', f'\t{columns}\n')
                 samples.write_text(measured)
                 phase8.soak_window(candidate, 1440)
+                if profile == "B":
+                    for trace in ("STALE,UPDATING@240ms", "HIT,STALE@4000ms", "UPDATING@0ms"):
+                        samples.write_text(measured.replace(columns, trace + "\tHIT", 1))
+                        phase8.soak_window(candidate, 1440)
+                    for trace in ("STALE", "STALE@4001ms", "STALE,BYPASS@45ms", "MISS,STALE@100ms",
+                                  "UPDATING,-1@0ms", "STALE," * 21 + "UPDATING@39ms"):
+                        samples.write_text(measured.replace(columns, trace + "\tHIT", 1))
+                        with self.assertRaisesRegex(ValueError, "cache profile mismatch"):
+                            phase8.soak_window(candidate, 1440)
+                    samples.write_text(measured)
                 with self.assertRaisesRegex(ValueError, 'same workload'):
                     phase8.compare_soaks(base, candidate)
                 samples.write_text(measured.replace(columns, 'HIT\tBYPASS', 1))

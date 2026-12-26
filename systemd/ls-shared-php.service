@@ -1,5 +1,13 @@
 [Unit]
 Description=Allocate shared LeanStack PHP worker slots
+# Private listeners require this allocator before sockets.target. The default
+# service dependency on basic.target would wait for those same listeners.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+RequiresMountsFor=/var/lib/ls-shared-php
+Before=sockets.target shutdown.target
+Conflicts=shutdown.target
 StopWhenUnneeded=yes
 
 [Service]

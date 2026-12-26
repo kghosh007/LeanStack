@@ -320,6 +320,18 @@ class TestUpgradeAndMigrationEngine(unittest.TestCase):
             self.assertEqual("/* corrupt or foreign drop-in */", f.read())
         os.unlink(dropin_target)
         self.upgrader.sync_tenants()
+        self.assertTrue(os.path.isfile(dropin_target))
+        os.unlink(dropin_target)
+        with closing(sqlite3.connect(self.db_file)) as db:
+            if "creation_settings" not in {row[1] for row in db.execute("PRAGMA table_info(sites)")}:
+                db.execute("ALTER TABLE sites ADD COLUMN creation_settings TEXT")
+            db.execute("UPDATE sites SET creation_settings = ?", (json.dumps({"object_cache": "off"}),))
+            db.commit()
+            self.upgrader.sync_tenants()
+            self.assertFalse(os.path.lexists(dropin_target))
+            db.execute("UPDATE sites SET creation_settings = NULL")
+            db.commit()
+        self.upgrader.sync_tenants()
         with open(dropin_target, "r") as f:
             self.assertIn("Redis Object Cache Drop-in", f.read())
 

@@ -1542,11 +1542,14 @@ class LeanStackUpgrader:
         paths = [mysql_dir / name / db_policy.PROFILE_NAME for name in db_policy.PROFILE_DIRS] if (
             directory.name in db_policy.PROFILE_DIRS) else [path]
         policy = db_policy.resolve_policy(root, mysql_dir=mysql_dir, paths=paths, live=values, origins=origins)
+        bodies = dict.fromkeys(paths, content)
         if service and policy.can_retune:
             from capacity import guard_tuning
-            guard_tuning(root, Path(self.db_file), database=content)
+            # An unchanged template cannot displace a later operator override.
+            proposal = content if db_policy.profile_changes(policy, bodies) else None
+            guard_tuning(root, Path(self.db_file), database=proposal)
         report = policy.summary() if self.dry_run else db_policy.apply_policy(
-            policy, dict.fromkeys(paths, content), lambda: self._configuration_transaction(
+            policy, bodies, lambda: self._configuration_transaction(
                 'mariadb', 'native-mariadb' if native else 'offline-structure-only', [service] if service else [], live),
             native=native, query=db_policy.default_query if service else None)
         for line in db_policy.status_lines(report):
@@ -1582,29 +1585,22 @@ class LeanStackUpgrader:
                             break
             cores = os.cpu_count() or 1
 
+            deployment_helper()
+            import db_policy
+            bp_mb = db_policy.buffer_pool_mib(ram_mb)
             if ram_mb <= 2048:
-                bp_mb = 512
                 sort_buf = "1M"
                 join_buf = "1M"
                 read_rnd = "512K"
                 aria_page = "64M"
                 max_conn = 150
-            elif ram_mb <= 4096:
-                bp_mb = int(ram_mb * 0.35)
-                sort_buf = "2M"
-                join_buf = "2M"
-                read_rnd = "1M"
-                aria_page = "128M"
-                max_conn = 300
             elif ram_mb <= 8192:
-                bp_mb = 2800 if ram_mb >= 6000 else int(ram_mb * 0.40)
                 sort_buf = "2M"
                 join_buf = "2M"
                 read_rnd = "1M"
                 aria_page = "128M"
                 max_conn = 300
             else:
-                bp_mb = int(ram_mb * 0.55)
                 sort_buf = "4M"
                 join_buf = "4M"
                 read_rnd = "2M"
@@ -2918,6 +2914,8 @@ www-data hard nofile 65535
             extra_cols = ", db_name, db_user, db_pass" if all(k in cols for k in ["db_name", "db_user", "db_pass"]) else ""
             if "cache_prefix" in cols:
                 extra_cols += ", cache_prefix"
+            if "creation_settings" in cols:
+                extra_cols += ", creation_settings"
             cur.execute(f"SELECT domain, user, site_path, php_version{extra_cols} FROM sites;")
             sites = cur.fetchall()
         except sqlite3.OperationalError:
@@ -2927,6 +2925,8 @@ www-data hard nofile 65535
         acl_file = "/etc/valkey/users.acl"
         acl_enabled = not self.dry_run and (os.path.isfile(acl_file) or os.path.isdir("/etc/valkey"))
         acl_updates = {}
+        cache_installs = []
+        socket = ""
         if acl_enabled:
             deployment_helper()
             import valkey
@@ -3474,8 +3474,8 @@ from           noreply@{domain}
                         self.log(f"Warning: Reconciling wp-config.php for {domain}: {e}", Colors.YELLOW, prefix="  ⚠️")
 
                 # 5. Plan one checked ACL publication after tenant reconciliation.
+                prefix = ""
                 if acl_enabled:
-                    prefix = ""
                     try:
                         if "cache_prefix" in s.keys() and s["cache_prefix"]:
                             prefix = s["cache_prefix"]
@@ -3510,11 +3510,9 @@ from           noreply@{domain}
                 # An existing drop-in belongs to the site, including a broken or customized one.
                 rc_plugin = os.path.join(site_path, "wp-content/plugins/redis-cache")
                 if os.path.isdir(rc_plugin):
-                    deployment_helper()
-                    import deployment
-                    worker = Path(deployment.__file__).with_name("tenant_file.py")
-                    subprocess.run([sys.executable, "-I", str(worker), "--object-cache", user, site_path],
-                                   cwd="/", stdin=subprocess.DEVNULL, check=True, timeout=15)
+                    settings = json.loads(s["creation_settings"] or "{}") if "creation_settings" in cols else {}
+                    if settings.get("object_cache") != "off" and not os.path.lexists(os.path.join(site_path, "wp-content/object-cache.php")):
+                        cache_installs.append((user, site_path, prefix, wp_config))
 
                 # 7. Ensure Query Monitor db.php drop-in is properly symlinked/installed if query-monitor plugin exists
                 qm_plugin = os.path.join(site_path, "wp-content", "plugins", "query-monitor")
@@ -3611,6 +3609,13 @@ from           noreply@{domain}
         conn.close()
         if acl_enabled:
             self.reconcile_valkey_acls(acl_updates, acl_file=acl_file, socket=socket)
+        # Authenticate the returning connector only after historical ACLs have been reconciled.
+        for user, site_path, prefix, wp_config in cache_installs:
+            deployment_helper()
+            import deployment
+            worker = Path(deployment.__file__).with_name("tenant_file.py")
+            subprocess.run([sys.executable, "-I", str(worker), "--object-cache", user, site_path, socket, prefix, wp_config],
+                           cwd="/", stdin=subprocess.DEVNULL, check=True, timeout=15)
         if not reconcile_host:
             return synced_count
         if not self.dry_run and hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -3982,6 +3987,30 @@ from           noreply@{domain}
         enablement = self._publish_background_enablement()
         self._run_background_runtime(enablement, before)
 
+    # Activate an updated shared allocator.
+    # Why: Reloading PHP pools leaves the Python allocator on its previous code.
+    # Args: before is the pre-publication control inventory in the recovery journal.
+    # How: Compare helper hashes and restart only an active allocator under the host lease.
+    # Returns: None. An uncertain or failed handoff stops the upgrade before pool verification.
+    def _activate_shared_allocator(self, before: object) -> None:
+        import hashlib
+        helper = Path("/etc/lsctl/lib/shared_php.py")
+        files = before.get("files") if isinstance(before, dict) else None
+        prior = files.get(str(helper)) if isinstance(files, dict) else None
+        if isinstance(prior, dict) and prior.get("sha256") == hashlib.sha256(helper.read_bytes()).hexdigest():
+            return
+        unit = "ls-shared-php.service"
+        show = ["systemctl", "show", "--property=ActiveState", "--value", unit]
+        state = subprocess.run(show, check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        if state == "inactive":
+            return
+        if state != "active":
+            raise RuntimeError("Shared PHP allocator is not ready for activation")
+        self._held_lease()
+        subprocess.run(["systemctl", "--no-ask-password", "try-restart", unit], check=True, timeout=30)
+        if subprocess.run(show, check=True, capture_output=True, text=True, timeout=10).stdout.strip() != "active":
+            raise RuntimeError("Shared PHP allocator failed activation")
+
     # Reload active host services.
     # Why: The upgrade must establish that affected services accept the new files.
     # Args: None.
@@ -4016,7 +4045,10 @@ from           noreply@{domain}
                         return False
             if self.recovery_operation is not None:
                 import deployment
-                expected = self.recovery_operation.record['context'].get('managed_php', {})
+                context = self.recovery_operation.record['context']
+                expected = context.get('managed_php', {})
+                if expected and Path(os.environ.get("LEANSTACK_ROOT") or "/").resolve() == Path("/"):
+                    self._activate_shared_allocator(context.get("code_before"))
                 deployment.managed_php_state(Path('/'), Path(self.db_file), expected=expected)
             self.log("PHP-FPM pools reloaded.", Colors.GREEN, prefix="  ✔")
             try:

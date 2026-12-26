@@ -1,4 +1,4 @@
-"""Measure continuous demand from three shared tenants and one dedicated origin on the guarded guest."""
+"""Measure mixed PHP contention or verify slow requests on the guarded density guest."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import json
@@ -21,6 +21,9 @@ def run(mode="steady"):
                     os.environ["LEANSTACK_EXPECTED_MACHINE_ID"], os.environ["LEANSTACK_ORIGIN_MACHINE_ID"]], check=True)
     domains = ("fixture-a.example.test", "resize-neighbor.example.test", "fixture-b.example.test", "dedicated.example.test")
     roles = (("8.3", "shared-master"), ("8.3", "shared-master"), ("8.4", "shared-master"), ("8.3", "dedicated"))
+    if mode == "same-version":
+        domains = tuple(f"blog{i:02}.example.test" for i in range(1, 6))
+        roles = (("8.5", "shared-master"),) * 5
     if mode == "tenant-ram":
         domains = ("g5-wordpress.example.test", "g5-retry.example.test", "fixture-b.example.test", "dedicated.example.test")
         roles = (("8.3", "tenant-master"), ("8.4", "tenant-master"), ("8.4", "shared-master"), ("8.3", "dedicated"))
@@ -30,16 +33,32 @@ def run(mode="steady"):
         roles = (("8.3", "tenant-master"), ("8.4", "tenant-master"), ("8.3", "shared-master"), ("8.3", "tenant-master"))
     with closing(sqlite3.connect("file:/var/lib/lsctl/sites.db?mode=ro", uri=True)) as db, ExitStack() as cleanup:
         listeners = []
-        for domain, role in zip(domains, roles):
+        body = b"<?php usleep(450000); echo PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;"
+        if mode == "same-version":
+            body = (b"<?php $start = hrtime(true); usleep(850000); "
+                    b"echo hrtime(true) - $start >= 850000000 ? 'finished' : 'interrupted';")
+        for domain, role in zip(domains, roles, strict=True):
             user, web, version, kind = db.execute("SELECT user,site_path,php_version,pool_type FROM sites WHERE domain=?",
                                                   (domain,)).fetchone()
             assert (version, kind) == role and web == f"/home/{user}/htdocs"
             tenant = ["runuser", "-u", user, "--"]
             script = subprocess.check_output([*tenant, "mktemp", web + "/ls-demand-XXXXXXXX.php"], text=True).strip()
             cleanup.callback(subprocess.run, [*tenant, "rm", "-f", "--", script], check=True)
-            subprocess.run([*tenant, "tee", script], input=b"<?php usleep(450000); echo PHP_MAJOR_VERSION.'.'.PHP_MINOR_VERSION;",
-                           stdout=subprocess.DEVNULL, check=True)
+            subprocess.run([*tenant, "tee", script], input=body, stdout=subprocess.DEVNULL, check=True)
             listeners.append((Path(f"/run/php/php{version}-{user}.sock"), Path(script)))
+        if mode == "same-version":
+            group = Path("/sys/fs/cgroup/lsphp.slice/ls-shared-fpm@8.5.service")
+            assert int((group / "pids.max").read_text()) == 5
+            with ThreadPoolExecutor(max_workers=5) as clients:
+                first = [clients.submit(read_fpm_response, *pair, timeout=6) for pair in listeners[:4]]
+                time.sleep(0.18)
+                assert int((group / "pids.current").read_text()) == 5 and not any(f.done() for f in first)
+                fifth = clients.submit(read_fpm_response, *listeners[4], timeout=6)
+                for future in [*first, fifth]:
+                    response = future.result()
+                    assert response and response.endswith(b"finished"), "slow request failed or was interrupted"
+            print("Five completed 850 ms callbacks under a four-worker ceiling")
+            return
         gate = threading.Event()
         same_version = threading.Event()
         if mode in {"steady", "tenant-ram", "private-release"}:
@@ -136,5 +155,5 @@ def run(mode="steady"):
 
 
 if __name__ == "__main__":
-    assert sys.argv[1:] in ([], ["restart"], ["cold"], ["tenant-ram"], ["private-release"])
+    assert sys.argv[1:] in ([], ["restart"], ["cold"], ["tenant-ram"], ["private-release"], ["same-version"])
     run(sys.argv[1] if len(sys.argv) == 2 else "steady")

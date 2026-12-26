@@ -78,15 +78,25 @@ class TestHardwareTuning(unittest.TestCase):
         m = p["mariadb"]
         v = p["valkey"]
 
-        # 55% buffer pool (~9011M)
-        self.assertGreaterEqual(m["innodb_buffer_pool_size_mb"], 8000)
-        self.assertEqual(m["innodb_buffer_pool_instances"], 8)
+        self.assertEqual(m["innodb_buffer_pool_size_mb"], 6144)
+        self.assertEqual(m["innodb_buffer_pool_instances"], 6)
         self.assertEqual(m["sort_buffer_size"], "4M")
         self.assertEqual(m["table_open_cache_instances"], 8)
         self.assertEqual(m["aria_pagecache_buffer_size"], "256M")
 
         # Valkey capped at 10% (~1638MB)
         self.assertEqual(v["maxmemory_mb"], 1638)
+
+    def test_installer_and_tuner_preserve_php_headroom_above_eight_gib(self):
+        command = os.path.join(os.path.dirname(__file__), "../core/bin/ls-db-tune")
+        for ram, expected in [(8192, 2800), (8193, 2800), (11955, 2822), (12288, 3072),
+                              (15986, 5845), (32768, 18022)]:
+            with self.subTest(ram=ram):
+                maria = self.get_profile_for(ram, 3)["mariadb"]
+                self.assertEqual(maria["innodb_buffer_pool_size_mb"], expected)
+                report = subprocess.check_output([sys.executable, command, "--dry-run", "--json", f"--simulate-ram={ram}",
+                                                  "--simulate-cores=3"], text=True)
+                self.assertEqual(json.loads(report)["ideal_tuning"]["innodb_buffer_pool_size"], f"{expected}M")
 
     def test_cache_sized_per_query_buffers_never_16mb(self):
         """CRITICAL: Ensure sort_buffer_size is NEVER 16MB across any tier."""
@@ -530,10 +540,11 @@ class TestHardwareTuning(unittest.TestCase):
         self.assertIn("Warming", hit_rate_check["value"])
         self.assertIn("warming up", hit_rate_check["desc"])
 
-        # Sizing check should be PASS because 8792MB is optimal for ~16GB RAM
+        # The historical 55% target is now oversized on this host.
         sizing_check = next((c for c in report["checks"] if c["name"] == "InnoDB Buffer Pool Sizing"), None)
         self.assertIsNotNone(sizing_check)
-        self.assertEqual(sizing_check["status"], "PASS")
+        self.assertEqual(sizing_check["status"], "TUNE")
+        self.assertEqual(report["ideal_tuning"]["innodb_buffer_pool_size"], "5845M")
 
         # Must NOT recommend increasing buffer pool from 8792M to 8792M
         for rec in report["recommendations"]:
@@ -541,6 +552,8 @@ class TestHardwareTuning(unittest.TestCase):
             self.assertNotIn("Increase innodb_buffer_pool_size from 8792M", rec)
 
         # Zero recommendations when optimal parameters and MariaDB table cache instances are active
+        mock_vars["innodb_buffer_pool_size"] = "5845M"
+        report = ls_db_tune.DatabaseTuningAnalyzer(hw, True, mock_status, mock_vars, []).analyze()
         self.assertEqual(len(report["recommendations"]), 0)
         self.assertEqual(report["score"], 100)
         self.assertEqual(report["ideal_tuning"]["table_open_cache_instances"], 3)

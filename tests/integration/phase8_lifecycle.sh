@@ -696,6 +696,51 @@ PHP
     (( $(date +%s) < first ))
 )
 
+# Observe the neighbor's homepage while Angie refreshes expired entries in the background.
+# Args: the other synthetic shop's domain. P8_SOAK_CACHE selects bypass or FastCGI.
+# Stdout: tab-separated initial observations and final cache state, without a newline.
+# Returns: failure for HTTP errors, unexpected states or a refresh exceeding four seconds.
+soak_cache() {
+    local domain=$1 first now remaining elapsed attempt response state trace= refreshing=0
+    local -a limit=()
+    read -r first _ < /proc/uptime
+    for ((attempt=0;attempt<=20;attempt++)); do
+        if (( refreshing )); then
+            if (( attempt > 1 )); then sleep 0.2 || return 1; fi
+            read -r now _ < /proc/uptime
+            # /proc/uptime reports monotonic time in hundredths of a second.
+            remaining=$((400 + 10#${first/./} - 10#${now/./}))
+            (( remaining > 0 )) || break
+            limit=(--max-time "$(printf '%d.%02d' "$((remaining/100))" "$((remaining%100))")")
+        fi
+        response=$(http "$domain" / -o /dev/null -w '%{http_code}:%header{x-microcache}' "${limit[@]}") ||
+            fail "neighbor HTTP request failed after ${trace:-start}"
+        [[ $response =~ ^[0-9]{3}:(HIT|MISS|EXPIRED|STALE|UPDATING|BYPASS)$ ]] ||
+            fail "invalid neighbor cache header after ${trace:-start}"
+        state=${response#*:}
+        case "$P8_SOAK_CACHE:$response" in
+            A:200:BYPASS|B:200:HIT)
+                if (( attempt )); then
+                    if (( refreshing )); then
+                        read -r now _ < /proc/uptime
+                        elapsed=$((10#${now/./} - 10#${first/./}))
+                        (( elapsed <= 400 )) || break
+                        trace+="@$((elapsed*10))ms"
+                    fi
+                    printf '%s\t%s' "$trace" "$state"
+                    return 0
+                fi ;;
+            B:200:MISS|B:200:EXPIRED) (( attempt == 0 )) || break ;;
+            B:200:STALE|B:200:UPDATING)
+                [[ $trace != MISS && $trace != EXPIRED ]] || break
+                refreshing=1 ;;
+            *) break ;;
+        esac
+        trace+="${trace:+,}$state"
+    done
+    fail "unexpected neighbor cache response or refresh timeout (observed $trace, last $response)"
+}
+
 # Exercise one pinned checkout each minute, alternating the two synthetic shops.
 # Args: none. The action selects two samples for smoke or 1,440 for release qualification.
 # Stdout: private observations in the guarded guest run directory. Only the comparison emits release metrics.
@@ -704,7 +749,7 @@ soak_checkout() {
     local shops=("${P8_CACHE_SHOP_A:-$A}" "${P8_CACHE_SHOP_B:-$B}") labels=(a b)
     local samples=1440 boot oom started deadline now elapsed i index label domain id status seconds workload
     local -a pools=()
-    local clock_field= cache_field= cache_sample= first warm
+    local clock_field= cache_field= cache_sample=
     if [[ -v P8_SOAK_CACHE ]]; then
         [[ $P8_SOAK_CACHE == [AB] ]] || fail 'select cache profile A or B'
         cache_field=',"cache":"'"$P8_SOAK_CACHE"'"'
@@ -765,13 +810,7 @@ soak_checkout() {
         elapsed=$((${now%.*}-started))
         (( elapsed >= 60*i && elapsed < 60*(i+1) )) || fail 'checkout missed its assigned minute'
         if [[ -n $cache_field ]]; then
-            first=$(http "${shops[1-index]}" / -o /dev/null -w '%{http_code}:%header{x-microcache}')
-            warm=$(http "${shops[1-index]}" / -o /dev/null -w '%{http_code}:%header{x-microcache}')
-            case "$P8_SOAK_CACHE:$first:$warm" in
-                A:200:BYPASS:200:BYPASS|B:200:HIT:200:HIT|B:200:MISS:200:HIT|B:200:EXPIRED:200:HIT) ;;
-                *) fail 'unexpected neighbor cache response' ;;
-            esac
-            cache_sample=$'\t'"${first#*:}"$'\t'"${warm#*:}"
+            cache_sample=$'\t'"$(soak_cache "${shops[1-index]}")"
         else
             http "${shops[1-index]}" / -o /dev/null
         fi

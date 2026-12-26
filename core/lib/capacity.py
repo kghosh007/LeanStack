@@ -1608,6 +1608,20 @@ def tenant_fpm_slices(root: Path, *, dedicated: bool = False) -> dict[str, Path]
     return found
 
 
+def controller(group: Path, name: str) -> int:
+    """Read a single finite kernel cgroup counter.
+    Why: Hundreds of text streams per handoff can cost more than one worker start.
+    Args: group is the inventoried cgroup and name is a trusted scalar controller filename.
+    How: Read at most 64 bytes unbuffered, well beyond the largest unsigned kernel integer.
+    Returns: The counter value. Missing, oversized and unbounded controls raise.
+    """
+    with open(f"{group}/{name}", "rb", buffering=0) as source:
+        raw = source.read(64)
+    if len(raw) == 64:
+        raise ValueError(f"{group}/{name}: oversized kernel counter")
+    return int(raw)
+
+
 def held_workers(groups: Iterable[Path]) -> int:
     """Count fork capacity already assigned to PHP masters.
     Why: A prepaid cold start and a draining worker both draw from the host limit.
@@ -1617,10 +1631,10 @@ def held_workers(groups: Iterable[Path]) -> int:
     """
     total = 0
     for group in groups:
-        limit = int((group / "pids.max").read_text())
+        limit = controller(group, "pids.max")
         if limit < 1:
             raise ValueError(f"{group}: invalid PHP task limit")
-        total += max(limit, int((group / "pids.current").read_text())) - 1
+        total += max(limit, controller(group, "pids.current")) - 1
     return total
 
 

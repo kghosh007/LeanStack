@@ -1,4 +1,5 @@
 """Recorded systemd file publication through the remapped actual upgrader."""
+import configparser
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
@@ -36,6 +37,20 @@ def active_background_observation(directory, *, background_only=False, restarted
 
 
 class SystemdFileTests(unittest.TestCase):
+    def test_angie_orders_existing_backend_jobs_without_starting_disabled_services(self):
+        units = deployment.unit_payload(ROOT / 'systemd')
+        angie = configparser.ConfigParser(interpolation=None)
+        angie.read(units['angie.service.d/override.conf'])
+        after = angie.get('Unit', 'After', fallback='').split()
+        self.assertIn('mariadb.service', after)
+        self.assertIn('valkey-server.service', after)
+        for version in range(1, 6):
+            self.assertIn(f'php8.{version}-fpm.service', after)
+        self.assertEqual(set(angie['Unit']), {'after'})
+        shared = configparser.ConfigParser(interpolation=None)
+        shared.read(units['ls-shared-fpm@.service'])
+        self.assertIn('angie.service', shared['Unit']['Before'].split())
+
     def setUp(self):
         self.fixture = locking.ControlMutationTests()
         self.fixture.binaries = ('ls-upgrade',)
@@ -460,6 +475,8 @@ class SystemdActivationScopeTests(unittest.TestCase):
 
 
 class SystemdManagerSnapshotTests(unittest.TestCase):
+    running = dict(ActiveState='activating', SubState='start', Job='42', MainPID='321', InvocationID='a' * 32)
+
     def setUp(self):
         SystemdNativePublicationTests.setUp(self)
         self.apply()
@@ -468,7 +485,7 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
         self.changes = {}
         self.failure = None
         self.query = mock.patch('subprocess.run', side_effect=self.command)
-        self.query.start()
+        self.show = self.query.start()
         self.addCleanup(self.query.stop)
 
     def apply(self):
@@ -477,7 +494,8 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
     def command(self, args, **options):
         self.commands.append(args)
         self.assertEqual(args[:4], ['systemctl', '--system', '--no-pager', 'show'])
-        self.assertEqual(options['timeout'], 10)
+        self.assertGreater(options['timeout'], 0)
+        self.assertLessEqual(options['timeout'], 10)
         self.assertEqual(options['env']['LC_ALL'], 'C')
         name = args[4]
         target = deployment.UNIT_ALIASES.get(name, name)
@@ -579,18 +597,99 @@ class SystemdManagerSnapshotTests(unittest.TestCase):
             self.changes['cp-cron.service'] = dict(DropInPaths=str(dropin))
             self.capture()
 
-    def test_running_cron_gets_one_fresh_observation_before_snapshot(self):
-        running = dict(ActiveState='activating', SubState='start', Job='42', MainPID='321', InvocationID='a' * 32)
-        self.changes['cp-cron.service'] = running
-        with mock.patch('time.sleep') as wait, self.assertRaises(RuntimeError):
-            self.capture()
-        wait.assert_called_once_with(1)
+    def test_running_cron_discards_interrupted_sample_and_restarts_after_idle(self):
+        for name in ('cp-cron.service', 'ls-cron.service'):
+            with self.subTest(name=name):
+                self.changes = {name:self.running}
+                previous = list(self.transaction.record.get('manager_observations', []))
+                now = 0
+                def tick(seconds):
+                    nonlocal now
+                    now += seconds
+                    if now >= 9.896:
+                        self.changes = {'cp-cron.timer':dict(NeedDaemonReload='no')}
+                with mock.patch('time.monotonic', side_effect=lambda: now), mock.patch('time.sleep', side_effect=tick):
+                    observed = self.capture()
+                self.assertEqual(now, 10)
+                self.assertEqual(observed['units']['cp-cron.timer']['NeedDaemonReload'], 'no')
+                self.assertEqual(observed['units'][name]['ActiveState'], 'inactive')
+                self.assertEqual(observed['units'][name]['Job'], '')
+                persisted = json.loads((self.transaction.directory / 'operation.json').read_text())
+                self.assertEqual(persisted['manager_observations'], previous + [observed])
+
+    def test_repeated_cron_and_final_scan_share_one_deadline(self):
+        from cron import BATCH_SECONDS
+        self.changes['cp-cron.service'] = self.running
+        now = 0
+        def tick(seconds):
+            nonlocal now
+            self.assertLess(now, BATCH_SECONDS)
+            if now == 0:
+                now = BATCH_SECONDS - 0.25
+                self.changes = {'ls-cron.service':self.running}
+            else:
+                now += seconds
+        with mock.patch('time.monotonic', side_effect=lambda: now), mock.patch('time.sleep', side_effect=tick):
+            with self.assertRaisesRegex(RuntimeError, 'cron.*deadline'):
+                self.capture()
+        self.assertEqual(now, BATCH_SECONDS)
+        self.assertEqual(self.commands[-1][4], 'ls-cron.service')
+        self.assertEqual(self.show.call_args.kwargs['timeout'], 0.25)
         self.assertNotIn('manager_observations', self.transaction.record)
-        with mock.patch('time.sleep', side_effect=lambda _: self.changes.clear()) as wait:
-            observed = self.capture()
-        wait.assert_called_once_with(1)
-        self.assertEqual(observed['units']['cp-cron.service']['ActiveState'], 'inactive')
-        self.assertEqual(self.transaction.record['manager_observations'], [observed])
+
+    def test_only_verified_cron_starts_can_wait_and_recovery_never_waits(self):
+        with mock.patch('time.sleep', side_effect=AssertionError('unexpected wait')):
+            for bad in (dict(Job='0'), dict(Job='bad'), dict(MainPID='0'), dict(InvocationID=''),
+                        dict(Names='operator.service'), dict(FragmentPath='/unknown'), dict(DropInPaths='/unknown'),
+                        dict(UnitFileState='masked'), dict(LoadState='not-found'), dict(ActiveState='failed')):
+                with self.subTest(bad=bad):
+                    self.changes = {'cp-cron.service':{**self.running, **bad}}
+                    with self.assertRaises(RuntimeError):
+                        self.capture()
+            self.changes = {'ls-watcher.service':self.running}
+            with self.assertRaises(RuntimeError):
+                self.capture()
+            self.changes = {'cp-cron.service':self.running}
+            with self.assertRaises(RuntimeError):
+                deployment._read_background_units(self.transaction)
+        self.assertNotIn('manager_observations', self.transaction.record)
+
+    def test_cron_wait_rechecks_boot_native_inputs_and_lease(self):
+        self.changes['cp-cron.service'] = self.running
+        original = deployment.manager_boot_id()
+        with mock.patch('time.sleep', side_effect=lambda _: self.changes.clear()), \
+             mock.patch.object(deployment, 'manager_boot_id', side_effect=[original, 'changed']):
+            with self.assertRaisesRegex(RuntimeError, 'boot changed'):
+                self.capture()
+        self.changes['cp-cron.service'] = self.running
+        dropin = self.target / 'cp-cron.service.d/new.conf'
+        def change(_):
+            self.changes.clear()
+            dropin.parent.mkdir(exist_ok=True)
+            dropin.write_text('[Service]\nEnvironment=CHANGED=yes\n')
+        with mock.patch('time.sleep', side_effect=change), self.assertRaises(RuntimeError):
+            self.capture()
+        dropin.unlink()
+        dropin.parent.rmdir()
+        self.changes['cp-cron.service'] = self.running
+        with mock.patch('time.sleep', side_effect=lambda _: self.lock.close()), self.assertRaisesRegex(ValueError, 'closed'):
+            self.capture()
+        self.assertNotIn('manager_observations', self.transaction.record)
+
+    def test_cron_wait_refuses_failed_or_disappearing_job_and_changed_files(self):
+        for state in (dict(ActiveState='failed', SubState='failed'),
+                      dict(LoadState='not-found', Names='cp-cron.service', FragmentPath='', UnitFileState='')):
+            self.changes['cp-cron.service'] = self.running
+            with mock.patch('time.sleep', side_effect=lambda _: self.changes.update({'cp-cron.service':state})):
+                with self.assertRaisesRegex(RuntimeError, 'cp-cron.service'):
+                    self.capture()
+        def edit(_):
+            self.changes.clear()
+            (self.target / 'cp-cron.service').write_text('# operator edit\n')
+        self.changes['cp-cron.service'] = self.running
+        with mock.patch('time.sleep', side_effect=edit), self.assertRaisesRegex(RuntimeError, 'changed'):
+            self.capture()
+        self.assertNotIn('manager_observations', self.transaction.record)
 
     def test_background_only_observation_skips_unrelated_running_cron_jobs(self):
         self.changes['cp-cron.service'] = dict(Job='42')
@@ -1377,6 +1476,28 @@ class SystemdPrepublicationTests(unittest.TestCase):
         self.assertTrue(all(fields['NeedDaemonReload'] == 'no' for fields in observation['units'].values()))
         self.assertEqual(len(self.commands), 12)
         self.assertEqual(record['phase'], 'unit_files_active')
+
+    def test_prior_cron_start_finishes_before_publishing_new_units(self):
+        self.apply()
+        self.physical_before = self.physical()
+        self.source.write_text(self.source.read_text() + '\n# next candidate\n')
+        self.overrides['cp-cron.service'] = SystemdManagerSnapshotTests.running
+        from time import sleep
+        waits = 0
+        def tick(seconds):
+            nonlocal waits
+            if seconds != 1:
+                return sleep(seconds)
+            waits += 1
+            self.assertEqual(self.physical(), self.physical_before)
+            if waits == 3:
+                self.overrides.clear()
+        with mock.patch('time.sleep', side_effect=tick):
+            self.assertTrue(self.apply())
+        self.assertEqual(waits, 3)
+        record = self.upgrader._systemd_publication.record
+        self.assertEqual(record['manager_observations'], [record['manager_before_publication']])
+        self.assertEqual(record['manager_before_publication']['units']['cp-cron.service']['Job'], '')
 
     def test_stale_cached_unit_stops_before_first_unit_provenance_or_alias_write(self):
         self.overrides['cp-cron.timer'] = {'NeedDaemonReload':'yes'}

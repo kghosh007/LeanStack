@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "installer")))
@@ -58,6 +59,51 @@ def acl_server(server, acl_text):
 
 
 class TestValkeyAclSyntax(unittest.TestCase):
+    def test_reconnect_discards_only_own_cached_settings(self):
+        server = shutil.which("redis-server") or shutil.which("valkey-server")
+        if not server:
+            self.skipTest("redis-server or valkey-server not installed")
+        from provision import TENANT_ACL_COMMANDS
+        import valkey
+        admin = {'schema_version': 1, 'username': 'fixture', 'password': 'fixture123'}
+        rules = ("user default off\nuser fixture on >fixture123 ~* -@all +mset +get +set +exists\n"
+                 f"user site on >pass123 ~site_* {TENANT_ACL_COMMANDS}\n")
+        with acl_server(server, rules) as (_, endpoint, work):
+            root = Path(work)
+            content = root / 'wp-content'
+            plugin = content / 'plugins/redis-cache/includes/object-cache.php'
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text('connector')
+            target = content / 'object-cache.php'
+            config = root / 'wp-config.php'
+            config.write_text("define('WP_REDIS_USERNAME', 'site');\n"
+                              "define('WP_REDIS_PREFIX', 'site_');\n"
+                              "define('WP_REDIS_PASSWORD', 'pass123');\n")
+            worker = Path(__file__).resolve().parents[1] / 'core/lib/tenant_file.py'
+            args = [sys.executable, '-I', worker, '--object-cache', 'site', root, endpoint, 'site_', config]
+            stale = ['site_wp:options:alloptions', 'site_wp:options:notoptions', 'site_:site-options:1:key']
+            stale.extend(f'site_2:options:setting{i}' for i in range(300))
+            keep = ['other_wp:options:alloptions', 'site_wp:locks:options:key', 'site_wp:transient:checkout']
+            valkey.command(admin, endpoint, 'MSET', *(arg for key in stale + keep for arg in (key, 'saved')))
+            for index, bad in ((6, str(root / 'missing.sock')), (7, 'other_')):
+                invalid = args.copy()
+                invalid[index] = bad
+                result = subprocess.run(invalid, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(b'pass123', result.stderr)
+                self.assertFalse(target.exists())
+                self.assertFalse(list(content.glob('.leanstack-object-cache-*')))
+                self.assertEqual(valkey.command(admin, endpoint, 'EXISTS', *stale), len(stale))
+            subprocess.run(args, check=True)
+            self.assertEqual(target.read_text(), 'connector')
+            self.assertEqual(valkey.command(admin, endpoint, 'EXISTS', *stale), 0)
+            self.assertEqual(valkey.command(admin, endpoint, 'EXISTS', *keep), len(keep))
+            valkey.command(admin, endpoint, 'SET', stale[0], 'fresh')
+            target.write_text('custom')
+            subprocess.run(args, check=True)
+            self.assertEqual(target.read_text(), 'custom')
+            self.assertEqual(valkey.command(admin, endpoint, 'GET', stale[0]), 'fresh')
+
     def test_valkey_acl_rule_validity(self):
         redis_server = shutil.which("redis-server") or shutil.which("valkey-server")
         if not redis_server:
